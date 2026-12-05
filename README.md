@@ -97,6 +97,9 @@ controls your Cloudflare account serves the page itself: protect that account wi
    ```bash
    mobimux --relay https://your-relay.your-subdomain.workers.dev
    ```
+   If Cloudflare Access guards the relay's address, give mobimux a service token that the Access
+   policy allows: set `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and `MOBIMUX_RELAY_ACCESS_CLIENT_SECRET`
+   before starting it.
 4. Set up your phone there: `mobimux enroll --url https://your-relay.your-subdomain.workers.dev`,
    and scan the QR code as before. To your phone it is a site of its own, apart from the tailnet
    address: install the app and turn on notifications there too.

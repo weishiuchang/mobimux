@@ -298,7 +298,13 @@ agents, so no test costs money or touches the user's agents.
   the page by itself. A link proving a wrong key is closed (`relay key` in mobimux's log). Unit
   tests: the relay key's proof verifies with its public text in the r‖s form WebCrypto checks;
   relay addresses must be `https://` (or `http://localhost`); 10 wrong setup codes through the
-  relay end every code, and the same from the tailnet do not.
+  relay end every code, and the same from the tailnet do not. An Access token needs both halves
+  (one alone is refused at start, empty counts as unset); the link's request carries
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` only when a token is set.
+- Relay behind Cloudflare Access (a deployed relay whose Access application has the user's login
+  and a Service Auth policy for a service token): with the token's two variables set, mobimux's log
+  says `on the relay`, and `curl` of `<relay>/key` with the token's two headers answers
+  mobimux's key; with them unset, the log says Access turned the link away (HTTP 302).
 - Internet requests, on a test server, with curl adding `Tailscale-Funnel-Request: ?1` as Serve
   does: without `--allow-funnel` the page and `/ws` answer 403 with the reason, and the same
   requests without the header 200; with it, the page answers 200 and a WebSocket opens. Unit test

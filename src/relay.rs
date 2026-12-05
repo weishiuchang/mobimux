@@ -22,7 +22,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 
 use crate::app::App;
@@ -30,6 +32,11 @@ use crate::channel::{self, Carrier, Frame, Peer};
 
 /// What the relay signs over: the nonce it sent, after this.
 const PROOF_PREFIX: &str = "mobimux-relay-v1:";
+
+/// The environment variables holding the Cloudflare Access service token for a relay behind
+/// Access. Environment, not flags, so the secret never shows in the process list.
+pub const ACCESS_ID_VAR: &str = "MOBIMUX_RELAY_ACCESS_CLIENT_ID";
+pub const ACCESS_SECRET_VAR: &str = "MOBIMUX_RELAY_ACCESS_CLIENT_SECRET";
 
 /// Frame types on the link, the same in `relay/src/index.ts`: `[u8 type][u32 stream][payload]`.
 mod kind {
@@ -57,20 +64,48 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// The largest body piece of a plain response.
 const PIECE: usize = 64 * 1024;
 
+/// A Cloudflare Access service token, which mobimux shows Access on every link to a relay that
+/// Access guards. No `Debug`, so the secret cannot end up in a log line.
+pub struct Access {
+    id: String,
+    secret: String,
+}
+
+impl Access {
+    /// The token from [`ACCESS_ID_VAR`] and [`ACCESS_SECRET_VAR`]: both or neither.
+    pub fn from_env() -> Result<Option<Self>> {
+        Self::from_vars(
+            std::env::var(ACCESS_ID_VAR).ok(),
+            std::env::var(ACCESS_SECRET_VAR).ok(),
+        )
+    }
+
+    fn from_vars(id: Option<String>, secret: Option<String>) -> Result<Option<Self>> {
+        let set = |v: Option<String>| v.filter(|v| !v.is_empty());
+        match (set(id), set(secret)) {
+            (Some(id), Some(secret)) => Ok(Some(Access { id, secret })),
+            (None, None) => Ok(None),
+            _ => bail!("set both {ACCESS_ID_VAR} and {ACCESS_SECRET_VAR}, or neither"),
+        }
+    }
+}
+
 /// The relay, as the status page shows it.
 pub struct Relay {
     pub url: String,
+    access: Option<Access>,
     online: AtomicBool,
 }
 
 impl Relay {
-    pub fn new(url: &str) -> Result<Self> {
+    pub fn new(url: &str, access: Option<Access>) -> Result<Self> {
         let url = url.trim_end_matches('/').to_string();
         if !(url.starts_with("https://") || url.starts_with("http://localhost")) {
             bail!("the relay's address starts with https:// (got {url})");
         }
         Ok(Relay {
             url,
+            access,
             online: AtomicBool::new(false),
         })
     }
@@ -157,8 +192,9 @@ enum Hello {
     Ready,
 }
 
-/// One link to the relay, until it drops.
-async fn link(app: &Arc<App>, relay: &Arc<Relay>, key: &SigningKey) -> Result<()> {
+/// The WebSocket request for the link: `<url>/_relay/host`, with the Access service token's
+/// headers when there is one.
+fn host_request(relay: &Relay) -> Result<tungstenite::handshake::client::Request> {
     let ws_url = format!(
         "{}/_relay/host",
         relay
@@ -166,14 +202,39 @@ async fn link(app: &Arc<App>, relay: &Arc<Relay>, key: &SigningKey) -> Result<()
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1)
     );
+    let mut req = ws_url.into_client_request()?;
+    if let Some(a) = &relay.access {
+        let headers = req.headers_mut();
+        headers.insert("CF-Access-Client-Id", a.id.parse()?);
+        headers.insert("CF-Access-Client-Secret", a.secret.parse()?);
+    }
+    Ok(req)
+}
+
+/// One link to the relay, until it drops.
+async fn link(app: &Arc<App>, relay: &Arc<Relay>, key: &SigningKey) -> Result<()> {
+    let req = host_request(relay)?;
     let io = dial(&relay.url).await?;
-    let (ws, _) = tokio::time::timeout(
+    let opened = tokio::time::timeout(
         Duration::from_secs(20),
-        tokio_tungstenite::client_async(ws_url.as_str(), io),
+        tokio_tungstenite::client_async(req, io),
     )
     .await
-    .context("the relay did not answer")?
-    .context("opening the relay link")?;
+    .context("the relay did not answer")?;
+    let (ws, _) = match opened {
+        Ok(ws) => ws,
+        // Access answers a link without a token it allows with a redirect to its login page, or
+        // a refusal.
+        Err(tungstenite::Error::Http(res)) if matches!(res.status().as_u16(), 302 | 401 | 403) => {
+            bail!(
+                "Cloudflare Access turned the relay link away (HTTP {}): give mobimux a service \
+                 token that the relay's Access policy allows, in {ACCESS_ID_VAR} and \
+                 {ACCESS_SECRET_VAR}",
+                res.status().as_u16()
+            )
+        }
+        Err(e) => return Err(e).context("opening the relay link"),
+    };
     let (mut sink, mut stream) = ws.split();
     // It asks mobimux to sign a nonce with the relay key, then says it is ready.
     let mut next_hello = async || -> Result<Hello> {
@@ -455,12 +516,36 @@ mod tests {
 
     #[test]
     fn a_relay_address_is_https() {
-        assert!(Relay::new("https://mobimux-relay.example.workers.dev/").is_ok());
+        assert!(Relay::new("https://mobimux-relay.example.workers.dev/", None).is_ok());
         assert_eq!(
-            Relay::new("https://r.example.com").unwrap().host(),
+            Relay::new("https://r.example.com", None).unwrap().host(),
             "r.example.com"
         );
-        assert!(Relay::new("http://localhost:8787").is_ok());
-        assert!(Relay::new("http://r.example.com").is_err());
+        assert!(Relay::new("http://localhost:8787", None).is_ok());
+        assert!(Relay::new("http://r.example.com", None).is_err());
+    }
+
+    #[test]
+    fn an_access_token_needs_both_halves() {
+        let s = |v: &str| Some(v.to_string());
+        assert!(Access::from_vars(s("id"), s("secret")).unwrap().is_some());
+        assert!(Access::from_vars(None, None).unwrap().is_none());
+        assert!(Access::from_vars(s(""), s("")).unwrap().is_none());
+        assert!(Access::from_vars(s("id"), None).is_err());
+        assert!(Access::from_vars(None, s("secret")).is_err());
+    }
+
+    #[test]
+    fn the_link_shows_access_its_token() {
+        let plain = Relay::new("https://r.example.com", None).unwrap();
+        let req = host_request(&plain).unwrap();
+        assert_eq!(req.uri(), "wss://r.example.com/_relay/host");
+        assert!(!req.headers().contains_key("cf-access-client-id"));
+
+        let access = Access::from_vars(Some("id.access".into()), Some("s3cret".into())).unwrap();
+        let guarded = Relay::new("https://r.example.com", access).unwrap();
+        let req = host_request(&guarded).unwrap();
+        assert_eq!(req.headers()["cf-access-client-id"], "id.access");
+        assert_eq!(req.headers()["cf-access-client-secret"], "s3cret");
     }
 }

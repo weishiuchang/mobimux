@@ -852,6 +852,9 @@ From the drawer: the devices connected to mobimux, now and lately.
   - Only mobimux can connect to the relay as mobimux: it proves it holds the relay key, whose
     public half the user gives the relay at install (`mobimux relay-key`).
   - `--no-listen` turns off mobimux's own port: the relay is the only way in.
+  - A relay behind Cloudflare Access works too: mobimux shows Access a service token the user
+    gives it in two environment variables (never on the command line, where other programs could
+    read it). When Access turns mobimux away, its log says so and what to set.
   - The relay's address is a site of its own to the browser: a phone sets up its passkey there
     (with a setup code, through the relay), and installs the app and turns notifications on there,
     apart from the tailnet address.
@@ -925,7 +928,9 @@ From the drawer: the devices connected to mobimux, now and lately.
     its Tailscale name.
   - `--allow-funnel`: answer requests from the public internet (see Access and security).
   - `--relay <address>`: also reach phones through the user's relay; `--no-listen` (only with
-    `--relay`): no port of mobimux's own.
+    `--relay`): no port of mobimux's own. `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
+    `MOBIMUX_RELAY_ACCESS_CLIENT_SECRET` (both or neither): the Cloudflare Access service token for
+    a relay behind Access.
   - `mobimux enroll [--url <address>]`: prints a one-time code, and a QR code, for setting up a
     device's passkey on the running server.
   - `mobimux relay-key`: prints the public half of mobimux's relay key, for the relay's

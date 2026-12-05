@@ -150,7 +150,10 @@ system's certificates), proves itself, and serves each `OPEN_WS` as a channel ex
 `/ws` (same Host and Origin checks; the address is the one the relay saw) and each `OPEN_HTTP`
 through the same router as a direct request. It reconnects after a drop with waits of 1, 2, 4… up
 to 30 seconds, and at once when a `ping` goes unanswered for 10 seconds (a laptop waking from
-sleep).
+sleep). For a relay behind Cloudflare Access it sends a service token's `CF-Access-Client-Id` and
+`CF-Access-Client-Secret` with the upgrade, from `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
+`MOBIMUX_RELAY_ACCESS_CLIENT_SECRET` (environment, so the secret stays out of the process list);
+an upgrade answered 302, 401 or 403 is logged as Access turning the link away.
 
 ## Setting up a device through the relay
 
@@ -164,11 +167,20 @@ since the internet has more addresses than a tailnet.
 Steps for users are in [README.md](README.md) ("Reach it from anywhere"). The Worker's name, and
 any custom domain, are the user's choice in their own `relay/wrangler.jsonc` (or the dashboard);
 nothing in mobimux or the relay's code names an address or account. `HOST_KEY` is a public key,
-kept as a Wrangler secret so the tracked configuration needs no edit beyond the name.
+kept as a Wrangler secret so the tracked configuration needs no edit beyond the name. Settings that
+name an account or domain can live in an untracked copy, `relay/wrangler.local.jsonc` (ignored by
+git), deployed with `npx wrangler deploy -c wrangler.local.jsonc`.
 
 To run it locally: `npx wrangler dev --port 8787 --var HOST_KEY:$(mobimux relay-key)` in `relay/`,
 and mobimux with `--relay http://localhost:8787` (a secure context for WebCrypto, passkeys and the
 service worker, as `localhost` is). [TESTING.md](TESTING.md) has the checks.
+
+**Behind Cloudflare Access.** Access in front of the relay's address adds a login before anything
+reaches the Worker. Its application needs two policies: the user's own login, for phones (the
+browser keeps Access's cookie, so the page, `/ws` and the service worker's requests pass), and
+Service Auth for a service token, for mobimux, which has no browser. mobimux takes the token from
+its two environment variables; on a Mac, the launchd agent in DESIGN.md reads them from the
+Keychain at start, so no file holds the secret.
 
 ## Costs
 
@@ -194,7 +206,6 @@ pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) an
 
 - Compress large messages (a chat's first page) before sealing them; nothing compresses them on
   the way, as before.
-- Cloudflare Access in front of the relay, documented as an option.
 
 ## Tested
 

@@ -54,7 +54,8 @@ struct Args {
     allow_funnel: bool,
     /// Also reach phones through this relay (a Cloudflare Worker you deploy, see RELAY.md), such
     /// as `https://mobimux-relay.<your-subdomain>.workers.dev`. mobimux keeps a connection open to
-    /// it whenever the network allows.
+    /// it whenever the network allows. For a relay behind Cloudflare Access, put a service token
+    /// its policy allows in MOBIMUX_RELAY_ACCESS_CLIENT_ID and MOBIMUX_RELAY_ACCESS_CLIENT_SECRET.
     #[arg(long, value_name = "URL")]
     relay: Option<String>,
     /// Do not listen on a port of mobimux's own: phones reach it only through --relay.
@@ -122,7 +123,8 @@ async fn main() -> Result<()> {
     let identity = secure::Identity::open(&state_dir)?;
     let relay = match &args.relay {
         Some(url) => {
-            let relay = std::sync::Arc::new(relay::Relay::new(url)?);
+            let access = relay::Access::from_env()?;
+            let relay = std::sync::Arc::new(relay::Relay::new(url, access)?);
             Some((relay, relay::key(&state_dir)?))
         }
         None => None,
