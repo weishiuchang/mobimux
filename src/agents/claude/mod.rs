@@ -1,0 +1,309 @@
+//! Claude Code.
+//!
+//! Claude Code writes a receipt per process, `<config>/sessions/<pid>.json`, naming the session,
+//! its folder, and its status. The transcript is `<config>/projects/<folder key>/<session>.jsonl`,
+//! and subagents sit next to it in `<session>/subagents/agent-<id>.jsonl` with a `.meta.json`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+
+use serde_json::Value;
+
+mod transcript;
+
+use super::kit::str_field;
+use super::{AgentPlugin, LocateCtx, Located, Reported, Subagent, Transcript, Usage};
+use crate::procs::{self, Proc};
+use crate::screen::{self, Dialog};
+use transcript::ClaudeTranscript;
+
+/// Subagents listed per agent, newest first.
+const SUBAGENT_LIMIT: usize = 30;
+
+#[derive(Default)]
+pub struct Claude {
+    /// Parsed subagent metadata by file, re-read only when the file changes.
+    meta_cache: Mutex<HashMap<PathBuf, (SystemTime, Subagent)>>,
+}
+
+impl AgentPlugin for Claude {
+    fn id(&self) -> &'static str {
+        "claude"
+    }
+
+    fn icon(&self) -> &'static str {
+        include_str!("icon.svg")
+    }
+
+    fn suggest_command(&self) -> &'static str {
+        "claude -p --no-session-persistence --tools \"\" --strict-mcp-config \
+         --setting-sources project --output-format text --model {small_model}"
+    }
+
+    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>) {
+        (usage.model.clone(), Some("haiku".to_string()))
+    }
+
+    fn suggest_env(&self, pid: u32) -> Vec<(String, String)> {
+        procs::env_var(pid, "CLAUDE_CONFIG_DIR")
+            .map(|d| vec![("CLAUDE_CONFIG_DIR".to_string(), d)])
+            .unwrap_or_default()
+    }
+
+    fn clear_command(&self) -> Option<&'static str> {
+        Some("/clear")
+    }
+
+    /// `--fork-session` copies the conversation into a new session; plan mode keeps the copy from
+    /// editing files or running commands.
+    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>> {
+        let session = transcript.file_stem()?.to_str()?;
+        Some(
+            [
+                "--resume",
+                session,
+                "--fork-session",
+                "--permission-mode",
+                "plan",
+                prompt,
+            ]
+            .map(String::from)
+            .to_vec(),
+        )
+    }
+
+    fn matches(&self, p: &Proc) -> bool {
+        p.comm == "claude"
+    }
+
+    fn command(&self) -> &'static str {
+        "claude"
+    }
+
+    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(b) = brief {
+            args.extend(["--append-system-prompt".to_string(), b.to_string()]);
+        }
+        if let Some(p) = prompt {
+            // After `--`, a prompt that starts with a dash is still the prompt.
+            if p.starts_with('-') {
+                args.push("--".to_string());
+            }
+            args.push(p.to_string());
+        }
+        args
+    }
+
+    fn locate(&self, ctx: &LocateCtx) -> Located {
+        let config = config_dir(ctx.proc.pid);
+        let receipt = config
+            .join("sessions")
+            .join(format!("{}.json", ctx.proc.pid));
+        let Some(r) = fs::read_to_string(&receipt)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        else {
+            return Located::default();
+        };
+        // A receipt left behind by an earlier process with the same pid names another conversation.
+        if str_field(&r, "procStart") != Some(&procs::start_label(ctx.proc.start)) {
+            return Located::default();
+        }
+        let reported = str_field(&r, "status").map(|s| match s {
+            "idle" => Reported::Idle,
+            "waiting" | "needs_user" | "needs_trust" | "blocked" => Reported::Asking,
+            _ => Reported::Working,
+        });
+        // A name Claude Code derived for itself (for messaging between sessions) is no title.
+        let title = str_field(&r, "name")
+            .filter(|_| str_field(&r, "nameSource") != Some("derived"))
+            .map(str::to_string);
+        let (Some(session), Some(cwd)) = (str_field(&r, "sessionId"), str_field(&r, "cwd")) else {
+            return Located {
+                title,
+                reported,
+                ..Located::default()
+            };
+        };
+        let transcript = transcript_path(&config, cwd, session);
+        let subagents = transcript
+            .as_deref()
+            .map(|t| self.subagents(t))
+            .unwrap_or_default();
+        Located {
+            transcript,
+            title,
+            reported,
+            subagents,
+        }
+    }
+
+    fn transcript(&self) -> Box<dyn Transcript> {
+        Box::<ClaudeTranscript>::default()
+    }
+
+    fn dialog(&self, screen: &str) -> Option<Dialog> {
+        screen::numbered_dialog(screen, '❯')
+    }
+
+    fn input_text(&self, screen: &str) -> Option<String> {
+        screen::ruled_input(screen)
+    }
+
+    fn footer(&self, screen: &str) -> Vec<String> {
+        screen::below_ruled_input(screen)
+    }
+
+    fn usage_note(&self) -> &'static str {
+        "Counted from what Claude Code recorded for each reply. Claude Code records no cost, and on a subscription tokens are not billed one by one."
+    }
+}
+
+/// `CLAUDE_CONFIG_DIR` from the process's environment, or `~/.claude`.
+fn config_dir(pid: u32) -> PathBuf {
+    procs::env_var(pid, "CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// Claude Code's folder key: every character other than an ASCII letter or digit becomes `-`.
+fn project_key(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+fn transcript_path(config: &Path, cwd: &str, session: &str) -> Option<PathBuf> {
+    let projects = config.join("projects");
+    let file = format!("{session}.jsonl");
+    let direct = projects.join(project_key(cwd)).join(&file);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // The folder key can differ from the one computed here (a long or unusual path); the session
+    // id is unique, so look for it in every project.
+    fs::read_dir(&projects)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&file))
+        .find(|p| p.is_file())
+}
+
+impl Claude {
+    fn subagents(&self, transcript: &Path) -> Vec<Subagent> {
+        let dir = transcript.with_extension("").join("subagents");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut cache = self.meta_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found: Vec<(SystemTime, Subagent)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("agent-"))
+                .and_then(|n| n.strip_suffix(".meta.json"))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+                continue;
+            };
+            if let Some((cached, sub)) = cache.get(&path)
+                && *cached == mtime
+            {
+                found.push((mtime, sub.clone()));
+                continue;
+            }
+            let Some(meta) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            else {
+                continue;
+            };
+            let sub = Subagent {
+                transcript: dir.join(format!("agent-{id}.jsonl")),
+                id,
+                kind: str_field(&meta, "agentType").unwrap_or("agent").to_string(),
+                description: str_field(&meta, "description").unwrap_or("").to_string(),
+                done: meta
+                    .get("finished")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                tool_use_id: str_field(&meta, "toolUseId").map(str::to_string),
+            };
+            cache.insert(path, (mtime, sub.clone()));
+            found.push((mtime, sub));
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        found.truncate(SUBAGENT_LIMIT);
+        found.into_iter().map(|(_, s)| s).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_with_a_brief_and_a_first_prompt() {
+        let c = Claude::default();
+        assert!(c.start_args(None, None).is_empty());
+        assert_eq!(
+            c.start_args(Some("use pnpm"), Some("review")),
+            ["--append-system-prompt", "use pnpm", "review"]
+        );
+        assert_eq!(c.start_args(None, Some("-x")), ["--", "-x"]);
+    }
+
+    #[test]
+    fn suggestions_run_with_no_tools() {
+        let args = crate::suggest::split_command(Claude::default().suggest_command()).unwrap();
+        let at = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[at + 1], "");
+    }
+
+    #[test]
+    fn reads_its_screen() {
+        let claude = Claude::default();
+        let rule = "─".repeat(40);
+        // A status line above the input box, the mode below it.
+        let screen = format!(
+            "✻ Shimmying… (5s · ↓ 427 tokens)\n\n{rule}\n❯ run the tests\n{rule}\n  -- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent   \n\n"
+        );
+        assert_eq!(
+            claude.footer(&screen),
+            ["-- INSERT -- ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent"]
+        );
+        assert_eq!(claude.input_text(&screen).as_deref(), Some("run the tests"));
+        let permission = "\
+ Bash command
+   rm -rf build
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again
+   3. No, and tell Claude what to do differently (esc)
+";
+        let d = claude.dialog(permission).unwrap();
+        assert_eq!(d.question, "Do you want to proceed?");
+        assert_eq!(d.options.len(), 3);
+        assert_eq!(d.options[1].label, "Yes, and don't ask again");
+    }
+
+    #[test]
+    fn project_key_matches_claude_codes() {
+        assert_eq!(project_key("/home/u/my.proj_1"), "-home-u-my-proj-1");
+    }
+}

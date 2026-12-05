@@ -1,0 +1,203 @@
+// Caches the app's own files so it opens instantly and installs as an app. Conversation data is
+// never cached: it only travels over the WebSocket. Also shows notifications pushed by the server,
+// and takes what other apps share with mobimux (the manifest's share target).
+const CACHE = "mobimux-shell-v4";
+/** Where what was shared waits for the share page (share.ts says the same). */
+const SHARE_CACHE = "mobimux-share";
+
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => {
+  e.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim()),
+  );
+});
+
+self.addEventListener("fetch", (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method === "POST" && url.origin === location.origin && url.pathname === "/share") {
+    e.respondWith(takeShare(e.request));
+    return;
+  }
+  if (e.request.method !== "GET" || url.origin !== location.origin || url.pathname === "/ws") return;
+  // Built assets never change under the same name: cache first. Everything else: network first,
+  // so a new version is picked up, with the cache for when the server is unreachable.
+  if (url.pathname.startsWith("/assets/")) {
+    e.respondWith(
+      caches.match(e.request).then((hit) => hit || fetch(e.request).then((res) => store(e.request, res))),
+    );
+  } else {
+    const res = fetch(e.request).then((res) => store(e.request, res));
+    // Copied before the page reads the body.
+    if (e.request.mode === "navigate") e.waitUntil(res.then((r) => r.clone()).then(prune).catch(() => {}));
+    e.respondWith(res.catch(() => caches.match(e.request)));
+  }
+});
+
+// Another app shared text, a link or files: keep them for the share page, replacing what an
+// earlier share left, and open it.
+async function takeShare(req) {
+  const form = await req.formData();
+  const text = [];
+  for (const key of ["title", "text", "url"]) {
+    const v = form.get(key);
+    // A link often comes as both text and url, and its page's title is the shared text.
+    if (typeof v === "string" && v.trim() && !text.some((t) => t.includes(v.trim()))) text.push(v.trim());
+  }
+  const files = form.getAll("files").filter((f) => f instanceof File && f.size > 0);
+  await caches.delete(SHARE_CACHE);
+  const cache = await caches.open(SHARE_CACHE);
+  const meta = files.map((f, i) => ({ key: `/shared/${i}`, name: f.name || `shared-${i + 1}`, type: f.type }));
+  await Promise.all(files.map((f, i) => cache.put(meta[i].key, new Response(f))));
+  await cache.put("/shared/meta", new Response(JSON.stringify({ text: text.join("\n"), files: meta })));
+  return Response.redirect("/#/share", 303);
+}
+
+// Each build's assets have new names, so the old ones would pile up on the phone with every
+// update. After a page loads from the server, keep only what it and its scripts name.
+async function prune(page) {
+  if (!page.ok) return;
+  const named = (text) => (text.match(/assets\/[\w.-]+/g) || []).map((p) => `/${p}`);
+  const keep = new Set(named(await page.text()));
+  for (const path of [...keep].filter((p) => p.endsWith(".js"))) {
+    const script = (await caches.match(path)) || (await fetch(path));
+    if (script.ok) named(await script.text()).forEach((p) => keep.add(p));
+  }
+  const cache = await caches.open(CACHE);
+  for (const req of await cache.keys()) {
+    const path = new URL(req.url).pathname;
+    if (path.startsWith("/assets/") && !keep.has(path)) await cache.delete(req);
+  }
+}
+
+function store(req, res) {
+  if (res.ok) {
+    const copy = res.clone();
+    caches.open(CACHE).then((c) => c.put(req, copy));
+  }
+  return res;
+}
+
+// ---- notifications: an agent's message, shown like a text message from its session ----
+
+self.addEventListener("push", (e) => {
+  let m = {};
+  try {
+    m = e.data ? e.data.json() : {};
+  } catch {
+    m = {};
+  }
+  e.waitUntil(showMessage(m));
+});
+
+async function showMessage(m) {
+  const title = typeof m.title === "string" && m.title ? m.title : "mobimux";
+  const pane = typeof m.pane === "string" ? m.pane : "";
+  // Someone with that session's chat or terminal on screen sees the message already.
+  if (pane && (await onScreen(pane))) return;
+  // A prompt's first and last options as buttons, answered without opening mobimux.
+  const answers = Array.isArray(m.answers) && pane && typeof m.sig === "string" ? m.answers.filter((a) => Number.isInteger(a?.n) && typeof a.title === "string") : [];
+  await self.registration.showNotification(title, {
+    body: typeof m.body === "string" ? m.body : "",
+    actions: answers.slice(0, 2).map((a) => ({ action: `answer:${a.n}`, title: a.title })),
+    icon: (await avatar(title)) || "/mobimux-192.png",
+    badge: "/badge-96.png",
+    // One notification per session, replaced by its next message, which still alerts.
+    tag: pane || "mobimux",
+    renotify: true,
+    timestamp: typeof m.at === "number" ? m.at : Date.now(),
+    data: { url: pane ? `/#/chat/${pane}` : "/", pane, sig: typeof m.sig === "string" ? m.sig : "" },
+  });
+}
+
+/** Whether a visible mobimux window shows the pane's chat (or one of its subagents') or its
+ * terminal. */
+async function onScreen(pane) {
+  const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const shown = await Promise.all(wins.filter((c) => c.visibilityState === "visible").map(route));
+  return shown.some((h) => h === `#/chat/${pane}` || h.startsWith(`#/chat/${pane}/`) || h === `#/term/${pane}`);
+}
+
+/** What a window shows, by its route. Asked of the page: a client's url stays the one the page
+ * loaded with, whatever it moved to since. A page that does not answer in time is taken at that
+ * url. */
+function route(client) {
+  return new Promise((resolve) => {
+    const ch = new MessageChannel();
+    const late = setTimeout(() => resolve(new URL(client.url).hash), 500);
+    ch.port1.onmessage = (e) => {
+      clearTimeout(late);
+      resolve(typeof e.data === "string" ? e.data : "");
+    };
+    client.postMessage({ t: "route" }, [ch.port2]);
+  });
+}
+
+/** A round picture with the name's first letter, like a contact without a photo. */
+async function avatar(name) {
+  if (typeof OffscreenCanvas === "undefined") return null;
+  try {
+    const size = 192;
+    const canvas = new OffscreenCanvas(size, size);
+    const g = canvas.getContext("2d");
+    let hash = 0;
+    for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+    g.fillStyle = `hsl(${hash % 360} 55% 42%)`;
+    g.beginPath();
+    g.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = "#fff";
+    g.font = "600 96px sans-serif";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.fillText([...name.trim()][0]?.toUpperCase() ?? "?", size / 2, size / 2 + 6);
+    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return `data:image/png;base64,${btoa(bin)}`;
+  } catch {
+    return null;
+  }
+}
+
+// Tapping a message opens its chat: in an open mobimux window if there is one. A button answers
+// the prompt instead; if that cannot be done (mobimux is locked, or the prompt is gone), the chat
+// opens so it can be seen to.
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const data = e.notification.data || {};
+  const url = new URL(data.url || "/", self.location.origin).href;
+  const n = e.action.startsWith("answer:") ? Number(e.action.slice(7)) : NaN;
+  e.waitUntil(
+    (async () => {
+      if (Number.isInteger(n) && (await answer(data.pane, n, data.sig))) return;
+      await openChat(url);
+    })(),
+  );
+});
+
+/** Answers a prompt from a notification's button; whether it was sent. */
+async function answer(pane, n, sig) {
+  try {
+    const r = await fetch("/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pane, n, sig }),
+    });
+    return r.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function openChat(url) {
+  const wins = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const win = wins.find((c) => new URL(c.url).origin === self.location.origin);
+  if (win) {
+    await win.focus();
+    win.postMessage({ t: "open", url });
+  } else {
+    await self.clients.openWindow(url);
+  }
+}

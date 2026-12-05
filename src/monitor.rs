@@ -1,0 +1,977 @@
+//! Keeps the picture of every tmux server, pane, and agent current, and publishes the tree.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use serde::Serialize;
+
+use crate::agents::kit::one_line;
+use crate::agents::{AgentPlugin, Ev, INTERRUPTED, LocateCtx, Located, Reported, Subagent};
+use crate::app::App;
+use crate::notify;
+use crate::procs::{self, ProcTable};
+use crate::screen::Dialog;
+use crate::store::{Settings, Store, session_key};
+use crate::tmux::{self, PaneInfo, Server};
+
+const INTERVAL: Duration = Duration::from_millis(1500);
+/// A screen that changed this recently means the agent is working, for agents that do not
+/// report their state.
+const ACTIVE_WINDOW: Duration = Duration::from_secs(3);
+/// How much of the end of a transcript is read for an agent's preview line.
+const PREVIEW_TAIL: u64 = 64 << 10;
+/// The most of an agent's latest reply kept, for notifications.
+const REPLY_MAX: usize = 4000;
+/// Starts a preview line that is the user's prompt.
+const PROMPT_MARK: &str = "› ";
+/// A pause in working this short (between tool calls) does not restart the agent's working time.
+const PAUSE_SECS: u64 = 4;
+/// Starts the key of an agent outside tmux: `proc:<pid>-<start time>`.
+const OUTSIDE: &str = "proc:";
+/// An agent outside tmux is listed once it has run this long, so one-off runs never flicker in.
+const OUTSIDE_AFTER: f64 = 30.0;
+/// The most agents outside tmux listed.
+const OUTSIDE_MAX: usize = 20;
+
+/// What mobimux knows about one pane.
+#[derive(Clone)]
+pub struct PaneRec {
+    pub server: Server,
+    pub info: PaneInfo,
+    pub agent: Option<AgentRec>,
+}
+
+#[derive(Clone)]
+pub struct AgentRec {
+    pub plugin: Arc<dyn AgentPlugin>,
+    /// The agent process, as `(pid, start time)`: a reused pid is another process.
+    pub process: (u32, u64),
+    pub located: Located,
+    pub state: State,
+    pub dialog: Option<Dialog>,
+    /// One line on what the agent did last, from its transcript.
+    pub preview: Option<String>,
+    /// The agent's latest reply in full (up to `REPLY_MAX`), from its transcript.
+    pub reply: Option<String>,
+    /// Why the agent's last turn failed, when its transcript ends in an error or an
+    /// interruption.
+    pub failed: Option<String>,
+    /// What the agent shows below its input box, from its screen.
+    pub footer: Vec<String>,
+    /// The agent's working folder.
+    pub cwd: Option<PathBuf>,
+    /// How full the model's context is, in percent, from the transcript.
+    pub context: Option<u8>,
+    /// When the agent entered its state, and when what it last did (its preview line) changed:
+    /// whole seconds since the epoch. Set by `Clock`.
+    pub since: u64,
+    pub active_since: u64,
+    /// The agent is idle with a reply the user has not seen.
+    pub unread: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Working,
+    Idle,
+    /// Waiting on a question or permission prompt.
+    Asking,
+}
+
+/// Whether the key names an agent outside tmux, which mobimux only reads.
+pub fn is_outside(key: &str) -> bool {
+    key.starts_with(OUTSIDE)
+}
+
+/// The agents outside tmux, by key: the user's agent processes under no tmux pane, most likely
+/// run by another application. mobimux only reads their records and conversations; nothing that
+/// types, answers or opens a terminal can reach them, as every such action looks in the panes.
+pub type Outside = HashMap<String, AgentRec>;
+
+/// A pane's key, stable while the pane lives: `<server>:<pane number>`.
+pub fn pane_key(server: &Server, pane_id: &str) -> String {
+    format!("{}:{}", server.name(), pane_id.trim_start_matches('%'))
+}
+
+struct ScreenTrack {
+    text_hash: u64,
+    changed: Instant,
+    /// The screen as last read, and when that read started (whole seconds since the epoch).
+    text: String,
+    read_at: u64,
+}
+
+/// Refreshes forever: every interval, or at once when asked through `App::refresh`.
+pub async fn run(app: Arc<App>) {
+    let mut screens: HashMap<String, ScreenTrack> = HashMap::new();
+    let mut previews: Previews = HashMap::new();
+    let mut watch = notify::Watch::default();
+    let mut clock = Clock::default();
+    loop {
+        let (mut panes, mut outside);
+        (panes, outside, previews) = scan(&app, &mut screens, previews).await;
+        clock.stamp(&mut panes, &mut outside, unix_secs());
+        mark_unread(&app.store, &mut panes);
+        watch.observe(&app, &panes);
+        crate::queue::run(&app, &panes);
+        let tree = build_tree(&app, &panes, &outside);
+        app.set_panes(panes, outside);
+        app.tree.send_if_modified(|current| {
+            let changed = **current != tree;
+            if changed {
+                *current = Arc::new(tree);
+            }
+            changed
+        });
+        tokio::select! {
+            _ = tokio::time::sleep(INTERVAL) => {}
+            _ = app.refresh.notified() => {}
+        }
+    }
+}
+
+struct Found {
+    key: String,
+    server: Server,
+    info: PaneInfo,
+    agent: Option<(Arc<dyn AgentPlugin>, procs::Proc, Option<PathBuf>)>,
+}
+
+/// What was last read from the end of each transcript, and the transcript's length then.
+type Previews = HashMap<PathBuf, (u64, Tail)>;
+
+/// What the end of a transcript says.
+#[derive(Clone, Default)]
+struct Tail {
+    /// The preview line.
+    line: Option<String>,
+    /// The last reply.
+    reply: Option<String>,
+    /// Why the last turn failed, if it did.
+    failed: Option<String>,
+    /// The conversation's title, as its file names it.
+    title: Option<String>,
+    /// How full the model's context is, in percent.
+    context: Option<u8>,
+}
+
+async fn scan(
+    app: &App,
+    screens: &mut HashMap<String, ScreenTrack>,
+    previews: Previews,
+) -> (HashMap<String, PaneRec>, Outside, Previews) {
+    let servers = tmux::discover(app.uid);
+    let listed = join_all(servers.iter().map(|s| s.panes())).await;
+    let table = tokio::task::spawn_blocking(ProcTable::scan)
+        .await
+        .unwrap_or_default();
+
+    let mut found: Vec<Found> = Vec::new();
+    let mut roots = std::collections::HashSet::new();
+    for (server, panes) in servers.iter().zip(listed) {
+        let Ok(panes) = panes else { continue };
+        roots.extend(panes.iter().map(|p| p.pane_pid));
+        for info in panes.into_iter().filter(|p| !p.dead) {
+            let agent = table.subtree(info.pane_pid).into_iter().find_map(|p| {
+                app.plugins
+                    .iter()
+                    .find(|plugin| plugin.matches(p))
+                    .map(|plugin| (plugin.clone(), p.clone(), procs::cwd(p.pid)))
+            });
+            found.push(Found {
+                key: pane_key(server, &info.pane_id),
+                server: server.clone(),
+                info,
+                agent,
+            });
+        }
+    }
+
+    // Locating reads files; do it off the async threads, all agents in one go.
+    let mut peers: HashMap<(&'static str, Option<PathBuf>), usize> = HashMap::new();
+    for (plugin, _, cwd) in found.iter().filter_map(|f| f.agent.as_ref()) {
+        *peers.entry((plugin.id(), cwd.clone())).or_default() += 1;
+    }
+    let jobs: Vec<_> = found
+        .iter()
+        .map(|f| {
+            f.agent.as_ref().map(|(plugin, proc, cwd)| {
+                let n = peers[&(plugin.id(), cwd.clone())];
+                (plugin.clone(), proc.clone(), cwd.clone(), n - 1)
+            })
+        })
+        .collect();
+    let outside_jobs = outside_agents(app, &table, &roots);
+    let (located, outside, previews) = tokio::task::spawn_blocking(move || {
+        let mut old = previews;
+        let mut new = Previews::new();
+        let located: Vec<Option<(Located, Tail)>> = jobs
+            .into_iter()
+            .map(|job| {
+                job.map(|(plugin, proc, cwd, peers_in_cwd)| {
+                    let located = plugin.locate(&LocateCtx {
+                        proc: &proc,
+                        cwd,
+                        peers_in_cwd,
+                        records_only: false,
+                    });
+                    let tail = located
+                        .transcript
+                        .as_ref()
+                        .map(|path| {
+                            let entry = tail(plugin.as_ref(), path, old.remove(path));
+                            let tail = entry.1.clone();
+                            new.insert(path.clone(), entry);
+                            tail
+                        })
+                        .unwrap_or_default();
+                    (located, tail)
+                })
+            })
+            .collect();
+        let outside = outside_jobs
+            .into_iter()
+            .filter_map(|(plugin, proc, cwd)| {
+                let located = plugin.locate(&LocateCtx {
+                    proc: &proc,
+                    cwd: cwd.clone(),
+                    peers_in_cwd: 0,
+                    records_only: true,
+                });
+                let path = located.transcript.clone()?;
+                let entry = tail(plugin.as_ref(), &path, old.remove(&path));
+                let tail = entry.1.clone();
+                new.insert(path.clone(), entry);
+                let located = Located {
+                    title: located.title.or(tail.title.clone()),
+                    ..located
+                };
+                // Without a state of its own, the conversation growing just now means working.
+                let grown = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age < ACTIVE_WINDOW);
+                let state = match located.reported {
+                    Some(Reported::Asking) => State::Asking,
+                    Some(Reported::Working) => State::Working,
+                    Some(Reported::Idle) => State::Idle,
+                    None if grown => State::Working,
+                    None => State::Idle,
+                };
+                let key = format!("{OUTSIDE}{}-{}", proc.pid, proc.start);
+                Some((
+                    key,
+                    AgentRec {
+                        plugin,
+                        process: (proc.pid, proc.start),
+                        located,
+                        state,
+                        dialog: None,
+                        preview: tail.line,
+                        reply: tail.reply,
+                        failed: tail.failed,
+                        footer: Vec::new(),
+                        cwd,
+                        context: tail.context,
+                        since: 0,
+                        active_since: 0,
+                        unread: false,
+                    },
+                ))
+            })
+            .collect();
+        (located, outside, new)
+    })
+    .await
+    .unwrap_or_default();
+
+    let read_at = unix_secs();
+    let texts = join_all(found.iter().map(|f| async {
+        f.agent.as_ref()?;
+        match screens.get(&f.key) {
+            Some(t) if !output_since(f.info.activity, t.read_at) => Some((t.text.clone(), false)),
+            _ => f
+                .server
+                .screen_text(&f.info.pane_id)
+                .await
+                .ok()
+                .map(|t| (t, true)),
+        }
+    }))
+    .await;
+
+    let now = Instant::now();
+    let mut out = HashMap::new();
+    for ((f, located), text) in found.into_iter().zip(located).zip(texts) {
+        let agent = match (f.agent, located) {
+            (Some((plugin, proc, cwd)), Some((located, tail))) => {
+                // The agent's own name for the conversation, else the title its file names.
+                let located = Located {
+                    title: located.title.or(tail.title.clone()),
+                    ..located
+                };
+                let (text, fresh) = text.unwrap_or_default();
+                let hash = hash_str(&text);
+                let track = screens.entry(f.key.clone()).or_insert(ScreenTrack {
+                    text_hash: hash,
+                    changed: now - ACTIVE_WINDOW,
+                    text: String::new(),
+                    read_at: 0,
+                });
+                if fresh {
+                    track.text.clone_from(&text);
+                    track.read_at = read_at;
+                }
+                if track.text_hash != hash {
+                    track.text_hash = hash;
+                    track.changed = now;
+                }
+                let dialog = plugin.dialog(&text);
+                let footer = plugin.footer(&text);
+                let recently_changed = now.duration_since(track.changed) < ACTIVE_WINDOW;
+                let state = match (&dialog, located.reported) {
+                    (Some(_), _) | (None, Some(Reported::Asking)) => State::Asking,
+                    (None, Some(Reported::Working)) => State::Working,
+                    (None, Some(Reported::Idle)) => State::Idle,
+                    (None, None) if recently_changed => State::Working,
+                    (None, None) => State::Idle,
+                };
+                Some(AgentRec {
+                    plugin,
+                    process: (proc.pid, proc.start),
+                    located,
+                    state,
+                    dialog,
+                    preview: tail.line,
+                    reply: tail.reply,
+                    failed: tail.failed,
+                    footer,
+                    cwd,
+                    context: tail.context,
+                    since: 0,
+                    active_since: 0,
+                    unread: false,
+                })
+            }
+            _ => None,
+        };
+        out.insert(
+            f.key,
+            PaneRec {
+                server: f.server,
+                info: f.info,
+                agent,
+            },
+        );
+    }
+    screens.retain(|k, _| out.contains_key(k));
+    (out, outside, previews)
+}
+
+/// The user's agent processes that run under no tmux pane and have run a while, oldest first.
+fn outside_agents(
+    app: &App,
+    table: &ProcTable,
+    roots: &std::collections::HashSet<u32>,
+) -> Vec<(Arc<dyn AgentPlugin>, procs::Proc, Option<PathBuf>)> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let mut out: Vec<_> = table
+        .all()
+        .filter_map(|p| Some((app.plugins.iter().find(|plugin| plugin.matches(p))?, p)))
+        .filter(|(_, p)| now - procs::start_unix_secs(p.start) >= OUTSIDE_AFTER)
+        .filter(|(_, p)| {
+            // In a pane, or below a tmux server whose panes were not listed: not outside.
+            !table.has_ancestor(p.pid, |a| {
+                roots.contains(&a.pid) || a.comm.starts_with("tmux")
+            })
+        })
+        .filter(|(_, p)| procs::owner(p.pid) == Some(app.uid))
+        .map(|(plugin, p)| (plugin.clone(), p.clone(), procs::cwd(p.pid)))
+        .collect();
+    out.sort_by_key(|(_, p, _)| (p.start, p.pid));
+    out.truncate(OUTSIDE_MAX);
+    out
+}
+
+/// What the end of a transcript says: the preview line (what the last answer, tool call, or
+/// prompt in its last stretch was) and the last reply. Read again only when the file's length
+/// changed.
+fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (u64, Tail) {
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+        return (0, Tail::default());
+    };
+    // A title stays known when the end of the file read this time names none.
+    let kept = cached.as_ref().and_then(|c| c.1.title.clone());
+    if let Some(c) = cached.filter(|c| c.0 == len) {
+        return c;
+    }
+    let mut buf = Vec::new();
+    let start = len.saturating_sub(PREVIEW_TAIL);
+    let read = File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(start))?;
+        f.take(PREVIEW_TAIL).read_to_end(&mut buf)
+    });
+    if read.is_err() {
+        return (len, Tail::default());
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    if start > 0 {
+        lines.next(); // the first line is cut off
+    }
+    let mut transcript = plugin.transcript();
+    for line in lines {
+        transcript.feed(line);
+    }
+    let events = transcript.events();
+    let line = events.iter().rev().find_map(|ev| match ev {
+        Ev::Assistant { text } => Some(one_line(text)),
+        Ev::Error { text } => Some(format!("Error: {}", one_line(text))),
+        Ev::Tool { name, summary, .. } => Some(format!("{name} {summary}")),
+        Ev::User { text } => Some(format!("{PROMPT_MARK}{}", one_line(text))),
+        _ => None,
+    });
+    // What a notification says: the last reply, or why the turn failed after it.
+    let reply = events.iter().rev().find_map(|ev| match ev {
+        Ev::Assistant { text } => Some(text.chars().take(REPLY_MAX).collect()),
+        Ev::Error { text } => Some(format!("Error: {text}").chars().take(REPLY_MAX).collect()),
+        _ => None,
+    });
+    // The turn's end: its last event that is not thinking or a note.
+    let failed = events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            Ev::Error { text } => Some(Some(format!(
+                "the last turn ended in an error: {}",
+                one_line(text)
+            ))),
+            Ev::Status { text } if text == INTERRUPTED => {
+                Some(Some("the last turn was interrupted".to_string()))
+            }
+            Ev::Thinking { .. } | Ev::Status { .. } => None,
+            _ => Some(None),
+        })
+        .flatten();
+    let usage = transcript.usage();
+    let context = match (usage.context, usage.window) {
+        (Some(c), Some(w)) if w > 0 => Some((c.saturating_mul(100) / w).min(100) as u8),
+        _ => None,
+    };
+    (
+        len,
+        Tail {
+            line,
+            reply,
+            failed,
+            title: transcript.title().map(str::to_string).or(kept),
+            context,
+        },
+    )
+}
+
+/// When each agent entered its state and last changed what it was doing, as mobimux saw it.
+#[derive(Default)]
+struct Clock {
+    agents: HashMap<String, Times>,
+}
+
+struct Times {
+    state: State,
+    since: u64,
+    /// When the agent started working, while it pauses: a pause shorter than `PAUSE_SECS` goes
+    /// on counting from there.
+    worked_since: Option<u64>,
+    preview: Option<u64>,
+    active_since: u64,
+}
+
+impl Clock {
+    /// Sets each agent's `since` and `active_since`, and forgets agents that are gone.
+    fn stamp(&mut self, panes: &mut HashMap<String, PaneRec>, outside: &mut Outside, now: u64) {
+        let agents = panes
+            .iter_mut()
+            .filter_map(|(k, r)| Some((k, r.agent.as_mut()?)))
+            .chain(outside.iter_mut());
+        let mut live = std::collections::HashSet::new();
+        for (key, agent) in agents {
+            live.insert(key.clone());
+            let written = || {
+                agent
+                    .located
+                    .transcript
+                    .as_ref()
+                    .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(now, |d| d.as_secs().min(now))
+            };
+            let preview = agent.preview.as_deref().map(hash_str);
+            let times = self.agents.entry(key.clone()).or_insert_with(|| {
+                // Met for the first time (every agent, when mobimux starts): the conversation's
+                // last change is when it last did something, and when an agent not working
+                // stopped.
+                let written = written();
+                Times {
+                    state: agent.state,
+                    since: if agent.state == State::Working {
+                        now
+                    } else {
+                        written
+                    },
+                    worked_since: None,
+                    preview,
+                    active_since: written,
+                }
+            });
+            times.step(agent.state, preview, now);
+            agent.since = times.since;
+            agent.active_since = times.active_since;
+        }
+        self.agents.retain(|k, _| live.contains(k));
+    }
+}
+
+impl Times {
+    fn step(&mut self, state: State, preview: Option<u64>, now: u64) {
+        if state != self.state {
+            let resumed = state == State::Working && now.saturating_sub(self.since) < PAUSE_SECS;
+            let worked = (self.state == State::Working).then_some(self.since);
+            self.since = match self.worked_since {
+                Some(t) if resumed => t,
+                _ => now,
+            };
+            self.worked_since = worked;
+            self.state = state;
+        }
+        if preview != self.preview {
+            self.preview = preview;
+            self.active_since = now;
+        }
+    }
+}
+
+/// Marks each idle agent whose latest reply the user has not seen, and starts remembering
+/// conversations met for the first time. Asides keep what was seen in their own session.
+fn mark_unread(store: &Store, panes: &mut HashMap<String, PaneRec>) {
+    let live: Vec<(String, Option<String>)> = panes
+        .values()
+        .filter(|r| r.info.aside.is_none())
+        .filter_map(|r| {
+            let a = r.agent.as_ref()?;
+            let t = a.located.transcript.as_ref()?;
+            Some((t.to_string_lossy().into_owned(), reply_mark(a)))
+        })
+        .collect();
+    if let Err(e) = store.keep_seen(&live) {
+        tracing::warn!("{e:#}");
+    }
+    for r in panes.values_mut().filter(|r| r.info.aside.is_none()) {
+        let Some(a) = r.agent.as_mut() else { continue };
+        let Some(t) = a.located.transcript.as_ref() else {
+            continue;
+        };
+        a.unread = a.state == State::Idle
+            && reply_mark(a)
+                .is_some_and(|m| store.seen(&t.to_string_lossy()).is_some_and(|s| s != m));
+    }
+}
+
+/// What a conversation's asides are doing, for chat mode: each aside forked from `transcript`.
+pub fn asides_of(panes: &HashMap<String, PaneRec>, transcript: &Path) -> Vec<serde_json::Value> {
+    let mut out: Vec<(&String, &PaneRec)> = panes
+        .iter()
+        .filter(|(_, r)| r.info.aside.as_ref().is_some_and(|a| a.of == transcript))
+        .collect();
+    out.sort_by_key(|(_, r)| {
+        r.info
+            .session_id
+            .trim_start_matches('$')
+            .parse::<u64>()
+            .ok()
+    });
+    out.into_iter()
+        .map(|(key, r)| {
+            let aside = r.info.aside.as_ref().expect("filtered above");
+            let agent = r.agent.as_ref();
+            serde_json::json!({
+                "pane": key,
+                "at": aside.at,
+                "question": aside.question,
+                "state": agent.map_or(State::Idle, |a| a.state),
+                "unread": agent.is_some_and(|a| aside_unread(a, &aside.seen)),
+            })
+        })
+        .collect()
+}
+
+/// A hash naming an aside's latest reply, so the user having seen it can be remembered.
+pub fn reply_mark(agent: &AgentRec) -> Option<String> {
+    let preview = agent.preview.as_ref()?;
+    // The preview of a conversation whose last word is the user's is a prompt, not a reply.
+    (!preview.starts_with(PROMPT_MARK)).then(|| format!("{:016x}", hash_str(preview)))
+}
+
+fn aside_unread(agent: &AgentRec, seen: &str) -> bool {
+    agent.state != State::Working && reply_mark(agent).is_some_and(|m| m != seen)
+}
+
+pub fn hash_str(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+// ---- the tree sent to browsers ----
+
+#[derive(Serialize, PartialEq)]
+pub struct Tree {
+    t: &'static str,
+    host: String,
+    /// The user's home folder, shown as `~`.
+    home: String,
+    servers: Vec<TreeServer>,
+    /// Folders offered when starting an agent.
+    folders: Vec<String>,
+    /// Agent programs that can be started.
+    agents: Vec<&'static str>,
+    /// Each agent's default command line for suggesting next prompts.
+    suggest_defaults: std::collections::BTreeMap<&'static str, &'static str>,
+    /// Every label, sorted.
+    labels: Vec<String>,
+    /// What each label tells the agents started with it, for labels that have a brief.
+    briefs: std::collections::BTreeMap<String, String>,
+    settings: Settings,
+    /// Agents outside tmux, to read only, oldest first.
+    outside: Vec<TreeOutside>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct TreeServer {
+    name: String,
+    sessions: Vec<TreeSession>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct TreeSession {
+    name: String,
+    owned: bool,
+    /// An aside nested under the conversation it was forked from (which is open), rather than
+    /// shown on its own.
+    aside: bool,
+    labels: Vec<String>,
+    /// Pinned to the top of the home page.
+    pinned: bool,
+    /// Archived: off the home page's list until unarchived.
+    archived: bool,
+    windows: Vec<TreeWindow>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct TreeWindow {
+    index: u32,
+    name: String,
+    panes: Vec<TreePane>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct TreePane {
+    key: String,
+    index: u32,
+    cmd: String,
+    cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<TreeAgent>,
+    /// Asides forked from this pane's conversation, shown nested under it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    asides: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct TreeOutside {
+    key: String,
+    /// What to call it: the agent's own title, else its folder.
+    name: String,
+    cwd: String,
+    agent: TreeAgent,
+}
+
+/// What an agent outside tmux is called: its own title for the conversation, else its folder.
+pub fn outside_name(a: &AgentRec) -> String {
+    a.located
+        .title
+        .clone()
+        .or_else(|| {
+            a.cwd
+                .as_ref()
+                .and_then(|c| c.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| a.plugin.id().to_string())
+}
+
+#[derive(Serialize, PartialEq)]
+pub struct TreeAgent {
+    pub kind: &'static str,
+    pub title: Option<String>,
+    pub state: State,
+    /// `transcript` or `screen`: where chat mode reads the conversation from.
+    pub source: &'static str,
+    pub subagents: Vec<Subagent>,
+    pub preview: Option<String>,
+    /// The question or permission prompt it waits on, for the home page's Needs you list.
+    pub dialog: Option<Dialog>,
+    /// How full the model's context is, in percent.
+    pub context: Option<u8>,
+    /// When it entered its state, and when what it last did changed (seconds since the epoch).
+    pub since: u64,
+    pub active_since: u64,
+    /// Idle with a reply the user has not seen.
+    pub unread: bool,
+}
+
+impl TreeAgent {
+    pub fn of(a: &AgentRec) -> Self {
+        TreeAgent {
+            kind: a.plugin.id(),
+            title: a.located.title.clone(),
+            state: a.state,
+            source: if a.located.transcript.is_some() {
+                "transcript"
+            } else {
+                "screen"
+            },
+            subagents: a.located.subagents.clone(),
+            preview: a.preview.clone(),
+            dialog: a.dialog.clone(),
+            context: a.context,
+            since: a.since,
+            active_since: a.active_since,
+            unread: a.unread,
+        }
+    }
+}
+
+impl Tree {
+    pub fn empty(host: &str, plugins: &[Arc<dyn AgentPlugin>], store: &Store) -> Self {
+        Tree {
+            t: "tree",
+            host: host.to_string(),
+            home: home(),
+            servers: Vec::new(),
+            folders: Vec::new(),
+            agents: plugins.iter().map(|p| p.id()).collect(),
+            suggest_defaults: plugins
+                .iter()
+                .map(|p| (p.id(), p.suggest_command()))
+                .collect(),
+            labels: store.labels(),
+            briefs: store.briefs(),
+            settings: store.settings(),
+            outside: Vec::new(),
+        }
+    }
+}
+
+fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) -> Tree {
+    // Conversations open in a pane that is not itself an aside: their asides nest under them.
+    let mains: std::collections::HashSet<&Path> = panes
+        .values()
+        .filter(|r| r.info.aside.is_none())
+        .filter_map(|r| r.agent.as_ref()?.located.transcript.as_deref())
+        .collect();
+    let mut recs: Vec<(&String, &PaneRec)> = panes.iter().collect();
+    recs.sort_by(|(_, a), (_, b)| {
+        (
+            &a.server.socket,
+            &a.info.session_name,
+            a.info.window_index,
+            a.info.pane_index,
+        )
+            .cmp(&(
+                &b.server.socket,
+                &b.info.session_name,
+                b.info.window_index,
+                b.info.pane_index,
+            ))
+    });
+    let mut servers: Vec<TreeServer> = Vec::new();
+    for (key, rec) in recs {
+        let name = rec.server.name();
+        if servers.last().is_none_or(|s| s.name != name) {
+            servers.push(TreeServer {
+                name: name.clone(),
+                sessions: Vec::new(),
+            });
+        }
+        let sessions = &mut servers.last_mut().expect("pushed above").sessions;
+        if sessions
+            .last()
+            .is_none_or(|s| s.name != rec.info.session_name)
+        {
+            sessions.push(TreeSession {
+                name: rec.info.session_name.clone(),
+                owned: rec.info.owned,
+                aside: rec
+                    .info
+                    .aside
+                    .as_ref()
+                    .is_some_and(|a| mains.contains(a.of.as_path())),
+                labels: app
+                    .store
+                    .session_labels(&session_key(&name, &rec.info.session_name)),
+                pinned: app
+                    .store
+                    .pinned(&session_key(&name, &rec.info.session_name)),
+                archived: rec.info.archived,
+                windows: Vec::new(),
+            });
+        }
+        let windows = &mut sessions.last_mut().expect("pushed above").windows;
+        if windows
+            .last()
+            .is_none_or(|w| w.index != rec.info.window_index)
+        {
+            windows.push(TreeWindow {
+                index: rec.info.window_index,
+                name: rec.info.window_name.clone(),
+                panes: Vec::new(),
+            });
+        }
+        windows
+            .last_mut()
+            .expect("pushed above")
+            .panes
+            .push(TreePane {
+                key: key.clone(),
+                index: rec.info.pane_index,
+                cmd: rec.info.command.clone(),
+                cwd: rec.info.path.clone(),
+                agent: rec.agent.as_ref().map(TreeAgent::of),
+                asides: match (&rec.info.aside, rec.agent.as_ref()) {
+                    (None, Some(a)) => a
+                        .located
+                        .transcript
+                        .as_ref()
+                        .map(|t| asides_of(panes, t))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                },
+            });
+    }
+    let mut folders: Vec<String> = panes
+        .values()
+        .filter(|p| p.agent.is_some())
+        .map(|p| p.info.path.clone())
+        .collect();
+    folders.push(home());
+    folders.sort();
+    folders.dedup();
+    Tree {
+        t: "tree",
+        host: app.hostname.clone(),
+        home: home(),
+        servers,
+        folders,
+        agents: app.plugins.iter().map(|p| p.id()).collect(),
+        suggest_defaults: app
+            .plugins
+            .iter()
+            .map(|p| (p.id(), p.suggest_command()))
+            .collect(),
+        labels: app.store.labels(),
+        briefs: app.store.briefs(),
+        settings: app.store.settings(),
+        outside: {
+            let mut list: Vec<(&String, &AgentRec)> = outside.iter().collect();
+            list.sort_by_key(|(_, a)| (a.process.1, a.process.0));
+            list.into_iter()
+                .map(|(key, a)| TreeOutside {
+                    key: key.clone(),
+                    name: outside_name(a),
+                    cwd: a
+                        .cwd
+                        .as_ref()
+                        .map(|c| c.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    agent: TreeAgent::of(a),
+                })
+                .collect()
+        },
+    }
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+/// Whether a window may have had output since a read of its screen that started at `read_at`. A
+/// window without output still shows the screen last read, so it needs no tmux call. Both are whole
+/// seconds, so output in the same second as the read counts as after it.
+fn output_since(activity: u64, read_at: u64) -> bool {
+    activity >= read_at
+}
+
+/// Now, in whole seconds since the Unix epoch.
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{State, Times, output_since};
+
+    fn times(state: State, since: u64) -> Times {
+        Times {
+            state,
+            since,
+            worked_since: None,
+            preview: None,
+            active_since: since,
+        }
+    }
+
+    #[test]
+    fn a_short_pause_keeps_the_working_time_and_a_long_one_restarts_it() {
+        let mut t = times(State::Working, 100);
+        t.step(State::Idle, None, 160);
+        assert_eq!(t.since, 160);
+        t.step(State::Working, None, 162);
+        assert_eq!(t.since, 100);
+        t.step(State::Idle, None, 200);
+        t.step(State::Working, None, 230);
+        assert_eq!(t.since, 230);
+    }
+
+    #[test]
+    fn activity_time_follows_the_preview_line() {
+        let mut t = times(State::Working, 100);
+        t.step(State::Working, Some(1), 110);
+        assert_eq!(t.active_since, 110);
+        t.step(State::Working, Some(1), 120);
+        assert_eq!(t.active_since, 110);
+        assert_eq!(t.since, 100);
+    }
+
+    #[test]
+    fn a_screen_is_read_again_only_after_output() {
+        // Read at second 100: output at 99 was in that read.
+        assert!(!output_since(99, 100));
+        // Output in the same second may have come after the read started.
+        assert!(output_since(100, 100));
+        assert!(output_since(101, 100));
+        // tmux did not say when: read it.
+        assert!(output_since(u64::MAX, 100));
+    }
+}

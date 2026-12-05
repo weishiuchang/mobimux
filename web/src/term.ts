@@ -1,0 +1,201 @@
+// Terminal mode: the pane's real screen in xterm.js, opened at a readable zoom at the cursor, with
+// pinch zoom, sideways panning, scrollback by dragging, and a key bar.
+
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import { conn } from "./conn";
+import { h, toast } from "./dom";
+import { renameSession, sessionOf } from "./tree";
+import type { ServerMsg, TermFrame, TermMeta } from "./types";
+import { Zoomer } from "./zoom";
+
+const FONT_SIZE = 15;
+/** Pixels of finger travel per line of scrollback. */
+const DRAG_LINE = 18;
+/** The zoom a terminal opens at on a narrow screen, unless the user chose another. */
+const READABLE_SCALE = 1;
+const SCALE_KEY = "mobimux.termScale";
+
+export function termView(root: HTMLElement, pane: string): () => void {
+  let meta: TermMeta | null = null;
+  let ctrl = false;
+  let rows: string[] = [];
+  /** Whether the user has zoomed or panned since the view opened. */
+  let adjusted = false;
+
+  const title = h("div", { class: "title" }, "…");
+  const subtitle = h("div", { class: "subtitle" }, "terminal");
+  const fitBtn = h("button", { class: "icon", hidden: true, title: "Resize to this screen", onclick: () => fitToScreen() }, "⤡");
+  const header = h(
+    "header",
+    null,
+    h("button", { class: "icon", title: "Back", onclick: () => (location.hash = meta?.agent ? `#/chat/${pane}` : "#/") }, "‹"),
+    h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && renameSession(pane, meta.session) }, title, subtitle),
+    fitBtn,
+    h("a", { class: "icon chat-link", hidden: true, title: "Chat", href: `#/chat/${pane}` }, "💬"),
+  );
+  const inner = h("div", { class: "term-inner" });
+  const box = h("div", { class: "term-box" }, inner);
+
+  const keyBtn = (label: string, data: string, title?: string) =>
+    h("button", { title: title ?? label, onclick: () => sendKeys(data) }, label);
+  const ctrlBtn = h("button", { class: "toggle", title: "Ctrl: applies to the next key", onclick: () => setCtrl(!ctrl) }, "Ctrl");
+  const keybar = h(
+    "div",
+    { class: "keybar" },
+    keyBtn("Esc", "\x1b"),
+    keyBtn("Tab", "\t"),
+    keyBtn("⇧Tab", "\x1b[Z", "Shift+Tab"),
+    ctrlBtn,
+    keyBtn("↑", "\x1b[A", "Up"),
+    keyBtn("↓", "\x1b[B", "Down"),
+    keyBtn("←", "\x1b[D", "Left"),
+    keyBtn("→", "\x1b[C", "Right"),
+    keyBtn("⏎", "\r", "Enter"),
+    h("button", { title: "Keyboard", onclick: () => term.focus() }, "⌨"),
+  );
+  root.append(header, box, keybar);
+
+  const term = new Terminal({
+    fontSize: FONT_SIZE,
+    fontFamily: "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace",
+    scrollback: 5000,
+    cursorBlink: false,
+    allowProposedApi: false,
+    theme: { background: "#0d0f14" },
+  });
+  term.open(inner);
+
+  function setCtrl(on: boolean) {
+    ctrl = on;
+    ctrlBtn.classList.toggle("on", on);
+  }
+
+  function sendKeys(data: string) {
+    if (ctrl && data.length === 1) {
+      const c = data.toLowerCase().charCodeAt(0);
+      if (c >= 97 && c <= 122) data = String.fromCharCode(c - 96);
+      setCtrl(false);
+    }
+    conn.send({ t: "keys", pane, data });
+  }
+  term.onData(sendKeys);
+
+  const zoomer = new Zoomer(box, inner, {
+    autoHeight: false,
+    oneFingerPan: true,
+    readableScale: READABLE_SCALE,
+    onZoomEnd: (scale) => {
+      adjusted = true;
+      localStorage.setItem(SCALE_KEY, String(scale));
+    },
+    onDrag: (() => {
+      let acc = 0;
+      return (dy: number) => {
+        acc += dy;
+        const lines = Math.trunc(acc / DRAG_LINE);
+        if (lines !== 0) {
+          term.scrollLines(-lines);
+          acc -= lines * DRAG_LINE;
+        }
+      };
+    })(),
+  });
+
+  function cellSize() {
+    const screen = inner.querySelector<HTMLElement>(".xterm-screen");
+    if (!screen || term.cols === 0) return null;
+    return { w: screen.offsetWidth / term.cols, h: screen.offsetHeight / term.rows };
+  }
+
+  /** Asks for the session's window to be resized to fill this screen at the normal font size. */
+  function fitToScreen() {
+    const cell = cellSize();
+    if (!cell || !meta?.owned) return;
+    const cols = Math.floor(box.clientWidth / cell.w);
+    const rows = Math.floor(box.clientHeight / cell.h);
+    if (cols > 0 && rows > 0) conn.send({ t: "fit", pane, cols, rows });
+  }
+
+  let fitTimer = 0;
+  const onResize = () => {
+    clearTimeout(fitTimer);
+    fitTimer = window.setTimeout(() => {
+      if (meta?.owned) fitToScreen();
+    }, 300);
+  };
+  window.addEventListener("resize", onResize);
+
+  function showMeta(m: TermMeta) {
+    meta = m;
+    title.textContent = m.agent?.title || m.session;
+    subtitle.textContent = `${m.session} · terminal`;
+    fitBtn.hidden = !m.owned;
+    header.querySelector<HTMLElement>(".chat-link")!.hidden = !m.agent;
+    term.reset();
+    if (m.history) {
+      term.write(m.history.replace(/\n/g, "\r\n"));
+      // Push the history above the screen, where the first frame cannot overwrite it.
+      term.write("\r\n".repeat(term.rows));
+    }
+    if (m.owned) setTimeout(fitToScreen, 200);
+  }
+
+  /** Opens at the user's zoom (or a readable one) around the cursor, until they move it. */
+  function focusCursor() {
+    if (adjusted) return;
+    zoomer.layout();
+    const cell = cellSize();
+    if (!cell) return;
+    const scale = Number(localStorage.getItem(SCALE_KEY)) || READABLE_SCALE;
+    const last = rows.length ? rows.length - 1 : 0;
+    zoomer.view(scale, (cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
+  }
+
+  let cursorX = 0;
+  let cursorY = 0;
+  function showFrame(f: TermFrame) {
+    const resized = f.w !== term.cols || f.h !== term.rows;
+    if (resized) term.resize(f.w, f.h);
+    let out = "\x1b[?25l";
+    if (f.rows) {
+      rows = f.rows.slice(0, f.h);
+      out += `\x1b[H${rows.map((r) => r + "\x1b[0m\x1b[K").join("\r\n")}\x1b[0m\x1b[J`;
+    }
+    for (const [i, row] of f.changed ?? []) {
+      rows[i] = row;
+      out += `\x1b[${i + 1};1H${row}\x1b[0m\x1b[K`;
+    }
+    cursorX = f.cx;
+    cursorY = f.cy;
+    out += `\x1b[${f.cy + 1};${f.cx + 1}H${f.cursor ? "\x1b[?25h" : ""}`;
+    term.write(out);
+    if (resized || f.rows) requestAnimationFrame(focusCursor);
+  }
+
+  const off = conn.on((m: ServerMsg) => {
+    if (m.t === "term.meta" && m.pane === pane) showMeta(m);
+    else if (m.t === "tree" && meta) {
+      const session = sessionOf(pane);
+      if (session && session.name !== meta.session) {
+        meta.session = session.name;
+        subtitle.textContent = `${session.name} · terminal`;
+        if (!meta.agent?.title) title.textContent = session.name;
+      }
+    }
+    else if (m.t === "term.frame") showFrame(m);
+    else if (m.t === "gone" && m.pane === pane) {
+      toast("That pane has closed", "error");
+      location.hash = "#/";
+    }
+  });
+  conn.open({ t: "term", pane });
+
+  return () => {
+    off();
+    conn.open(null);
+    window.removeEventListener("resize", onResize);
+    zoomer.dispose();
+    term.dispose();
+  };
+}

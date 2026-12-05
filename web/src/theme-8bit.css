@@ -1,0 +1,171 @@
+/* The "8 bit" theme: pastels on baby blue (sky, pink, butter, mint, peach, lilac) in a pixel
+   style, with prompts in text-message green: square corners, chunky soft-navy outlines with hard
+   shadows, bevelled buttons that press in, a periwinkle header over a pastel rainbow, and blinking blocks. Text stays large, dark navy
+   and plain for reading; the fun is in the frames. */
+
+:root[data-theme="8bit"] {
+  --on-accent: #fff;
+  --on-bad: #000;
+  --on-ok: #000;
+  --bg: #cfe7ff;
+  --panel: #fdfeff;
+  --panel2: #e4efff;
+  --line: #3d5a80;
+  --text: #1f2a44;
+  --dim: #50628a;
+  --accent: #2f74c8;
+  --head: #5a5fc8;
+  --user: #34c759;
+  --ok: #2f9a63;
+  --warn: #ffc98f;
+  --bad: #d9475f;
+  --sky: #a9d6ff;
+  --pink: #ffc2d8;
+  --butter: #ffe98a;
+  --mint: #b6efd0;
+  --lilac: #d8c9ff;
+  --peri: #9cc2f5;
+  --px: 3px;
+  --drop: 4px 4px 0 var(--line);
+  --bevel: inset -3px -3px 0 rgb(61 90 128 / .22), inset 3px 3px 0 rgb(255 255 255 / .75);
+  --rainbow: linear-gradient(90deg, var(--pink) 0 16.66%, var(--warn) 0 33.33%, var(--butter) 0 50%, var(--mint) 0 66.66%, var(--sky) 0 83.33%, var(--lilac) 0);
+  color-scheme: light;
+}
+
+/* Pixels have no curves. */
+:root[data-theme="8bit"] *,
+:root[data-theme="8bit"] *::before,
+:root[data-theme="8bit"] *::after { border-radius: 0 !important; }
+
+/* A soft sky dotted with little white, pink and butter specks, behind everything. */
+:root[data-theme="8bit"] body {
+  font-family: var(--mono);
+  font-weight: 600;
+  background:
+    radial-gradient(#ffffffd9 1.8px, transparent 1.9px) 0 0 / 28px 28px,
+    radial-gradient(#ffb3cfcc 1.5px, transparent 1.6px) 14px 14px / 28px 28px,
+    radial-gradient(#ffe36acc 1.4px, transparent 1.5px) 7px 21px / 28px 28px,
+    var(--bg);
+}
+:root[data-theme="8bit"] .chat, :root[data-theme="8bit"] .page, :root[data-theme="8bit"] .tree { background: transparent; }
+:root[data-theme="8bit"] ::selection { background: var(--butter); color: var(--text); }
+
+/* The header is periwinkle above a pastel rainbow. */
+:root[data-theme="8bit"] header {
+  background: var(--peri);
+  color: var(--text);
+  border-bottom: 0;
+  box-shadow: 0 var(--px) 0 var(--line);
+  position: relative;
+  margin-bottom: 9px;
+}
+:root[data-theme="8bit"] header::after {
+  content: ""; position: absolute; left: 0; right: 0; bottom: -9px; height: 6px; background: var(--rainbow);
+}
+:root[data-theme="8bit"] header .title { color: var(--text); text-shadow: 2px 2px 0 #ffffffb3; letter-spacing: .02em; }
+:root[data-theme="8bit"] header .subtitle { color: #2c3d63; }
+:root[data-theme="8bit"] .ico { stroke-linecap: square; stroke-linejoin: miter; shape-rendering: crispEdges; }
+
+/* Bubbles and cards: chunky outlines, hard shadows. */
+:root[data-theme="8bit"] .msg.user .bubble { background: var(--user); border: var(--px) solid var(--line); box-shadow: var(--drop); }
+:root[data-theme="8bit"] .msg.agent .bubble { background: var(--panel); border: var(--px) solid var(--line); box-shadow: var(--drop); }
+:root[data-theme="8bit"] .card,
+:root[data-theme="8bit"] .row,
+:root[data-theme="8bit"] .tool,
+:root[data-theme="8bit"] .zbox,
+:root[data-theme="8bit"] .attachment,
+:root[data-theme="8bit"] .dialog-opt,
+:root[data-theme="8bit"] .aside-chip {
+  border: var(--px) solid var(--line); box-shadow: var(--drop);
+}
+:root[data-theme="8bit"] .row { margin-bottom: 8px; background: var(--panel); }
+:root[data-theme="8bit"] .row.agent.asking { box-shadow: var(--drop), inset 6px 0 0 var(--warn); }
+:root[data-theme="8bit"] .row.agent.working { box-shadow: var(--drop), inset 6px 0 0 var(--sky); }
+:root[data-theme="8bit"] .row.agent.idle { box-shadow: var(--drop), inset 6px 0 0 var(--mint); }
+:root[data-theme="8bit"] .group-name { color: var(--text); letter-spacing: .08em; }
+:root[data-theme="8bit"] .swipe { margin-bottom: 8px; }
+:root[data-theme="8bit"] .swipe > .row { margin-bottom: 0; }
+:root[data-theme="8bit"] .card h3, :root[data-theme="8bit"] .sheet h2 { color: var(--head); }
+:root[data-theme="8bit"] .tool { background: var(--panel2); }
+:root[data-theme="8bit"] .tool-name { color: var(--accent); }
+:root[data-theme="8bit"] .tool-stat { color: var(--ok); }
+:root[data-theme="8bit"] .md code { background: #efe8ff; color: #6a3fb4; }
+:root[data-theme="8bit"] .zbox { background: var(--panel); }
+:root[data-theme="8bit"] .md pre, :root[data-theme="8bit"] .zbox pre { background: #26324d; color: #eef4ff; }
+:root[data-theme="8bit"] .md pre code { color: inherit; background: none; }
+:root[data-theme="8bit"] .md a { color: var(--accent); }
+:root[data-theme="8bit"] .md h1, :root[data-theme="8bit"] .md h2, :root[data-theme="8bit"] .md h3 { color: var(--head); }
+
+/* Little labels are blocky stickers. */
+:root[data-theme="8bit"] .state,
+:root[data-theme="8bit"] .chip,
+:root[data-theme="8bit"] .file-chip,
+:root[data-theme="8bit"] .source {
+  border: 2px solid var(--line); box-shadow: 2px 2px 0 var(--line); color: var(--text);
+}
+:root[data-theme="8bit"] .state.working { background: var(--sky); color: var(--text); }
+:root[data-theme="8bit"] .state.idle { background: var(--mint); color: var(--text); }
+:root[data-theme="8bit"] .state.asking { background: var(--warn); color: var(--text); animation: blink8 1s steps(2) infinite; }
+:root[data-theme="8bit"] .state.unread { background: var(--pink); color: var(--text); }
+
+/* Buttons are bevelled blocks that press in. */
+:root[data-theme="8bit"] button:not(.titles):not(.icon):not(.link):not(.row),
+:root[data-theme="8bit"] .button {
+  border: var(--px) solid var(--line) !important; box-shadow: var(--bevel), 3px 3px 0 var(--line);
+  background-color: var(--panel2); color: var(--text);
+}
+:root[data-theme="8bit"] button:not(.titles):not(.icon):not(.link):not(.row):active,
+:root[data-theme="8bit"] .button:active { transform: translate(3px, 3px); box-shadow: var(--bevel); }
+:root[data-theme="8bit"] .composer .send,
+:root[data-theme="8bit"] .fab,
+:root[data-theme="8bit"] button.primary,
+:root[data-theme="8bit"] .sheet-actions .primary,
+:root[data-theme="8bit"] .update-banner { background-color: var(--butter) !important; color: var(--text) !important; }
+:root[data-theme="8bit"] .composer .stop,
+:root[data-theme="8bit"] .danger-btn { background-color: #ff8fa6 !important; color: var(--text) !important; }
+:root[data-theme="8bit"] .fab { box-shadow: var(--bevel), 5px 5px 0 var(--line); }
+/* A swiped row's actions keep their own colours: sky, butter, lilac, and End in the danger pink. */
+:root[data-theme="8bit"] .swipe-act { color: var(--text) !important; }
+:root[data-theme="8bit"] .swipe-act.label { background-color: var(--sky) !important; }
+:root[data-theme="8bit"] .swipe-act.archive { background-color: var(--butter) !important; }
+:root[data-theme="8bit"] .swipe-act.rename { background-color: var(--lilac) !important; }
+:root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }
+:root[data-theme="8bit"] .jump { background: var(--lilac); color: var(--text); border: var(--px) solid var(--line); box-shadow: var(--bevel), 3px 3px 0 var(--line); }
+:root[data-theme="8bit"] header .icon.danger { color: var(--bad); }
+:root[data-theme="8bit"] .menu-item.danger { color: var(--bad) !important; }
+
+/* The message box: a white page with a blue cursor. */
+:root[data-theme="8bit"] .composer, :root[data-theme="8bit"] .attachments { background: var(--panel2); border-top: var(--px) solid var(--line); }
+:root[data-theme="8bit"] .composer textarea,
+:root[data-theme="8bit"] .findbar input,
+:root[data-theme="8bit"] .sheet input,
+:root[data-theme="8bit"] .sheet textarea,
+:root[data-theme="8bit"] .sheet select {
+  background: #fff; color: var(--text); border: var(--px) solid var(--line); caret-color: var(--accent);
+  font-family: var(--mono);
+}
+:root[data-theme="8bit"] .composer textarea:focus { border-color: var(--accent); outline: none; }
+
+/* The agent at work: three blocks (pink, butter, mint) lighting up in turn. */
+:root[data-theme="8bit"] .tdot { width: 10px; height: 10px; border: 2px solid var(--line); animation: tdot8 .9s steps(1) infinite; }
+:root[data-theme="8bit"] .tdot:nth-child(1) { background: var(--pink); }
+:root[data-theme="8bit"] .tdot:nth-child(2) { background: var(--butter); animation-delay: .3s; }
+:root[data-theme="8bit"] .tdot:nth-child(3) { background: var(--mint); animation-delay: .6s; }
+@keyframes tdot8 { 0% { opacity: 1; transform: translateY(-3px); } 33% { opacity: .4; transform: none; } }
+@keyframes blink8 { 50% { opacity: .55; } }
+
+/* Switches: a block that jumps from side to side. */
+:root[data-theme="8bit"] .switch { border: var(--px) solid var(--line); background: var(--panel2); }
+:root[data-theme="8bit"] .switch:checked { background: var(--mint); border-color: var(--line); }
+:root[data-theme="8bit"] .switch::after { background: #fff; box-shadow: inset -2px -2px 0 rgb(61 90 128 / .3); }
+
+/* Sheets: white boxes with a butter edge. */
+:root[data-theme="8bit"] .sheet { background: var(--panel); border-top: var(--px) solid var(--line); box-shadow: 0 -6px 0 0 var(--butter); }
+:root[data-theme="8bit"] .toast { border: var(--px) solid var(--line); box-shadow: var(--drop); }
+
+/* The chosen option wears a butter frame. */
+:root[data-theme="8bit"] .choice.on { box-shadow: var(--bevel), 3px 3px 0 var(--line), 0 0 0 3px var(--butter); }
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-theme="8bit"] .tdot, :root[data-theme="8bit"] .state.asking { animation: none; }
+}

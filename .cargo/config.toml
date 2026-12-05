@@ -1,0 +1,6 @@
+# aws-lc (TLS for push notifications) is C that must be compiled against musl's own headers for
+# the static musl builds: musl-gcc, from musl-tools. These are native builds (an x86-64 machine
+# builds x86-64, an arm64 one arm64). A compiler already named in the environment wins.
+[env]
+CC_x86_64_unknown_linux_musl = { value = "musl-gcc", force = false }
+CC_aarch64_unknown_linux_musl = { value = "musl-gcc", force = false }

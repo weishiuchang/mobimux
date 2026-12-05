@@ -1,0 +1,208 @@
+// Passkeys: setting one up, unlocking with one, and the lock screen shown when the server says
+// this page's login is locked. The browser and phone do the fingerprint or screen lock; the server
+// checks the result (see src/auth.rs).
+
+import { conn } from "./conn";
+import { h, toast } from "./dom";
+import { lockIcon } from "./icons";
+import type { ServerMsg } from "./types";
+
+/** A setup code from the link `mobimux enroll` prints as a QR code (`#/setup/<code>`), until the
+ * lock screen takes it. */
+let linkedCode = "";
+/** Whether this page is in: the server sends the tree only then. */
+let inside = false;
+/** Fills a code into the lock screen while it is shown. */
+let fillLock: ((code: string) => void) | null = null;
+
+const ALREADY_IN = "This device is already set up: the setup code was not used";
+
+/** Takes a setup link's code out of the address at once (so it stays in no history) and puts it
+ * where it belongs. Runs before the page routes, at load and on every change of address. */
+function takeLinkedCode() {
+  const m = location.hash.match(/^#\/setup\/([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})$/);
+  if (!m) return;
+  history.replaceState(null, "", "#/");
+  const code = m[1].toUpperCase();
+  if (fillLock) fillLock(code);
+  else if (inside) toast(ALREADY_IN);
+  else linkedCode = code;
+}
+takeLinkedCode();
+window.addEventListener("hashchange", takeLinkedCode);
+conn.on((m: ServerMsg) => {
+  if (m.t !== "tree") return;
+  inside = true;
+  if (linkedCode) {
+    linkedCode = "";
+    toast(ALREADY_IN);
+  }
+});
+conn.onLocked(() => (inside = false));
+
+/** Why passkeys cannot work in this browser, or null when they can. */
+function passkeysUnsupported(): string | null {
+  if (!window.isSecureContext) return "Passkeys need the https address of mobimux.";
+  if (typeof PublicKeyCredential === "undefined" || !("parseRequestOptionsFromJSON" in PublicKeyCredential)) {
+    return "This browser is too old for passkeys. Update Chrome and try again.";
+  }
+  return null;
+}
+
+/** Set in a browser once a passkey has let it in: only then is the fingerprint asked for at
+ * once on the lock screen. */
+const HAS_PASSKEY = "mobimux.hasPasskey";
+
+async function post(path: string, body: object): Promise<unknown> {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.text()) || `The server said ${r.status}`);
+  return r.json();
+}
+
+/** A message a person can act on, for a failed passkey prompt. */
+function trouble(e: unknown, unlocking: boolean): string {
+  if (e instanceof DOMException) {
+    if (e.name === "NotAllowedError") {
+      return unlocking ? "No passkey was given. If this device has none for mobimux, set it up below." : "Cancelled, or the passkey prompt timed out.";
+    }
+    if (e.name === "InvalidStateError") return "This device already has a passkey for mobimux.";
+    if (e.name === "SecurityError") return "Passkeys do not work at this address. Open mobimux by its https name.";
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** A name for this device's passkey, so the list in Settings tells them apart. */
+function deviceName(): string {
+  const ua = navigator.userAgent;
+  const android = /Android [\d.]+; ([^;)]+)/.exec(ua)?.[1];
+  if (android && android !== "K") return android.trim();
+  if (/Android/.test(ua)) return "Android phone";
+  if (/iPhone|iPad/.test(ua)) return "iPhone";
+  if (/Mac/.test(ua)) return "Mac";
+  if (/Windows/.test(ua)) return "Windows computer";
+  return "Computer";
+}
+
+/** Sets up a passkey on this device, with a code from another device or `mobimux enroll`. Logs
+ * this page in on success. */
+async function createPasskey(name: string, code: string): Promise<void> {
+  const why = passkeysUnsupported();
+  if (why) throw new Error(why);
+  const start = (await post("/auth/register/start", { code })) as { id: string; options: { publicKey: PublicKeyCredentialCreationOptionsJSON } };
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(start.options.publicKey);
+  let cred: Credential | null;
+  try {
+    cred = await navigator.credentials.create({ publicKey });
+  } catch (e) {
+    throw new Error(trouble(e, false));
+  }
+  if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was made.");
+  await post("/auth/register/finish", { id: start.id, name, credential: cred.toJSON() });
+  localStorage.setItem(HAS_PASSKEY, "1");
+}
+
+/** Asks for the fingerprint (or screen lock) and logs this page in. */
+async function unlock(): Promise<void> {
+  const why = passkeysUnsupported();
+  if (why) throw new Error(why);
+  const start = (await post("/auth/login/start", {})) as { id: string; options: { publicKey: PublicKeyCredentialRequestOptionsJSON } };
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(start.options.publicKey);
+  let cred: Credential | null;
+  try {
+    cred = await navigator.credentials.get({ publicKey });
+  } catch (e) {
+    throw new Error(trouble(e, true));
+  }
+  if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was given.");
+  await post("/auth/login/finish", { id: start.id, credential: cred.toJSON() });
+  localStorage.setItem(HAS_PASSKEY, "1");
+}
+
+let screen: HTMLElement | null = null;
+
+/** Covers the page until it is unlocked. `ask` starts the fingerprint prompt at once. */
+function showLock(ask: boolean) {
+  if (screen) return;
+  const note = h("p", { class: "lock-note", role: "status" });
+  const unlockBtn = h("button", { class: "primary lock-unlock" }, "Unlock");
+  const code = h("input", {
+    type: "text",
+    class: "lock-code",
+    placeholder: "XXXX-XXXX",
+    autocapitalize: "characters",
+    autocomplete: "one-time-code",
+    spellcheck: "false",
+    "aria-label": "Setup code",
+  });
+  const setup = h(
+    "details",
+    { class: "lock-setup" },
+    h("summary", null, "Set up this device"),
+    h(
+      "p",
+      { class: "hint" },
+      "On a device that is already in, open Settings, Passkey lock, Add another device. For the first device, run mobimux enroll on the server. Then type the code here.",
+    ),
+    code,
+    h("button", { class: "wide", onclick: () => void run(() => createPasskey(deviceName(), code.value)) }, "Create passkey"),
+  );
+  let busy = false;
+  async function run(step: () => Promise<void>) {
+    if (busy) return;
+    busy = true;
+    unlockBtn.disabled = true;
+    note.textContent = "";
+    try {
+      await step();
+      hideLock();
+      conn.unlocked();
+    } catch (e) {
+      note.textContent = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+      unlockBtn.disabled = false;
+    }
+  }
+  unlockBtn.onclick = () => void run(unlock);
+  screen = h(
+    "div",
+    { class: "lock-screen", role: "dialog", "aria-modal": "true", "aria-label": "mobimux is locked" },
+    h("div", { class: "lock-icon" }, lockIcon()),
+    h("h1", null, "mobimux is locked"),
+    h("p", { class: "hint" }, "Unlock with your fingerprint or screen lock."),
+    unlockBtn,
+    note,
+    setup,
+  );
+  document.body.append(screen);
+  const known = localStorage.getItem(HAS_PASSKEY) === "1";
+  // A device that has never got in this way has no passkey yet: offer the setup instead.
+  if (!known || linkedCode) setup.open = true;
+  const why = passkeysUnsupported();
+  // Creating a passkey needs a tap: the code is filled in, the button is next.
+  fillLock = (linked) => {
+    setup.open = true;
+    code.value = linked;
+    note.textContent = "Setup code filled in from the link. Tap Create passkey.";
+    setup.querySelector<HTMLButtonElement>("button")?.focus();
+  };
+  if (why) note.textContent = why;
+  else if (linkedCode) {
+    fillLock(linkedCode);
+    linkedCode = "";
+  } else if (ask && known && document.visibilityState === "visible") void run(unlock);
+  else unlockBtn.focus();
+}
+
+function hideLock() {
+  screen?.remove();
+  screen = null;
+  fillLock = null;
+}
+
+conn.onLocked((ask) => showLock(ask));
+
+/** Locks this page's login now (from Settings). */
+export function lockNow() {
+  conn.lock();
+}

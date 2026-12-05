@@ -1,0 +1,131 @@
+// Entry point: routes between the pages by the URL's hash.
+//   #/                     the tree
+//   #/chat/<pane>[/<sub>]  chat mode for a pane's agent, or one of its subagents
+//   #/term/<pane>          terminal mode
+//   #/aside/<pane>/<at>    a new aside about the reply at event <at> of a pane's conversation
+//   #/status               connection status
+//   #/devices              connected devices, now and lately
+//   #/settings             settings
+//   #/share                what another app shared, to send to an agent (see share.ts)
+//   #/servers=<list>       another mobimux handing over the phone's server list (see servers.ts)
+
+import { newAsideView } from "./aside";
+import { chatView } from "./chat";
+import { devicesView } from "./devices";
+import { pruneDrafts } from "./drafts";
+import { conn } from "./conn";
+import { toast } from "./dom";
+import "./install";
+import "./passkey";
+import { nameHere, takeHandoff } from "./servers";
+import { settingsView } from "./settings";
+import { shareView } from "./share";
+import { statusView } from "./status";
+import "./style.css";
+import "./theme-8bit.css";
+import "./textsize";
+import { setTheme } from "./theme";
+import { treeView, watchTree } from "./tree";
+import { watchForUpdate } from "./update";
+import type { ServerMsg } from "./types";
+
+const app = document.getElementById("app")!;
+let cleanup: (() => void) | null = null;
+
+function route() {
+  cleanup?.();
+  app.replaceChildren();
+  const [, mode, pane, sub] = location.hash.replace(/^#/, "").split("/");
+  if (mode === "chat" && pane) {
+    app.className = "view-chat";
+    cleanup = chatView(app, decodeURIComponent(pane), sub ? decodeURIComponent(sub) : null);
+  } else if (mode === "term" && pane) {
+    app.className = "view-term";
+    // The terminal emulator is most of the app's code: it loads only when a terminal opens.
+    let stop: (() => void) | null = null;
+    let left = false;
+    import("./term")
+      .then(({ termView }) => {
+        if (!left) stop = termView(app, decodeURIComponent(pane));
+      })
+      .catch(() => toast("Could not load the terminal. Reload mobimux and try again.", "error"));
+    cleanup = () => {
+      left = true;
+      stop?.();
+    };
+  } else if (mode === "aside" && pane && sub) {
+    app.className = "view-chat";
+    cleanup = newAsideView(app, decodeURIComponent(pane), Number(sub));
+  } else if (mode === "status") {
+    app.className = "view-page";
+    cleanup = statusView(app);
+  } else if (mode === "devices") {
+    app.className = "view-page";
+    cleanup = devicesView(app);
+  } else if (mode === "share") {
+    app.className = "view-page";
+    cleanup = shareView(app);
+  } else if (mode === "settings") {
+    app.className = "view-page";
+    cleanup = settingsView(app);
+  } else {
+    app.className = "view-tree";
+    cleanup = treeView(app);
+  }
+}
+
+// Errors in the page show on screen and go to the server's log: a phone has no console to read.
+const pageErrors: string[] = [];
+function pageError(what: string) {
+  toast(`Something went wrong in this page: ${what.split("\n")[0]}`, "error");
+  pageErrors.push(`${what} | at ${location.hash || "#/"} | ${navigator.userAgent}`);
+  flushPageErrors();
+}
+function flushPageErrors() {
+  if (!conn.online) return;
+  for (const text of pageErrors.splice(0)) conn.send({ t: "page_error", text });
+}
+window.addEventListener("error", (e) => {
+  // Chrome reports a resize that took two frames as an error; nothing is wrong.
+  if (e.message.startsWith("ResizeObserver loop")) return;
+  pageError(e.error instanceof Error && e.error.stack ? e.error.stack : `${e.message} (${e.filename}:${e.lineno}:${e.colno})`);
+});
+window.addEventListener("unhandledrejection", (e) => pageError(e.reason instanceof Error && e.reason.stack ? e.reason.stack : String(e.reason)));
+conn.onStatus(flushPageErrors);
+
+conn.on((m: ServerMsg) => {
+  if (m.t === "error") toast(m.text, "error");
+  if (m.t === "withdrawn" && m.typed && m.client === conn.client) {
+    toast("That message had reached the agent already: your edit goes as a new message that replaces it");
+  }
+  if (m.t === "created") {
+    const to = m.agent === "shell" ? `#/term/${m.pane}` : `#/chat/${m.pane}`;
+    // A new aside's page gives way to the aside itself, so back returns to the conversation.
+    if (m.agent === "aside") location.replace(to);
+    else location.hash = to;
+  }
+});
+watchTree((t) => {
+  setTheme(t.settings.theme);
+  nameHere(t.host);
+  pruneDrafts(new Set(t.servers.flatMap((s) => s.sessions.flatMap((se) => se.windows.flatMap((w) => w.panes.map((p) => p.key))))));
+});
+takeHandoff();
+window.addEventListener("hashchange", route);
+conn.start();
+watchForUpdate();
+conn.watchWake();
+route();
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+  // A tapped notification opens its chat in this window. Before showing one, the service worker
+  // asks what this window shows.
+  navigator.serviceWorker.addEventListener("message", (e: MessageEvent) => {
+    const m = e.data as { t?: string; url?: string } | null;
+    if (m?.t === "route") return e.ports[0]?.postMessage(location.hash);
+    if (m?.t !== "open" || typeof m.url !== "string") return;
+    const url = new URL(m.url, location.origin);
+    if (url.origin === location.origin) location.hash = url.hash || "#/";
+  });
+}

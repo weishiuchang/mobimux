@@ -1,0 +1,461 @@
+//! Talking to tmux servers: finding them, reading their panes, and sending input.
+//!
+//! Every call names its server by socket path (`tmux -S`), so mobimux never depends on `$TMUX`
+//! or on which server is the default. Arguments are passed as separate argv entries, never
+//! through a shell.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+/// A tmux command that takes longer than this is treated as failed, so a hung server cannot
+/// stall mobimux.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The session user option that marks a session mobimux created.
+pub const OWNED_OPTION: &str = "@mobimux-owned";
+/// Session user options of an aside: the transcript it was forked from, the event it is about,
+/// the question that started it, and the reply the user last saw.
+pub const ASIDE_OF_OPTION: &str = "@mobimux-aside-of";
+pub const ASIDE_AT_OPTION: &str = "@mobimux-aside-at";
+pub const ASIDE_QUESTION_OPTION: &str = "@mobimux-aside-question";
+pub const ASIDE_SEEN_OPTION: &str = "@mobimux-aside-seen";
+/// The session user option that marks a session the user archived: off the home page's list
+/// until unarchived, and forgotten when the session ends.
+pub const ARCHIVED_OPTION: &str = "@mobimux-archived";
+
+/// One tmux server, named by its socket.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Server {
+    pub socket: PathBuf,
+}
+
+/// One pane, with what `list-panes` reports about it.
+#[derive(Clone, Debug)]
+pub struct PaneInfo {
+    pub session_name: String,
+    pub session_id: String,
+    pub owned: bool,
+    pub window_index: u32,
+    pub window_name: String,
+    pub pane_index: u32,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    pub command: String,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub dead: bool,
+    /// The user archived the session.
+    pub archived: bool,
+    /// When the session was created, in whole seconds since the Unix epoch.
+    pub created: u64,
+    /// Set when the session is an aside mobimux started.
+    pub aside: Option<AsideInfo>,
+    /// When the pane's window last had output, in whole seconds since the Unix epoch; `u64::MAX`
+    /// when tmux did not say.
+    pub activity: u64,
+}
+
+/// What an aside session's options say about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsideInfo {
+    /// The transcript of the conversation it was forked from.
+    pub of: PathBuf,
+    /// The index, among that conversation's events, of the reply it is about.
+    pub at: usize,
+    pub question: String,
+    /// A hash of the last reply the user saw, empty before they saw any.
+    pub seen: String,
+}
+
+const SEP: char = '\u{1f}';
+const PANE_FORMAT: &[&str] = &[
+    "#{session_name}",
+    "#{session_id}",
+    "#{@mobimux-owned}",
+    "#{window_index}",
+    "#{window_name}",
+    "#{pane_index}",
+    "#{pane_id}",
+    "#{pane_pid}",
+    "#{pane_current_command}",
+    "#{pane_current_path}",
+    "#{pane_width}",
+    "#{pane_height}",
+    "#{pane_dead}",
+    "#{@mobimux-aside-of}",
+    "#{@mobimux-aside-at}",
+    "#{@mobimux-aside-question}",
+    "#{@mobimux-aside-seen}",
+    "#{window_activity}",
+    "#{@mobimux-archived}",
+    "#{session_created}",
+];
+
+/// tmux's program file, found on `PATH` once rather than on every one of the many calls.
+fn program() -> &'static std::path::Path {
+    static TMUX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    TMUX.get_or_init(|| crate::procs::find_program("tmux").unwrap_or_else(|| PathBuf::from("tmux")))
+}
+
+/// The directory holding this user's tmux sockets.
+pub fn socket_dir(uid: u32) -> PathBuf {
+    let base = std::env::var_os("TMUX_TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join(format!("tmux-{uid}"))
+}
+
+/// Every socket in the user's tmux socket directory. Dead ones are filtered out by the caller
+/// when a command against them fails.
+pub fn discover(uid: u32) -> Vec<Server> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(dir) = std::fs::read_dir(socket_dir(uid)) else {
+        return Vec::new();
+    };
+    let mut servers: Vec<Server> = dir
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+        .map(|e| Server { socket: e.path() })
+        .collect();
+    servers.sort_by(|a, b| a.socket.cmp(&b.socket));
+    servers
+}
+
+impl Server {
+    /// The socket file's name, used as the server's name in the UI and in pane keys.
+    pub fn name(&self) -> String {
+        self.socket
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Runs one tmux command and returns its standard output.
+    pub async fn run(&self, args: &[&str]) -> Result<String> {
+        self.run_with_input(args, None).await
+    }
+
+    /// Runs one tmux command with `input` on its standard input.
+    pub async fn run_with_input(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
+        let mut cmd = Command::new(program());
+        cmd.arg("-S")
+            .arg(&self.socket)
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().context("starting tmux")?;
+        if let Some(data) = input {
+            let mut stdin = child.stdin.take().context("tmux stdin")?;
+            stdin.write_all(data).await?;
+            drop(stdin);
+        }
+        let out = tokio::time::timeout(TIMEOUT, child.wait_with_output())
+            .await
+            .context("tmux timed out")??;
+        if !out.status.success() {
+            bail!(
+                "tmux {}: {}",
+                args.first().unwrap_or(&""),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Every pane on the server.
+    pub async fn panes(&self) -> Result<Vec<PaneInfo>> {
+        let format = PANE_FORMAT.join(&SEP.to_string());
+        let out = self.run(&["list-panes", "-a", "-F", &format]).await?;
+        Ok(out.lines().filter_map(parse_pane_line).collect())
+    }
+
+    /// The visible screen of a pane as plain text, with wrapped lines joined.
+    pub async fn screen_text(&self, pane: &str) -> Result<String> {
+        self.run(&["capture-pane", "-p", "-J", "-t", pane]).await
+    }
+
+    /// The visible screen with colours, one row per line, plus the cursor and pane size.
+    pub async fn screen_frame(&self, pane: &str) -> Result<Frame> {
+        let out = self
+            .run(&[
+                "capture-pane",
+                "-p",
+                "-e",
+                "-t",
+                pane,
+                ";",
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height} #{cursor_flag}",
+            ])
+            .await?;
+        let mut lines: Vec<&str> = out.split('\n').collect();
+        // The output ends with a newline, so the last element is empty; the one before it is the
+        // display-message line.
+        if lines.last() == Some(&"") {
+            lines.pop();
+        }
+        let meta = lines.pop().context("no pane metadata")?;
+        let nums: Vec<u32> = meta
+            .split_whitespace()
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        let [cx, cy, w, h, cursor] = nums[..] else {
+            bail!("bad pane metadata: {meta}");
+        };
+        Ok(Frame {
+            rows: lines.into_iter().map(str::to_string).collect(),
+            cursor_x: cx,
+            cursor_y: cy,
+            width: w,
+            height: h,
+            cursor_visible: cursor == 1,
+        })
+    }
+
+    /// The pane's scrollback above the visible screen, with colours, oldest first.
+    pub async fn history(&self, pane: &str, lines: u32) -> Result<String> {
+        let start = format!("-{lines}");
+        self.run(&[
+            "capture-pane",
+            "-p",
+            "-e",
+            "-S",
+            &start,
+            "-E",
+            "-1",
+            "-t",
+            pane,
+        ])
+        .await
+    }
+
+    /// Pastes `text` into the pane as one bracketed paste, as if the user pasted it.
+    pub async fn paste(&self, pane: &str, text: &str) -> Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let buffer = format!("mobimux-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        self.run_with_input(&["load-buffer", "-b", &buffer, "-"], Some(text.as_bytes()))
+            .await?;
+        self.run(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", pane])
+            .await?;
+        Ok(())
+    }
+
+    /// Sends named keys (tmux key names such as `Enter`, `Escape`, `BTab`, `C-c`).
+    pub async fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<()> {
+        let mut args = vec!["send-keys", "-t", pane];
+        args.extend_from_slice(keys);
+        self.run(&args).await.map(drop)
+    }
+
+    /// Types literal text, one key per character.
+    pub async fn send_literal(&self, pane: &str, text: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", pane, "-l", text])
+            .await
+            .map(drop)
+    }
+
+    /// Sends raw bytes, exactly as a terminal would.
+    pub async fn send_bytes(&self, pane: &str, bytes: &[u8]) -> Result<()> {
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let mut args = vec!["send-keys", "-t", pane, "-H"];
+        args.extend(hex.iter().map(String::as_str));
+        self.run(&args).await.map(drop)
+    }
+
+    /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with a
+    /// window size that follows the viewer, and the session `options` given. Returns the new
+    /// pane's id.
+    pub async fn new_owned_session(
+        &self,
+        name: &str,
+        dir: &Path,
+        argv: &[String],
+        options: &[(&str, &str)],
+    ) -> Result<String> {
+        let dir = dir.to_string_lossy();
+        let mut args = vec![
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id} #{pane_id}",
+            "-s",
+            name,
+            "-c",
+            &dir,
+            "-x",
+            "100",
+            "-y",
+            "40",
+            "--",
+        ];
+        args.extend(argv.iter().map(String::as_str));
+        let out = self.run(&args).await?;
+        let (session, pane) = out
+            .trim()
+            .split_once(' ')
+            .context("tmux did not report the new session")?;
+        self.set_session_option(session, OWNED_OPTION, "1").await?;
+        for (option, value) in options {
+            self.set_session_option(session, option, value).await?;
+        }
+        self.run(&["set-option", "-w", "-t", pane, "window-size", "manual"])
+            .await?;
+        Ok(pane.to_string())
+    }
+
+    /// Sets a session user option. Control characters become spaces, so the value reads back on
+    /// one line of `list-panes`.
+    pub async fn set_session_option(&self, session: &str, option: &str, value: &str) -> Result<()> {
+        let value: String = value
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        self.run(&["set-option", "-t", session, option, &value])
+            .await
+            .map(drop)
+    }
+
+    /// Takes a session user option away.
+    pub async fn unset_session_option(&self, session: &str, option: &str) -> Result<()> {
+        self.run(&["set-option", "-u", "-t", session, option])
+            .await
+            .map(drop)
+    }
+
+    /// Renames a session.
+    pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
+        self.run(&["rename-session", "-t", session_id, "--", name])
+            .await
+            .map(drop)
+    }
+
+    /// Ends a session.
+    pub async fn kill_session(&self, session_id: &str) -> Result<()> {
+        self.run(&["kill-session", "-t", session_id])
+            .await
+            .map(drop)
+    }
+
+    /// Resizes the window holding `pane`.
+    pub async fn resize_window(&self, pane: &str, cols: u32, rows: u32) -> Result<()> {
+        self.run(&[
+            "resize-window",
+            "-t",
+            pane,
+            "-x",
+            &cols.to_string(),
+            "-y",
+            &rows.to_string(),
+        ])
+        .await
+        .map(drop)
+    }
+}
+
+/// A pane's visible screen at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub rows: Vec<String>,
+    pub cursor_x: u32,
+    pub cursor_y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub cursor_visible: bool,
+}
+
+fn parse_pane_line(line: &str) -> Option<PaneInfo> {
+    let f: Vec<&str> = line.split(SEP).collect();
+    if f.len() != PANE_FORMAT.len() {
+        return None;
+    }
+    Some(PaneInfo {
+        session_name: f[0].to_string(),
+        session_id: f[1].to_string(),
+        owned: f[2] == "1",
+        window_index: f[3].parse().ok()?,
+        window_name: f[4].to_string(),
+        pane_index: f[5].parse().ok()?,
+        pane_id: f[6].to_string(),
+        pane_pid: f[7].parse().ok()?,
+        command: f[8].to_string(),
+        path: f[9].to_string(),
+        width: f[10].parse().ok()?,
+        height: f[11].parse().ok()?,
+        dead: f[12] == "1",
+        aside: (!f[13].is_empty()).then(|| AsideInfo {
+            of: PathBuf::from(f[13]),
+            at: f[14].parse().unwrap_or(0),
+            question: f[15].to_string(),
+            seen: f[16].to_string(),
+        }),
+        // Unknown means "maybe just now", so the screen is read again.
+        activity: f[17].parse().unwrap_or(u64::MAX),
+        archived: f[18] == "1",
+        created: f[19].parse().unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_a_pane_line() {
+        let line = [
+            "work",
+            "$1",
+            "1",
+            "0",
+            "zsh",
+            "0",
+            "%3",
+            "123",
+            "claude",
+            "/home/u/p",
+            "100",
+            "40",
+            "0",
+            "",
+            "",
+            "",
+            "",
+            "1796431846",
+            "1",
+            "1796420000",
+        ]
+        .join(&SEP.to_string());
+        let p = parse_pane_line(&line).unwrap();
+        assert_eq!(p.session_name, "work");
+        assert!(p.owned);
+        assert_eq!(p.pane_id, "%3");
+        assert_eq!(p.pane_pid, 123);
+        assert_eq!((p.width, p.height), (100, 40));
+        assert!(!p.dead);
+        assert!(p.aside.is_none());
+        assert_eq!(p.activity, 1_796_431_846);
+        assert!(p.archived);
+        assert_eq!(p.created, 1_796_420_000);
+    }
+
+    #[test]
+    fn rejects_a_short_line() {
+        assert!(parse_pane_line("a\u{1f}b").is_none());
+    }
+}

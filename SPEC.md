@@ -1,0 +1,935 @@
+# mobimux — specification
+
+What mobimux is for, what it does, and how it behaves for its user. This file is the source of
+truth for behaviour, and complete enough that someone given only this file could build mobimux
+from scratch: every feature, screen, rule and limit a user can notice is here. It does not say how
+mobimux is built ([DESIGN.md](DESIGN.md)) or how it is tested ([TESTING.md](TESTING.md)).
+
+## Maintenance
+
+This section binds every agent and person changing mobimux.
+
+- **Any change that adds, removes, or alters behaviour a user can notice updates this file in the
+  same change.** A behaviour found only in code, a chat, or a commit message is a bug in this file:
+  capture it here when you find it.
+- Read this file before changing behaviour. When code and this file disagree, this file wins until
+  the user decides otherwise; surface the disagreement rather than silently picking one.
+- Describe the current behaviour only, edited in place as a snapshot. No history ("previously",
+  "now", "no longer", "new in"); that belongs in git.
+- Intent, behaviour and features only: what the user sees and does, what mobimux promises, and
+  why. No implementation: no code, pseudocode, file layouts, file or function names, protocols,
+  libraries, data formats or algorithms, and no test procedures (those are TESTING.md). A short
+  example is fine where it makes a feature clearer than prose would. What the user types or sees
+  (commands, flags, the agents' own commands) is behaviour, not implementation.
+- Complete enough to rebuild from: a behaviour that is only in code is missing here.
+- Numbers are defaults: keep the behaviour, tune the number if needed.
+- Sections marked **Not yet** describe what mobimux will do but does not do yet. Move a behaviour
+  out of that state when it ships.
+- If README.md, AGENTS.md, DESIGN.md or TESTING.md disagree with this file, this file wins.
+
+---
+
+## Purpose
+
+People run coding agents (Claude Code, pi, and others) in tmux on a server and want to follow and
+steer them from anywhere, mostly from a phone. A phone screen is too small for an agent's terminal
+interface: lines wrap or get cut off, tables fall apart, and there is no zooming in on the part that
+matters. mobimux presents every agent running in the user's tmux as a web page, either as the real
+terminal fitted to the screen or as a **chat**: the conversation laid out as message bubbles, the
+way a chat app would, with wide content the user can pinch to zoom and pan.
+
+It works on agents the user started by hand in plain tmux just as well as on ones it started.
+
+## Users and situations
+
+- **On the phone while away** (the main case): checking whether agents are working or waiting,
+  reading what they said, answering a question or a permission prompt, sending the next prompt.
+- **On a laptop or desktop browser**: the same, with more room; terminal mode is more useful here.
+- One user, their own machine, their own tmux. Reached over a private network (for example
+  Tailscale) or on the machine itself.
+
+## Principles
+
+1. **Phone first.** Every screen works one-handed on a phone; bigger screens get more room, not a
+   different product.
+2. **tmux stays in charge.** Agents keep running in tmux whether mobimux runs or not. Stopping,
+   restarting, or upgrading mobimux never stops an agent or loses its state.
+3. **Hand-started agents are first-class.** Anything running in the user's tmux shows up without
+   registering, wrapping, or restarting it.
+4. **Never show the wrong conversation.** When mobimux cannot be sure which transcript belongs to
+   an agent, it shows the agent's screen instead of a guess.
+5. **Leave other people's settings alone.** mobimux changes nothing about a tmux session it did not
+   create beyond what the user explicitly asks for, and what it does change returns to normal when
+   it stops viewing.
+6. **Readable over faithful in chat; faithful over readable in terminal.** Chat reshapes content to
+   fit the screen. Terminal shows exactly what the agent drew.
+7. **Nothing typed is lost or sent twice**, even when the connection drops.
+8. **Readable without squinting.** Text opens at a size that reads comfortably on a small phone
+   screen. The user zooms out to see more, never in just to read, and can make text larger still.
+
+## Concepts
+
+- **tmux server**: one tmux instance, identified by its socket. A user can have several.
+- **Session, window, pane**: tmux's own units. An agent runs in a pane.
+- **Agent**: a supported coding-agent program running in a pane (Claude Code, pi).
+- **Subagent**: a helper an agent starts inside its own process (for example Claude Code's Task
+  agents). It has no pane of its own.
+- **Transcript**: the conversation record an agent writes to disk as it works.
+- **Server**: one running mobimux, on one machine. A user may run several (one per machine) and
+  switch between them.
+- **Owned session**: a tmux session mobimux created. **Attached session**: one it found.
+- **Chat mode** and **terminal mode**: the two ways to view a pane.
+- **Turn**: one prompt and everything the agent did in answer to it.
+- **Reply**: one of the agent's answer bubbles; a turn can hold several, between tool calls.
+- **Aside**: a copy of an agent's conversation, started to ask about one reply without the original
+  agent seeing the question.
+- **Label**: a name the user gives sessions to sort them, like a mail label. A label may carry a
+  **brief**: instructions for the agents started with it.
+- **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
+  first prompt, started with one tap.
+
+## Main page: the agents
+
+The home page lists every agent running in the user's tmux, sorted by name, or (the user's
+choice) by recent change or grouped by what it needs from the user, pinned sessions first.
+Archived sessions fold at the end. Grouped:
+
+```
+[ All 5 ] [ api 2 ] [ work 1 ] [ No label 2 ] [ ✎ ]
+                                       Sort: What needs you ▾
+● NEEDS YOU · 1
+  claude  api-refactor                       needs you
+          ~/src/api
+    Do you want to proceed?   [1. Yes] [2. Yes, and don't ask again] [3. No…]
+● FINISHED, UNREAD · 1
+  pi      notes                      finished 4 min ago
+          Here's a summary of this week's notes…
+○ WORKING · 1
+  claude  site                          working · 6 min
+          ◌ Bash cargo test --all                 1m 12s
+          Context ━━━━━━━━──────────── 34%
+    └─ Explore "find auth handlers"                  ◐
+● IDLE · 1
+  pi      infra                               idle · 2 h
+▸ 2 other panes
+```
+
+- **Pinned** sessions come first: at the top of the list, or of their group when grouped, with a
+  pin beside their name. Pins are kept on the server for every device and stay with the
+  session's name like labels (a rename from mobimux keeps it; a session started again under the
+  same name is pinned again).
+- **Archived** sessions leave the list, the Needs you group and the label chips' counts, and fold
+  under **Archived · N** at the end (above other panes), closed until opened, under the chosen
+  label. Inside, their rows work as usual. While one of them waits on a question, the fold says
+  how many need the user. Archiving stops nothing and changes nothing else (notifications
+  included); it lasts until the user unarchives the session or the session ends, and every device
+  sees it.
+- **Sort**: a small **Sort: …** button above the list picks one of three, kept on that device:
+  - **Name** (the default): one list, A to Z (numbers in order: "s2" before "s10"), so rows stay
+    where they are as agents change state.
+  - **Recent change**: one list, the agent that changed state most recently first.
+  - **What needs you**: the groups below.
+  Agents waiting on a question show their question and answers under their row in every sort.
+  Other panes and agents outside tmux stay folded at the end whichever is chosen.
+- **Groups** (sorting by what needs you), in this order, each with its count, hidden when empty:
+  - **Needs you**: agents waiting on a question or permission prompt (on any server, whatever
+    label is chosen), each with the question and one button per choice under its row, answered
+    from there as in its chat.
+  - **Finished, unread**: idle agents with a reply the user has not seen. Their name is bold.
+  - **Working**, then **Idle** (at its prompt, its latest reply seen).
+  - Within a group, the agent that changed state most recently comes first.
+- **Unread**: a reply counts as seen once its chat has shown it while the page was in view, on any
+  of the user's devices. A conversation mobimux meets for the first time (every conversation, the
+  first time mobimux runs) counts as read up to its latest reply. Subagents, asides (which have
+  their own "new reply"), agents read from the screen and agents outside tmux are never unread.
+- Each agent row shows the agent program's icon (its name for screen readers), its session's name
+  (so a rename shows at once), its state and for how long, its folder, the agent's own name for the
+  conversation when it has a different one, the tmux server's name when the user runs more than
+  one, and its session's labels.
+  - **How long**: "working · 6 min", "finished 4 min ago", "idle · 2 h", counted from when mobimux
+    saw the agent change state. A pause in working of a few seconds (between tool calls) does not
+    restart it. An agent found idle (when mobimux starts) counts from its conversation's last
+    change; one found working, from then.
+  - **What it is doing**: a working agent's row shows its latest tool call, prompt or reply on one
+    line with a spinner and how long it has been at it, counting by the second. Other agents show
+    up to two lines on what they did last. Both only when chat reads the transcript.
+  - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
+    red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
+- Each subagent row, nested under its agent, shows its kind, description, and whether it is still
+  running. Finished subagents fold under their running siblings. What the user unfolded stays
+  unfolded on that device.
+- Panes running something other than a supported agent (a shell, an editor) are folded under
+  "other panes"; they open in terminal mode only.
+- The page updates live as agents start, change state, and exit, and as subagents come and go,
+  except while a finger is on a row: it catches up when the finger lifts. Times count on between
+  updates.
+- Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
+  tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
+- **Gestures on a session's row** (agents and other panes):
+  - **Swipe left**: shows **Label**, **Archive** (**Unarchive** for an archived session),
+    **Rename** and **End** behind the row; a tap on one does it (End after a confirmation), a tap
+    anywhere else closes them. The row stays open when the page updates.
+  - **Swipe right** (agents only): opens its chat with the keyboard up, to reply.
+  - **Hold** (half a second, then let go): selects the row, in selection mode (below).
+  - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
+    rename the session, pick its labels, copy the folder path, **Continue on the computer** (as on
+    a chat's session page), and end the session.
+  - **Hold and drag** onto a label chip: gives the session that label (every selected session,
+    when the row is selected). The chips are outlined while a row is dragged, the one under the
+    finger lights up, and the row's name rides above the finger. Dropping it elsewhere does
+    nothing.
+  - A swipe that starts at the screen's very edge is left to the phone's back gesture.
+  - Until the user swipes a row or taps **Got it**, a tip above the groups says what these do.
+- **Selection mode**, for acting on several sessions at once: a selected row is outlined and tinted;
+  a tap selects or unselects a row instead of opening it, and rows do not swipe. A bar takes the
+  header's place, and the + button hides: ✕ (leave), how many sessions are selected, **Label**,
+  **End** and ⋯. **Label** picks labels for all of them: a label some have and others not starts
+  half-ticked and, left so, stays as it is on each. **End** ends them all after one confirmation
+  that names them (and those mobimux did not start). ⋯ offers **Select all shown**, **Pin to the
+  top** (**Unpin** when all are pinned), **Archive** (**Unarchive** when all are archived), and for
+  one session, **Rename session**, **Copy folder path** and **Continue on the computer**. Selection
+  mode ends after Label, End or a drop, when the last row is unselected or its sessions end, and on
+  ✕ or the phone's back gesture. Two rows of one session count as that session once.
+- **A long press on an aside's row** offers to open it or delete it (ending its session), after a
+  confirmation.
+- A large **+** button at the bottom right starts a new agent or shell.
+- **When no agent runs** in the user's tmux (and none outside it), the page says so and what
+  mobimux does: start an agent here and talk to it like a chat; agents started by hand in tmux on
+  this machine show up by themselves within a few seconds. It offers one-tap starts: the user's
+  start templates, then the agents and folders this device started last (up to 3), or else each
+  agent in the home folder, then **Start something else…** (the + sheet), and two tips: questions
+  show under their agent with their answers, and rows swipe, and hold to select.
+- The header holds the drawer (☰), the app's name, the connection dot, and settings (⚙). Below the
+  labels (see Labels), the drawer links to the connection status page, the connected devices page
+  and settings, and, while mobimux is open in the browser rather than as an installed app, **Install
+  as app**: Chrome's install prompt when Chrome offers one, otherwise a note on where Chrome's own
+  menu item is. Tapping the name opens the **mobimux sheet**:
+  - **Servers**: the mobimux servers the user has added, this one marked; tapping another opens it.
+    The user can add a server by its address and forget one. The list is the phone's alone: no
+    server keeps it or ever receives it, and it follows the user from one server to the next.
+    Each server is its own site, so the app installed from one opens the others in the browser.
+  - The server's address and the project's address, each with a copy button.
+  Tapping the dot opens the connection status page.
+- **Asides** nest under the agent whose conversation they were forked from, like subagents: each
+  row shows the aside icon, its question, and whether it is thinking, has a reply the user has not
+  seen (highlighted, "new reply"), or needs the user; tapping it opens the aside. An aside waiting
+  on a question is also in Needs you, with its answers. An aside whose main conversation is no
+  longer open in any pane shows as an agent row of its own.
+- The page fits a phone screen without sideways scrolling; long folders shorten in the middle.
+
+### Labels
+
+- The user gives each session any number of labels from its menu or its swipe actions (ticks
+  existing ones, or names a new one), or by dragging its row onto a label chip; several sessions
+  at once from selection mode.
+- **Label chips**, under the header whenever there are labels: **All**, every label, and **No
+  label**, each with how many sessions it has, then ✎ (Edit labels). They scroll sideways and stay
+  in place while the list scrolls. A tap shows only those sessions (a tap on the chosen one shows
+  all again); a hold on a label's chip offers to rename or delete it, or edit its brief.
+- The drawer (☰) lists the same, the way a mail app lists its labels. The choice made in either
+  stays on that device. Labels are one level deep: no label inside another. A label's name is at
+  most 40 characters.
+- **Edit labels** (the ✎ chip, the drawer and settings) creates, renames, and deletes labels, and
+  edits their briefs (**Brief** on each; the start of a brief shows under its label). Renaming a
+  label onto an existing one merges them (the label kept keeps its brief, else takes the other's);
+  deleting one takes it off every session and template and stops nothing.
+- **Briefs**: a label's brief (at most 2,000 characters) is added to the instructions of every
+  agent mobimux starts with that label, each brief once when it starts with several, without
+  showing in its conversation. The start sheet says so as labels are picked. Agents already
+  running, or started outside mobimux, get it only when the user sends it (Put the brief in the
+  message box, on the chat's session page). A hold on a label's chip also offers **Add a
+  brief** or **Edit brief**. Kept on the server, for every device.
+- Labels are kept on the server, so every device sees the same ones. They stay with a session's
+  name: a session renamed from mobimux keeps them, and a session started again under the same name
+  (after a reboot) gets them back. A session renamed outside mobimux loses them.
+
+### Renaming sessions
+
+- Any session, owned or attached, can be renamed from its menu, its swipe actions, the selection
+  bar, or by tapping the title at the top of its chat or terminal. Renaming, and the archive mark
+  (which only mobimux reads, and which unarchiving takes away), are the only changes mobimux makes
+  to an attached session, and only on request. Names cannot contain a colon or a dot (tmux
+  would change them).
+
+## Starting and closing agents
+
+- From the main page the user starts a new agent, or a plain shell: picks the program, the folder
+  (the folders of running agents and the home folder are offered), and optionally a session name,
+  **labels** (ticked from the existing ones, starting with the label the home page shows, or a
+  new one named there), and a **first prompt** the agent is sent as it starts (agents only). The
+  labels' briefs go to the agent (see Labels). mobimux creates a tmux session for it on the user's
+  normal tmux server, so `tmux attach` from any terminal reaches it too.
+- **Start templates**: **Save as template** in the start sheet saves what it holds under a name
+  (saving under an existing name replaces it). The templates are listed at the top of the start
+  sheet and on the empty home page, each with its folder and labels; a tap starts it at once. A
+  hold offers **Start**, **Edit template** (the start sheet filled in; saving under a new name
+  replaces it) and **Delete template** (after a confirmation). At most 20, kept on the server for
+  every device; a template's labels follow renamed labels and lose deleted ones.
+- The new agent opens in chat mode, and a new shell in terminal mode. A session name already in
+  use is refused, saying so.
+- The user can end any session from mobimux, after a confirmation. For a session mobimux did not
+  start, the confirmation says so and that everything running in it stops. mobimux never ends a
+  session on its own.
+
+## Attaching to agents the user started
+
+- Every tmux server the user runs is found automatically, including ones on non-default sockets.
+- Agents in them appear on the main page within a few seconds of starting, with no setup.
+- Viewing an attached session leaves its options, key bindings, and window size as they were.
+
+## Agents outside tmux (view only)
+
+A nice-to-have: it never takes priority over agents in tmux. An agent that runs outside tmux is
+most likely run by another application that manages it, so mobimux only looks, with the lightest
+touch:
+
+- Listed in a collapsed "Outside tmux (view only)" section at the end of the home page (only
+  with no label chosen), once it has run 30 seconds, with its folder, state and last line. Only
+  the user's own agents, and only those that record for certain which conversation is theirs; at
+  most 20.
+- Its chat is read only, like a subagent's: the conversation, its subagents and the context
+  meter; find, share, and files its conversation names open. No message box, saved prompts,
+  queue, answers to its questions, asides, session actions, terminal view or rename.
+- Never notified and never in Needs you: what runs it answers its questions. A question shows
+  as "waiting".
+- mobimux refuses to type, send keys, queue prompts or open a terminal for it, even when asked
+  directly rather than through the page.
+
+## Terminal mode
+
+The real terminal of the pane, in the browser.
+
+- Shows exactly what tmux shows, colours and all, updating live, with scrollback the user can scroll
+  through (one finger up and down), including up to 2,000 lines of history from before the page
+  was opened.
+- Typing goes straight to the pane. On a phone, a key bar above the keyboard offers the keys a phone
+  lacks: Esc, Tab, Shift+Tab, Ctrl (which applies to the next key), the four arrows and Enter, and
+  ⌨ to bring the phone's keyboard up.
+- The header: back (‹), which returns to the agent's chat (or the home page, for a pane with no
+  agent); the session's name, which a tap renames; ⤡ to fit the window to this screen (sessions
+  mobimux started); and 💬 to the agent's chat.
+- Several devices can view and type into the same pane at once.
+
+### Fitting the terminal to the screen
+
+- **Owned sessions** follow the viewer's screen: the tmux window is resized to fill the browser at a
+  readable text size when the terminal opens and when the screen rotates or resizes, and on demand
+  from a button. With several viewers, the last one to open or resize sets the size.
+- **Attached sessions** keep their size; mobimux scales the text instead.
+- **Readable by default**: the terminal opens at a text size readable on a phone, at the cursor
+  (where the agent's prompt is), rather than shrunk to show the whole width.
+- **Pinch to zoom and pan**: two fingers zoom the terminal in and out and move around it; one finger
+  moves sideways across it. A double tap switches between the readable size and the whole width.
+  The zoom the user picks is remembered on that device.
+
+## Chat mode
+
+The agent's conversation as a chat, built for reading on a phone.
+
+The header holds back (‹), the session's name (a tap renames it) over the agent's own name for the
+conversation, the context meter, ⚙ (the session page), and ⌨ to the terminal (for
+agents in tmux).
+
+### Where the conversation comes from
+
+- **From the transcript** when mobimux can tell for certain which transcript belongs to the
+  agent in this pane. This gives the whole conversation, with structure: who said what, tool calls
+  and their results, thinking, and subagents.
+- **From the screen** otherwise: mobimux shows the agent's current screen as text, with the tables
+  it drew shown as real tables and its questions offered as buttons.
+- A small marker says which of the two the user is looking at, with a note on screen mode saying
+  why. Chat switches from screen to transcript by itself as soon as the transcript can be
+  identified.
+
+### What it shows
+
+- **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
+  Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Web addresses are
+  links, also when written as inline code; the browser opens them in a new tab.
+- **Thinking**: collapsed to one line that opens on a tap.
+- **Tool calls**: a compact card per call with the tool's name and a one-line summary (the command
+  run, the file read or edited, the search made), its input and result inside, and a mark showing
+  whether it succeeded or failed. Runs of three or more consecutive calls fold into one group that
+  shows only the latest until opened. Very long input, output and diffs are cut (at about 2,000,
+  3,000 and 8,000 characters), saying how much more there was.
+- Tool cards and thinking sit a step back from the replies, so the answers stand out: a card's
+  background lies between a reply's and the page's, with a softer border and a slightly dimmer
+  tool name; thinking is dim italic text beside a soft rule. Text keeps its size and stays
+  readable.
+- **Edits** show as diffs.
+- **Tables** render as real tables, including tables the agent drew with box-drawing characters on
+  screen.
+- **Subagents** appear on the tool call that started them, as a link with their description and
+  state, opening the subagent's own conversation (read only).
+- **Compactions, slash commands, background task updates and branch summaries** show as small
+  notes in the flow of the conversation.
+- **Errors**: when the agent's request fails (a rate limit, an overloaded or unreachable API), the
+  reason shows in a red box where the turn stopped, in plain words ("429 rate limit error: This
+  request would exceed your account's rate limit…"), the same on the home page's preview line and
+  in the "When an agent stops" notification. A turn the user interrupted in pi shows "Interrupted".
+- **Live**: new turns appear as the agent writes them. The view stays at the bottom unless the user
+  scrolled up. The header shows the agent's state.
+- **Jumps**: round buttons over the conversation, each shown only when it leads somewhere, above
+  anything in the conversation (a table's buttons included):
+  - **⇈** (top right): the very start of the conversation, loading every earlier part first (it
+    pulses meanwhile).
+  - **↑** (top right, under ⇈): the user's nearest prompt above the screen; each further press
+    goes to the one before, loading earlier parts as needed.
+  - **•** (bottom right, above ↓): the start of the message (a prompt or a reply) the top of the
+    screen is in, shown while that start is above the screen, for reading a long one from the
+    beginning.
+  - **↓** (bottom right, while scrolled up): the latest message.
+  A message jumped to is placed at the top of the screen, just under ⇈ and ↑ when they show, so
+  they do not cover its start. Each jump glides there quickly (about a quarter to under half a
+  second, longer for further, slowing as it arrives), so the eye follows which way it went; at
+  once when the phone asks for less motion. Touching the conversation stops a glide, and another
+  press during one counts from where it was going.
+- **Flashes**: while a chat is open, a flash draws the eye when the agent waits on the user: once,
+  strong at first and fading out slowly over 1 s. A new question flashes its answer box, else the
+  agent's latest bubble; the agent finishing a turn flashes its latest bubble. Nothing flashes for
+  what was already so when the chat opened, or in read-only chats. A question that leaves and
+  comes back within 3 s is the same question, redrawn: no flash, and its buttons stay as they
+  were.
+- **The terminal's footer**: under the composer, a dim line shows what the agent's terminal shows
+  below its input box: Claude Code's mode and notices (such as a new version waiting for
+  `/restart`), pi's folder, branch, tokens and cost. One line, every line once tapped. Updated
+  within 1.5 s of changing. Not shown for subagents, for chats read from the screen
+  (the screen is the chat), or when the agent draws no input box. **Show the terminal's footer**
+  on the session page hides it, on that device.
+- **How full the context is**: beside the title, a small meter shows how much of the model's
+  context window the conversation fills (for example "20%", with a bar that turns amber from half
+  full and red from four fifths), from what the agent recorded for its latest reply. Just after a
+  compaction it shows "–" until the next reply; when the model's window is not known it shows the
+  tokens instead ("352k"). It shows only for conversations read from a transcript, once there is a
+  reply. Tapping it opens **Context and tokens**: how full the context is, in tokens of the
+  window; and an estimate of what the session has used: requests to the model, tokens read fresh,
+  read from the cache, written to the cache and written by the model, their sum, the cost when
+  the agent records one (pi does, Claude Code does not), and the model. pi's count includes every
+  branch of the conversation. Requests the agent makes on its own, and subagents' work, may be
+  missing.
+- **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
+  bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
+  less motion).
+- **History**: the whole conversation is available by scrolling up, loaded as the user goes.
+- **Branches**: for agents whose conversations branch (pi), chat shows the branch the agent is on.
+
+### Wide content and gestures
+
+Content wider than the screen never squeezes or breaks the layout, and is never shrunk to
+unreadable size by default.
+
+- Tables, code blocks, tool input and output, diffs, and screens sit in their own box at full text
+  size. A fade at the box's edge shows there is more to the side.
+- **One finger dragged sideways pans the box**; dragged up or down it keeps scrolling the
+  conversation.
+- **Two fingers inside a box pinch to zoom it and pan around it**, independently of the rest of the
+  conversation, down to its whole width. A double tap switches between full text size and the whole
+  width.
+- A tap on the box's expand button opens it full screen, where one finger pans and two fingers zoom.
+  The phone's back gesture closes it.
+- **A swipe right on the conversation goes to the home page** (from an aside's or subagent's chat
+  too); **a swipe left opens the session page**. The chat follows the finger, fading a little, and
+  springs back when let go short of 80 px or turned into a scroll. Left alone: a swipe starting at
+  the screen's very edge (the phone's back gesture), one in a table or code box that pans sideways
+  or is zoomed (it pans the box), two fingers, and one while text is selected.
+- **Text size**: pinching on the conversation outside a box, or the A− / A+ buttons in chat
+  settings, change the text size of the whole chat, message box included, remembered on that device;
+  **Reset** returns to the default, which is large enough to read comfortably on a phone. The same
+  control is on the settings page.
+
+### Turns
+
+- Under every reply, a footer shows the asides about it (each with its question and whether it is
+  thinking, has a reply the user has not seen, or was read) and its **actions** as icons:
+  **Aside** (two speech bubbles), **Read aloud** (a speaker), and **Share** (the usual share mark).
+- **Read aloud** reads the reply with the phone's own voice (nothing leaves the phone), naming code
+  blocks, tables and pictures rather than reading them out; tapping it again (a stop square while
+  reading) stops. One reply at a time; leaving the chat stops it.
+- Under each turn, a line shows the turn's **status**: working, needs you, done, or stopped by an
+  error, with how many tool calls it made.
+- When the loaded part of a conversation starts inside a turn, that turn still has its status line,
+  and a note at its top shows the prompt it began with; tapping the note loads the start.
+- **Share** on a reply opens the phone's share sheet with the turn's prompt and that reply as text.
+  When the turn has earlier replies, it first asks: this reply and its prompt, or the turn up to
+  this reply (tool calls and thinking left out). Where sharing is not available, it copies instead.
+- **Share the conversation**, on the session page, shares the whole conversation the same way, as a
+  Markdown file when it is long.
+- The title at the top is the session's name; tapping it renames the session. The agent's own name
+  for the conversation, when different, is in the line under it. For Claude Code, that is the
+  name the session was given, but not one Claude Code made up for itself to address its sessions
+  by; else the conversation's title: the user's own (`/rename`) before the one Claude Code wrote.
+
+### Find
+
+**Find in the conversation**, on the session page, closes it and opens a bar under the header
+searches what is loaded of the conversation and shown (not hidden thinking or tool calls, nor folded
+ones), highlighting every match and the current one more strongly, newest first; ↑ and ↓ (or Enter)
+move between them. When earlier messages are not loaded, **Search earlier** loads them.
+
+### Session page
+
+A swipe left on a chat, or its ⚙, slides in the session page from the right, over the chat, which
+stays as it was underneath. A swipe right on the page, its ‹, or the back gesture returns to the
+chat. It keeps itself up to date while open, its times counting by the second. Its cards, in this
+order, each shown where it applies:
+
+- **Chat** (how this chat shows on this device): **Find in the conversation** (see Find); **Open a
+  file…** (see Files from the server); **Text size**: A−, A+, Reset; switches for **Show
+  thinking** and **Show tool calls** (on by default, remembered on that device for every chat; turn
+  status lines still count the tool calls), **Show the terminal's footer**, and **Hands-free**
+  (where the browser can both speak and listen; see Talking to the agent).
+- **Session** (**Aside** for an aside), each action with an icon: **Share the conversation**
+  (conversations read from a transcript): as a reply's Share, the whole conversation, as a Markdown
+  file when it is long; **Rename**; **Archive** / **Unarchive** (not for asides); **Continue on the
+  computer** (agents in tmux): copies the tmux command that attaches a terminal to the session at
+  this pane (`tmux attach -t api`; with `-L <server>` for a tmux server other than the default, and
+  `:window.pane` when the session has several panes), and says so; **Clear session** (in red):
+  after a confirmation, types the agent's command for starting over (`/clear` for Claude Code,
+  `/new` for pi), the old conversation staying on disk, waiting while the agent works, for agents
+  that have one; **End session** (**End aside**; in red, for sessions mobimux started), after a
+  confirmation. Then the session's own notifications (see Notifications). Pinning is on the home
+  page's menus.
+
+- **Stats**:
+  - **Up**: how long the tmux session has existed (not for agents outside tmux).
+  - **Working**: the time the agent spent on its turns in this conversation, from each prompt to
+    the last thing it recorded before the next prompt. Time between turns does not count; time
+    waiting on the user's answer to a question within a turn does. Read from the conversation's
+    file, so it survives mobimux restarts, and spans every session that continued the
+    conversation.
+  - **Tokens sent** (fresh, cache read and cache written) and **Tokens received** (written by the
+    model), both estimates, as in Context and tokens; then how full the context is, the cost where
+    recorded, and the model. **Token details** opens the Context and tokens sheet.
+  - Conversations read from the screen show neither time working nor tokens, and say why.
+- **Asides** (main conversations read from a transcript): each aside, newest first, with its
+  question and whether it needs the user, is thinking, has a new reply, or was read; a tap opens
+  it. **+ New** starts an aside about the latest reply. With none, a line says what an aside is.
+- **Labels and brief** (sessions in tmux, not asides): the session's labels, each with its brief or
+  "No brief" and **Edit brief** / **Add brief**; **Edit labels** picks them. With briefs, **Put
+  the brief in the message box** returns to the chat with the briefs before anything already
+  typed, for an agent that was running before they were written, to review and send.
+
+### Files from the server
+
+Any file on the server that mobimux can read can be opened from the phone.
+
+- **Paths in agent replies** become links once mobimux confirms they are files: relative to the
+  agent's working folder, from home (`~/`), or absolute, with a trailing `:line` allowed
+  (`src/app.ts:12`). Words that only look like paths, folders, and web addresses stay plain text. A
+  reply is checked when it first comes near the screen, so a long history costs nothing until read.
+- **Images** a reply names show as small pictures under it (those over 4 MB as links, to spare the
+  phone's data); an image in the reply's Markdown (`![](path)`) shows in place. Files named only in
+  a code block show as chips under the reply.
+- **Tool calls** show chips for the files they name when opened, and **files sent with a prompt**
+  are chips that open them.
+- **Open a file…** on the session page asks for a path, completing names as the composer does.
+- **A tap opens a file by what it is**, judged by its content first and by its name only when
+  the content does not tell (so a TypeScript `.ts` file is text, and an image
+  without an extension is an image):
+  - Images: full screen, pinch to zoom, opening at the screen's width.
+  - Text (code, Markdown, logs, JSON, and other text): full screen at the chat's text size, lines
+    wrapped; Markdown is formatted. Past 1 MB only the start is shown, with a note saying so.
+  - Anything else (PDF, video, audio, archives, HTML…): the browser, which shows it or offers it to
+    an app on the phone.
+- **A long press** on a file, or **⋯** in the viewer, offers **Open in the browser**, **Share to an
+  app…** (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**.
+- Video and audio can be skipped through without loading the whole file.
+
+### Asides
+
+An aside asks about one reply without steering the main conversation.
+
+- **Aside** on a reply opens the reply's aside thread, like a subagent's conversation: its latest
+  aside if it has one, otherwise a new thread showing the reply and the prompt it answered (faded)
+  with a composer for the first question. Sending it starts a copy of the agent's conversation in a
+  new owned session in the same folder and on the same tmux server, asks it the question, quoting
+  the prompt and the reply (each cut at about 1,500 characters), and the page becomes the aside's
+  chat (back returns to the main conversation). The original agent sees nothing
+  of it.
+- The copy can read files but not change them or run commands that change things, as far as the
+  agent program allows (Claude Code's plan mode, pi with only its reading tools).
+- The aside opens in chat mode, with a bar saying the main conversation does not see it. The copied
+  conversation before the question is shown faded, and the question shows as the quoted reply plus
+  the question, without the instructions mobimux added. The user can keep talking to it like any
+  agent.
+- **Send to main** puts the aside's last answer, or the whole aside, into the main conversation's
+  composer, for the user to review and send; or first asks the aside for a short summary to send.
+  Nothing reaches the main conversation unless the user sends it.
+- A reply that arrives while the user is elsewhere marks the aside's chip on its reply as unread
+  until the user opens the aside, on any of the user's devices.
+- Back from an aside returns to the main conversation. Ending the aside (on its session page) ends
+  its session; its conversation stays on disk like any other.
+- Asides are available only when chat reads the agent's transcript. A copy of a long conversation
+  costs as much as continuing it would: the agent re-reads all of it.
+
+### Talking to the agent
+
+- A composer at the bottom sends a prompt to the agent, the same as typing it in the terminal and
+  pressing Enter. Multi-line prompts arrive as one prompt.
+- What the user has typed but not sent stays in the composer, per pane, on that device: after
+  leaving the chat, reloading, or closing the app. Sending clears it; it is dropped when the pane
+  closes.
+- The composer offers the agent's interrupt (Esc) while the agent works.
+- **Files and screenshots**: the paper clip beside the composer picks files (the phone offers its
+  photos, camera and files), and pasting a copied image into the composer attaches it. Each is
+  uploaded at once and shows above the composer with a picture of it (for images), whether it is
+  ready, and ✕ to remove it. Sending puts a line `Attached: <path>` per file after the text, and the
+  agent reads them with its own tools (both Claude Code and pi read images). A prompt may be files
+  alone. In the conversation, a prompt's files show as chips with their names.
+  - Files are kept on the server where only the user can read them, and deleted after 14 days.
+    Each is at most 25 MB.
+  - An agent may ask permission before reading a file outside its project folder; the question
+    appears as usual.
+  - Files attached but not yet sent stay with the draft.
+  - A file that could not be uploaded says why; the prompt cannot be sent until it is removed.
+- **Sharing into mobimux**: installed as an app, mobimux is offered in the phone's share sheet. A
+  screenshot, file, link or text shared from another app opens a **Share to an agent** page: what
+  was shared, and the agents in tmux by name. Picking one opens its chat with the text in the
+  composer (after any draft) and the files attached, to review and send. Back on the page drops
+  what was shared; a new share replaces one not yet sent.
+- **Completing file and folder names**: typing a word that looks like a path (it has a "/", or
+  starts with "~" or "."), or any word of three letters or more, lists the files and folders in the
+  agent's working folder that start with it, in a list of large rows above the composer (folder part
+  dimmed; at most 40). `projects/mo` offers `projects/mobimux/`. Tapping a folder puts it in and
+  lists what is inside; tapping a file puts it in followed by a space. Tab takes the first, Escape
+  closes the list. Hidden names only for words starting with a dot; capitals are ignored when
+  matching them exactly finds nothing; web addresses are left alone.
+- **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
+  text) turns what the user says into text in the composer, after anything already typed, live
+  while they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If
+  the microphone is blocked, it says where to allow it. Chrome's speech to text may send the audio
+  to Google to transcribe.
+- **Hands-free**, switched on on the session page, for using the phone without looking or tapping:
+  - Each new reply is read aloud when the agent stops (as Read aloud reads it), then the
+    microphone listens; a pause ends what the user says, which is sent as a prompt.
+  - A question is read aloud with its numbered answers; the user answers with the number ("two",
+    "the second") or the answer's first words ("yes"). An answer that names none is asked again.
+  - While the agent works, it waits. Turned on, it starts with the question waiting, else by
+    listening.
+  - When it hears nothing, or the microphone fails, it stops listening until the user taps
+    **Talk** (or the next reply comes).
+  - A bar above the composer says what it is doing (reading aloud, listening, what it heard,
+    waiting), with **Talk** when it waits for a tap and ✕ to turn it off. The screen stays on
+    meanwhile. It ends when turned off or the chat is left, and is never on when a chat opens.
+- **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
+  composer, files included, to change and send as a new prompt (asking first when the composer
+  holds a draft), or to copy it. The agent still has the earlier prompt in its conversation, often
+  answered already, so the edit goes with a short note before it, in the agent's own message: it
+  replaces the earlier message (quoting its first 100 characters) and is to be answered even if
+  that one was. Without it agents point out that the user sent much the same thing twice.
+  - While the composer holds an edit, a bar above it says **Replaces your message "…"**; its ✕
+    sends the text as a plain new message instead. The mark stays with the draft when the chat is
+    left, and goes once sent.
+  - The chat shows an edited prompt as its own text, marked **✎ Edited**, without the note; Copy
+    and editing it again use that text, and an edit of an edit replaces the same earlier message.
+  - A prompt taken back with **Edit** while on its way (below) is not marked, since the agent never
+    saw it, unless it had reached the agent already.
+- A sent prompt shows at once as a faded bubble, "Sending…" (or "Waiting for connection…"), until
+  mobimux confirms the agent got it.
+  - **Edit**, while it is on its way, takes it back into the composer to change. mobimux makes sure
+    it is then never typed, even if it reaches the server later; if it had reached the agent
+    already, the page says so and the edit goes as a new prompt.
+  - One that could not be delivered, or that the server has not confirmed within 15 seconds while
+    connected, turns red: "Not sent" and why, with **Retry** and **Edit**. Retry never types a
+    prompt twice, even when only the confirmation was lost.
+- **Questions and permission prompts** appear as a card with one button per choice. mobimux checks
+  that the prompt is still on screen before sending the choice; if it is gone, it says so and sends
+  nothing.
+- **Holding ➤** offers **Send now** and **Add to saved prompts** (the text, without files, as a
+  new chip; the composer keeps it; a prompt there already, or a full list, is said so).
+- **Queue the next prompt**: while the agent works (or waits on a question), holding ➤ also offers
+  **Send when <session> finishes**, and Send now says the agent sees it at its next step (the usual
+  way, which steers it). The composer's hint says "Hold ➤ to queue" meanwhile; a tap still sends
+  now.
+  - Queued prompts show below the conversation as dashed bubbles, "Queued: sends when <session>
+    finishes", each with **Send now**, **Edit** (back into the composer, out of the queue) and
+    **Remove**. Every device sees the same queue, and it goes out while the phone sleeps.
+  - mobimux sends the first once the agent has been idle for 4 seconds after its turn (not during
+    a pause between tool calls, nor while a question waits), the next after the agent has worked
+    on that one and stopped again (or 15 seconds after it was sent, if it set no work going, as a
+    command may not), and so on, one per turn, the same for every agent.
+  - **Held**: if a turn ends in an error or an interruption, if sending fails, or if the pane's
+    agent is no longer the process the prompts were queued for, nothing more is sent: the queue
+    says why, with **Resume**, and a notification says so (with "Needs you" notifications on).
+    Resume does not apply when the agent changed: edit or remove the prompts instead. A pane that
+    closes drops its queue, with a notification naming the first prompt.
+  - At most 20 prompts wait per pane. Queuing needs a connection to the server (unlike sending,
+    which waits for one). Restarting mobimux drops queued prompts.
+- **Suggested prompts**: after a turn ends with a reply, while a chat of it is open, the agent's own
+  program is asked once, in the background, for 3 likely next prompts, shown first in the chip row
+  (marked ✦, dashed). A tap puts one in the composer to change or send: suggestions are model output
+  and are never sent on their own. Gone while the agent works, while the composer has text, and for
+  subagents, agents outside tmux and chats read from the screen. Never a saved prompt again. Each
+  turn is asked about once, whoever has it open; reopening the chat asks nothing new. **On by
+  default**, with a warning that it costs extra tokens on every turn; off in Settings. The request
+  goes through the agent's own program, login and provider, with a small, cheap model (Claude Code:
+  Haiku; pi: the cheapest model of the conversation's provider), and cannot act or leak: no tools,
+  nothing saved as a conversation, and none of the project's settings, MCP servers, extensions,
+  skills or context files. The turn's text is never visible to other users of the machine (for
+  example in its list of running programs).
+- **Saved prompts**: a row of chips above the composer (while it is empty), scrolling sideways
+  when they do not fit. A tap sends one at once; a long press puts it in the composer to change
+  first. The list is edited in Settings and kept on the server, for every device; at most 12, each
+  at most 500 characters. Until the user changes it: "continue", "run the tests", "commit this",
+  and the agents' commands "/model", "/thinking", "/mcp", "/restart" and "/reload" (a command
+  the agent does not have is typed all the same, and the agent says so).
+- mobimux confirms each prompt reached the agent, and retries the submit if the agent did not take
+  it. A prompt typed while offline is held and sent once, when the connection returns.
+
+## Settings
+
+- **Theme**: System (follows the phone's dark or light mode), Dark, Light, High contrast (black and
+  white, brighter secondary text, heavier type), or 8 bit (pastels on baby blue: a soft sky dotted
+  with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle
+  header over a pastel rainbow, butter-yellow buttons, mint, peach and lilac labels, square corners
+  and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
+  for "working"; text stays large, dark navy and plain). Kept on the server, so every device follows
+  it; each device remembers the last one so the page opens in it at once.
+- **Default chat text size** for this device, with Reset and a sample line in that size.
+- **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
+  hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
+  commands**: each agent's command line, to change (Save) or put back (**Reset to default**),
+  marked "default" or "changed". Quoted as in a shell, but no shell runs it; `{model}` is the
+  conversation's model and `{small_model}` the agent's cheapest. Kept on the server, for every
+  device.
+- **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
+  it, and **Add a prompt**.
+- **Notifications**, on this phone: **Enable notifications?**, and under it three switches, the
+  default for every session: **When an agent needs you** (on by default), **Every reply** (off),
+  and **When an agent stops** (off), plus **Send a test notification**. Under them, **Sessions
+  with their own settings**: each with what it gets and **Reset to default**. Turning
+  notifications on asks the phone's permission. If notifications are blocked for the site, the
+  card says where to allow them.
+- **A session's own notifications**, on its session page (not for subagents or agents outside
+  tmux): the same three switches, showing the defaults while it follows them ("This session
+  follows the default from Settings"). Changing one gives the session its own settings, which
+  stay when the defaults change; **Reset to default** has it follow the defaults again. Per
+  phone, like the defaults; kept when the session is renamed and when notifications are turned on
+  again on the same phone. With notifications off on the phone, the section says so and links to
+  Settings.
+- **Passkey lock** (see Access and security): when to ask for the fingerprint again (**Once a
+  day**, the default; **After 15 minutes away**; **Every time you open mobimux**), the passkeys,
+  each named after the kind of device that made it ("Android phone", "Mac", "Windows computer",
+  "Computer"), when each was added and last used, and which is this device's, each with a
+  remove button that asks first (none when there is only one, with a note to add another device
+  first), **Add another device** (shows a one-time code), and **Lock now**.
+- **Edit labels**, and links to the mobimux sheet and the status page.
+
+## Notifications
+
+- Each notification looks like a text message: from the session's name, with a round picture of
+  its first letter, and the start of the agent's message (up to 300 characters, Markdown marks
+  dropped). "Needs you" messages start with "Needs you:" and the question on screen.
+- **Needs you**: when an agent starts waiting on a question or a permission prompt. A permission
+  prompt's notification has two buttons, its first and last choices named shortly (for Claude
+  Code: **Yes** and **No**), which answer it without opening mobimux. If mobimux is locked, or the
+  prompt is no longer on screen, the button opens the chat instead. Android may run the buttons
+  without unlocking the phone; mobimux's own lock rule still applies.
+- **Every reply**: each message an agent writes, even in the middle of its work.
+- **When an agent stops**: when an agent stays idle for a few seconds after working, with the
+  turn's last reply, or what it did last if it wrote none. Whoever also gets every reply does not
+  get the same reply twice.
+- They arrive with the phone locked and mobimux closed, and without the private network: they go
+  through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
+  read them. Opening one needs the private network, as usual.
+- Each session has one notification at a time: a newer message replaces it and alerts again.
+  Tapping it opens that chat; opening the chat clears it. None is shown on a device that has that
+  session's chat (or one of its subagents'), or its terminal, open on screen; other devices still
+  get it.
+- What mobimux finds when it starts is not news: only changes after that notify.
+- Each mobimux server notifies on its own; the phone turns them on for each server. A server
+  notifies at most 20 phones, and at most 200 sessions can have their own settings.
+- A notification that cannot be delivered within 12 hours (the phone off all that time) is
+  dropped.
+- Each server has its own notification identity, made the first time it runs and kept private to
+  the user. If it is lost (its state deleted), each phone turns notifications on again.
+
+## Connection status
+
+- Whether the phone is connected, and the round trip to the server.
+- **This phone**: its address as the server sees it, and its tailnet login when the connection came
+  through Tailscale Serve.
+- **Server**: the address in the browser, the address mobimux listens on, its version and uptime.
+- **Mobimux service**: its CPU use (share of one core), memory, threads and open files, and what it
+  takes on disk (the program, and the labels and settings file).
+- **Machine**: CPU and memory in use (with bars), load averages and the number of cores, and uptime.
+- Figures refresh every few seconds while the page is open.
+- **Open Tailscale** opens the installed Tailscale app on Android at its main screen, or its Play
+  Store page when it is not installed, where the user turns the VPN on; a web page cannot turn it
+  on itself. When the server
+  cannot be reached, the page still opens from the app's cache, says so, and offers this button and
+  **Try again now**.
+
+## Connected devices
+
+From the drawer: the devices connected to mobimux, now and lately.
+
+- **Connected now**: every open page, oldest first; this one marked **this device**.
+- **Recently**: the last 10 that disconnected, newest first. A device that comes back within 5
+  minutes of leaving, from the same address and browser, continues its stay rather than adding
+  another (a phone's page drops its connection whenever the screen sleeps). Kept on the server, so
+  they outlive a restart.
+- Each shows the name of the passkey it unlocked with (its device name; "Unnamed device" once that
+  passkey is removed), its browser and system ("Chrome 131 on Android"), its address and tailnet
+  login, how long it has been or was connected, when (the time of day, with the date when not
+  today), the passkey's id (its first 8 characters; "removed" once it is), and its full user agent.
+  Locked pages are not listed: they disconnect at once.
+- **Remove this passkey**, on each connection whose passkey is still there, for one that may have
+  leaked: after a confirmation naming it (and saying when it is this device's own), the passkey is
+  removed as from Settings, and every device that unlocked with it is locked out within 20 seconds
+  and needs a new setup code. The only passkey cannot be removed: the button says to add another
+  device first. Settings' passkey list shows the same 8-character ids, to match them.
+- Times refresh every few seconds while the page is open.
+- **The server's log** has a line for every new connection, locked ones too: the time in UTC, the
+  address, the device name ("(locked)" for a locked page), the passkey's 8-character id, the tailnet
+  login, and the user agent. Removing a passkey logs its id and name.
+
+## Agent support
+
+- **Supported**: Claude Code and pi. For each, mobimux knows how to recognise it, find and read its
+  transcript, list its subagents, tell its state, read its screen, and which commands it has.
+  Support for each is self-contained, so adding another agent program changes nothing for the
+  others.
+- Programs it does not support get terminal mode only.
+
+### Claude Code
+
+- Chat from the transcript, for agents mobimux started and for agents the user started by hand,
+  before and after the conversation is compacted.
+- Subagents listed on the home page and in chat, live and finished, each with its own
+  conversation.
+- Its working, waiting and idle states come from what Claude Code itself reports.
+
+### pi
+
+- Chat from the transcript when the pane's pi can be matched to its conversation with certainty;
+  from the screen otherwise. A pi that has not been sent its first prompt yet has no transcript, and
+  chat shows its screen until it does.
+- Matching is certain for every pi once the user installs mobimux's small pi extension, which tells
+  mobimux which conversation each pi has open, and when it works and stops. Without it, matching is
+  certain only for a pi that is the only one running in its folder and uses pi's usual session
+  folder, and whether pi is working is judged by its screen changing.
+- Branches shown as the active branch.
+
+## Access and security
+
+- mobimux listens only on the machine itself by default. The user reaches it remotely through a
+  private network (such as Tailscale's serve) or a reverse proxy they control.
+- **Passkey lock**, always on: the agents can be reached only from a device that has a passkey for
+  this server (kept in the phone's password manager, such as Google Password Manager) and has
+  unlocked with it: fingerprint, face or screen lock. A fresh install shows only the lock screen.
+  - It locks again by the user's choice: once a day (the default), after 15 minutes with mobimux
+    closed or out of sight, or every time mobimux is opened (a minute's grace for switching apps).
+    **Lock now** in Settings locks at once.
+  - A locked page shows only a lock screen: **Unlock** asks for the fingerprint (at once, on a
+    device that unlocked before), and **Set up this device** takes a one-time code. Nothing of the
+    user's (conversations, sessions, settings) reaches a locked page, and it cannot upload.
+  - A code comes from `mobimux enroll` on the server (the only way to set up the first device, and
+    the way back in when every passkey is lost), or from **Add another device** on a device that is
+    in. It works once, for 10 minutes. It is eight letters and digits (`XXXX-XXXX`), none that
+    look alike, typed in either case.
+  - `mobimux enroll` also prints a QR code of a link to mobimux with the code in it: scanned with
+    the phone's camera, it opens the lock screen with the code filled in, and one tap on **Create
+    passkey** sets the phone up. The link points at `https://` and the first host name mobimux
+    answers to, or at the address given with `--url`. The page takes the code out of the address
+    at once, so it stays in no history; a device that is already in says so and ignores it.
+  - After a wrong code or a failed unlock, the next try from the same address must wait 1 second,
+    then 1, 2, 3, 5, 8… (at most 15 minutes) after each further failure; the lock screen says how
+    long. A success starts it over.
+  - Removing a device's passkey locks it out within half a minute. The last passkey cannot be
+    removed.
+  - A passkey belongs to the address it was made at (the host name, not the port). A new port
+    keeps the passkey working, but to the browser it is a new site: the app is installed and
+    notifications turned on again there.
+  - Notifications still show the start of a message on the phone's lock screen.
+  - Design and reasoning: [AUTH.md](AUTH.md).
+- **From the internet** (Tailscale Funnel): refused unless mobimux is started with
+  `--allow-funnel`, so turning Funnel on by mistake opens nothing. Even then, a device's passkey is
+  set up only from the tailnet; the internet gets the lock screen and unlocking with a passkey a
+  device already has. A refused request is told why, and refusals do not fill the log.
+- A locked request cannot make mobimux hold much memory: an upload is refused before its file is
+  read, and every other request body is at most 64 KB.
+- Listening on a network address (not through a proxy on the machine) requires the user to say
+  explicitly that they will put an HTTPS proxy in front, since passkeys need HTTPS.
+- It answers only to the host names it was told (the machine itself, plus names the user adds, such
+  as the Tailscale name); any other is refused with a note on how to allow it.
+- Pages and connections from other websites are refused, so a web page the user visits cannot
+  drive their agents through mobimux.
+- Everything an agent writes is shown as text, never run: no scripts or active content from agent
+  output run in the page.
+- Notifications are the only thing mobimux sends off the machine, and only when a phone turned
+  them on: to the browser's push service, encrypted for that phone. mobimux sends them to known
+  push services only, whatever a browser asks.
+- mobimux serves the machine's files (see Files from the server) only to a device that is
+  unlocked, and only to its own pages. A served file can never run script as mobimux: an HTML or
+  SVG file an agent wrote shows without any of its scripts. It writes uploads only into its own
+  state folder, under names it makes, and takes them only from its own pages.
+
+## Installing and running
+
+- One file to install, with no runtime to install alongside it. It can run as a user service that
+  starts with the machine.
+- **Command line**:
+  - `mobimux` runs the server, by default on the machine itself only (127.0.0.1, port 7820);
+    `--bind` and `--port` change where. A non-loopback address also needs `--allow-plain-http`
+    (see Access and security).
+  - `--allow-host <name>`, repeatable: a host name it answers to besides the machine's own, such as
+    its Tailscale name.
+  - `--allow-funnel`: answer requests from the public internet (see Access and security).
+  - `mobimux enroll [--url <address>]`: prints a one-time code, and a QR code, for setting up a
+    device's passkey on the running server.
+  - `--version` and `--help`.
+- What it keeps (labels, settings, passkeys, which replies were read, files sent from the phone)
+  stays in the user's own state folder, readable only by them.
+- Runs as the user, not as root. Only the user's own tmux servers and agents are visible.
+- mobimux's logo is a powder-blue chat bubble with a violet outline, holding an "=". The page can
+  be installed to a phone's home screen as an app, with the logo on white for its icon.
+- Linux (x86-64, arm64) and macOS (Apple silicon, Intel).
+
+## Reliability
+
+- A dropped connection reconnects by itself and picks up where it left off, without reloading the
+  page or losing scroll position.
+- When the phone wakes or its network comes back, the page checks its connection and, if the
+  connection died silently while the phone slept, reconnects within a few seconds.
+- Restarting mobimux loses nothing: what it shows comes from tmux and the agents' own files. Chat
+  from the screen shows only what is on screen now.
+- A slow or stuck agent, a huge transcript, or a pane full of output never makes the page or the
+  other agents slow to respond.
+- **Quick on a phone network**: opening mobimux fetches only what the home page and chat need, a
+  fraction of the whole app, compressed; the terminal's part comes the first time a terminal
+  opens. After that the app opens from the phone's cache, and an update fetches only what
+  changed. Old versions do not pile up on the phone.
+- **Light on the server**: agents that are not working cost almost nothing to watch, and mobimux
+  writes to disk only when something it keeps changes.
+- When the pane being viewed closes, the view says so and returns to the home page.
+- An error in the page shows as a message on screen, and goes to the server's log with the page it
+  happened on and the browser, since a phone has no console to read.
+- The page always fits the visible window: the composer is never under the phone's gesture bar,
+  in the browser or as an installed app, and rises with the keyboard.
+- **Updates**: when mobimux is rebuilt and restarted while a page is open, the page notices on
+  reconnecting, and a bar across the top of the screen says "Update available. Tap to reload". It
+  shows on every page (the home page, chats, the terminal, settings, status, sharing), stays as the
+  user moves between them, and sits over anything open (the session page, sheets, a full-screen
+  table), which moves down below it rather than under it. A tap reloads the page onto the new
+  build.
+
+## Not yet
+
+- Resizing an attached session to the viewer's screen, and giving the size back afterwards.
+- Chat from the screen split into prompts and answers, and kept as it scrolls away, so it grows
+  past what is on screen and survives restarts.
+- Highlighted code.
+- More viewers in mobimux itself (PDF, video and others open in the browser for now).
+- One command that installs mobimux and sets it up to start with the machine.
+- More agent programs (Codex, OpenCode, Gemini, and others).
+- Agents on other machines (over SSH).
+
+## Non-goals
+
+- Running agents on its own: re-prompting idle agents, scheduled runs, autonomous loops,
+  orchestrating several agents. mobimux shows and relays; the user drives.
+- Accounts for several people.
+- A file browser or editor.
+- Replacing tmux: no layouts, splitting, or window management beyond starting and ending
+  sessions.

@@ -1,0 +1,1781 @@
+// Chat mode: an agent's conversation as message bubbles, with a composer.
+
+import { conn, type Pending } from "./conn";
+import { lineDiff } from "./diff";
+import { copyText, h, onLongPress, shareText, switchRow, toast } from "./dom";
+import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
+import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled, takeReply } from "./drafts";
+import { asEdit, quoteOf, splitEdit } from "./edits";
+import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
+import { clearNotifications, PREF_ROWS, subscription, unsupported } from "./notifications";
+import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
+import { pathCompletion } from "./pathcomplete";
+import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
+import { canListen, listen } from "./speech";
+import { renderMarkdown } from "./markdown";
+import { confirmSheet, menuSheet } from "./sheet";
+import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize";
+import { agentIcon, currentTree, renameSession } from "./tree";
+import { sessionPage } from "./sessionpage";
+import type { AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Usage } from "./types";
+import { compact, fullness, showUsage } from "./usage";
+import { handsFree } from "./handsfree";
+import { takeShared } from "./share";
+import { zoomBox } from "./zoom";
+
+/** A swipe from this close to the screen's side is the phone's back gesture, not the chat's. */
+const SWIPE_EDGE = 24;
+/** How far a finger moves before a swipe is taken as sideways or a scroll. */
+const SWIPE_SLOP = 12;
+/** How far a swipe goes to reach the home page (right) or the session page (left). */
+const SWIPE_GO = 80;
+/** Tool calls in a row beyond this many fold into one line. */
+const RUN_FOLD = 3;
+/** How an aside's first prompt starts, and where its question begins (both written by the server's
+ * aside_prompt). */
+const ASIDE_PREFIX = "Aside: ";
+const QUESTION_MARK = "\n\nQuestion: ";
+/** Where this device remembers not to show thinking, or tool calls, in chats ("0"). */
+const SHOW_THINKING = "mobimux.showThinking";
+const SHOW_TOOLS = "mobimux.showTools";
+const SHOW_FOOTER = "mobimux.showFooter";
+/** A question gone from view and back within this long is the agent redrawing its screen. */
+const REDRAW_MS = 3000;
+/** The reply a new aside is about, handed to the new-aside page. */
+export const NEW_ASIDE_KEY = "mobimux.newAside";
+/** What an aside is asked when the user wants a summary of it for the main conversation. */
+const SUMMARY_PROMPT = "Summarize this aside in a few sentences, for the main conversation.";
+
+type ResultEv = Extract<Ev, { k: "result" }>;
+type ToolEv = Extract<Ev, { k: "tool" }>;
+
+/** One tool call. Its details are built when first opened. */
+class ToolCard {
+  el: HTMLElement;
+  private body: HTMLElement;
+  private stat: HTMLElement;
+  private subLink: HTMLElement;
+  private built = false;
+  result: ResultEv | null = null;
+
+  constructor(
+    readonly ev: ToolEv,
+    private pane: string,
+    private scroller: () => HTMLElement,
+  ) {
+    this.stat = h("span", { class: "tool-stat" }, "…");
+    this.subLink = h("span", { class: "tool-sub" });
+    const head = h(
+      "button",
+      { class: "tool-head", onclick: () => this.toggle() },
+      h("span", { class: "tool-name" }, ev.name),
+      h("span", { class: "tool-sum" }, ev.summary),
+      this.stat,
+    );
+    this.body = h("div", { class: "tool-body", hidden: true });
+    this.el = h("div", { class: "tool" }, head, this.subLink, this.body);
+  }
+
+  setResult(r: ResultEv) {
+    this.result = r;
+    this.stat.textContent = r.error ? "✗" : "✓";
+    this.el.classList.toggle("failed", r.error);
+    if (this.built) this.build(true);
+  }
+
+  setSubagent(pane: string, s: Subagent | undefined) {
+    this.subLink.replaceChildren();
+    if (!s) return;
+    this.subLink.append(
+      h(
+        "a",
+        { class: `sub-link ${s.done ? "done" : "working"}`, href: `#/chat/${pane}/${s.id}` },
+        `${s.done ? "✓" : "◐"} ${s.kind}: ${s.description || "subagent"} ›`,
+      ),
+    );
+  }
+
+  private toggle() {
+    if (!this.built) this.build(false);
+    this.body.hidden = !this.body.hidden;
+    this.el.classList.toggle("open", !this.body.hidden);
+  }
+
+  private build(rebuild: boolean) {
+    if (rebuild) this.body.replaceChildren();
+    this.built = true;
+    const { ev } = this;
+    // The files the call names (its path, or paths in its input), as links.
+    const files = h("div", { class: "tool-files-slot" });
+    this.body.append(files);
+    void toolFiles(`${ev.summary}\n${ev.diff?.path ?? ""}\n${ev.input ?? ""}`, this.pane).then((row) => row && files.replaceWith(row));
+    if (ev.diff) {
+      const pre = h("pre", { class: "diff" });
+      for (const l of lineDiff(ev.diff.old, ev.diff.new)) {
+        pre.append(h("span", { class: `dl d${l.op === "+" ? "add" : l.op === "-" ? "del" : "ctx"}` }, `${l.op} ${l.text}\n`));
+      }
+      this.body.append(h("div", { class: "tool-label" }, ev.diff.path), zoomBox(pre, this.scroller));
+    } else if (ev.input) {
+      this.body.append(zoomBox(h("pre", { class: "tool-input" }, ev.input), this.scroller));
+    }
+    if (this.result) {
+      const text = this.result.text || "(no output)";
+      this.body.append(
+        h("div", { class: "tool-label" }, this.result.error ? "Error" : "Result"),
+        zoomBox(h("pre", { class: `tool-result${this.result.error ? " error" : ""}` }, text), this.scroller),
+      );
+    }
+  }
+}
+
+/** Consecutive tool calls. Past a few, only the latest shows until the run is opened. */
+class Run {
+  el: HTMLElement;
+  private head: HTMLButtonElement;
+  private body: HTMLElement;
+  private n = 0;
+  private open = false;
+
+  constructor() {
+    this.head = h("button", { class: "run-head", hidden: true, onclick: () => this.toggle() });
+    this.body = h("div", { class: "run-body" });
+    this.el = h("div", { class: "run" }, this.head, this.body);
+  }
+
+  add(card: ToolCard) {
+    this.body.append(card.el);
+    this.n++;
+    this.render();
+  }
+
+  private toggle() {
+    this.open = !this.open;
+    this.render();
+  }
+
+  private render() {
+    const fold = this.n >= RUN_FOLD;
+    this.head.hidden = !fold;
+    this.el.classList.toggle("folded", fold && !this.open);
+    this.head.textContent = `${this.open ? "▾" : "▸"} ${this.n} tool calls`;
+  }
+}
+
+/** One of the agent's replies: a bubble and its footer of asides and actions. */
+interface Reply {
+  index: number;
+  text: string;
+  el: HTMLElement;
+  foot: HTMLElement | null;
+  key: string;
+}
+
+/** A prompt and everything the agent did in answer, with a footer of asides and actions. Events
+ * before the first prompt in view form a turn without a prompt (and without a footer). */
+class Turn {
+  el: HTMLElement;
+  body: HTMLElement;
+  foot: HTMLElement | null = null;
+  footKey = "";
+  events: Ev[] = [];
+  /** For a turn whose prompt is before the loaded page: that prompt, and the note saying so. */
+  lead: string | null = null;
+  note: HTMLElement | null = null;
+
+  constructor(
+    /** The prompt's index among the conversation's events, or null for a turn without one. */
+    readonly index: number | null,
+  ) {
+    this.body = h("div", { class: "turn-body" });
+    this.el = h("div", { class: "turn" }, this.body);
+  }
+
+  /** Whether the turn's own prompt is among its events. */
+  get own(): boolean {
+    return this.events[0]?.k === "user";
+  }
+
+  get prompt(): string {
+    const ev = this.events[0];
+    return ev?.k === "user" ? ev.text : (this.lead ?? "");
+  }
+
+  /** The prompt and the agent's answers, as text to share. */
+  text(agent: string): string {
+    const lead = !this.own && this.lead ? [`**You:**\n\n${this.lead.trim()}`] : [];
+    return lead
+      .concat(this.events.flatMap((ev) => (ev.k === "user" ? [`**You:**\n\n${ev.text.trim()}`] : ev.k === "assistant" ? [`**${agent}:**\n\n${ev.text.trim()}`] : [])))
+      .join("\n\n");
+  }
+
+  /** The agent's answers alone. */
+  answers(): string {
+    return this.events.flatMap((ev) => (ev.k === "assistant" ? [ev.text.trim()] : [])).join("\n\n");
+  }
+}
+
+export function chatView(root: HTMLElement, pane: string, sub: string | null): () => void {
+  /** An agent outside tmux, which another application runs. */
+  const outside = pane.startsWith("proc:");
+  /** Only read: a subagent's conversation, or an agent outside tmux. */
+  const readOnly = sub !== null || outside;
+  let meta: ChatMeta | null = null;
+  let first = 0;
+  let screenMode = false;
+  const cards = new Map<string, ToolCard>();
+  const orphanResults = new Map<string, ResultEv>();
+
+  // ---- layout ----
+  const title = h("div", { class: "title" }, "…");
+  const subtitle = h("div", { class: "subtitle" });
+  const titles = h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && !readOnly && renameSession(pane, meta.session) }, title, subtitle);
+  // How full the agent's context is; a tap shows the tokens used.
+  let usage: Usage | null = null;
+  const ctxText = h("span", { class: "ctx-text" });
+  const ctxFill = h("span", { class: "ctx-fill" });
+  const ctxBtn = h("button", { class: "ctx-btn", hidden: true, onclick: () => usage && showUsage(usage, meta?.usage_note ?? null) }, ctxText, h("span", { class: "ctx-bar" }, ctxFill));
+  const header = h(
+    "header",
+    null,
+    h("button", { class: "icon", title: "Back", onclick: () => goBack() }, "‹"),
+    titles,
+    ctxBtn,
+    h("button", { class: "icon", title: "Session: stats, settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
+    outside ? null : h("a", { class: "icon", title: "Terminal", href: `#/term/${pane}` }, "⌨"),
+  );
+  const asideBar = h("div", { class: "aside-bar", hidden: true });
+  const findInput = h("input", { type: "search", placeholder: "Find in this conversation", enterkeyhint: "search", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+  const findCount = h("span", { class: "find-count" });
+  const findEarlier = h("button", { class: "find-earlier", hidden: true, onclick: () => loadOlder() }, "Search earlier");
+  const findBar = h(
+    "div",
+    { class: "findbar", hidden: true },
+    findInput,
+    findCount,
+    findEarlier,
+    h("button", { class: "icon", title: "Earlier match", "aria-label": "Earlier match", onclick: () => stepFind(-1) }, "↑"),
+    h("button", { class: "icon", title: "Later match", "aria-label": "Later match", onclick: () => stepFind(1) }, "↓"),
+    h("button", { class: "icon", title: "Close", "aria-label": "Close find", onclick: () => closeFind() }, "✕"),
+  );
+  const earlier = h("button", { class: "earlier", hidden: true, onclick: () => loadOlder() }, "Load earlier messages");
+  const list = h("div", { class: "msgs" });
+  const screenBox = h("div", { class: "screen", hidden: true });
+  const pendingBox = h("div", { class: "pending" });
+  const typing = h(
+    "div",
+    { class: "msg agent typing", hidden: true, "aria-label": "The agent is working" },
+    h("div", { class: "bubble" }, h("span", { class: "tdot" }), h("span", { class: "tdot" }), h("span", { class: "tdot" })),
+  );
+  // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
+  const queueBox = h("div", { class: "pending queue", hidden: true });
+  const scroller = h("div", { class: "chat" }, earlier, list, screenBox, pendingBox, typing, queueBox);
+  // Jumps: at the top right, to the start of the conversation and to the user's prompt above the
+  // screen; at the bottom right, to the start of the message being read and to the latest one.
+  const toStart = h("button", { class: "jump", hidden: true, title: "Start of the conversation", "aria-label": "Start of the conversation", onclick: () => jumpToStart() }, chevronsUpIcon());
+  const toPrompt = h("button", { class: "jump", hidden: true, title: "Your previous prompt", "aria-label": "Your previous prompt", onclick: () => jumpToPrompt() }, chevronUpIcon());
+  const toBottom = h("button", { class: "jump", hidden: true, title: "Latest message", "aria-label": "Latest message", onclick: () => glideToBottom() }, chevronDownIcon());
+  const upJumps = h("div", { class: "jumps up" }, toStart, toPrompt);
+  const toBubble = h("button", { class: "jump", hidden: true, title: "Start of this message", "aria-label": "Start of this message", onclick: () => jumpToBubble() }, dotIcon());
+  const downJumps = h("div", { class: "jumps down" }, toBubble, toBottom);
+  const dialogBox = h("div", { class: "dialog", hidden: true });
+  const input = h("textarea", { rows: 1, placeholder: readOnly ? "" : "Message the agent", enterkeyhint: "enter" });
+  const stopBtn = h("button", { class: "stop", hidden: true, title: "Interrupt (Esc)", onclick: () => conn.send({ t: "keys", pane, data: "\x1b" }) }, "■");
+  const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
+  onLongPress(sendBtn, () => sendChoice());
+  const picker = h("input", { type: "file", multiple: true, hidden: true });
+  const attachBtn = h("button", { class: "attach", title: "Attach a file or photo", "aria-label": "Attach a file or photo", onclick: () => picker.click() }, clipIcon());
+  const filesBox = h("div", { class: "attachments", hidden: true });
+  const editBar = h("div", { class: "edit-bar", hidden: true });
+  const quickBox = h("div", { class: "quick-prompts", hidden: true, role: "toolbar", "aria-label": "Saved prompts" });
+  // The terminal's footer: one line, or every line once tapped.
+  const footerBox = h("button", {
+    class: "term-footer",
+    hidden: true,
+    "aria-expanded": "false",
+    title: "What the terminal shows below the agent's input box",
+    onclick: () => footerBox.setAttribute("aria-expanded", `${footerBox.getAttribute("aria-expanded") !== "true"}`),
+  });
+  const micBtn = h("button", { class: "mic", title: "Speak", "aria-label": "Speak", "aria-pressed": "false", hidden: !canListen(), onclick: () => toggleMic() }, micIcon());
+  const composer = sub
+    ? h("div", { class: "composer note" }, "Subagent conversation · ", h("a", { href: `#/chat/${pane}` }, "back to the agent"))
+    : outside
+    ? h("div", { class: "composer note" }, "View only: another application runs this agent, outside tmux")
+    : h("div", { class: "composer" }, attachBtn, picker, input, micBtn, stopBtn, sendBtn);
+  // Hands-free: replies read aloud, then the user's answer heard and sent.
+  const hands = handsFree({
+    state: () => ({ state: meta?.state ?? "idle", dialog: meta?.dialog ?? null }),
+    lastReply: () => lastAgentBubble()?.querySelector<HTMLElement>(".md") ?? null,
+    reading: () => reading !== null,
+    send: (text) => {
+      input.value = text;
+      setDraft(pane, text);
+      void send();
+    },
+    answer: (n) => {
+      const d = meta?.dialog;
+      if (d) answerDialog(d.sig, n);
+    },
+  });
+  const completion = readOnly
+    ? null
+    : pathCompletion(input, pane, () => {
+        grow();
+        setDraft(pane, input.value);
+      });
+  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), dialogBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
+  applyView();
+
+  const scrollerOf = () => scroller;
+  const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  const scrollToBottom = () => {
+    seek = null;
+    stopGlide();
+    scroller.scrollTop = scroller.scrollHeight;
+    showJumps();
+  };
+  const glideToBottom = () => {
+    seek = null;
+    glideTo(scroller.scrollHeight);
+  };
+  scroller.addEventListener("scroll", () => showJumps());
+
+  // ---- jumps glide: quick, but the eye sees which way and how far they went ----
+  /** The jump under way: where it started and ends, and when it began. */
+  let glide: { from: number; to: number; t0: number; ms: number; raf: number } | null = null;
+  /** Scrolls the conversation to `top` in a few hundred milliseconds, easing out; at once where the
+   * phone asks for less motion. */
+  function glideTo(top: number) {
+    stopGlide();
+    const to = Math.max(0, Math.min(top, scroller.scrollHeight - scroller.clientHeight));
+    const from = scroller.scrollTop;
+    if (Math.abs(to - from) < 2 || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      scroller.scrollTop = to;
+      return;
+    }
+    // Longer for further, within a range that still reads as quick.
+    const g = { from, to, t0: performance.now(), ms: 220 + Math.min(200, Math.abs(to - from) / 15), raf: 0 };
+    const step = (now: number) => {
+      const p = Math.min(1, (now - g.t0) / g.ms);
+      scroller.scrollTop = g.from + (g.to - g.from) * (1 - (1 - p) ** 3);
+      if (p < 1) g.raf = requestAnimationFrame(step);
+      else glide = null;
+    };
+    glide = g;
+    g.raf = requestAnimationFrame(step);
+  }
+  function stopGlide() {
+    if (glide) cancelAnimationFrame(glide.raf);
+    glide = null;
+  }
+  /** Ends a jump under way at once, where it was going: a press during one counts from there. */
+  function finishGlide() {
+    const g = glide;
+    stopGlide();
+    if (g) scroller.scrollTop = g.to;
+  }
+  // The user's own scrolling takes over.
+  scroller.addEventListener("touchstart", stopGlide, { passive: true });
+  scroller.addEventListener("wheel", stopGlide, { passive: true });
+
+  /** Where a jump that needs earlier pages is headed, while they load. */
+  let seek: "prompt" | "start" | null = null;
+  /** The top of `el` below the top of the conversation's view, in pixels. */
+  const below = (el: Element) => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  /** Shows the jumps that lead somewhere: up while there is more above, and to a prompt while one
+   * is above the screen (the first prompt on the page tells) or earlier pages may hold one. */
+  function showJumps() {
+    const top = first === 0 && scroller.scrollTop < 8;
+    const firstPrompt = list.querySelector(".msg.user");
+    toStart.hidden = top;
+    toPrompt.hidden = !(first > 0 || (firstPrompt && below(firstPrompt) < -4));
+    toBottom.hidden = atBottom();
+    toBubble.hidden = !bubbleAtTop();
+  }
+
+  /** The message bubble the top of the screen is in, when it starts above the screen. Read where
+   * the top edge meets a reply (at the left) or a prompt (at the right, clear of the up jumps):
+   * two lookups, however long the conversation. */
+  function bubbleAtTop(): HTMLElement | null {
+    const r = scroller.getBoundingClientRect();
+    for (const x of [r.left + 24, r.right - 90]) {
+      const b = document.elementFromPoint(x, r.top + 2)?.closest<HTMLElement>(".msgs .bubble");
+      if (b && below(b) < -4) return b;
+    }
+    return null;
+  }
+
+  /** Scrolls to the start of the message being read. */
+  function jumpToBubble() {
+    finishGlide();
+    const b = bubbleAtTop();
+    if (b) land(b);
+    showJumps();
+  }
+
+  /** Scrolls `el` to the top of the screen, just under the up jumps when they show, so they do
+   * not cover its start. */
+  function land(el: Element) {
+    const room = upJumps.offsetHeight ? below(upJumps) + upJumps.offsetHeight : 0;
+    glideTo(scroller.scrollTop + below(el) - room - 8);
+  }
+
+  /** Scrolls to the user's nearest prompt above the screen, loading earlier pages until one is. */
+  function jumpToPrompt() {
+    finishGlide();
+    let target: Element | null = null;
+    for (const p of list.querySelectorAll(".msg.user")) {
+      if (below(p) >= -4) break;
+      target = p;
+    }
+    if (target) {
+      seek = null;
+      land(target);
+    } else if (first > 0) {
+      seek = "prompt";
+      loadOlder();
+    } else seek = null;
+    showJumps();
+  }
+
+  /** Scrolls to the very start of the conversation, loading every earlier page first. */
+  function jumpToStart() {
+    finishGlide();
+    if (first > 0) {
+      seek = "start";
+      toStart.classList.add("busy");
+      loadOlder();
+      return;
+    }
+    seek = null;
+    toStart.classList.remove("busy");
+    glideTo(0);
+  }
+
+  // ---- events ----
+  const subagentFor = (toolId: string) => meta?.agent?.subagents.find((s) => s.tool_use_id === toolId);
+
+  /** Turns by their prompt's event index, for their footers, and by element. */
+  const turns = new Map<number, Turn>();
+  const turnOf = new WeakMap<Element, Turn>();
+  /** The agent's replies in view, by event index, each with its footer. */
+  const replies = new Map<number, Reply>();
+
+  /** In an aside: whether its own first question has been shown; turns before it were copied
+   * from the main conversation. */
+  let asideBegun = false;
+
+  /** An aside's first prompt: the reply it is about (the last quote) and the question, without
+   * the instructions. */
+  function asideQuestion(text: string): HTMLElement | null {
+    const at = text.indexOf(QUESTION_MARK);
+    if (!text.startsWith(ASIDE_PREFIX) || at < 0) return null;
+    const lines = text.slice(0, at).split("\n");
+    let start = lines.length;
+    while (start > 0 && lines[start - 1].startsWith("> ")) start--;
+    const quoted = lines
+      .slice(start)
+      .map((l) => l.slice(2))
+      .join("\n");
+    return h(
+      "div",
+      { class: "msg user" },
+      h("div", { class: "bubble" }, h("div", { class: "aside-about" }, "Aside about"), h("blockquote", { class: "turn-quote" }, renderMarkdown(quoted, scrollerOf)), text.slice(at + QUESTION_MARK.length)),
+    );
+  }
+
+  class Renderer {
+    private run: Run | null = null;
+    turn: Turn | null = null;
+    /** `older`: renders a page before what is shown. */
+    constructor(
+      private target: HTMLElement,
+      private older = false,
+    ) {}
+
+    private startTurn(index: number | null, ev?: Ev): Turn {
+      const t = new Turn(index);
+      turnOf.set(t.el, t);
+      if (meta?.aside) {
+        const first = ev?.k === "user" && ev.text.startsWith(ASIDE_PREFIX);
+        if (first && !this.older) asideBegun = true;
+        t.el.classList.toggle("forked", this.older ? !first && asideBegun : !asideBegun);
+      }
+      const prev = this.turn;
+      this.turn = t;
+      this.run = null;
+      this.target.append(t.el);
+      if (index !== null) {
+        turns.set(index, t);
+        if (!readOnly) renderFoot(t);
+      }
+      // The turn before is no longer the one in progress.
+      if (prev && !readOnly) renderFoot(prev);
+      return t;
+    }
+
+    /** Starts the page inside a turn whose prompt came earlier. */
+    continueTurn(lead: { index: number; text: string }) {
+      const t = this.startTurn(lead.index);
+      t.lead = lead.text;
+      t.note = h(
+        "button",
+        { class: "turn-lead", title: "Load the start of this turn", onclick: () => loadOlder() },
+        "↑ This turn began with: ",
+        h("span", { class: "turn-lead-text" }, lead.text.replace(/\s+/g, " ").slice(0, 200)),
+      );
+      t.body.append(t.note);
+      if (!readOnly) renderFoot(t);
+    }
+
+    add(ev: Ev, index: number) {
+      const turn = ev.k === "user" ? this.startTurn(index, ev) : (this.turn ?? this.startTurn(null));
+      turn.events.push(ev);
+      const body = turn.body;
+      switch (ev.k) {
+        case "result": {
+          const card = cards.get(ev.id);
+          if (card) card.setResult(ev);
+          else orphanResults.set(ev.id, ev);
+          return;
+        }
+        case "tool": {
+          const card = new ToolCard(ev, pane, scrollerOf);
+          cards.set(ev.id, card);
+          const r = orphanResults.get(ev.id);
+          if (r) {
+            card.setResult(r);
+            orphanResults.delete(ev.id);
+          }
+          card.setSubagent(pane, subagentFor(ev.id));
+          if (!this.run || body.lastElementChild !== this.run.el) {
+            this.run = new Run();
+            body.append(this.run.el);
+          }
+          this.run.add(card);
+          return;
+        }
+        case "user":
+          body.append((meta?.aside && asideQuestion(ev.text)) || promptBubble(ev.text));
+          return;
+        case "assistant": {
+          const md = renderMarkdown(ev.text, scrollerOf);
+          const bubble = h("div", { class: "bubble" }, md);
+          const r: Reply = { index, text: ev.text, el: h("div", { class: "msg agent" }, bubble), foot: null, key: "" };
+          whenSeen(r.el, () => void linkFiles(md, bubble, pane));
+          body.append(r.el);
+          replies.set(index, r);
+          if (!readOnly) renderReplyFoot(r);
+          return;
+        }
+        case "thinking":
+          body.append(h("details", { class: "thinking" }, h("summary", null, "Thinking"), h("div", { class: "thinking-text" }, ev.text)));
+          return;
+        case "status":
+          body.append(h("div", { class: "status" }, ev.text));
+          return;
+        case "error":
+          body.append(h("div", { class: "agent-error", role: "alert" }, h("span", { class: "agent-error-mark", "aria-hidden": "true" }, "⚠"), h("span", null, ev.text)));
+          return;
+      }
+    }
+  }
+
+  // ---- turn footers: asides about the turn, and what can be done with it ----
+  const agentName = () => meta?.agent?.kind ?? "agent";
+  /** What the turn's footer says about it: in progress, done or stopped by an error, and how many
+   * tool calls. */
+  function turnState(t: Turn): string {
+    const live = t === tail.turn ? meta?.state : "idle";
+    // A turn that ended on a failed request did not finish (a retry that worked comes after it).
+    const failed = t.events.at(-1)?.k === "error";
+    const state = live === "working" ? "● working" : live === "asking" ? "⚠ needs you" : failed ? "✕ stopped by an error" : "✓ done";
+    const tools = t.own ? t.events.filter((e) => e.k === "tool").length : 0;
+    return tools ? `${state} · ${tools} tool call${tools === 1 ? "" : "s"}` : state;
+  }
+
+  /** A turn's footer: whether it is in progress or done, and how many tool calls it made. */
+  function renderFoot(t: Turn) {
+    if (t.index === null) return;
+    const state = turnState(t);
+    if (t.foot && state === t.footKey) return;
+    t.footKey = state;
+    const foot = h(
+      "div",
+      { class: "turn-foot" },
+      h("div", { class: "turn-status" }, h("span", { class: `turn-state ${state.startsWith("●") ? "working" : ""}` }, state)),
+    );
+    if (t.foot) t.foot.replaceWith(foot);
+    else t.el.append(foot);
+    t.foot = foot;
+  }
+
+  /** The asides about a reply: those at its index, and those at an earlier event of its turn
+   * with no reply in view between (an aside about a turn's prompt belongs to its first reply). */
+  function asidesOf(r: Reply): AsideRef[] {
+    return (meta?.asides ?? []).filter((a) => {
+      if (a.at > r.index) return false;
+      for (let i = a.at; i < r.index; i++) if (replies.has(i) || (i > a.at && turns.has(i))) return false;
+      return true;
+    });
+  }
+
+  /** A reply's footer: its asides, and asking about or sharing it. */
+  function renderReplyFoot(r: Reply) {
+    const asides = asidesOf(r);
+    const canAside = meta?.source === "transcript" && !meta.aside;
+    const key = JSON.stringify([asides, canAside]);
+    if (r.foot && key === r.key) return;
+    r.key = key;
+    const foot = h(
+      "div",
+      { class: "reply-foot" },
+      h("div", { class: "reply-asides" }, ...asides.map(asideChip)),
+      h(
+        "div",
+        { class: "turn-actions" },
+        canAside
+          ? h("button", { class: "turn-btn icon-btn", title: "Aside: ask about this reply without steering the conversation", "aria-label": "Aside", onclick: () => openAside(r, asides) }, asideIcon())
+          : null,
+        canSpeak() ? readButton(r) : null,
+        h("button", { class: "turn-btn icon-btn", title: "Share this reply and its prompt", "aria-label": "Share", onclick: () => shareReply(r) }, shareIcon()),
+      ),
+    );
+    if (r.foot) r.foot.replaceWith(foot);
+    else r.el.after(foot);
+    r.foot = foot;
+  }
+
+  /** The reply being read aloud, if any. */
+  let reading: Reply | null = null;
+
+  /** Reads a reply aloud, or stops reading it. */
+  function readButton(r: Reply): HTMLElement {
+    const on = reading === r;
+    return h(
+      "button",
+      {
+        class: `turn-btn icon-btn read-btn${on ? " on" : ""}`,
+        title: on ? "Stop reading" : "Read this reply aloud",
+        "aria-label": on ? "Stop reading" : "Read aloud",
+        onclick: () => {
+          if (reading === r) return stopSpeaking();
+          const md = r.el.querySelector<HTMLElement>(".md");
+          if (!md) return;
+          const before = reading;
+          reading = r;
+          if (before) refreshRead(before);
+          refreshRead(r);
+          speak(speakable(md), () => {
+            if (reading === r) reading = null;
+            refreshRead(r);
+          });
+        },
+      },
+      on ? stopIcon() : speakerIcon(),
+    );
+  }
+
+  function refreshRead(r: Reply) {
+    r.foot?.querySelector(".read-btn")?.replaceWith(readButton(r));
+  }
+
+  function asideChip(a: AsideRef): HTMLElement {
+    const mark = a.state === "working" ? "…" : a.unread ? "●" : "✓";
+    const note = a.state === "working" ? "thinking" : a.state === "asking" ? "needs you" : a.unread ? "new reply" : "read";
+    return h(
+      "a",
+      { class: `aside-chip${a.unread ? " unread" : ""}${a.state === "working" ? " working" : ""}`, href: `#/chat/${a.pane}` },
+      h("span", { class: "aside-mark" }, mark),
+      h("span", { class: "aside-q" }, a.question),
+      h("span", { class: "aside-note" }, note),
+    );
+  }
+
+  /** Shares a reply with the prompt it answered; in a turn with earlier replies, asks whether to
+   * share the turn up to this reply instead. */
+  function shareReply(r: Reply) {
+    const t = turnOf.get(r.el.closest(".turn") ?? r.el);
+    const agent = agentName();
+    const you = (text: string) => `**You:**\n\n${text.trim()}`;
+    const them = (text: string) => `**${agent}:**\n\n${text.trim()}`;
+    const prompt = t?.prompt ? [you(t.prompt)] : [];
+    const one = () => shareText("A reply from mobimux", prompt.concat(them(r.text)).join("\n\n"), "reply.md");
+    const turnEl = r.el.closest(".turn");
+    const before = [...replies.values()].filter((x) => x.index <= r.index && x.el.closest(".turn") === turnEl).sort((x, y) => x.index - y.index);
+    if (before.length < 2) {
+      one();
+      return;
+    }
+    menuSheet("Share", [
+      { label: "This reply and its prompt", run: one },
+      { label: `The turn up to here (${before.length} replies)`, run: () => shareText("A turn from mobimux", prompt.concat(before.map((x) => them(x.text))).join("\n\n"), "turn.md") },
+    ]);
+  }
+
+  /** Opens the reply's aside thread: its latest aside, or a new one to ask the first question in. */
+  function openAside(r: Reply, asides: AsideRef[]) {
+    const latest = asides.at(-1);
+    if (latest) location.hash = `#/chat/${latest.pane}`;
+    else startAside(r);
+  }
+
+  /** Opens the page that asks a new aside's first question about reply `r`. */
+  function startAside(r: Reply) {
+    const prompt = turnOf.get(r.el.closest(".turn") ?? r.el)?.prompt ?? "";
+    sessionStorage.setItem(NEW_ASIDE_KEY, JSON.stringify({ pane, at: r.index, prompt, reply: r.text, session: meta?.session ?? "" }));
+    location.hash = `#/aside/${pane}/${r.index}`;
+  }
+
+
+  // ---- the session page's Chat card: text size, what to show, find ----
+  function shows(key: string) {
+    return localStorage.getItem(key) !== "0";
+  }
+  function applyView() {
+    scroller.classList.toggle("hide-thinking", !shows(SHOW_THINKING));
+    scroller.classList.toggle("hide-tools", !shows(SHOW_TOOLS));
+    renderFooter();
+  }
+
+  function renderFooter() {
+    const lines = !readOnly && !screenMode && shows(SHOW_FOOTER) ? (meta?.footer ?? []) : [];
+    footerBox.hidden = !lines.length;
+    footerBox.replaceChildren(...lines.map((l) => h("span", { class: "term-footer-line" }, l)));
+  }
+  const setView = (key: string, show: boolean) => {
+    if (show) localStorage.removeItem(key);
+    else localStorage.setItem(key, "0");
+    applyView();
+  };
+
+  /** How this chat shows on this phone, find and files: the session page's Chat card. `leave`
+   * closes the page, for what happens in the chat. */
+  function chatControls(leave: () => void): Node[] {
+    const size = h("span", { class: "font-size" }, `${chatFont()}px`);
+    const setSize = (px: number) => {
+      size.textContent = `${setChatFont(px)}px`;
+      grow();
+    };
+    return [
+      h(
+        "div",
+        { class: "menu" },
+        h("button", { class: "menu-item", onclick: () => (leave(), openFind()) }, "Find in the conversation"),
+        h("button", { class: "menu-item", onclick: () => askFile(pane) }, "Open a file…"),
+      ),
+      h("h3", { class: "sheet-sub" }, "Text size"),
+      h(
+        "div",
+        { class: "fontbar inline" },
+        h("button", { title: "Smaller text", onclick: () => setSize(chatFont() - 1) }, "A−"),
+        size,
+        h("button", { title: "Larger text", onclick: () => setSize(chatFont() + 1) }, "A+"),
+        h("button", { title: `Default size (${DEFAULT_FONT}px)`, onclick: () => setSize(DEFAULT_FONT) }, "Reset"),
+      ),
+      h(
+        "div",
+        { class: "switch-list" },
+        switchRow("Show thinking", "", shows(SHOW_THINKING), false, (v) => setView(SHOW_THINKING, v)),
+        switchRow("Show tool calls", "", shows(SHOW_TOOLS), false, (v) => setView(SHOW_TOOLS, v)),
+        readOnly ? null : switchRow("Show the terminal's footer", "What the agent shows below its input box", shows(SHOW_FOOTER), false, (v) => setView(SHOW_FOOTER, v)),
+        readOnly
+          ? null
+          : switchRow(
+              "Hands-free",
+              canListen() && canSpeak() ? "Reads each new reply aloud, then listens for your answer and sends it" : "This browser cannot speak or listen",
+              hands.on,
+              !canListen() || !canSpeak(),
+              (v) => hands.set(v),
+            ),
+      ),
+    ];
+  }
+
+  // ---- this session's notifications: the phone's defaults, or settings of its own ----
+  /** This phone's notification settings; null when notifications are off on it, undefined while
+   * unknown. */
+  let push: { endpoint: string; prefs: PushPrefs; sessions: Record<string, PushPrefs> } | null | undefined;
+  let pushEndpoint: string | null = null;
+  const notifyBox = h("div", { class: "notify-box" });
+
+  async function loadNotify() {
+    renderNotify();
+    const sub = unsupported() ? null : await subscription().catch(() => null);
+    pushEndpoint = sub?.endpoint ?? null;
+    if (pushEndpoint) conn.send({ t: "push_get", endpoint: pushEndpoint });
+    else {
+      push = null;
+      renderNotify();
+    }
+  }
+
+  function renderNotify() {
+    const key = meta?.notify_session;
+    const head = h("h3", { class: "sheet-sub" }, "Notifications");
+    if (!key) return void notifyBox.replaceChildren();
+    if (push === undefined) return void notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
+    if (push === null) {
+      return void notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Notifications are off on this phone. ", h("a", { href: "#/settings" }, "Turn them on in Settings"), "."));
+    }
+    const { endpoint, prefs, sessions } = push;
+    const own = sessions[key];
+    const shown = own ?? prefs;
+    const set = (k: keyof PushPrefs) => (v: boolean) => conn.send({ t: "push_session", endpoint, session: key, prefs: { ...shown, [k]: v } });
+    notifyBox.replaceChildren(
+      head,
+      h("p", { class: "hint notify-follows" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
+      h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k)))),
+      h(
+        "button",
+        { class: "wide notify-reset", disabled: !own, onclick: () => conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
+        "Reset to default",
+      ),
+    );
+  }
+
+  // The session page, slid in by a swipe left or the ⚙ button.
+  const page = sessionPage({
+    pane,
+    readOnly,
+    outside,
+    meta: () => meta,
+    usage: () => usage,
+    newAside: () => {
+      const latest = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
+      return latest ? () => startAside(latest) : null;
+    },
+    fillBrief,
+    typeCommand,
+    shareConversation: () => conn.send({ t: "export" }),
+    chatControls,
+    endSession,
+    notifyBox,
+    loadNotify: () => void loadNotify(),
+  });
+
+  /** Types one of the agent's own commands, as a prompt. */
+  function typeCommand(command: string) {
+    conn.prompt(pane, command);
+    requestAnimationFrame(scrollToBottom);
+  }
+
+  // Find: highlights every match in what is loaded and visible, newest first.
+  let found: Range[] = [];
+  let foundAt = -1;
+  let findTimer = 0;
+  findInput.addEventListener("input", () => {
+    clearTimeout(findTimer);
+    findTimer = window.setTimeout(() => runFind(true), 150);
+  });
+  findInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      stepFind(e.shiftKey ? 1 : -1);
+    } else if (e.key === "Escape") closeFind();
+  });
+
+  function openFind() {
+    findBar.hidden = false;
+    findInput.focus();
+    findInput.select();
+    if (findInput.value) runFind(true);
+  }
+
+  function closeFind() {
+    findBar.hidden = true;
+    found = [];
+    CSS.highlights?.delete("find");
+    CSS.highlights?.delete("find-now");
+  }
+
+  /** Looks for the query again. `fresh`: start from the newest match; otherwise keep the place. */
+  function runFind(fresh: boolean) {
+    const q = findInput.value.trim().toLowerCase();
+    const keep = found[foundAt];
+    found = [];
+    if (q) {
+      const walk = document.createTreeWalker(list, NodeFilter.SHOW_TEXT);
+      for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+        const text = (n.textContent ?? "").toLowerCase();
+        if (!text.includes(q) || !n.parentElement?.checkVisibility()) continue;
+        for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
+          const r = document.createRange();
+          r.setStart(n, i);
+          r.setEnd(n, i + q.length);
+          found.push(r);
+        }
+      }
+    }
+    const kept = keep && !fresh ? found.findIndex((r) => r.compareBoundaryPoints(Range.START_TO_START, keep) === 0) : -1;
+    foundAt = kept >= 0 ? kept : found.length - 1;
+    findEarlier.hidden = !q || first === 0;
+    showFind();
+  }
+
+  function stepFind(by: number) {
+    if (!found.length) return;
+    foundAt = (foundAt + by + found.length) % found.length;
+    showFind();
+  }
+
+  function showFind() {
+    const q = findInput.value.trim();
+    findCount.textContent = q ? (found.length ? `${foundAt + 1}/${found.length}` : "none") : "";
+    if (!CSS.highlights) return;
+    CSS.highlights.set("find", new Highlight(...found));
+    const now = found[foundAt];
+    if (now) {
+      CSS.highlights.set("find-now", new Highlight(now));
+      now.startContainer.parentElement?.scrollIntoView({ block: "center" });
+    } else CSS.highlights.delete("find-now");
+  }
+
+  const tail = new Renderer(list);
+
+  /** The index the next appended event will have. */
+  let next = 0;
+
+  function reset(start: number, events: Ev[], lead: { index: number; text: string } | null) {
+    list.replaceChildren();
+    cards.clear();
+    orphanResults.clear();
+    turns.clear();
+    replies.clear();
+    tail.turn = null;
+    asideBegun = false;
+    first = start;
+    next = start;
+    if (lead && events[0]?.k !== "user") tail.continueTurn(lead);
+    for (const ev of events) tail.add(ev, next++);
+    // Footers were drawn as their turns began: the last one now knows how its turn went.
+    if (!readOnly) for (const t of turns.values()) renderFoot(t);
+    earlier.hidden = first === 0;
+    toStart.classList.remove("busy");
+    requestAnimationFrame(scrollToBottom);
+    if (!readOnly) markSeen();
+  }
+
+  function append(events: Ev[]) {
+    const stick = atBottom();
+    for (const ev of events) tail.add(ev, next++);
+    if (tail.turn && !readOnly) renderFoot(tail.turn);
+    if (stick) requestAnimationFrame(scrollToBottom);
+    else showJumps();
+  }
+
+  function prepend(start: number, events: Ev[]) {
+    const holder = h("div");
+    const r = new Renderer(holder, true);
+    events.forEach((ev, i) => r.add(ev, start + i));
+    // The page ends inside the turn the list starts with: join them.
+    const head = list.firstElementChild ? turnOf.get(list.firstElementChild) : undefined;
+    if (r.turn && head && !head.own) {
+      head.note?.remove();
+      r.turn.body.append(...Array.from(head.body.childNodes));
+      r.turn.events.push(...head.events);
+      head.el.remove();
+      if (tail.turn === head) tail.turn = r.turn;
+    }
+    const before = scroller.scrollHeight;
+    list.prepend(...Array.from(holder.childNodes));
+    const added = scroller.scrollHeight - before;
+    scroller.scrollTop += added;
+    // A jump under way keeps to the same place in the conversation.
+    if (glide) {
+      glide.from += added;
+      glide.to += added;
+    }
+    first = start;
+    earlier.hidden = first === 0;
+    loadingOlder = false;
+    if (!findBar.hidden) runFind(false);
+    // Replies now in view may own asides that a later reply showed until now.
+    if (!readOnly) for (const rep of replies.values()) renderReplyFoot(rep);
+    if (seek === "prompt") jumpToPrompt();
+    else if (seek === "start") jumpToStart();
+    else showJumps();
+  }
+
+  let loadingOlder = false;
+  function loadOlder() {
+    if (loadingOlder || first === 0) return;
+    loadingOlder = true;
+    conn.send({ t: "older", before: first });
+  }
+  const olderObserver = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) loadOlder();
+  }, { root: scroller });
+  olderObserver.observe(earlier);
+
+  function showScreen(blocks: Block[]) {
+    const stick = atBottom();
+    screenBox.replaceChildren(
+      h("div", { class: "screen-note" }, "Showing the agent's screen: its conversation file could not be identified."),
+    );
+    for (const b of blocks) {
+      if (b.k === "text") {
+        screenBox.append(zoomBox(h("pre", { class: "screen-text" }, b.text), scrollerOf));
+      } else {
+        const table = h("table");
+        b.rows.forEach((row, i) => {
+          const tr = h("tr");
+          for (const cell of row) tr.append(h(i === 0 ? "th" : "td", null, cell));
+          table.append(tr);
+        });
+        screenBox.append(zoomBox(table, scrollerOf));
+      }
+    }
+    if (stick) requestAnimationFrame(scrollToBottom);
+  }
+
+  function renderUsage() {
+    const u = usage;
+    ctxBtn.hidden = screenMode || !u || u.requests === 0;
+    if (!u) return;
+    const share = fullness(u);
+    ctxText.textContent = share !== null ? `${Math.round(share * 100)}%` : u.context !== null ? compact(u.context) : "–";
+    ctxFill.style.width = `${Math.round((share ?? 0) * 100)}%`;
+    ctxBtn.classList.toggle("warn", share !== null && share >= 0.5 && share < 0.8);
+    ctxBtn.classList.toggle("bad", share !== null && share >= 0.8);
+    const label = share !== null ? `Context ${Math.round(share * 100)}% full` : "Context";
+    ctxBtn.title = `${label}: tokens used`;
+    ctxBtn.setAttribute("aria-label", ctxBtn.title);
+  }
+
+  function setScreenMode(on: boolean) {
+    if (on === screenMode) return;
+    screenMode = on;
+    renderUsage();
+    renderFooter();
+    renderQuick();
+    screenBox.hidden = !on;
+    list.hidden = on;
+    earlier.hidden = on || first === 0;
+    if (!on) screenBox.replaceChildren();
+  }
+
+  function updateMeta(m: ChatMeta) {
+    const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
+    meta = m;
+    const agent = m.agent;
+    const subInfo = sub ? agent?.subagents.find((s) => s.id === sub) : undefined;
+    title.textContent = subInfo ? `${subInfo.kind}: ${subInfo.description}` : m.aside ? `Aside: ${m.aside.question}` : m.session;
+    // The agent's own name for the conversation, when it has one of its own.
+    const own = agent?.title && agent.title !== m.session && !sub && !m.aside ? `${agent.title} · ` : "";
+    subtitle.replaceChildren(
+      agent ? agentIcon(agent.kind) : "",
+      h("span", { class: `state ${m.state}` }, m.state === "asking" ? "needs you" : m.state),
+      ` · ${sub || m.aside ? `${m.session} · ` : own}`,
+      h("span", { class: `source ${m.source}` }, m.source === "transcript" ? "transcript" : "screen"),
+    );
+    titles.classList.toggle("tappable", !readOnly);
+    stopBtn.hidden = m.state !== "working";
+    const working = sub ? !!subInfo && !subInfo.done : m.state === "working";
+    if (working && typing.hidden) {
+      const stick = atBottom();
+      typing.hidden = false;
+      if (stick) requestAnimationFrame(scrollToBottom);
+    } else if (!working) typing.hidden = true;
+    setScreenMode(m.source === "screen");
+    if (subagentsChanged) for (const [id, card] of cards) card.setSubagent(pane, subagentFor(id));
+    for (const t of turns.values()) renderFoot(t);
+    if (!readOnly) for (const r of replies.values()) renderReplyFoot(r);
+    renderAsideBar();
+    renderQueue();
+    renderFooter();
+    input.placeholder = readOnly ? "" : m.agent && m.state !== "idle" ? "Hold ➤ to queue" : "Message the agent";
+    if (!readOnly && m.state !== "working") markSeen();
+    renderDialog();
+    flashForState(m.state);
+    page.changed();
+  }
+
+  // ---- asides: a copy of a conversation, asked about one turn ----
+  let asideBarKey = "";
+  function renderAsideBar() {
+    const a = meta?.aside;
+    asideBar.hidden = !a;
+    if (!a) return;
+    const key = JSON.stringify(a);
+    if (key === asideBarKey) return;
+    asideBarKey = key;
+    asideBar.replaceChildren(
+      h("span", { class: "aside-bar-text" }, "Aside · the main conversation does not see this"),
+      a.main ? h("button", { class: "turn-btn", onclick: () => sendBack(a.main!) }, "Send to main ▾") : h("span", { class: "hint" }, "main conversation closed"),
+    );
+  }
+
+  /** The aside's own part of its conversation: from its first question on. */
+  function asideTurns(): Turn[] {
+    const all = [...turns.values()].sort((x, y) => (x.index ?? 0) - (y.index ?? 0));
+    const start = all.findIndex((t) => t.prompt.startsWith(ASIDE_PREFIX));
+    return start < 0 ? all : all.slice(start);
+  }
+
+  function sendBack(main: string) {
+    const draft = (text: string) => {
+      if (!text.trim()) {
+        toast("Nothing to send yet", "error");
+        return;
+      }
+      fillDraft(main, `From an aside about an earlier reply:\n\n${text.trim()}`);
+      location.hash = `#/chat/${main}`;
+    };
+    menuSheet("Send to the main conversation", [
+      { label: "The last answer", run: () => draft(asideTurns().at(-1)?.answers() ?? "") },
+      { label: "The whole aside", run: () => draft(asideTurns().map((t) => t.text(agentName())).join("\n\n")) },
+      {
+        label: "Ask for a summary first",
+        run: () => {
+          conn.prompt(pane, SUMMARY_PROMPT);
+          toast("Asked for a summary: send its answer when it arrives");
+        },
+      },
+    ]);
+  }
+
+  let seenSent = "";
+  function markSeen() {
+    const mark = `${next}:${meta?.state}`;
+    if (mark === seenSent || document.visibilityState !== "visible") return;
+    seenSent = mark;
+    conn.send({ t: "seen", pane });
+  }
+
+  /** Flashes an element gently, once, to draw the eye to it. */
+  function flash(el: Element | null | undefined) {
+    if (!el) return;
+    el.classList.remove("flash");
+    void (el as HTMLElement).offsetWidth; // restart the animation if it is running
+    el.classList.add("flash");
+    el.addEventListener("animationend", () => el.classList.remove("flash"), { once: true });
+  }
+  /** The agent's latest bubble on screen. */
+  const lastAgentBubble = () => [...list.querySelectorAll(".msg.agent:not(.typing) .bubble")].pop();
+  /** The state the page last showed, so a change in it (not the first view) can flash. */
+  let shownState: string | null = null;
+  let flashTimer = 0;
+  /** Flashes on a change of the agent's state to waiting on the user: asking for input (its
+   * question, else its latest bubble) or finished (its latest bubble). The bubble is looked up a
+   * moment later: the reply that ends a turn can arrive just after the change. */
+  function flashForState(state: string) {
+    const was = shownState;
+    shownState = state;
+    if (readOnly || was === null || was === state) return;
+    hands.changed(state);
+    clearTimeout(flashTimer);
+    if (state === "asking" && !dialogBox.hidden) return; // the new question flashes itself
+    if (state === "asking" || state === "idle") flashTimer = window.setTimeout(() => flash(lastAgentBubble()), 800);
+  }
+
+  /** When the question last went from view. */
+  let questionGone = 0;
+
+  /** Puts the label brief in the message box, before what is typed there, to send. */
+  function fillBrief(brief: string) {
+    const typed = input.value.trim();
+    input.value = typed ? `${brief}\n\n${typed}` : brief;
+    setDraft(pane, input.value);
+    grow();
+    input.focus();
+  }
+
+  /** Answers the question showing, by its option's number. */
+  function answerDialog(sig: string, n: number) {
+    for (const b of dialogBox.querySelectorAll("button")) b.disabled = true;
+    conn.send({ t: "answer", pane, n, sig });
+  }
+
+  function renderDialog() {
+    const d = readOnly ? null : meta?.dialog;
+    const wasShown = !dialogBox.hidden;
+    dialogBox.hidden = !d;
+    if (!d) {
+      if (wasShown) questionGone = Date.now();
+      return;
+    }
+    // The same question back within moments is the agent redrawing its screen, not a new one.
+    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return;
+    // A new question: flashed unless it was there when the chat opened.
+    if (shownState !== null) flash(dialogBox);
+    dialogBox.dataset.sig = d.sig;
+    dialogBox.replaceChildren(
+      h("div", { class: "dialog-q" }, d.question || "The agent is asking"),
+      ...d.options.map((o) =>
+        h(
+          "button",
+          {
+            class: "dialog-opt",
+            onclick: () => answerDialog(d.sig, o.n),
+          },
+          `${o.n}. ${o.label}`,
+        ),
+      ),
+    );
+  }
+
+  // ---- prompts: shown with their files, and a long press to edit and send again ----
+  function bubbleOf(prompt: string): HTMLElement {
+    const { text: whole, files: named } = splitAttachments(prompt);
+    const { text, replaces } = splitEdit(whole);
+    return h(
+      "div",
+      { class: "bubble" },
+      replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
+      text || null,
+      named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
+    );
+  }
+
+  function promptBubble(prompt: string): HTMLElement {
+    const el = h("div", { class: "msg user" }, bubbleOf(prompt));
+    if (!readOnly) {
+      onLongPress(el, () =>
+        menuSheet("Your message", [
+          { label: "Edit and send again", run: () => editPrompt(prompt, { reached: true }) },
+          { label: "Copy", run: () => copyText(splitEdit(splitAttachments(prompt).text).text, "Message copied") },
+        ]),
+      );
+    }
+    return el;
+  }
+
+  /** Puts a prompt back in the composer, files and all, after asking before replacing a draft.
+   * `reached`: the agent has it, so what is sent replaces it (see edits.ts); an edit of an edit
+   * replaces the same message. `taken` runs once it is there (to take back a prompt on its way). */
+  function editPrompt(prompt: string, { reached = false, taken }: { reached?: boolean; taken?: () => void } = {}) {
+    const fill = () => {
+      taken?.();
+      const { text: whole, files: named } = splitAttachments(prompt);
+      const { text, replaces } = splitEdit(whole);
+      input.value = text;
+      setDraft(pane, text);
+      setEditing(replaces ?? (reached ? quoteOf(text) : null));
+      setFiles(named.map((a) => ({ ...a, thumb: null, job: null, error: "" })));
+      grow();
+      input.focus();
+    };
+    if (input.value.trim() || files.length) {
+      confirmSheet("Replace your draft?", "What you have typed is replaced by the message to edit.", "Replace", fill);
+    } else fill();
+  }
+
+  /** The quoted start of the sent message the composer's text replaces, or null. */
+  let editing: string | null = null;
+
+  function setEditing(quote: string | null) {
+    editing = quote;
+    if (!readOnly) setDraftEdit(pane, quote);
+    editBar.hidden = !quote;
+    editBar.replaceChildren(
+      ...(quote
+        ? [
+            h("span", { class: "edit-bar-text" }, "✎ Replaces your message ", h("q", null, quote)),
+            h("button", { class: "icon", title: "Send as a new message instead", "aria-label": "Send as a new message instead", onclick: () => setEditing(null) }, "✕"),
+          ]
+        : []),
+    );
+  }
+
+  // ---- files attached to the next prompt ----
+  interface Pick {
+    name: string;
+    /** Where the server saved it, once uploaded. */
+    path: string | null;
+    /** A picture of it, for images picked on this page. */
+    thumb: string | null;
+    job: Promise<void> | null;
+    error: string;
+  }
+  let files: Pick[] = [];
+
+  function setFiles(next: Pick[]) {
+    for (const f of files) if (f.thumb && !next.includes(f)) URL.revokeObjectURL(f.thumb);
+    files = next;
+    saveFiles();
+    renderFiles();
+  }
+
+  function saveFiles() {
+    if (!readOnly) setDraftFiles(pane, files.filter((f) => f.path).map((f) => ({ name: f.name, path: f.path! })));
+  }
+
+  function renderFiles() {
+    filesBox.hidden = !files.length;
+    renderQuick();
+    filesBox.replaceChildren(
+      ...files.map((f) =>
+        h(
+          "div",
+          { class: `attachment${f.error ? " failed" : ""}` },
+          f.thumb ? h("img", { src: f.thumb, alt: "" }) : fileIcon(),
+          h("span", { class: "attachment-name" }, h("div", null, f.name), h("div", { class: "hint" }, f.error ? `Not uploaded: ${f.error}` : f.job ? "Uploading…" : "Ready")),
+          h("button", { class: "icon", title: `Remove ${f.name}`, "aria-label": `Remove ${f.name}`, onclick: () => setFiles(files.filter((x) => x !== f)) }, "✕"),
+        ),
+      ),
+    );
+  }
+
+  function addFiles(list: File[]) {
+    for (const file of list) {
+      const name = file.name || `screenshot.${file.type.split("/")[1] || "png"}`;
+      if (file.size > MAX_BYTES) {
+        toast(`${name} is larger than ${MAX_BYTES / 1024 / 1024} MB`, "error");
+        continue;
+      }
+      const f: Pick = { name, path: null, thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : null, job: null, error: "" };
+      f.job = upload(file, name)
+        .then(
+          (path) => void (f.path = path),
+          (e: unknown) => void (f.error = e instanceof Error ? e.message : String(e)),
+        )
+        .finally(() => {
+          f.job = null;
+          saveFiles();
+          renderFiles();
+        });
+      files.push(f);
+    }
+    renderFiles();
+  }
+
+  // ---- speaking a prompt: what is said goes into the composer, after what was typed ----
+  let listening: { stop(): void } | null = null;
+  function toggleMic() {
+    if (listening) {
+      listening.stop();
+      return;
+    }
+    const before = input.value.trimEnd();
+    const lead = before ? `${before} ` : "";
+    micBtn.classList.add("on");
+    micBtn.setAttribute("aria-pressed", "true");
+    micBtn.title = "Stop listening";
+    listening = listen(
+      (said) => {
+        input.value = lead + said.trimStart();
+        setDraft(pane, input.value);
+        grow();
+      },
+      (problem) => {
+        listening = null;
+        micBtn.classList.remove("on");
+        micBtn.setAttribute("aria-pressed", "false");
+        micBtn.title = "Speak";
+        if (problem) toast(problem, "error");
+      },
+    );
+  }
+
+  picker.addEventListener("change", () => {
+    addFiles([...(picker.files ?? [])]);
+    picker.value = "";
+  });
+  input.addEventListener("paste", (e) => {
+    const pasted = [...(e.clipboardData?.files ?? [])];
+    if (!pasted.length) return;
+    e.preventDefault();
+    addFiles(pasted);
+  });
+
+  // ---- composer ----
+  /** Fits the message box to its text, up to 160px. Its height includes its borders and
+   * scrollHeight does not: without them the box is always 2px short and shows a scrollbar. */
+  const grow = () => {
+    input.style.height = "auto";
+    const borders = input.offsetHeight - input.clientHeight;
+    // At most the box's own max-height, which follows the text size.
+    input.style.height = `${Math.min(input.scrollHeight + borders, parseFloat(getComputedStyle(input).maxHeight) || Infinity)}px`;
+    renderQuick();
+  };
+
+  // ---- saved prompts: one tap sends, a long press puts it in the composer to change first ----
+  let quickKey = "";
+  /** Suggested next prompts for the latest turn. */
+  let suggestions: string[] = [];
+  function renderQuick() {
+    const prompts = readOnly ? [] : (currentTree()?.settings.prompts ?? []);
+    const suggested = readOnly || screenMode ? [] : suggestions;
+    quickBox.hidden = (!prompts.length && !suggested.length) || input.value.trim() !== "" || files.length > 0;
+    const key = JSON.stringify([suggested, prompts]);
+    if (key === quickKey) return;
+    quickKey = key;
+    quickBox.replaceChildren(
+      // Suggestions are model output: a tap puts one in the box, to change or send.
+      ...suggested.map((p) =>
+        h(
+          "button",
+          {
+            class: "quick-prompt suggested",
+            title: `Suggested: put "${p}" in the message box`,
+            onclick: () => {
+              input.value = p;
+              setDraft(pane, p);
+              grow();
+              renderQuick();
+              input.focus();
+              input.setSelectionRange(p.length, p.length);
+            },
+          },
+          h("span", { class: "suggested-mark", "aria-label": "Suggested" }, "✦"),
+          p,
+        ),
+      ),
+      ...prompts.map((p) => {
+        const chip = h(
+          "button",
+          {
+            class: "quick-prompt",
+            title: `Send "${p}"`,
+            onclick: () => {
+              conn.prompt(pane, p);
+              requestAnimationFrame(scrollToBottom);
+            },
+          },
+          p,
+        );
+        onLongPress(chip, () => {
+          input.value = p;
+          setDraft(pane, p);
+          grow();
+          input.focus();
+          input.setSelectionRange(p.length, p.length);
+        });
+        return chip;
+      }),
+    );
+  }
+  input.addEventListener("input", () => {
+    grow();
+    if (!readOnly) setDraft(pane, input.value);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void send();
+    }
+  });
+  /** Sends the composer's prompt now, or queues it for when the agent finishes its turn. */
+  async function send(later = false) {
+    listening?.stop();
+    completion?.hide();
+    if (later && !conn.online) {
+      toast("Not connected: nothing was queued", "error");
+      return;
+    }
+    if (files.some((f) => f.job)) {
+      sendBtn.disabled = true;
+      await Promise.all(files.map((f) => f.job));
+      sendBtn.disabled = false;
+    }
+    if (files.some((f) => f.error)) {
+      toast("Remove the files that did not upload, then send", "error");
+      return;
+    }
+    if (!input.value.trim() && !files.length) return;
+    const typed = editing ? asEdit(editing, input.value) : input.value;
+    const text = withAttachments(typed, files.filter((f) => f.path) as Attachment[]);
+    if (later) conn.send({ t: "queue_add", pane, text });
+    else conn.prompt(pane, text);
+    input.value = "";
+    setDraft(pane, "");
+    setEditing(null);
+    setFiles([]);
+    grow();
+    requestAnimationFrame(scrollToBottom);
+  }
+
+  /** Holding ➤: send now; while the agent works, send when it finishes; or save the text as a
+   * saved prompt. */
+  function sendChoice() {
+    if (readOnly) return void send();
+    const text = input.value.trim();
+    if (!text && !files.length) return toast("Type a message first");
+    const busy = !!meta?.agent && meta.state !== "idle";
+    const name = meta?.session ?? "the agent";
+    menuSheet("Send", [
+      { label: busy ? `Send now: ${name} sees it at its next step` : "Send now", run: () => void send() },
+      ...(busy ? [{ label: `Send when ${name} finishes`, run: () => void send(true) }] : []),
+      ...(text ? [{ label: "Add to saved prompts", run: () => addSavedPrompt(text) }] : []),
+    ]);
+  }
+
+  /** Adds `text` to the saved prompts, the chips above the composer. Files are not saved. */
+  function addSavedPrompt(text: string) {
+    const saved = currentTree()?.settings.prompts ?? [];
+    if (saved.includes(text)) return toast("That prompt is in your saved prompts already");
+    if (saved.length >= 12) return toast("At most 12 saved prompts: remove one in Settings first", "error");
+    conn.send({ t: "prompts", prompts: [...saved, text] });
+    toast(files.length ? "Added, without the files: it shows as a chip when the box is empty" : "Added: it shows as a chip when the box is empty");
+  }
+
+  /** What `queue_take` was asked for each queued prompt: to edit it, or to drop it. */
+  const taking = new Map<number, "edit" | "remove">();
+
+  function renderQueue() {
+    const q = !readOnly ? meta?.queue : null;
+    queueBox.hidden = !q;
+    if (!q) return queueBox.replaceChildren();
+    const name = meta?.session ?? "the agent";
+    const take = (item: Queued, why: "edit" | "remove") => {
+      taking.set(item.id, why);
+      conn.send({ t: "queue_take", pane, id: item.id });
+    };
+    queueBox.replaceChildren(
+      ...(q.held
+        ? [h(
+            "div",
+            { class: "queue-held", role: "status" },
+            h("span", null, `Queue held: ${q.held}.`),
+            h("button", { class: "pending-btn", onclick: () => conn.send({ t: "queue_resume", pane }) }, "Resume"),
+          )]
+        : []),
+      ...q.items.map((item) =>
+        h(
+          "div",
+          { class: "msg user pending queued" },
+          bubbleOf(item.text),
+          h(
+            "div",
+            { class: "pending-note" },
+            h("span", null, q.held ? "Queued, held" : `Queued: sends when ${name} finishes`),
+          ),
+          h(
+            "div",
+            { class: "pending-note" },
+            h("button", { class: "pending-btn", onclick: () => conn.send({ t: "queue_send", pane, id: item.id }) }, "Send now"),
+            h("button", { class: "pending-btn", onclick: () => take(item, "edit") }, "Edit"),
+            h("button", { class: "pending-btn", onclick: () => take(item, "remove") }, "Remove"),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** The prompt taken back to edit, until the server says whether the agent had it already. */
+  let withdrawing: Pending | null = null;
+
+  function withdraw(p: Pending) {
+    withdrawing = p;
+    conn.withdraw(p.seq);
+  }
+
+  function renderPending(items: Pending[]) {
+    pendingBox.replaceChildren(
+      ...items
+        .filter((p) => p.pane === pane && !p.withdrawn)
+        .map((p) =>
+          h(
+            "div",
+            { class: `msg user pending${p.error ? " failed" : ""}` },
+            bubbleOf(p.text),
+            h(
+              "div",
+              { class: "pending-note" },
+              h("span", null, p.error ? `Not sent: ${p.error}` : conn.online ? "Sending…" : "Waiting for connection…"),
+              p.error ? h("button", { class: "pending-btn", onclick: () => conn.resend(p.seq) }, "Retry") : null,
+              h("button", { class: "pending-btn", onclick: () => editPrompt(p.text, { taken: () => withdraw(p) }) }, "Edit"),
+            ),
+          ),
+        ),
+    );
+  }
+
+  // ---- text size: the A−/A+ bar, or a pinch outside zoomable boxes ----
+  let fontPinch: { d0: number; f0: number } | null = null;
+  const dist = (e: TouchEvent) =>
+    Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
+  scroller.addEventListener("touchstart", (e) => {
+    if (e.touches.length === 2 && !(e.target as Element).closest(".zbox")) {
+      fontPinch = { d0: dist(e), f0: chatFont() };
+    }
+  }, { passive: true });
+  scroller.addEventListener("touchmove", (e) => {
+    if (!fontPinch || e.touches.length < 2) return;
+    if (e.cancelable) e.preventDefault();
+    previewChatFont(fontPinch.f0 * (dist(e) / fontPinch.d0));
+    grow();
+  }, { passive: false });
+  scroller.addEventListener("touchend", (e) => {
+    if (fontPinch && e.touches.length < 2) {
+      setChatFont(chatFont());
+      fontPinch = null;
+    }
+  });
+
+  // ---- swipes over the conversation: right to the home page, left to the session page ----
+  // The chat follows the finger a little, and springs back if let go short. Left alone: a swipe from
+  // the screen's edge (the phone's back gesture), one in a table or code box that pans sideways
+  // (it is the box's), two fingers, and one while text is being selected.
+  const wrap = scroller.parentElement as HTMLElement;
+  let swipe: { x0: number; y0: number; dx: number; axis: "x" | "y" | null } | null = null;
+  const pans = (t: Element) => !!t.closest(".zbox.more-left, .zbox.more-right, .zbox.zoomed");
+  const followFinger = (dx: number) => {
+    wrap.style.transform = dx ? `translateX(${dx * 0.5}px)` : "";
+    wrap.style.opacity = dx ? String(1 - Math.min(0.4, Math.abs(dx) / 400)) : "";
+  };
+  scroller.addEventListener("touchstart", (e) => {
+    const t = e.touches[0];
+    const edge = t.clientX < SWIPE_EDGE || t.clientX > innerWidth - SWIPE_EDGE;
+    const selecting = !(getSelection()?.isCollapsed ?? true);
+    swipe = e.touches.length === 1 && !edge && !selecting && !pans(e.target as Element) ? { x0: t.clientX, y0: t.clientY, dx: 0, axis: null } : null;
+  }, { passive: true });
+  scroller.addEventListener("touchmove", (e) => {
+    if (!swipe) return;
+    if (e.touches.length !== 1) {
+      swipe = null;
+      followFinger(0);
+      return;
+    }
+    const dx = e.touches[0].clientX - swipe.x0;
+    const dy = e.touches[0].clientY - swipe.y0;
+    if (!swipe.axis && Math.hypot(dx, dy) > SWIPE_SLOP) swipe.axis = Math.abs(dx) > Math.abs(dy) * 1.5 ? "x" : "y";
+    if (swipe.axis !== "x") return;
+    if (e.cancelable) e.preventDefault();
+    stopGlide();
+    swipe.dx = dx;
+    wrap.style.transition = "none";
+    followFinger(dx);
+  }, { passive: false });
+  const endSwipe = () => {
+    const dx = swipe?.axis === "x" ? swipe.dx : 0;
+    swipe = null;
+    wrap.style.transition = "";
+    followFinger(0);
+    if (dx >= SWIPE_GO) location.hash = "#/";
+    else if (dx <= -SWIPE_GO) page.show();
+  };
+  scroller.addEventListener("touchend", endSwipe);
+  scroller.addEventListener("touchcancel", endSwipe);
+
+  // ---- actions ----
+  function goBack() {
+    const main = meta?.aside?.main;
+    location.hash = sub ? `#/chat/${pane}` : main ? `#/chat/${main}` : "#/";
+  }
+  function endSession() {
+    const what = meta?.aside ? "End this aside? Its conversation stays on disk." : `End the tmux session "${meta?.session}"? The agent in it stops.`;
+    if (confirm(what)) {
+      conn.send({ t: "kill", pane });
+      goBack();
+    }
+  }
+
+  async function shareAll(text: string) {
+    const name = (meta?.agent?.title || meta?.session || "conversation").replace(/[^\w.-]+/g, "-").slice(0, 60);
+    await shareText(meta?.agent?.title || meta?.session || "Conversation", text, `${name}.md`);
+  }
+
+  // ---- wiring ----
+  const off = conn.on((m: ServerMsg) => {
+    switch (m.t) {
+      case "chat.meta":
+        if (m.pane === pane && (m.sub ?? null) === sub) updateMeta(m);
+        break;
+      case "chat.reset":
+        setScreenMode(false);
+        reset(m.start, m.events, m.lead);
+        break;
+      case "chat.append":
+        append(m.events);
+        break;
+      case "chat.older":
+        prepend(m.start, m.events);
+        break;
+      case "chat.export":
+        shareAll(m.text);
+        break;
+      case "queue.failed":
+        if (m.pane !== pane) break;
+        toast(m.error, "error");
+        // Back in the composer, unless something new was typed there meanwhile.
+        if (m.text && !input.value.trim() && !files.length) editPrompt(m.text);
+        break;
+      case "withdrawn":
+        // It reached the agent before it could be taken back: the edit replaces it.
+        if (m.client === conn.client && m.seq === withdrawing?.seq && m.typed && !editing && input.value.trim()) {
+          setEditing(quoteOf(splitEdit(splitAttachments(withdrawing.text).text).text));
+        }
+        if (m.seq === withdrawing?.seq) withdrawing = null;
+        break;
+      case "queue.taken":
+        if (m.pane !== pane) break;
+        if (taking.get(m.id) === "edit") editPrompt(m.text);
+        else toast("Removed from the queue");
+        taking.delete(m.id);
+        break;
+      case "push_state":
+        if (m.endpoint === pushEndpoint) {
+          push = m.prefs ? { endpoint: m.endpoint, prefs: m.prefs, sessions: m.sessions ?? {} } : null;
+          renderNotify();
+        }
+        break;
+      case "chat.suggest":
+        suggestions = m.items;
+        renderQuick();
+        break;
+      case "chat.usage":
+        usage = m.usage;
+        renderUsage();
+        page.changed();
+        break;
+      case "chat.screen":
+        setScreenMode(true);
+        showScreen(m.blocks);
+        break;
+      case "tree":
+        renderQuick();
+        page.changed();
+        break;
+      case "gone":
+        if (m.pane === pane) {
+          toast("That pane has closed", "error");
+          location.hash = "#/";
+        }
+        break;
+    }
+  });
+  const offOutbox = conn.onOutbox(renderPending);
+  const offStatus = conn.onStatus(() => renderPending(conn.outbox()));
+  conn.open({ t: "chat", pane, sub });
+  if (!sub) clearNotifications(pane);
+  if (!readOnly) {
+    setFiles(getDraftFiles(pane).map((a) => ({ ...a, thumb: null, job: null, error: "" })));
+    input.value = getDraft(pane);
+    setEditing(getDraftEdit(pane));
+    if (input.value) requestAnimationFrame(grow);
+    if (takeFilled(pane)) toast("Review the text, then send it");
+    // Opened to reply from the home page: the keyboard comes up at once.
+    if (takeReply(pane)) input.focus();
+    // Shared from another app: its text after what was typed, its files attached.
+    const shared = takeShared(pane);
+    if (shared) {
+      if (shared.text) input.value = input.value.trim() ? `${input.value.trimEnd()}\n\n${shared.text}` : shared.text;
+      setDraft(pane, input.value);
+      requestAnimationFrame(grow);
+      addFiles(shared.files);
+      toast("Review what was shared, then send it");
+    }
+  }
+  // A reply that arrived while the page was hidden is seen when the user comes back to it.
+  const onVisible = () => {
+    if (!readOnly && meta && meta.state !== "working") markSeen();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  return () => {
+    clearTimeout(flashTimer);
+    document.removeEventListener("visibilitychange", onVisible);
+    off();
+    offOutbox();
+    offStatus();
+    olderObserver.disconnect();
+    listening?.stop();
+    completion?.stop();
+    hands.close();
+    page.remove();
+    stopGlide();
+    if (reading) stopSpeaking();
+    conn.open(null);
+  };
+}

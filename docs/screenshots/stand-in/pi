@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+# Stand-in pi for the README's screenshots: follows a prepared session file (SESSION), or, with
+# WORK set, starts a turn from it and stays working. Writes the receipt the mobimux pi extension
+# would. Costs nothing.
+import json, os, sys, time, uuid, datetime
+session = os.environ["SESSION"]
+stat = open("/proc/self/stat").read()
+start = stat[stat.rindex(")") + 2:].split()[19]
+rd = f"/run/user/{os.getuid()}/mobimux-pi"
+os.makedirs(rd, exist_ok=True)
+def receipt(status):
+    with open(f"{rd}/{os.getpid()}.json.tmp", "w") as f:
+        json.dump({"pid": os.getpid(), "procStart": int(start), "sessionFile": session, "status": status}, f)
+    os.rename(f"{rd}/{os.getpid()}.json.tmp", f"{rd}/{os.getpid()}.json")
+receipt("working" if os.environ.get("WORK") else "idle")
+print("─" * 60); print("> "); print("─" * 60)
+print(os.getcwd().replace(os.environ["HOME"], "~")); sys.stdout.write("↑12k ↓3.1k $0.84 (sub) 31%/1.0M (auto)")
+sys.stdout.write("\x1b[4A\x1b[3G"); sys.stdout.flush()
+while True:
+    time.sleep(3600)

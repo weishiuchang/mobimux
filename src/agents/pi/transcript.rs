@@ -1,0 +1,437 @@
+//! pi's session file.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use super::models::window;
+use crate::agents::kit::{
+    api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
+    truncate,
+};
+use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, TurnClock, Usage, utc_millis};
+
+struct Entry {
+    parent: Option<String>,
+    events: Vec<Ev>,
+    mark: Option<Mark>,
+}
+
+/// What an entry says about the model's context.
+#[derive(Clone)]
+enum Mark {
+    /// A reply: its tokens filled the context this far.
+    Reply {
+        context: u64,
+        provider: String,
+        model: String,
+    },
+    Compacted,
+}
+
+/// Reads pi's JSONL session tree, showing the branch that ends at the newest entry.
+#[derive(Default)]
+pub struct PiTranscript {
+    entries: HashMap<String, Entry>,
+    leaf: Option<String>,
+    events: Vec<Ev>,
+    epoch: u64,
+    usage: Usage,
+    clock: TurnClock,
+}
+
+impl Transcript for PiTranscript {
+    fn feed(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(id) = str_field(&v, "id").map(str::to_string) else {
+            return;
+        };
+        if str_field(&v, "type") == Some("session") {
+            return;
+        }
+        let parent = str_field(&v, "parentId").map(str::to_string);
+        let events = entry_events(&v);
+        let reply = reply_usage(&v);
+        let new = !self.entries.contains_key(&id);
+        // Every branch was paid for, and worked on; a file read again from the start is not.
+        if new && let Some(at) = str_field(&v, "timestamp").and_then(utc_millis) {
+            self.clock.saw(at, &events);
+            self.usage.working_secs = self.clock.secs();
+        }
+        if let Some((t, cost, ..)) = &reply
+            && new
+        {
+            let u = &mut self.usage;
+            u.requests += 1;
+            u.total = u.total.plus(*t);
+            if let Some(c) = cost {
+                u.cost = Some(u.cost.unwrap_or(0.0) + c);
+            }
+        }
+        let mark = match reply {
+            Some((t, _, provider, model)) => Some(Mark::Reply {
+                context: t.context(),
+                provider,
+                model,
+            }),
+            None => (str_field(&v, "type") == Some("compaction")).then_some(Mark::Compacted),
+        };
+        let extends_branch = parent == self.leaf;
+        if extends_branch {
+            self.events.extend(events.iter().cloned());
+            if let Some(m) = &mark {
+                self.mark(m);
+            }
+        }
+        self.entries.insert(
+            id.clone(),
+            Entry {
+                parent,
+                events,
+                mark,
+            },
+        );
+        self.leaf = Some(id);
+        if !extends_branch {
+            self.rebuild();
+        }
+    }
+
+    fn events(&self) -> &[Ev] {
+        &self.events
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn usage(&self) -> &Usage {
+        &self.usage
+    }
+}
+
+impl PiTranscript {
+    /// Recomputes the shown branch from the leaf back to the root.
+    fn rebuild(&mut self) {
+        let mut chain = Vec::new();
+        let mut at = self.leaf.clone();
+        while let Some(id) = at {
+            let Some(entry) = self.entries.get(&id) else {
+                break;
+            };
+            if chain.len() > self.entries.len() {
+                break; // a cycle; never loop forever on a damaged file
+            }
+            chain.push(id);
+            at = entry.parent.clone();
+        }
+        self.events = chain
+            .iter()
+            .rev()
+            .flat_map(|id| self.entries[id].events.iter().cloned())
+            .collect();
+        self.epoch += 1;
+        // The context is the shown branch's: its newest reply or compaction.
+        self.usage.context = None;
+        if let Some(m) = chain.iter().find_map(|id| self.entries[id].mark.clone()) {
+            self.mark(&m);
+        }
+    }
+
+    fn mark(&mut self, m: &Mark) {
+        match m {
+            Mark::Reply {
+                context,
+                provider,
+                model,
+            } => {
+                self.usage.context = Some(*context);
+                if self.usage.model.as_ref() != Some(model)
+                    || self.usage.provider.as_ref() != Some(provider)
+                {
+                    self.usage.window = window(provider, model);
+                    self.usage.model = Some(model.clone());
+                    self.usage.provider = Some(provider.clone());
+                }
+            }
+            Mark::Compacted => self.usage.context = None,
+        }
+    }
+}
+
+/// A reply's tokens, cost, provider and model, as pi recorded them.
+fn reply_usage(v: &Value) -> Option<(Tokens, Option<f64>, String, String)> {
+    let m = v.get("message")?;
+    let u = m.get("usage")?;
+    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let t = Tokens {
+        input: n("input"),
+        cache_read: n("cacheRead"),
+        cache_write: n("cacheWrite"),
+        output: n("output"),
+    };
+    let cost = u
+        .get("cost")
+        .and_then(|c| c.get("total"))
+        .and_then(Value::as_f64);
+    Some((
+        t,
+        cost,
+        str_field(m, "provider")?.to_string(),
+        str_field(m, "model")?.to_string(),
+    ))
+}
+
+fn entry_events(v: &Value) -> Vec<Ev> {
+    let status = |text: String| vec![Ev::Status { text }];
+    match str_field(v, "type") {
+        Some("message") => message_events(v.get("message").unwrap_or(&Value::Null)),
+        Some("model_change") => status(format!(
+            "Model: {}",
+            str_field(v, "modelId").unwrap_or("unknown")
+        )),
+        Some("compaction") => status("Conversation compacted".into()),
+        Some("branch_summary") => status(truncate(
+            &format!("Branch summary: {}", str_field(v, "summary").unwrap_or("")),
+            1500,
+        )),
+        Some("custom_message") if v.get("display").and_then(Value::as_bool) == Some(true) => {
+            status(truncate(
+                content_text(v.get("content").unwrap_or(&Value::Null)).trim(),
+                1500,
+            ))
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn message_events(m: &Value) -> Vec<Ev> {
+    let content = m.get("content").unwrap_or(&Value::Null);
+    match str_field(m, "role") {
+        Some("user") => {
+            let text = content_text(content).trim().to_string();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Ev::User { text }]
+            }
+        }
+        Some("assistant") => {
+            let mut events: Vec<Ev> = content
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| match str_field(b, "type") {
+                    Some("text") => {
+                        let text = str_field(b, "text").unwrap_or("").trim();
+                        (!text.is_empty()).then(|| Ev::Assistant {
+                            text: text.to_string(),
+                        })
+                    }
+                    Some("thinking") => {
+                        let text = str_field(b, "thinking").unwrap_or("").trim();
+                        (!text.is_empty()).then(|| Ev::Thinking {
+                            text: truncate(text, 6000),
+                        })
+                    }
+                    Some("toolCall") => Some(tool_event(b)),
+                    _ => None,
+                })
+                .collect();
+            // A failed request is recorded as an assistant message, usually empty, with why.
+            match str_field(m, "stopReason") {
+                Some("error") => events.push(Ev::Error {
+                    text: api_error(str_field(m, "errorMessage").unwrap_or("The request failed")),
+                }),
+                Some("aborted") => events.push(Ev::Status {
+                    text: INTERRUPTED.into(),
+                }),
+                _ => {}
+            }
+            events
+        }
+        Some("toolResult") => vec![result(
+            str_field(m, "toolCallId").unwrap_or(""),
+            content,
+            m.get("isError").and_then(Value::as_bool).unwrap_or(false),
+        )],
+        Some("bashExecution") => {
+            let id = format!("bash-{}", m.get("timestamp").unwrap_or(&Value::Null));
+            let failed = m
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|c| c != 0);
+            vec![
+                Ev::Tool {
+                    id: id.clone(),
+                    name: "user bash".into(),
+                    summary: one_line(str_field(m, "command").unwrap_or("")),
+                    input: None,
+                    diff: None,
+                },
+                result(&id, m.get("output").unwrap_or(&Value::Null), failed),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn tool_event(b: &Value) -> Ev {
+    let name = str_field(b, "name").unwrap_or("tool").to_string();
+    let args = b.get("arguments").cloned().unwrap_or(Value::Null);
+    let s = |k: &str| str_field(&args, k).unwrap_or("");
+    let summary = match name.as_str() {
+        "bash" => one_line(s("command")),
+        "read" | "write" | "edit" | "ls" => s("path").to_string(),
+        "grep" | "find" => one_line(s("pattern")),
+        _ => first_string(&args),
+    };
+    let diff = match name.as_str() {
+        "write" => Some(diff(s("path"), "", s("content"))),
+        "edit" => {
+            let edits = args.get("edits").and_then(Value::as_array);
+            let join = |k: &str| {
+                edits
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| str_field(e, k))
+                    .collect::<Vec<_>>()
+                    .join("\n⋯\n")
+            };
+            Some(diff(s("path"), &join("oldText"), &join("newText")))
+        }
+        _ => None,
+    };
+    Ev::Tool {
+        id: str_field(b, "id").unwrap_or("").to_string(),
+        input: if diff.is_some() {
+            None
+        } else {
+            pretty_input(&args)
+        },
+        name,
+        summary,
+        diff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(id: &str, parent: Option<&str>, role: &str, text: &str) -> String {
+        serde_json::json!({
+            "type": "message", "id": id, "parentId": parent,
+            "message": {"role": role, "content": [{"type": "text", "text": text}]}
+        })
+        .to_string()
+    }
+
+    fn reply(id: &str, parent: &str, input: u64, output: u64, cost: f64) -> String {
+        serde_json::json!({
+            "type": "message", "id": id, "parentId": parent,
+            "message": {"role": "assistant", "provider": "nobody", "model": "m1", "content": [],
+                "usage": {"input": input, "output": output, "cacheRead": 0, "cacheWrite": 0,
+                    "cost": {"total": cost}}}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn counts_every_branch_and_sizes_the_shown_one() {
+        let mut t = PiTranscript::default();
+        t.feed(&msg("a", None, "user", "first"));
+        t.feed(&reply("b", "a", 100, 10, 0.5));
+        t.feed(&msg("c", Some("b"), "user", "more"));
+        t.feed(&reply("d", "c", 200, 20, 0.25));
+        assert_eq!(t.usage().context, Some(220));
+        // Back to "a" and asked again: that branch's context, every branch's spend.
+        t.feed(&reply("e", "a", 90, 5, 0.25));
+        let u = t.usage();
+        assert_eq!(u.context, Some(95));
+        assert_eq!(u.requests, 3);
+        assert_eq!(u.total.input, 390);
+        assert_eq!(u.total.output, 35);
+        assert_eq!(u.cost, Some(1.0));
+        assert_eq!(u.model.as_deref(), Some("m1"));
+        // Not in the catalog.
+        assert_eq!(u.window, None);
+        t.feed(r#"{"type":"compaction","id":"f","parentId":"e","summary":"s"}"#);
+        assert_eq!(t.usage().context, None);
+        // The same file read again from the start adds nothing.
+        t.feed(&reply("b", "a", 100, 10, 0.5));
+        assert_eq!(t.usage().requests, 3);
+    }
+
+    #[test]
+    fn follows_the_newest_branch() {
+        let mut t = PiTranscript::default();
+        t.feed(r#"{"type":"session","version":3,"id":"s","cwd":"/x"}"#);
+        t.feed(&msg("a", None, "user", "first"));
+        t.feed(&msg("b", Some("a"), "assistant", "answer one"));
+        assert_eq!(t.epoch(), 0);
+        assert_eq!(t.events().len(), 2);
+        // The user went back to "a" and asked again: a new branch.
+        t.feed(&msg("c", Some("a"), "assistant", "answer two"));
+        assert_eq!(t.epoch(), 1);
+        assert_eq!(
+            t.events(),
+            &[
+                Ev::User {
+                    text: "first".into()
+                },
+                Ev::Assistant {
+                    text: "answer two".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_tool_calls_and_results() {
+        let mut t = PiTranscript::default();
+        t.feed(r#"{"type":"message","id":"a","parentId":null,"message":{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"edit","arguments":{"path":"/f","edits":[{"oldText":"x","newText":"y"}]}}]}}"#);
+        t.feed(r#"{"type":"message","id":"b","parentId":"a","message":{"role":"toolResult","toolCallId":"c1","toolName":"edit","content":[{"type":"text","text":"done"}],"isError":false}}"#);
+        let Ev::Tool { summary, diff, .. } = &t.events()[0] else {
+            panic!()
+        };
+        assert_eq!(summary, "/f");
+        assert_eq!(diff.as_ref().unwrap().new, "y");
+        assert_eq!(
+            t.events()[1],
+            Ev::Result {
+                id: "c1".into(),
+                text: "done".into(),
+                error: false
+            }
+        );
+    }
+
+    #[test]
+    fn failed_requests_show_why() {
+        let mut t = PiTranscript::default();
+        t.feed(r#"{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#);
+        t.feed(r#"{"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down.\"},\"request_id\":\"req_1\"}"}}"#);
+        t.feed(r#"{"type":"message","id":"c","parentId":"b","message":{"role":"assistant","content":[{"type":"text","text":"part"}],"stopReason":"aborted"}}"#);
+        t.feed(r#"{"type":"message","id":"d","parentId":"c","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"fetch failed"}}"#);
+        assert_eq!(
+            &t.events()[1..],
+            &[
+                Ev::Error {
+                    text: "429 rate limit error: Slow down.".into()
+                },
+                Ev::Assistant {
+                    text: "part".into()
+                },
+                Ev::Status {
+                    text: INTERRUPTED.into()
+                },
+                Ev::Error {
+                    text: "fetch failed".into()
+                },
+            ]
+        );
+    }
+}

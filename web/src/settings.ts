@@ -1,0 +1,469 @@
+// The settings page (theme, text size, notifications, passkey lock, adding the app to the home
+// screen, labels) and the addresses sheet shown when the app's name is tapped.
+
+import { conn } from "./conn";
+import { shortKey } from "./devices";
+import { copyText, h, switchRow, toast } from "./dom";
+import { blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
+import { manageLabels } from "./labels";
+import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
+import { lockNow } from "./passkey";
+import { askText, confirmSheet, openSheet } from "./sheet";
+import { chatFont, DEFAULT_FONT, setChatFont } from "./textsize";
+import { currentTheme } from "./theme";
+import { currentTree } from "./tree";
+import { gearIcon } from "./icons";
+import type { LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
+
+const PROJECT_URL = "https://github.com/weishiuchang/mobimux";
+const THEMES: { id: Theme; name: string; note: string }[] = [
+  { id: "system", name: "System", note: "Follows the phone's dark or light mode" },
+  { id: "dark", name: "Dark", note: "" },
+  { id: "light", name: "Light", note: "" },
+  { id: "contrast", name: "High contrast", note: "Black and white, bolder text" },
+  { id: "8bit", name: "8 bit", note: "" },
+];
+const LOCK_RULES: { id: LockRule; name: string; note: string }[] = [
+  { id: "daily", name: "Once a day", note: "A day after you last unlocked." },
+  { id: "away", name: "After 15 minutes away", note: "When mobimux was closed or out of sight that long." },
+  { id: "open", name: "Every time you open mobimux", note: "Whenever you come back to it." },
+];
+
+/** Shows a one-time code for setting up another device. */
+function showCode(code: string) {
+  const close = openSheet(
+    h("h2", null, "Add another device"),
+    h("p", { class: "setup-code" }, code),
+    h(
+      "p",
+      { class: "hint" },
+      "On the other phone or computer, open mobimux, tap Set up this device on the lock screen, and type this code. It works once, for 10 minutes.",
+    ),
+    h("div", { class: "sheet-actions" }, h("button", { class: "primary", onclick: () => close() }, "Done")),
+  );
+}
+
+/** The sheet behind the app's name: switching between mobimux servers, and the addresses of this
+ * server and of the project, each ready to copy. */
+export function showAbout() {
+  const field = (label: string, value: string, open: boolean) =>
+    h(
+      "div",
+      { class: "copy-field" },
+      h("div", { class: "copy-label" }, label),
+      h("input", { type: "text", readonly: true, value, onfocus: (e: Event) => (e.target as HTMLInputElement).select() }),
+      h(
+        "div",
+        { class: "copy-actions" },
+        h("button", { class: "primary", onclick: () => copyText(value, `${label} copied`) }, "Copy"),
+        open ? h("a", { class: "button", href: value, target: "_blank", rel: "noopener noreferrer" }, "Open") : null,
+      ),
+    );
+  const list = h("div", { class: "server-list" });
+  const renderServers = () =>
+    list.replaceChildren(
+      ...servers().map((s) => {
+        const me = s.url === here();
+        return h(
+          "div",
+          { class: `server-entry${me ? " on" : ""}` },
+          h(
+            "button",
+            { class: "server-pick", disabled: me, onclick: () => switchTo(s.url) },
+            h("span", { class: "choice-mark" }, me ? "●" : "○"),
+            h("span", { class: "server-names" }, h("div", null, s.name || new URL(s.url).hostname), h("div", { class: "hint" }, me ? `${s.url} · this server` : s.url)),
+          ),
+          me
+            ? null
+            : h("button", { class: "server-remove", title: `Forget ${s.url}`, "aria-label": `Forget ${s.url}`, onclick: () => (removeServer(s.url), renderServers()) }, "✕"),
+        );
+      }),
+    );
+  renderServers();
+  const close = openSheet(
+    h("h2", null, h("img", { class: "brand-icon", src: "/mobimux.svg", alt: "" }), "mobimux"),
+    h("h3", { class: "sheet-sub" }, "Servers"),
+    list,
+    h(
+      "button",
+      {
+        class: "wide",
+        onclick: () =>
+          close().then(() =>
+            askText(
+              "Add a server",
+              "Address of another mobimux, like https://host.tailnet.ts.net",
+              "",
+              (text) => {
+                const url = serverUrl(text);
+                if (!url) toast("That is not a web address", "error");
+                else addServer(url);
+                showAbout();
+              },
+              "Add",
+            ),
+          ),
+      },
+      "Add a server",
+    ),
+    h("p", { class: "hint" }, "Kept on this phone only; no server learns of the others."),
+    field("This server", here(), false),
+    field("Project", PROJECT_URL, true),
+    h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Close")),
+  );
+}
+
+export function settingsView(root: HTMLElement): () => void {
+  const header = h(
+    "header",
+    null,
+    h("button", { class: "icon", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
+    h("div", { class: "titles" }, h("div", { class: "title" }, "Settings")),
+  );
+  const themeBox = h("div", { class: "choice-list" });
+  const fontLabel = h("span", { class: "font-size" });
+  const notifyCard = h("section", { class: "card" });
+  const lockCard = h("section", { class: "card" });
+  const promptsCard = h("section", { class: "card" });
+  const suggestCard = h("section", { class: "card" });
+
+  const page = h(
+    "div",
+    { class: "page" },
+    h("section", { class: "card" }, h("h3", null, "Theme"), h("p", { class: "hint" }, "Saved on the server, for all your devices."), themeBox),
+    h(
+      "section",
+      { class: "card" },
+      h("h3", null, "Default chat text size"),
+      h("p", { class: "hint" }, "This device only. You can also pinch the conversation."),
+      h(
+        "div",
+        { class: "fontbar inline" },
+        h("button", { title: "Smaller text", onclick: () => showFont(setChatFont(chatFont() - 1)) }, "A−"),
+        fontLabel,
+        h("button", { title: "Larger text", onclick: () => showFont(setChatFont(chatFont() + 1)) }, "A+"),
+        h("button", { title: "Default size", onclick: () => showFont(setChatFont(DEFAULT_FONT, true)) }, "Reset"),
+      ),
+      h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "The quick brown fox jumps over the lazy dog."),
+    ),
+    notifyCard,
+    suggestCard,
+    promptsCard,
+    lockCard,
+    h(
+      "section",
+      { class: "card" },
+      h("h3", null, "Labels"),
+      h("p", { class: "hint" }, "Sort sessions with labels: on the home page, drag a session onto a label, swipe it left, or hold it to select several and tap Label."),
+      h("button", { class: "wide", onclick: () => manageLabels() }, "Edit labels"),
+    ),
+    h(
+      "section",
+      { class: "card" },
+      h("h3", null, "About"),
+      h("button", { class: "wide", onclick: () => showAbout() }, "Server and project addresses"),
+      h("a", { class: "button wide", href: "#/status" }, "Connection status"),
+    ),
+  );
+  root.append(header, page);
+
+  function showFont(px: number) {
+    fontLabel.textContent = `${px}px`;
+  }
+  showFont(chatFont());
+
+  /** Saved prompts: tap one to change it, ✕ to remove it. Kept on the server. */
+  function renderPrompts() {
+    const prompts = currentTree()?.settings.prompts ?? [];
+    const save = (next: string[]) => conn.send({ t: "prompts", prompts: next });
+    promptsCard.replaceChildren(
+      h("h3", null, "Saved prompts"),
+      h("p", { class: "hint" }, "Shown above the message box: a tap sends one, a long press puts it in the box to change first. For all your devices."),
+      h(
+        "div",
+        { class: "server-list" },
+        ...prompts.map((p, i) =>
+          h(
+            "div",
+            { class: "server-entry" },
+            h(
+              "button",
+              { class: "server-pick", onclick: () => askText("Change saved prompt", "Prompt", p, (text) => save(prompts.map((x, j) => (j === i ? text : x)))) },
+              h("span", { class: "server-names" }, p),
+            ),
+            h("button", { class: "server-remove", title: `Remove "${p}"`, "aria-label": `Remove "${p}"`, onclick: () => save(prompts.filter((_, j) => j !== i)) }, "✕"),
+          ),
+        ),
+      ),
+      prompts.length >= 12
+        ? h("p", { class: "hint" }, "That is the most there can be: remove one to add another.")
+        : h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => save([...prompts, text]), "Add") }, "Add a prompt"),
+    );
+  }
+
+  /** Suggested next prompts: on or off, and, behind the gear, each agent's command. */
+  function renderSuggest() {
+    const s = currentTree()?.settings.suggest ?? { on: true, commands: {} };
+    suggestCard.replaceChildren(
+      h("h3", null, "Suggested prompts"),
+      h(
+        "div",
+        { class: "switch-gear" },
+        switchRow(
+          "Suggest next prompts",
+          "After each turn of a chat you have open, the agent's own program asks a small model for 3 likely next prompts, shown before your saved prompts. This costs extra tokens on every turn.",
+          s.on,
+          false,
+          (v) => conn.send({ t: "suggest", on: v }),
+        ),
+        h("button", { class: "icon gear-btn", title: "Suggestion commands", "aria-label": "Suggestion commands", onclick: () => editCommands() }, gearIcon()),
+      ),
+    );
+  }
+
+  /** Each agent's suggestion command, to change or reset. */
+  function editCommands() {
+    const t = currentTree();
+    if (!t) return;
+    const close = openSheet(
+      h("h2", null, "Suggestion commands"),
+      h(
+        "p",
+        { class: "hint" },
+        "What runs for each agent's suggestions, quoted as in a shell (no shell runs it). It gets the turn on stdin and writes one suggestion per line. {model} is the conversation's model, {small_model} the agent's cheapest. It runs in an empty folder of mobimux's.",
+      ),
+      ...t.agents.map((agent) => {
+        const def = t.suggest_defaults[agent] ?? "";
+        const own = t.settings.suggest.commands[agent];
+        const area = h("textarea", { class: "command-edit", rows: 5, spellcheck: "false", autocapitalize: "off", autocorrect: "off", "aria-label": `${agent} command` });
+        area.value = own ?? def;
+        const save = (command: string | null, done: string) => {
+          conn.send({ t: "suggest_command", agent, command });
+          void close().then(() => toast(done));
+        };
+        return h(
+          "div",
+          { class: "command-row" },
+          h("h3", { class: "sheet-sub" }, `${agent} · ${own ? "changed" : "default"}`),
+          area,
+          h(
+            "div",
+            { class: "sheet-actions" },
+            h("button", { disabled: !own, onclick: () => save(null, `${agent}: back to the default`) }, "Reset to default"),
+            h(
+              "button",
+              {
+                class: "primary",
+                onclick: () => {
+                  const c = area.value.trim();
+                  save(c === def ? null : c, `${agent}: saved`);
+                },
+              },
+              "Save",
+            ),
+          ),
+        );
+      }),
+      h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Done")),
+    );
+  }
+
+  function renderThemes() {
+    const now = currentTheme();
+    themeBox.replaceChildren(
+      ...THEMES.map((t) =>
+        h(
+          "button",
+          { class: `choice${t.id === now ? " on" : ""}`, onclick: () => conn.send({ t: "theme", theme: t.id }) },
+          h("span", { class: "choice-mark" }, t.id === now ? "●" : "○"),
+          h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
+        ),
+      ),
+    );
+  }
+
+  // ---- notifications ----
+  /** What the server says this phone gets: null when notifications are off here, undefined
+   * while unknown. */
+  let prefs: PushPrefs | null | undefined;
+  /** Sessions with notification settings of their own, by session key. */
+  let sessions: Record<string, PushPrefs> = {};
+  let endpoint: string | null = null;
+  let note = "";
+  let busy = false;
+
+  function renderNotify() {
+    const why = unsupported();
+    const on = !!prefs;
+    const p = prefs ?? DEFAULT_PREFS;
+    const setPref = (k: keyof PushPrefs) => (v: boolean) => {
+      if (endpoint && prefs) conn.send({ t: "push_prefs", endpoint, prefs: { ...prefs, [k]: v } });
+    };
+    const parts: (HTMLElement | null)[] = [
+      h("h3", null, "Notifications"),
+      why
+        ? h("p", { class: "hint" }, why)
+        : h(
+            "div",
+            { class: "switch-list" },
+            switchRow("Enable notifications?", "On this phone. Each one looks like a text message from the session, with the start of its message.", on, busy || prefs === undefined, (v) => void turn(v)),
+            h(
+              "div",
+              { class: "switch-sub" },
+              h("p", { class: "hint" }, "The default for every session. A session can have its own, in its ⚙ menu."),
+              ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
+            ),
+            on && Object.keys(sessions).length
+              ? h(
+                  "div",
+                  { class: "notify-sessions" },
+                  h("h4", null, "Sessions with their own settings"),
+                  ...Object.entries(sessions).map(([key, own]) =>
+                    h(
+                      "div",
+                      { class: "notify-session" },
+                      h("span", { class: "notify-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, prefsSummary(own))),
+                      h(
+                        "button",
+                        { class: "notify-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
+                        "Reset to default",
+                      ),
+                    ),
+                  ),
+                )
+              : null,
+            on ? h("button", { class: "wide", onclick: () => endpoint && conn.send({ t: "push_test", endpoint }) }, "Send a test notification") : null,
+          ),
+      blocked()
+        ? h(
+            "p",
+            { class: "hint" },
+            "Notifications are blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Notifications. For the installed app: long-press its icon, App info, Notifications.",
+          )
+        : null,
+      note ? h("p", { class: "hint" }, note) : null,
+    ];
+    notifyCard.replaceChildren(...parts.filter((x) => x !== null));
+  }
+
+  async function turn(v: boolean) {
+    busy = true;
+    note = "";
+    renderNotify();
+    try {
+      if (v) await enable(prefs ?? DEFAULT_PREFS);
+      else {
+        await disable();
+        prefs = null;
+      }
+    } catch (e) {
+      note = e instanceof Error ? e.message : String(e);
+    }
+    busy = false;
+    await load();
+  }
+
+  /** Asks the server whether this phone's subscription gets notifications. */
+  async function load() {
+    if (unsupported() || conn.pushKey === undefined) {
+      renderNotify();
+      return;
+    }
+    const sub = await subscription().catch(() => null);
+    endpoint = sub?.endpoint ?? null;
+    if (endpoint) conn.send({ t: "push_get", endpoint });
+    else prefs = null;
+    renderNotify();
+  }
+
+  // ---- passkey lock ----
+  let keys: PasskeyInfo[] | null = null;
+  let rule: LockRule = "daily";
+
+  function renderLock() {
+    const head = h("h3", null, "Passkey lock");
+    if (keys === null) {
+      lockCard.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
+      return;
+    }
+    const only = keys.length === 1;
+    const date = (t: number) => new Date(t * 1000).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+    lockCard.replaceChildren(
+      head,
+      h("p", { class: "hint" }, "Ask for the fingerprint again:"),
+      h(
+        "div",
+        { class: "choice-list" },
+        ...LOCK_RULES.map((r) =>
+          h(
+            "button",
+            { class: `choice${r.id === rule ? " on" : ""}`, onclick: () => conn.send({ t: "auth_rule", rule: r.id }) },
+            h("span", { class: "choice-mark" }, r.id === rule ? "●" : "○"),
+            h("span", null, h("div", null, r.name), h("div", { class: "hint" }, r.note)),
+          ),
+        ),
+      ),
+      h("h3", { class: "sheet-sub" }, "Passkeys"),
+      h(
+        "div",
+        { class: "server-list" },
+        ...keys.map((k) =>
+          h(
+            "div",
+            { class: "server-entry" },
+            h("span", { class: "server-names" }, h("div", null, k.name), h("div", { class: "hint" }, `${k.this ? "This device · " : ""}${shortKey(k.id)} · added ${date(k.created)} · last used ${date(k.last_used)}`)),
+            only ? null : h("button", { class: "server-remove", title: `Remove ${k.name}`, "aria-label": `Remove ${k.name}`, onclick: () => removeKey(k) }, "✕"),
+          ),
+        ),
+      ),
+      only ? h("p", { class: "hint" }, "To remove this passkey, add another device first: mobimux always needs one.") : "",
+      h("button", { class: "wide", onclick: () => conn.send({ t: "auth_code" }) }, "Add another device"),
+      h("button", { class: "wide", onclick: () => lockNow() }, "Lock now"),
+    );
+  }
+
+  function removeKey(k: PasskeyInfo) {
+    confirmSheet(
+      `Remove ${k.name}?`,
+      `${k.this ? "This device" : "That device"} will need a new setup code to get in again.`,
+      "Remove",
+      () => conn.send({ t: "auth_remove", id: k.id }),
+    );
+  }
+
+  renderThemes();
+  renderLock();
+  renderPrompts();
+  renderSuggest();
+  conn.send({ t: "auth_keys" });
+  void load();
+  const off = conn.on((m: ServerMsg) => {
+    if (m.t === "tree") {
+      renderThemes();
+      renderPrompts();
+      renderSuggest();
+    }
+    if (m.t === "hello") {
+      void load();
+      conn.send({ t: "auth_keys" });
+    }
+    if (m.t === "auth_state") {
+      keys = m.keys;
+      rule = m.rule;
+      renderLock();
+    }
+    if (m.t === "auth_code") showCode(m.code);
+    if (m.t === "push_state" && m.endpoint === endpoint) {
+      prefs = m.prefs;
+      sessions = m.sessions ?? {};
+      renderNotify();
+    }
+    if (m.t === "push_tested") {
+      note = "Sent. It should arrive in a few seconds.";
+      renderNotify();
+    }
+  });
+  return () => {
+    off();
+  };
+}

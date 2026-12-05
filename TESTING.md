@@ -1,0 +1,296 @@
+# mobimux — testing
+
+How to check that mobimux does what [SPEC.md](SPEC.md) says. SPEC.md says what mobimux does;
+[DESIGN.md](DESIGN.md) how it is built; this file how to test it. Update it with any change to
+either that a check here covers, and add checks for new behaviour.
+
+## Where and how
+
+Most of this runs on a test server (its own port, state folder and tmux socket) with stand-in
+agents, so no test costs money or touches the user's agents.
+
+- On a real phone (or a browser emulating one with touch), with agents started both by mobimux and
+  by hand in plain tmux on more than one tmux server.
+- Tests need no account, token, model or network: `cargo test`, `npm run check` and `npm run
+  build` pass in a network namespace with no interfaces, an empty home folder and an environment
+  holding only the toolchain's paths. No test starts tmux or an agent; the only program a test
+  runs is `ps` (macOS). CI uses no secrets beyond GitHub's own token for publishing a release.
+
+## Home page and sessions
+
+- Main page: agents appear, change state, and leave; subagents appear and finish. Each lands in its
+  group: a stand-in asking a question in Needs you with its answers, one working in Working with
+  its activity line and running time counting by the second, one that answered while its chat was
+  closed in Finished, unread until its chat is opened, an agent found idle in Idle. A transcript
+  whose usage nears the window shows a red "nearly full" bar.
+- Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
+  Recent change is one list; the choice is kept after a reload.
+- With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
+  start agents), and no rows tip.
+- Labels: add, filter by in the chips and the drawer, rename and delete a label, rename a session
+  and keep its labels. Rename from the menu, a swipe action and from a chat's title.
+- Pin and archive: pinning from the row menu puts the session first with its pin, and the store
+  keeps it; Archive in the swipe actions moves it under Archived · 1, sets the tmux option, and
+  the fold opens to show it; an archived asking agent makes the fold say "1 needs you";
+  Unarchive brings it back and takes the option away. The store's tests cover pins following a
+  rename.
+- Label briefs: a brief saved from Edit labels reaches the store; the start sheet, with that label
+  ticked, says the brief goes along; the stand-in pi started from it gets
+  `--append-system-prompt <brief>` and the first prompt as its arguments (the stand-in logs them),
+  and the new session has the label; in a running labelled agent's chat, the session page puts the
+  brief in the message box. The plugins' tests cover the arguments, the store's merging and
+  dropping briefs.
+- Start templates: Save as template keeps agent, folder, labels and prompt; the start sheet lists
+  it; a tap starts it with its prompt; a hold deletes it after a confirmation. The store's tests
+  cover replacing by name, the limit, and labels following renames and deletions.
+- Continue on the computer: the row menu copies `tmux -L <test server> attach -t alpha`.
+- Gestures, with touches sent through CDP: a swipe left shows the actions and stays open across a
+  tree update, a tap elsewhere closes them; a swipe right opens the chat with the composer
+  focused; a hold and drag onto a chip lights it, does not scroll the page, and gives the label.
+- Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
+  the back gesture leaves it, staying on the home page; a tap selects another without opening it;
+  Label for two half-ticks a label one of them has and gives it to both; dragging a selected row
+  onto a chip labels every selected session; End names both and ends both (on a test server
+  only); no selection entry is left in the history.
+- From the home page's menus: delete an aside, end a session (on a test server only).
+- Add a second (test) mobimux server in the mobimux sheet, switch to it and back; both know both,
+  and no request carries the list.
+- An attached session's options and size are as they were after mobimux stops viewing it.
+
+## Chat
+
+- Jumps, with four prompts in a stand-in's chat: at the bottom, ⇈ and ↑ show at the top right, ⇈
+  first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
+  table's ⤢ under it) puts the next earlier prompt just under them; ⇈ reaches scroll position 0 and
+  hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
+  puts that message's start 8 px under the up jumps, then hides.
+- Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
+  hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
+  shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
+  Talk; ✕ turns it off. On the asking stand-in Claude it reads the question with its numbered
+  answers, and a spoken "yes" answers 1.
+- Sharing in: the manifest has the share target; with the service worker in control, a form
+  posted to `/share` (title, text, url, a file) opens on `#/share` with the text once and the
+  file; picking an agent opens its chat with the text in the composer and the file attached.
+
+- Chat mode for each supported agent, from transcript and from screen: long conversations, wide
+  tables (Markdown and box-drawn), long code, diffs, images, thinking, tool calls that fail, a
+  subagent, a question, a permission prompt, a prompt sent while the agent is working, and a prompt
+  sent while offline.
+- Gestures: tables and code open at full text size with an edge fade; one-finger sideways pan inside
+  them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
+  width and back; pinch outside them and the A− / A+ buttons change text size.
+- Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
+  page; typing dots while working.
+- Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet.
+- The chevron appears when scrolled up and goes back to the latest message.
+- A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
+  with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
+  says it stopped by an error.
+- The session page's Chat card: text size (A+ grows the chat's text); show thinking and tool calls
+  (on by default, kept after a reload); Find closes the page and opens the bar; find with several
+  matches, moving between them, and none. ⚙ is the header's one way to the page. Clear from the
+  session page on a stand-in (Clear asks first, and Cancel types nothing); renaming from the title
+  changes the chat's title and the tree's.
+- Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
+  and ⚙ does too; its cards come in order (Chat, Session, Stats, Asides, Labels and brief), with no
+  card of the last response; every session action has an icon, and neither Pin nor Compact is among
+  them; Up counts by the second; Working is the stand-in's turns (about a second and a half each,
+  not the time between them); tokens sent and received show as estimates; Asides says none yet, and
+  **+ New** opens a new aside about the latest reply; Labels and brief shows the label with its
+  brief, and its button fills the message box; Share the conversation is there, and the chat's
+  header has no share button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+  The `TurnClock` and `utc_millis` tests cover counting turns and not the time between, and reading
+  transcript times; the tmux parser test covers `session_created`.
+- Flashes, on a test server: nothing flashes on opening the stand-in pi's chat or while it works;
+  when it finishes, its latest bubble flashes once, fading out over 1 s; the stand-in Claude's
+  question, there on opening, does not flash; answered, and asked again 4 s later, it flashes so
+  and can be answered again.
+- Terminal footer, on a test server with a stand-in pi that draws pi's input box and footer: the
+  chat shows the footer's two lines in one line, and both once tapped; a prompt still reaches the
+  agent; the ⚙ switch hides it, still hidden after a reload; a stand-in Claude Code with no input
+  box shows none. Unit test: Claude Code's and pi's footers read from their screens, the status
+  above the box left out, none without a box.
+- Context and tokens, on a test server with a stand-in pi whose replies record usage: the meter
+  shows the latest reply's share of the window from pi's catalog, and changes when a prompt's reply
+  arrives; its sheet shows the same share and the totals and cost summed from the session file;
+  Close returns to the chat; a stand-in Claude Code read from its screen has no meter. Unit tests:
+  Claude Code's repeated records of a reply count once, a subagent's reply in the same file counts
+  but does not size the context, a compaction's `postTokens` sizes it, and context windows by model
+  name; pi's totals count every branch once while the context follows the shown branch and is
+  unknown after a compaction.
+
+## Talking to the agent
+
+- A draft survives leaving the chat and reloading, and clears on sending.
+- Sending on a bad network (the test holds or drops WebSocket messages): the bubble shows at once;
+  Edit while the prompt is held takes it back and it is not typed when it arrives; Edit after it
+  was typed says so; a lost prompt shows "Not sent" with Retry after 15 seconds, and Retry types it
+  once; with only the confirmation lost, Retry does not type it again.
+- Completing names (made-up folders in a stand-in's working folder): a path in the middle of a
+  sentence lists matches; a folder tap keeps the keyboard up and lists its contents; a file tap adds
+  a space and closes the list; two letters list nothing, three do; Tab, Escape, other capitals; a
+  web address lists nothing; the draft survives a reload.
+- Attach two files from the picker and paste a screenshot; they upload, stay with the draft after
+  leaving the chat, and arrive in one prompt on a stand-in, saved privately; the sent prompt shows
+  its files; a long press puts it back in the composer with them. An upload from another origin, or
+  with none, is refused.
+- Prompts and quick actions, on a test server with a stand-in Claude Code that shows a permission
+  prompt: the home page's Needs you group shows its question and three choices, and a tap answers it
+  (the stand-in sees 1) and disables the buttons; `/answer` refuses a stale prompt (409) and a
+  locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
+  answers (the stand-in sees 3). Saved prompts show as chips, a tap sends one to the agent, they
+  hide while typing, a long press fills the composer; removing and adding one in Settings changes
+  the chips. Read aloud speaks a reply with its table named and stops on a second tap. On a chat, a
+  swipe left stays, a short swipe right springs back, one from the screen's edge stays, one on a
+  wide table stays, and a full one goes to the home page. `mobimux enroll --url` prints a QR code;
+  its link opens a fresh browser's lock screen with the code filled in and the address cleaned, and
+  Create passkey gets it in; the link in a browser already in says so.
+- Queue, on a test server with a stand-in pi that reports working and idle as the extension does,
+  takes a while on "slow" and fails on "fail", using touch holds: holding ➤ while idle offers Send
+  now and Add to saved prompts; adding puts in the chip and keeps the text, and adding it again says
+  it is there already; while working it offers the three choices, and queueing clears the composer
+  and shows the bubble; Edit takes one back into the composer and Remove drops one, neither ever
+  sent; the queued prompt is not sent while the agent works and is sent after the turn; a turn that
+  fails holds the queue with its error, nothing is sent while held, and Resume sends it; Send now on
+  a queued prompt sends at once. Unit tests: a pause between tool calls sends nothing, one prompt
+  per finished turn, a prompt that sets no work going lets the next go after 15 s, a failed turn
+  holds until resumed with one note, another agent in the pane holds for good, a closed pane drops
+  its queue with a note.
+- Suggested prompts, on a test server with a stand-in pi that logs each suggestion run (its
+  command line, folder and stdin) and answers with four lines, one a saved prompt: Settings shows
+  the switch on with its warning, and the ⚙ both default commands; the idle agent's chat shows
+  3 suggestions first in the row, the saved one left out; the run had pi's default flags and the
+  provider's cheapest model, ran in the state folder's `suggest`, and got the turn and the saved
+  prompts on stdin, not in its arguments; a tap fills the composer, hides the chips and sends
+  nothing; emptying the composer brings them back; reopening the chat runs nothing; a changed
+  command (with a quoted argument and `{model}`) runs as written for the next turn, with no
+  chips while the agent works; Reset to default restores it; switched off, no chips and the
+  saved prompts stay. Checked once for real with tiny prompts: both default command lines answer
+  in about 2 s and save no session (Claude Code makes an empty `memory` folder for the suggestion
+  folder, once). Unit tests: command lines split like a shell's, quotes and escapes, errors; the
+  defaults hold their flags; suggestions read from an answer (list marks, quotes, repeats, saved
+  prompts, at most 3); the last turn counts only when it ended in a reply.
+- Restart mobimux mid-turn and drop the network mid-turn: nothing lost, nothing sent twice, agents
+  unaffected.
+
+## Asides
+
+- Asides (on a stand-in agent, to avoid cost): open a new thread from a reply, ask, see it answer
+  quoting that reply, reopen it from the reply's icon, go back and find its chip under the reply,
+  get an unread reply while away, send its last answer to the main composer.
+- An aside's end button is a red ✕.
+
+## Files
+
+- Files, on a test server with made-up files: `/file` gives an image without an extension as
+  `image/png`, a `.ts` file as text, Markdown and PDF by kind, `/etc/hostname` by absolute path, 404
+  for a missing file, a folder and `/dev/null`, 206 for a range and 416 past the end, `attachment`
+  with `download`, the `sandbox` policy, and 401 to a locked browser; an HTML file opened directly
+  runs none of its script. In a reply: links for the real files only (not "and/or", "e.g.", a
+  version, a web address or a missing file), a thumbnail for an image, the Markdown image loaded,
+  a chip for a file named in a code block; the image, Markdown, text (at the chat's text size) and
+  a 3 MB log (with its note) open full screen and close with back; a PDF opens in a new tab; a
+  long press offers the file actions; a tool call shows its file; Open a file… completes, opens,
+  and says when a file is missing.
+
+## Terminal
+
+- Terminal mode: opens readable at the cursor; owned session resizing with rotation; attached
+  session fitted by scaling; pinch and pan; scrollback by dragging; key bar.
+
+## Agents outside tmux
+
+- Agents outside tmux, on a test server with a stand-in pi started in its own session outside
+  tmux: after 30 s the home page shows a collapsed section of one; opened, its row has its
+  folder, state, "view only" and its last answer, and it is not in Needs you; its chat shows the
+  conversation and the "View only" note, with no message box, terminal link, saved prompts or
+  reply asides, and a menu of Find and Open a file only; a prompt, keys and a queued prompt sent
+  straight over the socket are refused; its terminal page goes back home. Unit test: finding
+  ancestors (in tmux, outside it, an unknown process).
+
+## Settings, status and updates
+
+- Settings: each theme, text size reset, the install button. Status page figures, and the page
+  opening with the server unreachable.
+- Edit and send again, on a stand-in pi: holding the user's prompt and choosing it puts the text
+  back with a bar quoting the message it replaces; the draft and the bar survive leaving the chat;
+  the prompt the agent receives starts with the note and quote, then the new text; the chat shows
+  only the new text marked ✎ Edited; the bar is gone once sent; editing the edit gives its own
+  text and still replaces the first message; ✕ on the bar sends a plain message; no page errors.
+- Connected devices, on a test server with two browsers (a phone's user agent and a Mac's): the
+  drawer leads to the page; the phone is connected, marked this device, named "Chrome 131 on
+  Android" with its address; the laptop shows within a refresh as "Safari 18 on macOS"; when it
+  leaves it moves to Recently with its stay; back and gone again within minutes it stays one entry;
+  the server's log has a `new connection` line for each, its time in UTC with the address, device
+  and user agent; each connection shows its passkey's 8-character id, which its log line has too;
+  the only passkey's button is disabled; a tablet set up with a second passkey shows with its own
+  id; removing it from its row asks first, naming the id, then marks it removed; the tablet hits the
+  lock screen within 30 s; the log says that passkey was removed; the phone still works; no page
+  errors. The `devices.rs` tests cover merging a device back soon (and not
+  across another device or an hour), keeping 10, and saving the history.
+- Rebuild and restart mobimux with a chat open: the update bar offers to reload, and reloading
+  clears it. In a browser test, with the socket routed so that after a dropped connection the
+  server's hello names another build: no bar before; then the bar on the settings page, with the
+  header just below it; it stays on the status page, the home page and a chat; the session page
+  opens below it; a tap reloads; no page errors.
+
+## Notifications
+
+- Notifications, end to end through the real push service (headless Chrome, with its background
+  networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
+  arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
+- A session's own notifications, through the real push service: with the defaults on for stops,
+  the stand-in pi's chat menu shows them as followed with Reset off; turning off its stops gives
+  it its own settings (Reset on) and its next stop is not sent; Settings lists it with "needs
+  you" and Reset; after the reset the list is empty, its next stop is sent, and its menu follows
+  the defaults again. Unit test: a session's own settings over the defaults, kept when the
+  defaults change, on subscribing again, over a restart and through a rename; reset; an empty
+  session key refused.
+
+## Access and security
+
+- Passkey lock, with Chrome's virtual authenticators as devices on a test server: a fresh install
+  is locked with setup open, and Unlock says to run `mobimux enroll`; its code sets up the first
+  device (`auth.json` is 0600); Settings offers no way to turn the lock off and no remove button for
+  the only passkey; a second device cannot upload; wrong codes are refused, a try at once gets
+  "Wait 1 second", and the waits grow 1, 1, 2 seconds; a right code during a wait waits too, and
+  after it, typed in lower case, sets the device up; Lock now shows the lock screen without asking,
+  and Unlock gets back in; removing the second device's passkey locks it out; the server refuses to
+  remove the last. Each lock rule, with the page out of sight and back; last-seen times saved at
+  SIGTERM.
+- Internet requests, on a test server, with curl adding `Tailscale-Funnel-Request: ?1` as Serve
+  does: without `--allow-funnel` the page and `/auth/login/start` answer 403 with the reason, and
+  the same requests without the header 200; with it, the page answers 200, the login step works,
+  `/auth/register/start` answers 403 while the same step from the tailnet gets to checking the
+  code, and a WebSocket opens and is told it is locked. Unit test: which requests are refused
+  with and without the flag.
+- Body limits, on a test server: 8 locked 25 MB uploads at once answer 401 and leave its
+  peak memory where it was; unlocked, 3 MB and 26,000,000 bytes save and
+  27,000,000 bytes answer 413; a 100 KB passkey step answers 413.
+- Post-quantum TLS: the same rustls and aws-lc-rs versions negotiate `X25519MLKEM768` with
+  fcm.googleapis.com and updates.push.services.mozilla.com, and `X25519` with web.push.apple.com.
+
+## Speed and footprint
+
+- On a test server with a stand-in pi, in headless Chrome with the cache off: opening the home
+  page and a chat fetches the main script and style sheet Brotli-compressed (about 85 KB) and not
+  the terminal's code; opening the terminal fetches it (about 72 KB) and draws the pane; back in
+  the chat, all still works. With the service worker: an old build's asset planted in its cache
+  is gone after a reload, the current ones (the terminal's included) stay, and the terminal page
+  opens offline. Unit test: which encodings a request's `Accept-Encoding` takes, `q=0` refused.
+- On the user's server, at rest with agents idle and one working, over a minute: CPU, `tmux` runs
+  (`strace -f -e trace=execve`; a capture only for the working agent's window), resident memory,
+  and no disk writes (`write_bytes` in `/proc/<pid>/io`). A 54 MB transcript parses in about
+  0.2 s.
+
+## Platforms
+
+- macOS, in CI on GitHub's macOS runner: the unit tests, among them this process found in the
+  process table with its parent, owner, folder and `PATH` as the system gives them, its start
+  written exactly as `ps -o lstart=` prints it with `LC_ALL=C TZ=UTC`, and every status-page figure
+  present and in range; release builds for both architectures that link only macOS's own libraries,
+  the arm64 one signed and answering `--version`. Compile, clippy and doc checks for both
+  architectures also pass on Linux in a container with `zig cc` for the C of the TLS library. Unit
+  tests (macOS; also run on their own on Linux): a `KERN_PROCARGS2` block split into arguments and
+  environment, an empty argument kept in place; dates written as `ps` writes them.

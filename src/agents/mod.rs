@@ -1,0 +1,131 @@
+//! Agent plugins: everything mobimux knows about one agent program lives in its plugin. Nothing
+//! outside this module tree names an agent.
+
+mod claude;
+mod events;
+pub mod kit;
+mod pi;
+
+pub use events::{Diff, Ev, INTERRUPTED, Tokens, TurnClock, Usage, utc_millis};
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Serialize;
+
+use crate::procs::Proc;
+use crate::screen::Dialog;
+
+/// A helper agent started inside an agent's process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Subagent {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+    pub done: bool,
+    /// The tool call that started it, so chat can show it in place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    #[serde(skip)]
+    pub transcript: PathBuf,
+}
+
+/// What the agent itself reports about whether it is busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reported {
+    Working,
+    Idle,
+    Asking,
+}
+
+/// Where an agent's conversation is, when the plugin can tell for certain.
+#[derive(Clone, Debug, Default)]
+pub struct Located {
+    pub transcript: Option<PathBuf>,
+    pub title: Option<String>,
+    pub reported: Option<Reported>,
+    pub subagents: Vec<Subagent>,
+}
+
+/// What a plugin sees of an agent process.
+pub struct LocateCtx<'a> {
+    pub proc: &'a Proc,
+    pub cwd: Option<PathBuf>,
+    /// How many other processes of the same agent run in the same folder.
+    pub peers_in_cwd: usize,
+    /// Only the agent's own records may say where its conversation is: no guessing from its
+    /// folder. For agents outside tmux, which another application probably runs.
+    pub records_only: bool,
+}
+
+/// Follows one transcript file line by line.
+pub trait Transcript: Send {
+    /// Takes one complete line of the file.
+    fn feed(&mut self, line: &str);
+    /// The conversation so far.
+    fn events(&self) -> &[Ev];
+    /// Changes whenever the conversation is rewritten rather than appended to (a branch switch).
+    fn epoch(&self) -> u64;
+    /// Tokens used so far.
+    fn usage(&self) -> &Usage;
+    /// The conversation's title, where its file names one.
+    fn title(&self) -> Option<&str> {
+        None
+    }
+}
+
+pub trait AgentPlugin: Send + Sync {
+    /// Short name shown in the UI, such as `claude`.
+    fn id(&self) -> &'static str;
+    /// Whether this process is this agent.
+    fn matches(&self, p: &Proc) -> bool;
+    /// The program to run when the user starts this agent.
+    fn command(&self) -> &'static str;
+    /// The arguments that start this agent with `brief` added to its instructions and `prompt`
+    /// sent first, each when given.
+    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String>;
+    /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
+    fn locate(&self, ctx: &LocateCtx) -> Located;
+    /// A fresh reader for this agent's transcript format.
+    fn transcript(&self) -> Box<dyn Transcript>;
+    /// The question or permission prompt on this screen, answered by typing an option's number;
+    /// None when there is none, or the agent draws none. `screen` has tools for common layouts.
+    fn dialog(&self, _screen: &str) -> Option<Dialog> {
+        None
+    }
+    /// The text in the agent's input box on this screen; None when the screen shows no input box.
+    /// After typing a prompt, mobimux presses Enter again while the prompt is still there.
+    fn input_text(&self, _screen: &str) -> Option<String> {
+        None
+    }
+    /// What the agent shows below its input box: its mode, notices, model, tokens.
+    fn footer(&self, _screen: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Where the figures of the context and tokens sheet come from, for its note.
+    fn usage_note(&self) -> &'static str {
+        "Counted from what the agent recorded for each reply."
+    }
+    /// The agent's icon, an SVG document.
+    fn icon(&self) -> &'static str;
+    /// The arguments that start this agent as a copy of the conversation in `transcript`, asked
+    /// `prompt` first and kept from changing files, so the copy cannot steer the original. None
+    /// when the agent cannot copy that conversation.
+    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>;
+    /// The default command line that suggests next prompts: given the conversation on stdin, it
+    /// writes the suggestions. `{model}` and `{small_model}` stand for `suggest_models`.
+    fn suggest_command(&self) -> &'static str;
+    /// The conversation's model and the agent's cheapest one, as its command line names them.
+    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>);
+    /// What the suggestion command needs from the agent's environment (its login's folder).
+    fn suggest_env(&self, _pid: u32) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The command, typed as a prompt, that starts the conversation over.
+    fn clear_command(&self) -> Option<&'static str>;
+}
+
+/// Every supported agent.
+pub fn registry() -> Vec<Arc<dyn AgentPlugin>> {
+    vec![Arc::new(claude::Claude::default()), Arc::new(pi::Pi)]
+}

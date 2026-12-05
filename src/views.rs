@@ -1,0 +1,486 @@
+//! What one browser is looking at: a pane in chat mode or terminal mode. Each view is a task that
+//! polls its source and sends only what changed.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::agents::Ev;
+use crate::agents::Transcript;
+use crate::app::App;
+use crate::monitor::{self, State, TreeAgent};
+use crate::screen;
+use crate::suggest;
+
+const CHAT_INTERVAL: Duration = Duration::from_millis(400);
+const TERM_INTERVAL: Duration = Duration::from_millis(100);
+/// Events sent per page of chat history.
+const PAGE: usize = 150;
+/// A pane missing this long is gone (a new session can take a moment to appear).
+const GONE_AFTER: Duration = Duration::from_secs(6);
+/// A transcript is read this much at a time, so memory holds a piece of a long one, not all of it.
+const READ_CHUNK: u64 = 1 << 20;
+/// Lines of terminal history sent when a terminal view opens.
+const HISTORY_LINES: u32 = 2000;
+
+pub type Out = mpsc::Sender<String>;
+
+/// What a browser asks of an open chat view.
+pub enum ChatReq {
+    /// The page of events before this index.
+    Older(usize),
+    /// The whole conversation, as Markdown.
+    Export,
+}
+
+/// Follows a transcript file from where it last read.
+struct Follower {
+    path: PathBuf,
+    offset: u64,
+    partial: Vec<u8>,
+    parser: Box<dyn Transcript>,
+}
+
+impl Follower {
+    fn poll(&mut self) {
+        let Ok(mut file) = File::open(&self.path) else {
+            return;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return;
+        };
+        if len < self.offset {
+            // Replaced or truncated: nothing read so far still holds.
+            self.offset = 0;
+            self.partial.clear();
+        }
+        if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        // To the end, a piece at a time: the whole history is there before the first page goes
+        // out, and memory holds one piece, not the file.
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let Ok(n) = file.by_ref().take(READ_CHUNK).read_to_end(&mut buf) else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            self.offset += n as u64;
+            self.partial.extend_from_slice(&buf);
+            if let Some(last_newline) = self.partial.iter().rposition(|&b| b == b'\n') {
+                for line in self.partial[..last_newline].split(|&b| b == b'\n') {
+                    if !line.is_empty() {
+                        self.parser.feed(&String::from_utf8_lossy(line));
+                    }
+                }
+                self.partial.drain(..=last_newline);
+            }
+        }
+    }
+}
+
+/// Chat mode for a pane, an agent outside tmux, or one of their agents' subagents.
+pub async fn chat(
+    app: Arc<App>,
+    key: String,
+    sub: Option<String>,
+    out: Out,
+    mut requests: mpsc::Receiver<ChatReq>,
+) {
+    let mut follower: Option<Follower> = None;
+    let mut sent = 0usize; // events already sent
+    let mut first = 0usize; // index of the oldest event the browser has
+    let mut epoch = u64::MAX;
+    let mut last_meta = String::new();
+    let mut last_usage = String::new();
+    let mut last_suggest = String::new();
+    let mut last_screen = String::new();
+    let mut missing_since: Option<Instant> = None;
+
+    loop {
+        // An agent outside tmux has no pane: it is only read, never typed into.
+        let outside = monitor::is_outside(&key);
+        let rec = if outside { None } else { app.pane(&key) };
+        let lone = if outside { app.outside(&key) } else { None };
+        if rec.is_none() && lone.is_none() {
+            let since = *missing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > GONE_AFTER {
+                let _ = out
+                    .send(json!({"t": "gone", "pane": key}).to_string())
+                    .await;
+                return;
+            }
+            tokio::time::sleep(CHAT_INTERVAL).await;
+            continue;
+        }
+        missing_since = None;
+
+        let rec = rec.as_ref();
+        let agent = rec.map_or(lone.as_ref(), |r| r.agent.as_ref());
+        let path = agent.and_then(|a| match &sub {
+            Some(id) => a
+                .located
+                .subagents
+                .iter()
+                .find(|s| &s.id == id)
+                .map(|s| s.transcript.clone()),
+            None => a.located.transcript.clone(),
+        });
+
+        let panes = app.panes();
+        let asides = match (&sub, agent.and_then(|a| a.located.transcript.as_ref())) {
+            (None, Some(t)) => monitor::asides_of(&panes, t),
+            _ => Vec::new(),
+        };
+        // For an aside: the pane whose conversation it was forked from, if that is still open.
+        let aside = rec.and_then(|r| r.info.aside.as_ref()).map(|a| {
+            let main = panes.iter().find_map(|(k, r)| {
+                let t = r.agent.as_ref()?.located.transcript.as_ref()?;
+                (*t == a.of).then(|| k.clone())
+            });
+            json!({"main": main, "at": a.at, "question": a.question})
+        });
+        let meta = json!({
+            "t": "chat.meta",
+            "pane": key,
+            "sub": sub,
+            "session": match rec {
+                Some(r) => r.info.session_name.clone(),
+                None => agent.map(monitor::outside_name).unwrap_or_default(),
+            },
+            "owned": rec.is_some_and(|r| r.info.owned),
+            // When its tmux session was created (seconds since the epoch), for its uptime.
+            "created": rec.map(|r| r.info.created),
+            "cwd": match rec {
+                Some(r) => r.info.path.clone(),
+                None => agent
+                    .and_then(|a| a.cwd.as_ref())
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            },
+            // The key its own notification settings are kept under (not for subagents).
+            "notify_session": rec.filter(|_| sub.is_none()).map(|r| crate::store::session_key(&r.server.name(), &r.info.session_name)),
+            // Run by another application, outside tmux: read only.
+            "outside": rec.is_none(),
+            "agent": agent.map(TreeAgent::of),
+            "state": agent.map_or(State::Idle, |a| a.state),
+            "dialog": agent.and_then(|a| a.dialog.clone()),
+            "source": if path.is_some() { "transcript" } else { "screen" },
+            "asides": asides,
+            "aside": aside,
+            "queue": if sub.is_none() && rec.is_some() { app.queues().view(&key) } else { None },
+            // What the terminal shows below the agent's input box (not a subagent's).
+            "footer": agent.filter(|_| sub.is_none()).map_or(&[][..], |a| &a.footer[..]),
+            // Where the agent's token figures come from, for the context and tokens sheet.
+            "usage_note": agent.map(|a| a.plugin.usage_note()),
+            // What the session page can type for the agent.
+            "commands": {
+                "clear": agent.filter(|_| rec.is_some()).and_then(|a| a.plugin.clear_command()),
+            },
+        })
+        .to_string();
+        if meta != last_meta {
+            if out.send(meta.clone()).await.is_err() {
+                return;
+            }
+            last_meta = meta;
+        }
+
+        match path {
+            Some(path) => {
+                let mut f = match follower.take() {
+                    Some(f) if f.path == path => f,
+                    _ => {
+                        epoch = u64::MAX;
+                        last_screen.clear();
+                        Follower {
+                            path,
+                            offset: 0,
+                            partial: Vec::new(),
+                            // A transcript path only comes from an agent.
+                            parser: agent.expect("transcript without agent").plugin.transcript(),
+                        }
+                    }
+                };
+                f = match tokio::task::spawn_blocking(move || {
+                    f.poll();
+                    f
+                })
+                .await
+                {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                let events = f.parser.events();
+                let msg = if f.parser.epoch() != epoch {
+                    epoch = f.parser.epoch();
+                    first = events.len().saturating_sub(PAGE);
+                    sent = events.len();
+                    // The prompt of the turn the page starts inside, so it can have its footer.
+                    let lead =
+                        events[..first]
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find_map(|(i, ev)| match ev {
+                                Ev::User { text } => Some(json!({"index": i, "text": text})),
+                                _ => None,
+                            });
+                    Some(
+                        json!({"t": "chat.reset", "start": first, "events": &events[first..], "lead": lead}),
+                    )
+                } else if events.len() > sent {
+                    let m = json!({"t": "chat.append", "events": &events[sent..]});
+                    sent = events.len();
+                    Some(m)
+                } else {
+                    None
+                };
+                let usage = json!({"t": "chat.usage", "usage": f.parser.usage()}).to_string();
+                // Next prompts, for a pane's agent that finished a turn with a reply.
+                let settings = app.store.settings();
+                let turn = match (agent, rec, &sub) {
+                    (Some(a), Some(_), None) if settings.suggest.on && a.state == State::Idle => {
+                        suggest::last_turn(events).map(|(p, r)| (a, p, r))
+                    }
+                    _ => None,
+                };
+                let items = turn.map_or_else(Vec::new, |(a, prompt, reply)| {
+                    let key = suggest::turn_key(prompt, &reply);
+                    suggest::for_turn(&app, &f.path, key, || suggest::Job {
+                        plugin: a.plugin.clone(),
+                        pid: a.process.0,
+                        usage: f.parser.usage().clone(),
+                        prompt: prompt.to_string(),
+                        reply,
+                        command: settings
+                            .suggest
+                            .commands
+                            .get(a.plugin.id())
+                            .cloned()
+                            .unwrap_or_else(|| a.plugin.suggest_command().to_string()),
+                        saved: settings.prompts.clone(),
+                    })
+                });
+                let suggested = json!({"t": "chat.suggest", "items": items}).to_string();
+                follower = Some(f);
+                if let Some(m) = msg
+                    && out.send(m.to_string()).await.is_err()
+                {
+                    return;
+                }
+                if usage != last_usage {
+                    if out.send(usage.clone()).await.is_err() {
+                        return;
+                    }
+                    last_usage = usage;
+                }
+                if suggested != last_suggest {
+                    if out.send(suggested.clone()).await.is_err() {
+                        return;
+                    }
+                    last_suggest = suggested;
+                }
+            }
+            None => {
+                follower = None;
+                epoch = u64::MAX;
+                last_usage.clear();
+                last_suggest.clear();
+                // An agent outside tmux is listed only with its conversation: no screen to read.
+                if let Some(rec) = rec
+                    && let Ok(text) = rec.server.screen_text(&rec.info.pane_id).await
+                    && text != last_screen
+                {
+                    let m = json!({"t": "chat.screen", "blocks": screen::blocks(&text)});
+                    if out.send(m.to_string()).await.is_err() {
+                        return;
+                    }
+                    last_screen = text;
+                }
+            }
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(CHAT_INTERVAL) => {}
+            Some(req) = requests.recv() => {
+                let Some(f) = &follower else { continue };
+                let events = f.parser.events();
+                let m = match req {
+                    ChatReq::Older(before) => {
+                        let before = before.min(first).min(events.len());
+                        let start = before.saturating_sub(PAGE);
+                        first = start;
+                        json!({"t": "chat.older", "start": start, "events": &events[start..before]})
+                    }
+                    ChatReq::Export => {
+                        let kind = agent.map_or("agent", |a| a.plugin.id());
+                        json!({"t": "chat.export", "text": markdown(events, kind)})
+                    }
+                };
+                if out.send(m.to_string()).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A conversation as Markdown, for sharing: prompts and answers in full, tool calls as one line
+/// each, thinking and tool output left out.
+fn markdown(events: &[Ev], agent: &str) -> String {
+    let mut out = String::new();
+    for ev in events {
+        match ev {
+            Ev::User { text } => out.push_str(&format!("**You:**\n\n{}\n\n", text.trim())),
+            Ev::Assistant { text } => out.push_str(&format!("**{agent}:**\n\n{}\n\n", text.trim())),
+            Ev::Tool { name, summary, .. } => out.push_str(&format!("- `{name}` {summary}\n\n")),
+            Ev::Status { text } => out.push_str(&format!("_{}_\n\n", text.trim())),
+            Ev::Error { text } => out.push_str(&format!("**Error:** {}\n\n", text.trim())),
+            Ev::Thinking { .. } | Ev::Result { .. } => {}
+        }
+    }
+    out
+}
+
+/// Terminal mode for a pane: its history once, then every change of its screen.
+pub async fn terminal(app: Arc<App>, key: String, out: Out) {
+    let Some(rec) = app.pane(&key) else {
+        let _ = out
+            .send(json!({"t": "gone", "pane": key}).to_string())
+            .await;
+        return;
+    };
+    let history = rec
+        .server
+        .history(&rec.info.pane_id, HISTORY_LINES)
+        .await
+        .unwrap_or_default();
+    let meta = json!({
+        "t": "term.meta",
+        "pane": key,
+        "session": rec.info.session_name,
+        "owned": rec.info.owned,
+        "agent": rec.agent.as_ref().map(TreeAgent::of),
+        "history": history,
+    });
+    if out.send(meta.to_string()).await.is_err() {
+        return;
+    }
+    let mut last: Option<crate::tmux::Frame> = None;
+    let mut failures = 0;
+    loop {
+        match rec.server.screen_frame(&rec.info.pane_id).await {
+            Ok(frame) => {
+                failures = 0;
+                if last.as_ref() != Some(&frame) {
+                    let m = frame_message(last.as_ref(), &frame);
+                    if out.send(m.to_string()).await.is_err() {
+                        return;
+                    }
+                    last = Some(frame);
+                }
+            }
+            Err(_) => {
+                failures += 1;
+                if failures > 20 {
+                    let _ = out
+                        .send(json!({"t": "gone", "pane": key}).to_string())
+                        .await;
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(TERM_INTERVAL).await;
+    }
+}
+
+/// A whole screen when there is no earlier frame of the same size, otherwise only the rows that
+/// changed.
+fn frame_message(prev: Option<&crate::tmux::Frame>, f: &crate::tmux::Frame) -> serde_json::Value {
+    let mut m = json!({
+        "t": "term.frame",
+        "cx": f.cursor_x,
+        "cy": f.cursor_y,
+        "w": f.width,
+        "h": f.height,
+        "cursor": f.cursor_visible,
+    });
+    match prev {
+        Some(p) if (p.width, p.height, p.rows.len()) == (f.width, f.height, f.rows.len()) => {
+            let changed: Vec<(usize, &String)> = f
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(i, r)| p.rows[*i] != **r)
+                .collect();
+            m["changed"] = json!(changed);
+        }
+        _ => m["rows"] = json!(f.rows),
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tmux::Frame;
+
+    fn frame(rows: &[&str]) -> Frame {
+        Frame {
+            rows: rows.iter().map(|r| r.to_string()).collect(),
+            cursor_x: 0,
+            cursor_y: 0,
+            width: 10,
+            height: rows.len() as u32,
+            cursor_visible: true,
+        }
+    }
+
+    #[test]
+    fn exports_prompts_and_answers_as_markdown() {
+        let events = [
+            Ev::User {
+                text: "why?".into(),
+            },
+            Ev::Thinking { text: "hmm".into() },
+            Ev::Tool {
+                id: "1".into(),
+                name: "Read".into(),
+                summary: "src/main.rs".into(),
+                input: None,
+                diff: None,
+            },
+            Ev::Result {
+                id: "1".into(),
+                text: "fn main".into(),
+                error: false,
+            },
+            Ev::Assistant {
+                text: "Because.".into(),
+            },
+        ];
+        assert_eq!(
+            markdown(&events, "pi"),
+            "**You:**\n\nwhy?\n\n- `Read` src/main.rs\n\n**pi:**\n\nBecause.\n\n"
+        );
+    }
+
+    #[test]
+    fn sends_only_changed_rows_after_the_first_frame() {
+        let a = frame(&["one", "two"]);
+        let b = frame(&["one", "TWO"]);
+        assert_eq!(frame_message(None, &a)["rows"], json!(["one", "two"]));
+        let m = frame_message(Some(&a), &b);
+        assert_eq!(m["changed"], json!([[1, "TWO"]]));
+        assert!(m.get("rows").is_none());
+    }
+}

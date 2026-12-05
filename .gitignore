@@ -1,0 +1,21 @@
+/target
+# The global excludes file hides .cargo/; this one holds the build setup for the musl target.
+!/.cargo/
+/web/node_modules
+/web/dist
+# mobimux's own state, if XDG_STATE_HOME ever points inside the repo: the push signing key,
+# subscriptions, logins and passkeys, uploads and settings are private.
+pki/
+*.pem
+push.json
+state.json
+auth.json
+devices.json
+control.sock
+uploads/
+suggest/
+# Logs and editor or OS leftovers.
+*.log
+.env
+.env.*
+.DS_Store

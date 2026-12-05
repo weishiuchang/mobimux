@@ -1,0 +1,238 @@
+//! pi.
+//!
+//! pi keeps each conversation as a tree in `~/.pi/agent/sessions/<folder key>/<time>_<id>.jsonl`:
+//! every entry names its parent, and the conversation shown is the branch ending at the newest
+//! entry. pi records no link from a process to its file, so the transcript is found by:
+//! 1. a receipt written by mobimux's companion pi extension (certain), or
+//! 2. the one pi process in a folder, and the newest file there written since it started.
+//!
+//! Anything else is left to the screen. pi replaces its command line with its title, so its
+//! arguments (such as `--session`) cannot be read from outside.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+mod models;
+mod transcript;
+
+use super::kit::str_field;
+use super::{AgentPlugin, LocateCtx, Located, Reported, Transcript, Usage};
+use crate::procs::{self, Proc};
+use crate::screen;
+use models::cheapest;
+use transcript::PiTranscript;
+
+pub struct Pi;
+
+impl AgentPlugin for Pi {
+    fn id(&self) -> &'static str {
+        "pi"
+    }
+
+    fn icon(&self) -> &'static str {
+        include_str!("icon.svg")
+    }
+
+    fn suggest_command(&self) -> &'static str {
+        "pi -p --no-session --no-tools --no-extensions --no-mcp --no-skills --no-prompt-templates \
+         --no-context-files --no-themes --thinking off --model {small_model}"
+    }
+
+    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>) {
+        let (Some(provider), Some(model)) = (&usage.provider, &usage.model) else {
+            return (None, None);
+        };
+        let small = cheapest(provider).unwrap_or_else(|| model.clone());
+        (
+            Some(format!("{provider}/{model}")),
+            Some(format!("{provider}/{small}")),
+        )
+    }
+
+    /// pi starts a new session file rather than emptying this one.
+    fn clear_command(&self) -> Option<&'static str> {
+        Some("/new")
+    }
+
+    /// `--fork` copies the session into a new file; only the reading tools are left on.
+    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>> {
+        Some(vec![
+            "--fork".into(),
+            transcript.to_str()?.to_string(),
+            "--tools".into(),
+            "read,grep,find,ls".into(),
+            prompt.to_string(),
+        ])
+    }
+
+    fn matches(&self, p: &Proc) -> bool {
+        p.comm == "pi"
+    }
+
+    fn command(&self) -> &'static str {
+        "pi"
+    }
+
+    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(b) = brief {
+            args.extend(["--append-system-prompt".to_string(), b.to_string()]);
+        }
+        if let Some(p) = prompt {
+            // After `--`, a prompt that starts with a dash is still the prompt.
+            if p.starts_with('-') {
+                args.push("--".to_string());
+            }
+            args.push(p.to_string());
+        }
+        args
+    }
+
+    fn locate(&self, ctx: &LocateCtx) -> Located {
+        let receipt = from_receipt(ctx.proc);
+        Located {
+            reported: receipt.as_ref().and_then(|r| r.status),
+            transcript: receipt.map(|r| r.session_file).or_else(|| from_folder(ctx)),
+            ..Located::default()
+        }
+    }
+
+    fn transcript(&self) -> Box<dyn Transcript> {
+        Box::<PiTranscript>::default()
+    }
+
+    fn input_text(&self, screen: &str) -> Option<String> {
+        screen::ruled_input(screen)
+    }
+
+    fn footer(&self, screen: &str) -> Vec<String> {
+        screen::below_ruled_input(screen)
+    }
+
+    fn usage_note(&self) -> &'static str {
+        "Counted from what pi recorded for each reply, every branch included. The cost is pi's, from the provider's prices."
+    }
+}
+
+/// Where the companion extension writes `<pid>.json` receipts. Kept in step with
+/// `extension/index.ts`.
+fn receipt_dir() -> PathBuf {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let run = PathBuf::from(format!("/run/user/{uid}"));
+    if run.is_dir() {
+        run.join("mobimux-pi")
+    } else {
+        PathBuf::from(format!("/tmp/mobimux-{uid}-pi"))
+    }
+}
+
+/// What a pi process's receipt says.
+struct Receipt {
+    session_file: PathBuf,
+    /// Whether pi is working, from its own lifecycle events; receipts from extensions older than
+    /// this have none, and the screen tells instead.
+    status: Option<Reported>,
+}
+
+fn from_receipt(p: &Proc) -> Option<Receipt> {
+    let path = receipt_dir().join(format!("{}.json", p.pid));
+    let r: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    // A receipt from an earlier process with the same pid names another conversation.
+    // A number on Linux (clock ticks), text on macOS (`ps -o lstart`): compared as written.
+    let written = match r.get("procStart") {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        _ => return None,
+    };
+    if written != procs::start_label(p.start) {
+        return None;
+    }
+    Some(Receipt {
+        session_file: str_field(&r, "sessionFile")?.into(),
+        status: match str_field(&r, "status") {
+            Some("working") => Some(Reported::Working),
+            Some("idle") => Some(Reported::Idle),
+            _ => None,
+        },
+    })
+}
+
+fn from_folder(ctx: &LocateCtx) -> Option<PathBuf> {
+    if ctx.peers_in_cwd > 0 || ctx.records_only {
+        return None;
+    }
+    // A session folder moved by the environment is not where this looks.
+    if procs::env_var(ctx.proc.pid, "PI_CODING_AGENT_SESSION_DIR").is_some() {
+        return None;
+    }
+    let cwd = ctx.cwd.as_deref()?.to_str()?;
+    let dir = home().join(".pi/agent/sessions").join(folder_key(cwd));
+    let started = procs::start_unix_secs(ctx.proc.start);
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            let secs = modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs_f64();
+            (secs >= started).then(|| (secs, e.path()))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p)| p)
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// pi's folder key: `/home/u/p` → `--home-u-p--`.
+fn folder_key(cwd: &str) -> String {
+    format!("-{}--", cwd.replace('/', "-"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starts_with_a_brief_and_a_first_prompt() {
+        assert!(Pi.start_args(None, None).is_empty());
+        assert_eq!(
+            Pi.start_args(Some("use pnpm"), Some("review")),
+            ["--append-system-prompt", "use pnpm", "review"]
+        );
+        assert_eq!(Pi.start_args(None, Some("-x")), ["--", "-x"]);
+    }
+
+    #[test]
+    fn reads_its_screen() {
+        let rule = "─".repeat(40);
+        // The folder and branch, then tokens, cost and context.
+        let screen = format!(
+            "answer\n{rule}\n\n{rule}\n~ (main)\n↑68 ↓11k R635k $0.996 (sub) 5.2%/1.0M (auto)\n"
+        );
+        assert_eq!(
+            Pi.footer(&screen),
+            ["~ (main)", "↑68 ↓11k R635k $0.996 (sub) 5.2%/1.0M (auto)"]
+        );
+        assert_eq!(Pi.input_text(&screen).as_deref(), Some(""));
+        assert!(Pi.dialog("Pick one\n ❯ 1. a\n   2. b\n").is_none());
+    }
+
+    #[test]
+    fn folder_key_matches_pis() {
+        assert_eq!(folder_key("/home/user"), "--home-user--");
+        assert_eq!(
+            folder_key("/home/user/src/notes"),
+            "--home-user-src-notes--"
+        );
+    }
+}

@@ -1,0 +1,336 @@
+// Pinch to zoom and pan, for wide content (tables, code, diffs, screens) and for the terminal.
+//
+// A zoomer owns a box and the content inside it. The content keeps its natural size and is
+// scaled with a CSS transform. It opens at a readable scale (never smaller than needed to fit
+// the box's width, never larger than its natural size), so text stays legible on a phone and wide
+// content is panned sideways rather than shrunk. Two fingers zoom around the point between them
+// and pan, down to the whole width. A double tap switches between the readable scale and the
+// whole width. On a desktop, ctrl + wheel (a trackpad pinch) zooms and a sideways wheel pans.
+
+import { h } from "./dom";
+
+const MAX_SCALE = 5;
+const DOUBLE_TAP_MS = 300;
+const TAP_SLOP = 10;
+
+interface ZoomOptions {
+  /** The box's height follows the content's scaled height (chat), rather than being fixed. */
+  autoHeight: boolean;
+  /** One finger pans in any direction while the content is taller than the box (full screen and
+   * terminal). Otherwise a sideways drag pans and an up-or-down drag scrolls the page, or calls
+   * `onDrag`. */
+  oneFingerPan: boolean;
+  /** The scale the content opens at, and that a double tap returns to. */
+  readableScale: number;
+  /** One finger dragging up or down while the content is not taller than the box (terminal
+   * scrollback). */
+  onDrag?: (dy: number) => void;
+  /** The page should scroll by this much to keep the pinched point under the fingers. */
+  onVerticalShift?: (dy: number) => void;
+  /** Called when the user finishes changing the zoom. */
+  onZoomEnd?: (scale: number) => void;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+export class Zoomer {
+  scale = 1;
+  x = 0;
+  y = 0;
+  /** The scale that shows the content's whole width. */
+  private fit = 1;
+  /** Whether the user chose the current scale, rather than the zoomer. */
+  private chosen = false;
+  private observer: ResizeObserver;
+
+  constructor(
+    readonly box: HTMLElement,
+    readonly content: HTMLElement,
+    readonly opts: ZoomOptions,
+  ) {
+    box.classList.add("zoom-box");
+    content.classList.add("zoom-content");
+    this.observer = new ResizeObserver(() => this.layout());
+    this.observer.observe(box);
+    this.observer.observe(content);
+    this.listen();
+  }
+
+  dispose() {
+    this.observer.disconnect();
+  }
+
+  private natural() {
+    return { w: Math.max(this.content.offsetWidth, 1), h: Math.max(this.content.offsetHeight, 1) };
+  }
+
+  /** The scale the content opens at. */
+  private readable() {
+    return Math.max(this.fit, Math.min(1, this.opts.readableScale));
+  }
+
+  /** Recomputes the scales after the box or the content changed size. */
+  layout() {
+    const bw = this.box.clientWidth;
+    if (bw === 0) return;
+    this.fit = Math.min(1, bw / this.natural().w);
+    if (!this.chosen) this.scale = this.readable();
+    else if (this.scale < this.fit) this.scale = this.fit;
+    this.apply();
+  }
+
+  /** Returns to the readable scale at the content's top left. */
+  reset() {
+    this.chosen = false;
+    this.x = 0;
+    this.y = 0;
+    this.layout();
+  }
+
+  /** Shows the content at `scale` with the content point (`cx`, `cy`) in the middle of the box. */
+  view(scale: number, cx: number, cy: number) {
+    this.scale = Math.min(MAX_SCALE, Math.max(this.fit, scale));
+    this.x = this.box.clientWidth / 2 - cx * this.scale;
+    this.y = this.box.clientHeight / 2 - cy * this.scale;
+    this.apply();
+  }
+
+  private overflowsX() {
+    return this.natural().w * this.scale > this.box.clientWidth + 1;
+  }
+
+  private overflowsY() {
+    return !this.opts.autoHeight && this.natural().h * this.scale > this.box.clientHeight + 1;
+  }
+
+  private doubleTap(at: Point) {
+    const from = { scale: this.scale, x: this.x, y: this.y };
+    const readable = this.readable();
+    // At the readable scale: show the whole width. Anywhere else: back to readable, at the tap.
+    const target = Math.abs(this.scale - readable) < 0.01 && readable > this.fit + 0.01 ? this.fit : readable;
+    if (Math.abs(target - this.scale) < 0.01) return;
+    this.chosen = true;
+    this.zoomTo(target, from, at, at);
+    this.opts.onZoomEnd?.(this.scale);
+  }
+
+  private clamp() {
+    const { w, h } = this.natural();
+    const bw = this.box.clientWidth;
+    const bh = this.opts.autoHeight ? h * this.scale : this.box.clientHeight;
+    this.x = Math.min(0, Math.max(this.x, Math.min(0, bw - w * this.scale)));
+    this.y = Math.min(0, Math.max(this.y, Math.min(0, bh - h * this.scale)));
+  }
+
+  private apply() {
+    this.clamp();
+    const { w, h } = this.natural();
+    if (this.opts.autoHeight) this.box.style.height = `${Math.ceil(h * this.scale)}px`;
+    this.content.style.transform = `translate(${this.x}px, ${this.y}px) scale(${this.scale})`;
+    this.box.classList.toggle("zoomed", this.scale > this.readable() + 0.01);
+    this.box.classList.toggle("more-left", this.x < -1);
+    this.box.classList.toggle("more-right", this.x + w * this.scale > this.box.clientWidth + 1);
+  }
+
+  /** Zooms to `scale`, keeping the content point that was under `at` (box coordinates, when
+   * the content was at `from`) under `to`. */
+  private zoomTo(scale: number, from: { scale: number; x: number; y: number }, at: Point, to: Point) {
+    const cx = (at.x - from.x) / from.scale;
+    const cy = (at.y - from.y) / from.scale;
+    const oldScale = this.scale;
+    this.scale = Math.min(MAX_SCALE, Math.max(this.fit, scale));
+    this.x = to.x - cx * this.scale;
+    this.y = to.y - cy * this.scale;
+    if (this.opts.autoHeight && this.opts.onVerticalShift) {
+      // The box grows downward; scroll the page so the pinched point stays put.
+      this.opts.onVerticalShift(cy * (this.scale - oldScale));
+    }
+    this.apply();
+  }
+
+  private local(t: { clientX: number; clientY: number }): Point {
+    const r = this.box.getBoundingClientRect();
+    return { x: t.clientX - r.left, y: t.clientY - r.top };
+  }
+
+  private listen() {
+    let pinch: { d0: number; m0: Point; s0: number; x0: number; y0: number } | null = null;
+    type Axis = "x" | "y" | "both" | null;
+    let single: { start: Point; last: Point; time: number; moved: boolean; axis: Axis } | null = null;
+    let lastTap = 0;
+    let wheelEnd = 0;
+
+    const two = (e: TouchEvent) => {
+      const a = this.local(e.touches[0]);
+      const b = this.local(e.touches[1]);
+      return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+    };
+
+    this.box.addEventListener(
+      "touchstart",
+      (e) => {
+        if (e.touches.length >= 2) {
+          const { d, m } = two(e);
+          pinch = { d0: d, m0: m, s0: this.scale, x0: this.x, y0: this.y };
+          single = null;
+          if (e.cancelable) e.preventDefault();
+        } else if (e.touches.length === 1) {
+          const p = this.local(e.touches[0]);
+          single = { start: p, last: p, time: Date.now(), moved: false, axis: null };
+        }
+      },
+      { passive: false },
+    );
+
+    this.box.addEventListener(
+      "touchmove",
+      (e) => {
+        if (pinch && e.touches.length >= 2) {
+          if (e.cancelable) e.preventDefault();
+          const { d, m } = two(e);
+          this.chosen = true;
+          this.zoomTo(pinch.s0 * (d / pinch.d0), { scale: pinch.s0, x: pinch.x0, y: pinch.y0 }, pinch.m0, m);
+          return;
+        }
+        if (!single || e.touches.length !== 1) return;
+        const p = this.local(e.touches[0]);
+        const dx = p.x - single.last.x;
+        const dy = p.y - single.last.y;
+        const tx = p.x - single.start.x;
+        const ty = p.y - single.start.y;
+        if (Math.hypot(tx, ty) > TAP_SLOP) single.moved = true;
+        single.last = p;
+        if (single.axis === null && single.moved) {
+          if (this.opts.oneFingerPan && this.overflowsY()) single.axis = "both";
+          else single.axis = Math.abs(tx) > Math.abs(ty) ? "x" : "y";
+        }
+        if (single.axis === "both") {
+          if (e.cancelable) e.preventDefault();
+          this.x += dx;
+          this.y += dy;
+          this.apply();
+        } else if (single.axis === "x") {
+          if (e.cancelable) e.preventDefault();
+          this.x += dx;
+          this.apply();
+        } else if (single.axis === "y" && this.opts.onDrag) {
+          if (e.cancelable) e.preventDefault();
+          this.opts.onDrag(dy);
+        }
+      },
+      { passive: false },
+    );
+
+    this.box.addEventListener("touchend", (e) => {
+      if (pinch && e.touches.length < 2) {
+        pinch = null;
+        this.opts.onZoomEnd?.(this.scale);
+      }
+      if (e.touches.length === 0 && single && !single.moved && Date.now() - single.time < 250) {
+        const now = Date.now();
+        if (now - lastTap < DOUBLE_TAP_MS) {
+          this.doubleTap(single.start);
+          lastTap = 0;
+          if (e.cancelable) e.preventDefault();
+        } else {
+          lastTap = now;
+        }
+      }
+      if (e.touches.length === 0) single = null;
+    });
+
+    this.box.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.ctrlKey) {
+          e.preventDefault();
+          const at = this.local(e);
+          const from = { scale: this.scale, x: this.x, y: this.y };
+          this.chosen = true;
+          this.zoomTo(this.scale * Math.exp(-e.deltaY * 0.01), from, at, at);
+          clearTimeout(wheelEnd);
+          wheelEnd = window.setTimeout(() => this.opts.onZoomEnd?.(this.scale), 300);
+        } else if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && this.overflowsX()) {
+          e.preventDefault();
+          this.x -= e.deltaX;
+          this.apply();
+        }
+      },
+      { passive: false },
+    );
+  }
+}
+
+/** Puts wide content in a zoomable box with an expand button, for the chat. */
+export function zoomBox(content: HTMLElement, scroller: () => HTMLElement | null): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "zbox";
+  const expand = document.createElement("button");
+  expand.className = "zbox-expand";
+  expand.title = "Full screen";
+  expand.textContent = "⤢";
+  expand.addEventListener("click", (e) => {
+    e.stopPropagation();
+    openFullscreen(content);
+  });
+  box.append(content);
+  const wrap = document.createElement("div");
+  wrap.className = "zwrap";
+  wrap.append(box, expand);
+  new Zoomer(box, content, {
+    autoHeight: true,
+    oneFingerPan: false,
+    readableScale: 1,
+    onVerticalShift: (dy) => {
+      const s = scroller();
+      if (s) s.scrollTop += dy;
+    },
+  });
+  return wrap;
+}
+
+/** Shows a copy of `content` full screen, where one finger pans and two fingers zoom. */
+function openFullscreen(content: HTMLElement) {
+  const copy = content.cloneNode(true) as HTMLElement;
+  copy.style.transform = "";
+  showFullscreen(copy, { zoom: true, readableScale: 1 });
+}
+
+interface FullscreenOptions {
+  /** Pan and pinch (true), or scroll like a page (false). */
+  zoom: boolean;
+  /** The scale it opens at, when zoomed, as for `Zoomer`. */
+  readableScale?: number;
+  /** A bar along the top, beside the close button. */
+  bar?: HTMLElement;
+}
+
+/** Shows `content` over the whole page until the close button or the phone's back gesture. */
+export function showFullscreen(content: HTMLElement, opts: FullscreenOptions) {
+  const overlay = h("div", { class: "fullscreen" });
+  const close = h("button", { class: "fullscreen-close", "aria-label": "Close" }, "✕");
+  const box = h("div", { class: opts.zoom ? "fullscreen-box" : "fullscreen-box scrolls" }, content);
+  overlay.append(box);
+  if (opts.bar) {
+    opts.bar.classList.add("fullscreen-bar");
+    overlay.append(opts.bar);
+    overlay.classList.add("has-bar");
+  }
+  overlay.append(close);
+  document.body.append(overlay);
+  const z = opts.zoom ? new Zoomer(box, content, { autoHeight: false, oneFingerPan: true, readableScale: opts.readableScale ?? 1 }) : null;
+  // Scaled before the first paint, not a frame later when the size observer reports.
+  z?.layout();
+  const shut = () => {
+    z?.dispose();
+    overlay.remove();
+    window.removeEventListener("popstate", shut);
+  };
+  close.addEventListener("click", () => history.back());
+  // The phone's back gesture closes it rather than leaving the page.
+  history.pushState({ fullscreen: true }, "");
+  window.addEventListener("popstate", shut);
+}

@@ -1,0 +1,67 @@
+// Speaking a prompt: the browser's own speech recognition (Chrome's, which may send the audio to
+// Google to transcribe) types into the composer as the user talks.
+
+/** The parts of the Web Speech API used here; TypeScript's DOM types do not include it. */
+interface Recognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+  onerror: ((e: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+}
+type RecognitionClass = new () => Recognition;
+
+function recognitionClass(): RecognitionClass | null {
+  const w = window as unknown as { SpeechRecognition?: RecognitionClass; webkitSpeechRecognition?: RecognitionClass };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
+
+export function canListen(): boolean {
+  return recognitionClass() !== null;
+}
+
+/** Why listening stopped, in words for the user, or null for no trouble. */
+function trouble(error: string): string | null {
+  switch (error) {
+    case "not-allowed":
+    case "service-not-allowed":
+      return "The microphone is blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Microphone.";
+    case "audio-capture":
+      return "No microphone is available.";
+    case "network":
+      return "Speech to text needs the internet.";
+    case "no-speech":
+    case "aborted":
+      return null;
+    default:
+      return `Speech to text stopped: ${error}`;
+  }
+}
+
+/** Listens until `stop()` (or, with `once`, the first pause), calling `text` with what was said
+ * so far (final words, then the words still being guessed), and `done` once it stops, with a
+ * problem to show if any. */
+export function listen(text: (said: string) => void, done: (problem: string | null) => void, opts: { once?: boolean } = {}): { stop(): void } {
+  const R = recognitionClass();
+  if (!R) {
+    done("This browser has no speech to text.");
+    return { stop() {} };
+  }
+  const r = new R();
+  r.lang = navigator.language;
+  r.continuous = !opts.once;
+  r.interimResults = true;
+  let problem: string | null = null;
+  r.onresult = (e) => {
+    let said = "";
+    for (let i = 0; i < e.results.length; i++) said += e.results[i][0].transcript;
+    text(said);
+  };
+  r.onerror = (e) => (problem = trouble(e.error));
+  r.onend = () => done(problem);
+  r.start();
+  return { stop: () => r.stop() };
+}

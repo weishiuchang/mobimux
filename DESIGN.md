@@ -1,0 +1,941 @@
+# mobimux — design
+
+How mobimux is built. What it does is in [SPEC.md](SPEC.md), which wins on any disagreement; how
+it is tested is in [TESTING.md](TESTING.md). Keep this file current with the code: it describes the
+design as it is, not its history. Designs for SPEC's Not yet items are under [Later](#later).
+
+## Shape
+
+```
+phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static binary, runs as the user)
+   TypeScript UI     WebSocket + static assets     │
+                                                  ├── monitor: every 1.5 s, tmux panes + processes → tree
+                                                  ├── agent plugins: claude, pi
+                                                  │     └── transcript followers (~/.claude, ~/.pi)
+                                                  ├── views: one task per open chat or terminal
+                                                  ├── actions: prompt, answer, keys, create, kill,
+                                                  │            rename, labels, pin, archive, asides
+                                                  └── store: labels, briefs, pins and settings
+                                                             (one JSON file)
+```
+
+- **Backend**: Rust, one binary with the frontend's built assets embedded: static (musl) on
+  Linux, linked only to the system's own libraries on macOS.
+- **Frontend**: TypeScript, built by Vite into static assets. Talks to the backend over one
+  WebSocket per page.
+- **State**: derived from the source on every refresh. The tree comes from tmux and the process
+  table, conversations from the agents' transcripts or screens. Which sessions it created, which the
+  user archived, and what each aside is about, are kept in tmux itself as session options
+  (`@mobimux-owned`, `@mobimux-archived`, `@mobimux-aside-of`, `-at`, `-question`, `-seen`), so they
+  survive mobimux restarts and live exactly as long as the session. Besides the store (labels and
+  settings, which tmux cannot hold across reboots; see Store), mobimux writes only the passkey
+  logins, the push key and subscribers, the last 10 connections (`devices.json`), uploads, and the
+  suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the last
+  theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
+
+## Backend
+
+### Dependencies
+
+Chosen for long-term cost: the common, maintained crate for real complexity, especially anything
+security relevant; nothing for what a few lines do.
+
+| Need | Crate |
+|---|---|
+| async runtime | `tokio` |
+| HTTP + WebSocket | `axum` (with `futures-util` for the socket's sink and stream) |
+| JSON | `serde`, `serde_json` |
+| embedding assets | `rust-embed`, `mime_guess` |
+| a file's kind from its first bytes | `infer` (no default features: no `std`, no `cfb`), then `mime_guess` |
+| the QR code `mobimux enroll` prints | `qrcode` (no default features: no image crates), drawn with Unicode half blocks |
+| command line | `clap` |
+| user id, clock ticks for process start times | `libc` |
+| errors, logging | `anyhow`, `tracing`, `tracing-subscriber` |
+| Web Push message encryption (RFC 8291) | `web-push-native` (no default features), pure Rust |
+| the server's push key, VAPID signatures (RFC 8292) | `p256` (`ecdsa`, `pkcs8`, `pem`) |
+| HTTPS to push services | `reqwest` with `rustls` on `aws-lc-rs`, `http`, `base64` |
+
+`web-push-native`'s own VAPID support pulls in BoringSSL through `jwt-simple`, so the short ES256
+token is signed with `p256` instead. TLS uses rustls's aws-lc-rs provider, whose default key
+exchange offers the post-quantum hybrid `X25519MLKEM768` first: FCM and Mozilla's push service
+take it, Apple's and Microsoft's fall back to X25519 (checked with OpenSSL 3.5). `ring` would
+make the binary 2 MB smaller but has no ML-KEM, and rustls deprecates it for that.
+aws-lc is C that a static musl build must compile against musl's headers: `.cargo/config.toml`
+names `musl-gcc` (Debian/Ubuntu `musl-tools`) unless the environment names a compiler. The push
+body itself is end-to-end encrypted for the browser with P-256 (RFC 8291), which the standard
+fixes, as it does VAPID's ES256.
+
+System figures for the status page: CPU from two samples 250 ms apart (Linux `/proc/stat`; macOS
+`host_statistics(HOST_CPU_LOAD_INFO)`), memory (`/proc/meminfo` MemTotal and MemAvailable; macOS
+`hw.memsize`, and free, inactive and speculative pages from `host_statistics64`), uptime
+(`/proc/uptime`; `kern.boottime`), `getloadavg`; mobimux's own CPU from `getrusage` over the same
+250 ms, memory and threads (`/proc/self/status`; `proc_pidinfo(PROC_PIDTASKINFO)`), `/dev/fd`, and
+the sizes of its program file and the store. `mach_host_self` is declared in `system.rs`: the
+libc crate deprecates its copy for the `mach2` crate.
+
+**Platforms**: Linux and macOS. What differs is kept to `procs/linux.rs`, `procs/macos.rs` and the
+`platform` modules of `system.rs`; everything else is shared. Processes are read directly: on
+Linux one read of `/proc/<pid>/stat` per process per scan, on macOS `proc_listallpids`,
+`proc_pidinfo(PROC_PIDTBSDINFO)` and `sysctl(KERN_PROCARGS2)` (one buffer of `kern.argmax`,
+reused). A process's name (`Proc::comm`) is the one it can set as its title: Linux `comm`; on
+macOS the last part of its first argument, where Node's and Bun's `process.title` land (the
+kernel's names keep the program file's), else `pbi_name`. Its start (`Proc::start`), with the pid
+its identity, is clock ticks since boot on Linux and microseconds since the epoch on macOS;
+`start_label` writes it as the agents record it: the ticks, or `ps -o lstart` in the C locale in
+UTC (`Thu Dec  4 23:47:02 2026`). tmux is driven by running `tmux -S <socket>`
+commands; it is the terminal emulator, and mobimux never re-implements one.
+
+### Modules
+
+| File | Role |
+|---|---|
+| `main.rs` | command line, refusal to listen on a network address without the explicit flag |
+| `auth.rs` | the passkey lock: setup codes, passkeys, logins and their cookies, waits after failures ([AUTH.md](AUTH.md)) |
+| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address, start time, devices |
+| `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
+| `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, the tree |
+| `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (libproc, `sysctl`) |
+| `tmux.rs` | socket discovery and every tmux command mobimux runs |
+| `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), numbered dialogs, an input box between rules; plugins pick theirs |
+| `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
+| `views.rs` | chat and terminal view tasks, one per open view |
+| `actions.rs` | prompts with the submit check, dialog answers, keys, fit, create (with labels, brief and first prompt), archive, pin, kill, rename, labels, asides, seen |
+| `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
+| `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
+| `notify.rs` | which agent changes make a notification |
+| `queue.rs` | prompts queued for when an agent finishes its turn |
+| `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
+| `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
+| `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
+| `complete.rs` | name completion for the composer |
+| `system.rs` | CPU, memory, load, uptime for the status page, per platform |
+| `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, the client's address, the WebSocket protocol |
+
+### tmux
+
+- **Running it**: the `tmux` program is found once (on `PATH`, then `~/.local/bin` and `~/bin`) and
+  run by its path, since a service's `PATH` often lists folders before the one holding it.
+- **Discovery**: every socket in `${TMUX_TMPDIR:-/tmp}/tmux-$UID/`, listed on each refresh; a
+  socket that refuses `list-panes` is skipped.
+- **Panes**: `list-panes -a -F` with fields separated by `\x1f`: session, the `@mobimux-owned`
+  option, window, pane id and pid, current command and path, size, whether the pane is dead, the
+  four aside options, `window_activity` (when the window last had output, in seconds), the
+  `@mobimux-archived` option (set by `archive`, taken away with `set-option -u`), and
+  `session_created` (seconds; `chat.meta.created`, for the session page's uptime). Option values are
+  written with control characters replaced by spaces, so they read back on one line.
+- **New sessions** (`new-session -d … -- <argv>`): the program and its arguments as separate argv
+  entries, which tmux runs without a shell when there is more than one; session options are set
+  right after. An agent's arguments come from its plugin's `start_args(brief, prompt)` (both
+  plugins: `--append-system-prompt <brief>`, then the prompt, after `--` when it starts with a
+  dash); the brief is the store's `brief_for` of the labels asked for, which go on the new
+  session's key once it exists.
+- **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only.
+- **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
+  `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
+  for history when a terminal opens.
+- **Sizing** (measured on tmux 3.6): owned sessions are created at 100×40 with
+  `window-size manual` and resized with `resize-window` to the viewer's screen. Attached sessions
+  are never resized; the browser scales them.
+- **Edited prompts** (`edits.ts`): the page puts the note before the text, as the first two
+  lines: `[Edited message] It replaces my earlier message, which began: <quote>` and `Answer this
+  version, even if you answered that one.`, then a blank line. The quote is the earlier text on one
+  line, cut at 100 characters. `splitEdit` reads them back for the bubble, after `splitAttachments`
+  takes the files' lines off the end. The composer's mark is kept per pane in local storage
+  (`mobimux.draftEdit.<pane>`) beside the draft. A prompt taken back while on its way is marked only
+  when `withdrawn` says it was typed. Nothing on the server knows about edits.
+- **Input**: text goes in as one bracketed paste (`load-buffer -` then `paste-buffer -p -d`, with a
+  uniquely named buffer), and Enter as a separate `send-keys Enter` 150 ms later. Keys from the key
+  bar and the keyboard in terminal mode go as hex bytes (`send-keys -H`), which carries UTF-8.
+  Never type a prompt as one raw burst: agents read a fast burst as a paste and swallow its Enter.
+- **Submit check**: after a prompt, re-read the agent's input box (the plugin's `input_text`) at
+  1.5, 3, 6, 12, and 25 s, and press Enter again while it still holds the start of the prompt.
+  Some agents ignore Enter for tens of seconds after their input box first draws (Claude Code,
+  measured by Codeman); this covers it. An agent whose plugin reads no input box gets no check.
+- **Exactly-once input**: each browser keeps a client id and a sequence number, and keeps each
+  prompt in local storage until the server acknowledges it. The server's ledger (`actions.rs`)
+  settles each recent sequence number per client once, as typed or withdrawn (the last 200): a
+  repeat is dropped, and a prompt withdrawn before it arrived is never typed. A prompt that failed
+  is forgotten, so sending the same number again tries again. Per number rather than a high-water
+  mark, so prompts can be retried or withdrawn in any order.
+- **Dialog answers**: the choice is sent only if a fresh capture still shows a dialog with the same
+  signature (question and options).
+
+### Process tree
+
+- `pane_pid` from tmux, then descendants from one process-table scan per refresh, shared by all
+  panes. The walk is breadth first, capped at 256 processes and depth 8, so a fork bomb in a pane
+  cannot stall mobimux.
+- Each descendant is offered to every plugin's `matches`; the first match makes the pane an agent
+  pane.
+
+### Agent plugins
+
+Compiled in, one folder per agent under `src/agents/`, behind one trait. Adding an agent is a new
+folder plus a line in `registry()`; nothing outside the plugins names an agent or branches on one,
+the page included, so one agent's plugin changes without touching another's. Shared code a plugin
+may use: `agents/kit.rs` (transcript helpers), `screen.rs` (screen layouts), `procs.rs`.
+
+```rust
+trait AgentPlugin: Send + Sync {
+    fn id(&self) -> &'static str;                  // "claude", "pi"
+    fn matches(&self, p: &Proc) -> bool;
+    fn command(&self) -> &'static str;             // what to run in a new session
+    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String>; // labels' brief, first prompt
+    fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents
+    fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
+    fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
+    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>; // fork, read-only
+    fn suggest_command(&self) -> &'static str;     // the default command line for suggestions
+    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>); // {model}, {small_model}
+    fn suggest_env(&self, pid: u32) -> Vec<(String, String)>;   // default: none
+    fn clear_command(&self) -> Option<&'static str>;
+    // How the agent's screen reads; each defaults to "draws none".
+    fn dialog(&self, screen: &str) -> Option<Dialog>;     // a numbered question to answer
+    fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
+    fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
+    fn usage_note(&self) -> &'static str;          // where its token figures come from
+}
+
+trait Transcript: Send {
+    fn feed(&mut self, line: &str);
+    fn events(&self) -> &[Ev];
+    fn epoch(&self) -> u64;                        // changes when earlier events were replaced
+    fn usage(&self) -> &Usage;                     // tokens used, kept up to date by feed
+    fn title(&self) -> Option<&str>;               // the conversation's title, if the file names one
+}
+```
+
+`Usage` is `{model, context, window, requests, total: {input, cache_read, cache_write, output},
+cost, working_secs}`. `context` is the latest reply's input, cache and output tokens summed (what
+the next request starts from), None after a compaction until a reply says. `working_secs` comes
+from `TurnClock` (`agents/events.rs`), which each plugin feeds a record's time (its top-level
+`timestamp`, read by `utc_millis`, a dependency-free RFC 3339 UTC parser) with the events that
+record added: a new `User` event closes the turn under way and starts one; any other event moves
+the turn's end; records that add nothing do not. pi feeds each entry once, whatever branch it is
+on, as it counts tokens. The view sends it as
+`chat.usage` whenever it changes.
+
+`locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
+principle 4). Every plugin produces the same events, so the UI never branches on the agent:
+`user`, `assistant` (Markdown), `thinking`, `tool` (id, name, one-line summary, input, diff),
+`result` (call id, text, error), `status` (a note in the flow), and `error` (a failed request,
+shown in red). Long inputs, results, and diffs are truncated at a few thousand characters.
+
+Each agent's own details (where its files are, how they read, its screen, the version checked)
+are in its folder: [Claude Code](src/agents/claude/README.md), [pi](src/agents/pi/README.md).
+[src/agents/README.md](src/agents/README.md) says how to add one.
+
+### Screen reader (fallback chat)
+
+- Reads `capture-pane` output, not the raw stream (agents repaint in place).
+- Box-drawing tables (`┌─┬─┐`, `│`, `├─┼─┤`, `└─┴─┘`, and the ASCII `+---+` form) become table
+  blocks with their cells (multi-line cells joined); the rest stays text blocks.
+- Dialogs come from the plugin's `dialog` (`screen::numbered_dialog`: in the last 30 lines,
+  options numbered 1..n with the agent's marker on one of them). The dialog's signature is checked
+  again before an answer is sent.
+- **tmux history is not enough** (measured on tmux 3.6): pi runs on the alternate screen, so tmux
+  keeps no history for it (`history_size=0`). Claude Code runs on the normal screen, limited by
+  `history-limit` (2000 lines by default), and in-place repaints can leave duplicate rows. Chat from
+  the screen therefore shows the current screen only; see Later.
+
+### Monitor
+
+Every 1.5 s, or at once when an action asks: list sockets and panes concurrently, scan the process table,
+find each pane's agent, count agents per (plugin, folder), locate all agents in one blocking task,
+capture each agent's screen and hash it. A screen is captured again only when its window's
+`window_activity` is at or after the second its last capture started (activity counts whole
+seconds); otherwise the last capture still stands, so idle agents cost one `list-panes` per
+server and no `capture-pane`. Each agent with a transcript gets a preview line: the
+last 64 KiB of the transcript run through a fresh parser, re-read only when the file's length
+changed (one cached entry per live transcript), and the full text of the last reply found there
+(up to 4000 characters), for notifications, and whether the transcript ends in a failed turn: its
+last event other than thinking and notes is an error or an interruption (`AgentRec.failed`). Each
+agent also carries its process as `(pid, start time)`. State: a dialog on screen or a reported asking state is
+**asking**; otherwise the reported state; otherwise **working** if the screen changed in the last
+3 s, else **idle**. The tree is published on a `watch` channel, so every page gets the latest and
+nothing queues.
+
+**Context, times and unread** (for the home page): the preview's tail parse also gives the
+latest reply's context tokens over the model's window (`Transcript::usage`), as a whole percent
+(`AgentRec.context`; none when the tail holds no reply, or after a compaction). `Clock` keeps, per
+agent key, the state and when it began (`since`) and a hash of the preview line and when it last
+changed (`active_since`), whole seconds since the epoch, in memory only: tmux and the transcripts
+do not record state changes. An agent met for the first time takes its transcript's modification
+time for both (for `since` only when not working: then the first sight). Back to working within
+`PAUSE_SECS` (4 s) of stopping resumes the earlier `since`, so a pause between tool calls does not
+restart it. `mark_unread` sets `unread` for an idle agent (not an aside) whose `reply_mark` differs
+from the store's seen mark for its transcript; `Store::keep_seen` first gives each transcript it
+has no mark for its current one (empty when the conversation has no reply yet), so only later
+replies count, and writes only when it added one. The page counts times by the server's clock:
+`hello` carries `now`.
+
+**Terminal footer** (the plugin's `footer`; for both agents `screen::below_ruled_input`: the
+non-empty lines below the last of the two rules that frame the input box, at most 6 of 300
+characters), read from the screen the monitor already has and kept as `AgentRec.footer`; `chat.meta` carries it as
+`footer` (empty for subagents). The page shows it under the composer unless the chat is read
+from the screen; `mobimux.showFooter` = "0" in localStorage hides it.
+
+### Store
+
+`${XDG_STATE_HOME:-~/.local/state}/mobimux/state.json` (folder `0700`, file `0600`), written whole
+through a temporary file and a rename on every change, and rolled back in memory if writing fails.
+It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
+after the session ends, so a session started again under the same name gets them back), each label's
+brief (`briefs`; empty ones, and those of labels gone, are dropped on every change), the pinned
+session keys (`pinned`, moved by a rename like labels), the settings: the theme, the saved prompts,
+suggested prompts (on or off, and each agent's command when changed), and the start templates
+(`{name, agent, dir, session, labels, prompt}`, at most 20, replaced by name; their labels follow
+label renames and deletions, and saving one creates its labels), and `seen`: the mark of the latest
+reply the user saw, by transcript path (at most 200; past that, those of conversations not open are
+dropped). A change that leaves the data as it was writes nothing. Renaming a session from mobimux
+moves its key. The tree carries all of it, so a change is a store write plus a monitor refresh, and
+every page sees it.
+
+```json
+{ "labels": ["later", "work"],
+  "sessions": { "default/api": ["work"] },
+  "briefs": { "work": "use pnpm, never push to main" },
+  "pinned": ["default/api"],
+  "settings": { "theme": "contrast", "prompts": ["continue", "run the tests"],
+                "suggest": { "on": true, "commands": {} },
+                "templates": [{ "name": "Reviewer", "agent": "claude", "dir": "/home/me/api",
+                                "session": "", "labels": ["work"], "prompt": "review the diff" }] },
+  "seen": { "/home/me/.pi/agent/sessions/…/x.jsonl": "3f2a9c0d5e7b1a46" } }
+```
+
+### Notifications
+
+- **Key**: `<state folder>/pki/vapid.pem`, a P-256 private key (PKCS#8 PEM), made on first start
+  (`pki/` `0700`, file `0600`, a file found readable by others is made private with a warning).
+  Its public half goes to pages in `hello.push_key`; browsers subscribe against it, so a new key
+  ends every subscription (pages notice the key changed and treat notifications as off).
+- **Subscribers**: `<state folder>/push.json` (`0600`), each `{endpoint, p256dh, auth, prefs,
+  sessions}` with `prefs {asking, replies, stopped}` the defaults and `sessions` the sessions with
+  their own, by session key (`store::session_key`, `<server>/<session>`, as labels), at most 200
+  (keys up to 300 bytes); at most 20 subscribers. A note is sent to each subscriber whose settings
+  for its session (`notify::session_of`, from the pane: its own, else the defaults) want it.
+  Subscribing again keeps `sessions`; a rename moves them (`Push::rename_session`, beside the
+  labels). `chat.meta` carries the session's key as `notify_session` (null for subagents and agents
+  outside tmux), for its menu to find its settings in `push_state`. Endpoints must be `https` on a
+  known push service (`fcm.googleapis.com`, `push.services.mozilla.com`, `push.apple.com`,
+  `notify.windows.com`, and their subdomains), so a page cannot make mobimux send requests
+  elsewhere. A `404` or `410` from the push service drops the subscriber.
+- **Sending**: the payload is JSON `{kind, pane, title, body, agent, at}` (body cut to 300
+  characters, Markdown marks dropped, table rows as cells joined by " · "), encrypted with
+  `aes128gcm` for the browser, posted with `TTL` 12 h, `Urgency` high for asking, a `Topic` per
+  pane (a newer push replaces one still waiting), and `Authorization: vapid t=<ES256 JWT>, k=<key>`
+  (`aud` the endpoint's origin, `exp` 12 h, `sub` the project's address). Sends run in their own
+  task.
+- **What notifies** (`notify.rs`, after each monitor scan): a pane's first sighting only sets the
+  baseline. Then: asking after not asking; a new last-reply hash (a reply); working, then idle for
+  4 s (a stop), with the reply if it changed since the work began, otherwise the preview line;
+  `repeats_reply` marks a stop whose reply was already sent, which subscribers to replies skip.
+- **Service worker**: `push` shows the notification with `tag` = pane and `renotify`, an avatar
+  drawn on an `OffscreenCanvas` (the title's first letter on a colour from its hash, as a data
+  URL), `badge-96.png` (white bubble on clear, for the status bar), and skips it when a visible
+  window shows that pane's chat, a subagent's, or its terminal. It asks each visible window its
+  route (`{t: "route"}` with a `MessageChannel` port; the page answers `location.hash`), since
+  Chrome keeps a client's `url` at the page's first URL through hash changes; no answer in 500 ms
+  falls back to that url. `notificationclick` focuses an open window and posts it `{t: "open",
+  url}`, or opens one. Opening a chat closes its notifications.
+- **Page** (`notifications.ts`): `PushManager.subscribe({userVisibleOnly, applicationServerKey})`
+  after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for
+  this browser's endpoint to show its switches.
+
+### Suggested prompts
+
+`suggest.rs`. After each poll of a pane's transcript (not a subagent's, not an agent outside
+tmux), `views::chat`, when suggestions are on and the agent is idle with a turn that ended in a
+reply (`last_turn`), asks `for_turn` with the turn's key (a hash of its prompt and reply). The first ask for a turn starts a job and answers nothing; later asks answer
+what came back, so every chat open on that conversation shares one run. `Cache` (in `App`, by
+transcript, at most 64, finished ones dropped first) holds each conversation's latest turn; at
+most 2 jobs run at once. A job splits the command line (`settings.suggest.commands[agent]`, else
+`AgentPlugin::suggest_command`) with `split_command` (shell quoting, no shell), fills `{model}`
+and `{small_model}` from `suggest_models` (Claude Code: the reply's model, `haiku`; pi:
+`provider/model`, and the provider's cheapest text model by input price in
+`~/.pi/agent/models-store.json`), runs it in `<state folder>/suggest` (0700, made so if it is
+not) with `suggest_env` (Claude Code's `CLAUDE_CONFIG_DIR`), writes the instructions, saved prompts, the prompt (first
+2,000 characters) and the reply (last 6,000) on stdin, and waits up to 60 s. `parse` keeps 3
+lines without list marks or quotes, none repeated or saved. Failures are logged and give none.
+`chat.suggest {items}` goes to the page when they change (empty while working). Claude Code's
+default uses `--setting-sources project` so user hooks, plugins and settings do not load in the
+empty folder (a login through an `apiKeyHelper` in user settings needs the command changed);
+pi's turns everything off by flag. The command line is the user's to set, from the logged-in
+page: no more than the terminal view already allows.
+
+### Queue
+
+`queue.rs`, run after each monitor scan, in memory: per pane, the prompts, the agent process they
+were queued for, and whether held and why. A scan sends the head once the agent has
+been idle for 4 s, and, after a send, only once the agent worked and stopped again or 15 s passed
+without it working. Before sending after a turn it checks `failed`: set, the queue is held. A
+different process in the pane holds it too; a pane missing for 10 s drops it. Each hold makes a
+`Kind::Held` note (sent to "Needs you" subscribers). Sends go through `actions::prompt` under the
+ledger name `queue` with the item's id as sequence number, so the usual submit check applies and
+none is typed twice; a failed send holds the queue. Messages: `queue_add {pane, text}` (a failure
+answers `queue.failed {pane, text, error}`, and the page puts the text back in the composer),
+`queue_take {pane, id}` → `queue.taken {pane, id, text}` (refused while that item is being
+typed), `queue_send {pane, id}` (types it now; refused if the agent changed; a failure returns
+the text in `queue.failed`), `queue_resume {pane}` (refused if the agent changed). `chat.meta`
+carries `queue: {items: [{id, text}], held} | null`.
+
+### Agents outside tmux (view only)
+
+`monitor::outside_agents`: the user's agent processes (`procs::owner`) that have run 30 s, with
+no tmux pane process or tmux server among their ancestors (`ProcTable::has_ancestor`, up to 64
+levels; deeper counts as inside), oldest first, at most 20. They are most likely run by another
+application, so mobimux treats them with the lightest touch, as a reader only:
+
+- **Never**: typing, keys, signals, resizing, opening its terminal, answering its prompts,
+  asides (a fork writes a new session file into the agent's own session directory, where the
+  application that runs it would find it), or any write in the agent's folders or its session
+  directories. No offer to move it into tmux.
+- **Reads**: only what the scan already reads (the process table), the agent's own records (Claude
+  Code's `~/.claude/sessions/<pid>.json`, the pi extension's receipt) through `locate` with
+  `records_only` (no folder guessing for pi: without a receipt it is not listed), the end of its
+  conversation when its length changes (the preview), and the whole conversation while its chat is
+  open. Its state is what its records report, else working while the conversation grew in the last 3
+  s (the file's modified time).
+- **Kept apart**: `App::outside`, keyed `proc:<pid>-<start time>`, never in the panes map. Every
+  action, the queue, notifications and Needs you read the panes map, so none can reach one;
+  `views::chat` reads it as `Target::Outside` (no screen, queue, footer or commands; `outside:
+  true` in `chat.meta`), and `server::folders` uses its folder for file links.
+- **Shown**: `Tree.outside`, a collapsed group at the end of the home page; `asking` shows as
+  "waiting". Its chat is read only like a subagent's (`readOnly` in `chat.ts`), with a note in
+  place of the composer, and no terminal link.
+
+### Asides
+
+An aside is an owned session started with the plugin's `aside_args` in the main agent's folder, on
+the main pane's tmux server, named `aside-<session>-<4 digits>`. Its first prompt, built by the
+server, quotes the reply's prompt and then the reply (each up to 1500 characters) and asks not to
+change files; chat recognises that prompt by its `Aside: ` start and its `Question: ` line, and
+shows its last quote (the reply). The session options name
+the transcript it was forked from, which identifies the main conversation even if that agent moves
+to another pane, and the reply's index among its events (`at`). `chat.meta` of a main conversation
+lists its asides (pane, at, question, state, unread); chat shows each under the reply at `at`, or,
+for an `at` that is not a reply in view, under the first reply in view after it in the same turn; an aside's lists the main pane, if open.
+The tree nests the same list under each agent pane that is not itself an aside, and marks an
+aside session `aside` (left out of the top level) only while its main conversation is open in
+some pane.
+**Unread**: `@mobimux-aside-seen` holds a hash of the aside's preview line when the user last
+viewed it idle; an idle aside whose preview is an answer (not the user's prompt) with another hash
+is unread.
+
+### Server and protocol
+
+- Binds `127.0.0.1:7820` by default. Another address requires `--allow-plain-http` (for an HTTPS
+  proxy on another machine).
+- **Passkey lock** ([src/auth.rs](src/auth.rs), [web/src/passkey.ts](web/src/passkey.ts); design
+  and threats in [AUTH.md](AUTH.md)): webauthn-rs passkeys and `__Host-mobimux` login cookies in
+  `<state>/auth.json` (0600). `POST /auth/register/start {code}` → `{id, options}`,
+  `/auth/register/finish {id, name, credential}`, `/auth/login/start` → `{id, options}`,
+  `/auth/login/finish {id, credential}`; the finishes set the cookie. The relying party is the
+  `Origin`'s host. Always on: `/ws` sends `hello` then `locked` and closes for a page without an
+  unlocked login, and re-checks every 20 s and on `visible {on: true}`; `/upload` and `/file` answer
+  401. Every ceremony step is a try by its source (tailnet login, else client address); failures
+  set Fibonacci waits (answered 429), and unfinished ceremonies are capped per source. `mobimux enroll [--url]` asks the running server over `<state>/control.sock`, which answers a setup code and the `--allow-host` names, one per line; it prints the code and a QR code of `<url or https://first host>/#/setup/<code>`.
+  Logins' last-seen times are saved every minute and at stop, not on every page change.
+- **Funnel** (`funnel_refusal`, first in `guard`): Tailscale Serve sets `Tailscale-Funnel-Request:
+  ?1` on requests from Funnel and deletes any client copy, along with the identity headers
+  ([serve headers](https://tailscale.com/s/serve-headers); `addTailscaleIdentityHeaders` in
+  tailscale's `ipn/ipnlocal/serve.go`). mobimux listens on loopback, so only Serve can add it; on
+  another address, a client that adds it only gets itself refused. Without `--allow-funnel` such
+  requests get 403; with it, `/auth/register/*` still does. Serve also sets (replaces, never
+  appends) `X-Forwarded-For` to the client address, Funnel's included, which is why `Peer` takes
+  its first entry.
+- **Body limits**: `DefaultBodyLimit` of 64 KiB for every route. `/upload` takes the body as a
+  stream, checks the lock, then reads at most 25 MiB (`uploads::MAX_BYTES`), so a locked request
+  never makes the server buffer a file.
+- **Log** (`tracing` to stdout, colours only on a terminal; `RUST_LOG` overrides
+  `mobimux=info`): starts and stops, passkeys set up or removed, failed passkey tries with their
+  source, refused hosts and origins, uploads saved (their paths), notifications sent, and errors.
+  Never login cookies, setup codes, passkeys, push endpoints (reqwest errors are logged without
+  their URL) or prompts. Notifications no phone wants, and requests refused from Funnel, only at
+  debug.
+- **Stopping**: Ctrl-C or SIGTERM saves what is only in memory and exits at once; it does not wait
+  for connections to close, since open pages hold their WebSockets indefinitely.
+- Every request is checked by `Host` against an allow list (`localhost`, `127.0.0.1`, `::1`, and
+  each `--allow-host`), and the WebSocket upgrade and every request that is not GET or HEAD also by
+  `Origin` (which must be present), which closes off DNS rebinding, cross-site WebSocket use and
+  cross-site uploads. Responses carry a strict Content-Security-Policy (no inline script, no
+  `eval`; images from the page, `data:` and `blob:` for upload previews), `nosniff`, and
+  `no-referrer`.
+- `POST /upload?name=<file name>` with the file as the body (at most 25 MB; 413 past it)
+  saves it as `<state>/uploads/<secs>-<n>-<safe name>` (0600, folder 0700) and answers
+  `{"path": …}`; each upload first deletes uploads older than 14 days. HTTP rather than the
+  WebSocket, so a large file streams without framing of our own. The composer uploads each file when
+  it is picked or pasted, and the prompt names them in trailing `Attached: <path>` lines, which the
+  chat splits back out to show chips and to edit a prompt again.
+- **`POST /answer {pane, n, sig}`**: answers a prompt for a notification's button (the service
+  worker has no WebSocket), as the `answer` message does: 204, 401 when locked, 409 when that
+  prompt is no longer on screen. A push for `Kind::Asking` carries `answers` (the prompt's first
+  and last options, `{n, title}`, titles cut at the first comma or bracket and at 24 characters)
+  and `sig`; the service worker shows them as notification actions `answer:<n>`.
+- **`GET /file?pane=&path=[&download=true]`** ([src/files.rs](src/files.rs)): a file from disk,
+  for an unlocked login only (401 otherwise). The path is resolved like completion's (the agent's
+  cwd, else the pane's, else home; `~/`; absolute). Only regular files (links followed): folders,
+  devices and pipes are 404. The kind comes from the first 8 KiB: a signature (`infer`), else UTF-8
+  text without NULs (with the extension's text kind, or `text/plain`), else the extension, else
+  `application/octet-stream`. One `Range` (`bytes=a-b`, `a-`, `-n`) answers 206, outside the file
+  416; several ranges get the whole file. The body streams in 64 KiB reads. `Content-Disposition`
+  is `inline` (or `attachment`) with the UTF-8 name; `Cache-Control: private, no-cache`. Its own
+  CSP, `sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src
+  'unsafe-inline'`, replaces the page's: the file is a document of an opaque origin with no
+  script, so HTML or SVG an agent wrote cannot act as mobimux with the login cookie.
+  `SameSite=Strict` keeps another site's link or image from carrying the cookie.
+- Assets come from the embedded set only; paths without an extension get `index.html`. Hashed
+  assets are cached as immutable, everything else `no-cache`. The build writes a Brotli (`.br`)
+  and a gzip (`.gz`) copy of each script and style sheet (`precompress` in `vite.config.ts`, with
+  Node's `zlib`); `asset` sends one the request's `Accept-Encoding` takes (not `q=0`), Brotli
+  first, with `Content-Encoding` and `Vary: accept-encoding`. `/agent-icon/<id>.svg` serves a
+  plugin's icon.
+- **The client's address**: the peer address, or, when the peer is loopback (Tailscale Serve on
+  the same machine), the first `X-Forwarded-For` entry and the `Tailscale-User-Login` header.
+  Headers from any other peer are ignored.
+- One WebSocket per page carries JSON, at most 1 MiB per message. A page has at most one open view.
+  Client → server (`t`): `chat {pane, sub}`, `older {before}`, `term {pane}`, `unview`, `fit {pane,
+  cols, rows}`, `keys {pane, data}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
+  `answer {pane, n, sig}`, `create {agent, dir, name, labels, prompt}` (empty name and prompt for
+  none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
+  {pane, labels}`, `label_create {name}`, `label_rename {from, to}`, `label_delete {name}`,
+  `label_brief {name, brief}`, `template_save {template}`, `template_delete {name}`, `theme
+  {theme}`, `suggest {on}`, `suggest_command {agent, command | null}`, `status`, `aside {pane, at,
+  prompt, reply, question}`, `seen {pane}` (the open chat showed the agent's latest reply: an
+  aside's mark goes in its session
+option, any other's in the store by transcript), `export`, `ping`, `push_subscribe {endpoint, p256dh, auth, prefs}`,
+  `push_prefs {endpoint, prefs}`, `push_session {endpoint, session, prefs | null}` (null: follow the
+  defaults), `push_unsubscribe {endpoint}`, `push_get {endpoint}`,
+  `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane, text}`, `look {pane, paths}` (at
+  most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`,
+  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, push_key, now}` (first, on every connection),
+  `tree` (with labels, settings including the saved prompts, and each agent's `dialog`),
+  `chat.meta`, `chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown),
+  `chat.usage {usage}`, `chat.suggest {items}`,
+  `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`, `status`, `pong`, `push_state
+  {endpoint, prefs | null, sessions | null}`, `push_tested`, `locked`, `auth_state {keys, rule}`, `auth_code {code}`, `completions {pane, text, items}`,
+  `found {pane, files: {path: {mime, size} | null}}`, `devices {this, live, past, keys}` (connections: `{id, device, key, ip, user, user_agent, since, until}`).
+- `status` samples CPU for 250 ms in its own task, so the connection keeps serving meanwhile.
+- **Devices** (`devices.rs`): every unlocked connection is registered when it opens (`opened`: the
+  passkey's id and name for its login, `Auth::key_of`; the address and tailnet login as `Peer` reads
+  them; the `User-Agent`, cut at 300 characters) and moves to the history when it ends (`closed`),
+  which `remember` merges into the newest entry when it is the same device, address and user agent
+  back within 5 minutes, and caps at 10. The history is written whole to `devices.json`
+  (`write_private`) on each end; open connections live only in memory. Every new connection, locked
+  or not, logs an `info` line `new connection` with `ip`, `device`, `key` (`auth::short_key`, the
+  first 8 characters, as the pages show it), `user` and `user_agent` (the subscriber's timestamp is
+  UTC). `devices` asks for both lists, the asking connection's id, and the ids of the passkeys there
+  are (`keys`, so the page offers removal only for those; it removes with `auth_remove`, and the 20
+  s lock check locks that passkey's other connections); the page (`devices.ts`) asks every 3 s, and
+  names browsers from the user agent itself.
+- **Updates**: `hello {build, script}` names the server's build (a hash of the program file's size
+  and modification time and the page's main script) and the main script's path in the embedded
+  `index.html`, whose file name carries a content hash. A page is out of date when that script is
+  not the one it runs (`import.meta.url`), or when the build differs from the first one it saw;
+  `watchForUpdate` (`update.ts`, started once by `main.ts`) then appends a fixed bar to `body`
+  (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
+  `body.has-update` and `--update-h` (its height, again on `resize`), which moves `#app`, the
+  session page and full-screen boxes down; a tap asks the service worker to update and reloads.
+- **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to
+  visible, `online`, and a `pageshow` from the back-forward cache, the page sends `ping` and starts
+  a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox.
+  Types are written by hand on both sides (`agents/mod.rs`, `web/src/types.ts`).
+
+```json
+→ {"t":"chat","pane":"default:3","sub":null}
+← {"t":"chat.meta","pane":"default:3","agent":"claude","state":"working","source":"transcript",…}
+← {"t":"chat.reset","start":312,"events":[…150 events…]}
+← {"t":"chat.append","events":[{"k":"tool","id":"toolu_01","name":"Bash","summary":"cargo test"}]}
+→ {"t":"prompt","pane":"default:3","client":"c-7f2","seq":42,"text":"run the tests again"}
+← {"t":"ack","client":"c-7f2","seq":42,"ok":true}
+```
+
+- **Chat view** (every 400 ms): follows the transcript from a byte offset in a blocking task,
+  reading to the end 1 MiB at a time (partial lines kept for the next piece, truncation restarts
+  it), sends the last 150 events, then appends; earlier events in pages on request. Without a
+  transcript it sends the screen's blocks when they change.
+- **Terminal view** (every 100 ms): sends 2000 lines of history once, then the screen with colours.
+  After the first frame only changed rows are sent.
+
+### Performance
+
+In order: how soon the phone shows something, then CPU, memory and disk on the server.
+
+- **What the phone downloads**: the terminal emulator (xterm.js, most of the code) is its own
+  chunk, imported when a terminal view first opens; scripts and styles go compressed. Opening a
+  chat fetches about 85 KB (the scripts are 565 KB uncompressed); the terminal adds about 72 KB
+  once. The service
+  worker keeps them, so later opens fetch nothing but the page.
+- **Opening a chat**: the transcript is parsed whole before the first page of 150 events goes out.
+  A 54 MB Claude Code transcript (3,769 events) parses in about 0.2 s in a release build; the
+  page gets about 130 KB.
+- **Idle cost**: each 1.5 s scan runs one `list-panes` per tmux server and a `capture-pane` only
+  for an agent whose window had output since its last capture (see Monitor), and reads each
+  process's `stat` once. Transcripts are followed from an offset, never re-parsed on change.
+- No per-client queue grows without bound: views send into a bounded channel, and the tree is a
+  latest-value channel, sent only when it changed.
+- **Disk**: nothing is written while nothing changes: the store, logins (last-seen at most once a
+  minute), the push files and uploads are written only when they change.
+- Measured on Linux (one tmux server with three agents, one of them working; about 400
+  processes; one phone connected): about 0.4% of one core over a minute, 78 tmux runs a minute
+  (one `list-panes` per scan, and captures of the working agent only), about 7 MB resident just
+  after start, and no disk writes in two minutes.
+
+## Frontend
+
+- **TypeScript** (strict), plain DOM with a small `h()` helper, no UI framework. Built with Vite.
+- **Layout**: `#app` is `position: fixed; inset: 0` (the visible window), not `100dvh`: in an
+  installed app on Android, Chrome sometimes resolves `100dvh` to the whole screen while the window
+  is shorter, which put the composer under the gesture bar (seen on a Pixel 7 Pro: dvh 882 px,
+  window 826 px). The viewport's `interactive-widget=resizes-content` shrinks the window for the
+  keyboard.
+- **Themes** (`theme.ts`): `data-theme` on the root element picks a set of colour variables on
+  `:root[data-theme=…]` (`store.rs` lists the allowed names); "system" resolves to dark or light
+  from `prefers-color-scheme` and follows its changes, and the browser's theme colour follows. 8 bit
+  also reshapes things (square corners, outlines, shadows, bevels, the periwinkle header and pastel
+  rainbow, blinking blocks) in its own `theme-8bit.css`, every rule scoped to its `data-theme`; it
+  adds no font or image, so nothing new is fetched.
+- **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): 120 ms after typing
+  pauses, the word at the cursor goes as `complete {pane, text}`; the server reads the folder it
+  points into (relative to the agent's working folder, else the pane's; `~/` from `$HOME`) in a
+  blocking task, at most 5000 entries, and answers `completions {pane, text, items: [{text, dir}]}`
+  (at most 40, sorted ignoring case). An answer for a word no longer at the cursor is dropped.
+- **Flashes** (`chat.ts`): `flash(el)` restarts a CSS animation (`.flash`: strong at once, fading
+  out over 1 s). `flashForState` compares each `chat.meta` state with the last shown (none before
+  the first, so opening a chat never flashes): to `asking` with no answer box, or to `idle`, the
+  latest agent bubble, 800 ms later, as the reply ending a turn can follow the
+  state by one chat poll. `renderDialog` flashes a new question. A question with the same
+  signature back within `REDRAW_MS` (3 s) of leaving is a redraw (an agent clearing its screen
+  between scans): not re-rendered, so not flashed and its tapped buttons stay disabled; later, it
+  is a new question.
+- **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
+  not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
+  as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
+  on Android either cancels a held press.
+- **Home page** (`tree.ts`): rows go into groups by `state` and `unread`, each sorted by `since`,
+  newest first, when sorting by what needs you (`mobimux.sort` in localStorage = `status`);
+  otherwise one list, by name (`Intl.Collator`, numeric, the default, stored as no key) or by
+  `since` (`recent`); pinned sessions (`session.pinned`) first in either. `listed` gives the
+  agents in that order, leaving out archived sessions (`session.archived`), whose rows go under
+  the `archived` fold (kept open in `mobimux.openGroups`, like the others).
+  Agents in state `asking` show their `dialog` under their row (asides asking get a row of their
+  own too); a tap sends `answer`. Signatures answered are kept until that
+  prompt leaves the tree, so a repaint does not offer it again. Times are elements with
+  `data-kind` and `data-since`, re-texted every second from `conn.serverNow()`. A tree that
+  arrives while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since
+  redrawing would take the row from under the gesture. The label chips (`.label-bar`) sit between
+  the header and the scrolling list. The welcome's recent starts are `mobimux.recentStarts` in
+  localStorage, the rows tip's dismissal `mobimux.tipRows`. The start sheet (`openNew`) sends
+  `create` with the ticked labels and the prompt, shows `briefOf` the labels (`labels.ts`, from
+  the tree's `briefs`), and saves templates with `template_save`. `attachCommand` builds the
+  `tmux attach` line from the tree (`-L` for a server other than `default`, the pane label as
+  target, quoted for the shell when needed); `continueOnComputer` copies it.
+- **Row gestures** (`rowgestures.ts`): pointer events, with window listeners for the rest of a
+  press. A press past 10 px sideways (1.2 × more than down, not within 24 px of the screen's side)
+  is a swipe, otherwise past 10 px a scroll left to the browser (rows are `touch-action: pan-y`);
+  450 ms still is a hold. Once swiped, held or dragged, a non-passive `touchmove` cancels the
+  page's scrolling. Released: a swipe left past half the actions' width stays open (its key kept
+  across redraws), right past 96 px replies; a hold selects; a drag drops on the element
+  under the finger with `data-drop-label` (`elementFromPoint`, the ghost being
+  `pointer-events: none`), and scrolls the chips near their ends. The click after any of these is
+  swallowed. Replying sets `mobimux.reply` in sessionStorage, which the chat takes to focus its
+  composer. While the page is selecting (`selecting()`), a tap selects instead and a sideways
+  press scrolls.
+- **Selection mode** (`tree.ts`): the selected rows' pane keys, null when not selecting; each row
+  wrapper carries its key (`data-key`), so selecting re-styles the rows in place, without a
+  redraw (one in the middle of a gesture would wait). Entering pushes a history entry
+  (`{select: true}`), so the back gesture leaves; leaving otherwise takes it back, and resolves on
+  its `popstate`, so a sheet opened next is not closed by it. Actions resolve the keys against the
+  latest tree to sessions, each once; keys whose panes are gone drop out at each redraw.
+- **Saved prompts** (`chat.ts`, `settings.ts`): `settings.prompts` from the tree, as chips above
+  the composer while it is empty; a tap is `conn.prompt` (the outbox, as for typed prompts), a long
+  press fills the composer. Settings sends the whole list as `prompts {prompts}`; the store trims,
+  drops empties and repeats, and holds at most 12 of at most 500 characters, defaulting to
+  "continue", "run the tests", "commit this", "/model", "/thinking", "/mcp", "/restart",
+  "/reload" until set.
+- **Read aloud** (`speak.ts`): `speechSynthesis` with the reply's rendered text (code blocks,
+  tables and images named instead), in pieces of about 220 characters at sentence ends, since
+  Chrome on Android cuts long utterances. One reader at a time; leaving the chat cancels it.
+- **Swipes** (`chat.ts`): touch listeners on the scroller start a swipe for one finger not within
+  24 px of the screen's side, not on a `.zbox` that overflows or is zoomed (its own pan handles
+  it), and with no text selected. Past 12 px it is sideways when 1.5 × more across than down; then
+  a non-passive `touchmove` cancels scrolling and `.chat-wrap` follows at half the finger's travel,
+  fading; released 80 px or more right, `location.hash = "#/"`, left, the session page opens;
+  either way the wrap's transition springs it back.
+- **Session page** (`sessionpage.ts`): built once per chat from what the chat hands it (its meta,
+  usage, a new-aside starter for the latest reply, fill, `typeCommand`, `endSession`,
+  `shareConversation`, `chatControls`, and the chat's notification box), and appended to `body` as a
+  fixed overlay (`.session-page`, `z-index` under sheets), so the chat underneath keeps its scroll
+  and connection. Opening pushes a history entry (`{sessionPage: true}`); a `popstate` to an entry
+  without it, or a `hashchange`, closes it, so sheets opened over it close first. While open it
+  re-renders on chat meta, usage and tree messages when what it shows changed (one key of meta,
+  usage, the session and briefs), and a 1 s timer rewrites only the `data-from` time (Up, from
+  `chat.meta.created`, by `conn.serverNow`). Cards, in order: Chat, Session (actions with icons),
+  Stats, Asides, Labels and brief. Its own swipe
+  right (same rules, no `.zbox` exception) goes back. Working time is `Usage.working_secs`; tokens
+  sent are `input + cache_read + cache_write`, received `output`.
+- **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
+  is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
+  the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
+  and • while `bubbleAtTop` finds a bubble starting above the view (two `elementFromPoint` probes at
+  the view's top edge: left, for replies, and right of centre, clear of the up jumps, for prompts).
+  ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
+  scroller's content (`z-index` above zoom boxes' buttons). `land` puts a message just under the up
+  stack (or the top, when it is empty): ↑ lands the last `.msg.user` above the view, • the bubble
+  found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out (cubic) over 220 ms plus 1
+  ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a touch or wheel on the
+  scroller cancels it, a new jump first finishes it (`finishGlide`), and `prepend` shifts its ends
+  by the height added. Following new messages stays instant (`scrollToBottom`). With no prompt
+  above, it sets `seek` and asks for the page before, and `prepend` carries on the jump once it
+  arrives; ⇈ asks for pages until the first, then scrolls to 0. A new `reset` drops the jump.
+- **Hands-free** (`handsfree.ts`): a controller the chat feeds its state, latest reply, a send
+  and an answer; `changed(state)` is called from the chat's state changes. It reads with
+  `speak.ts` (a counter tells its own reading's end from one stopped part way), listens once
+  with `speech.ts` (`once`: not continuous, so a pause ends it), and matches a spoken answer to a
+  dialog option by number word, digit, ordinal or the label's first words (`optionSaid`). It
+  holds a screen wake lock while on.
+- **Sharing in** (`public/sw.js`, `share.ts`): the manifest's `share_target` posts
+  `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
+  it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
+  per line, and each file's name and type) in the `mobimux-share` cache, which activation keeps,
+  and redirects to `#/share`. The page reads them back into `File`s, lists the agents, and hands
+  the picked chat the text and files in memory (`takeShared`), which it adds as if typed and
+  attached; the cache is dropped then, or on back.
+- **Setup links** (`passkey.ts`): `#/setup/<code>` is read when the module loads (before `main.ts`
+  routes) and on `hashchange` (its listener is registered first), replaced with `#/`, and filled
+  into the lock screen; a page that has had a tree (so is in) shows a toast instead.
+- **Files** (`files.ts`): paths are found in text by splitting at spaces, quotes, brackets and the
+  like, then keeping words with a `/` or an extension (trailing punctuation and `:line:col`
+  dropped; web addresses and folders skipped). `look` calls gather for 40 ms and go as one message
+  per 64 paths; files found are remembered for the page's life, misses are asked again next time.
+  A reply is linked when an `IntersectionObserver` first sees it near the screen; links go into
+  text outside code blocks (which zoom and pan), and files named only there become chips. Markdown
+  images have their `src` moved to `data-path` by `markdown.ts` (so nothing loads before the server
+  confirms an image) and get `/file` URLs from `linkFiles`. Viewers use `showFullscreen`
+  (`zoom.ts`), which the table expand button shares: images in a `Zoomer` opening at the screen's
+  width, text in a scrolling page (Range for the first 1 MiB). Other kinds open with
+  `window.open`; Share fetches the file into a `File` for `navigator.share`. Adding a viewer is a
+  case in `openFile`.
+- **Speech to text** (`speech.ts`): the browser's `SpeechRecognition` (continuous unless `once`,
+  interim results, the page's language); the composer shows the button only where it exists.
+- **Page errors** (`main.ts`): `error` and `unhandledrejection` show a toast and send
+  `{t: "page_error", text}` (stack, hash, user agent) for the server to log, queued until
+  connected. Chrome's benign "ResizeObserver loop" report is ignored.
+- **Views** by URL hash: `#/` tree, `#/chat/<pane>[/<sub>]`, `#/term/<pane>`, `#/aside/<pane>/<at>`
+  (a new aside: the reply and its prompt are handed over in session storage; `created` replaces the
+  page with the aside's chat), `#/status`, `#/devices`, `#/settings`, `#/share`.
+- **Drafts** (`drafts.ts`): the composer's text, saved per pane in local storage on every input and
+  cleared on sending; each tree drops the drafts of panes no longer in it. Text sent back from an
+  aside is appended to the main pane's draft, with a session-storage flag that asks for a review.
+- **Servers** (`servers.ts`): the phone's list of mobimux servers, in local storage as
+  `[{url, name}]` (each origin, and the host name its tree reports). Storage is per origin, so
+  switching opens `<url>#/servers=<encoded list>`; the new page merges the list into its own and
+  removes the fragment before routing. Fragments are never sent in requests, so no server stores or
+  sees the list. The server has no part in it.
+- **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the
+  Chat card's find, file, text size and switches, once per opening of the page. `chat.meta.commands
+  {clear}` comes from the plugin; the session page types them with the ordinary prompt
+  path. Not showing thinking or tool calls is a class on
+  the chat (`hide-thinking`, `hide-tools`), kept in local storage (`mobimux.showThinking`,
+  `mobimux.showTools` = `"0"`). **Find** walks the loaded list's text
+  nodes whose element is rendered (`checkVisibility`), and marks matches with the CSS Custom
+  Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older events
+  re-runs it, keeping the current match.
+- **Button icons** (`icons.ts`): inline SVG line drawings in the text colour, each button with a
+  title and an `aria-label`.
+- **Sheets** (`sheet.ts`): bottom sheets for forms, menus, and the label drawer. Each pushes a
+  history entry so the back gesture closes it; closing waits for that entry to go before an action
+  navigates. Only a tap that starts on the backdrop closes a sheet, and a click inside one counts
+  only after a press started inside it (keyboard clicks, `detail` 0, always count): with touch,
+  lifting the finger after the long press that opened a sheet makes a click under it, which would
+  otherwise choose what is there.
+- **Long press** (`dom.ts`): 500 ms without moving 10 px; it suppresses the browser's own menu and
+  the click that follows. Session rows use `rowgestures.ts` instead.
+- **Turns** (`chat.ts`): events group into turns at each user prompt, keyed by the prompt's event
+  index; a page of older events that ends mid-turn joins the turn the list starts with.
+  `chat.reset` carries `lead`, the index and text of the last prompt before the page, so a page that
+  starts mid-turn still gets that turn's status line. Each reply (assistant event) is kept by its
+  event index with its own footer of asides and actions. A turn's status line re-renders only when
+  its state or tool count changes, a reply's footer only when its asides do; all reply footers are
+  re-checked after a page of older events arrives, since a reply now in view may own an aside.
+- **Sharing**: the Web Share API (`navigator.share`), with a `.md` file for long text when the
+  phone can share files, falling back to the clipboard.
+- **Install**: `beforeinstallprompt` is caught at start and kept for the drawer's entry, which is
+  left out under `display-mode: standalone`.
+- **Markdown**: `markdown-it` with HTML off and `linkify`, output sanitized by `DOMPurify`; inline
+  code that is exactly one http(s) address (checked with `URL`) is wrapped in a link, since linkify
+  skips code; links open in a new tab with `noopener`. Agent output is untrusted. Tables and code
+  blocks go into zoom boxes.
+- **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
+- **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
+  `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
+- **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
+  - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
+    translate). It opens at a readable scale (natural size in chat, a remembered scale in the
+    terminal), never below the whole-width scale. Clamped so content cannot be lost off-screen.
+  - One finger: the first direction past a 10 px slop decides. Sideways pans the box (with
+    `preventDefault`); up or down is left to the browser (`touch-action: pan-y`), or scrolls the
+    terminal's scrollback. In full screen and the terminal, content taller than the box pans freely.
+  - Two fingers: zoom around their midpoint and pan; the page never sees them.
+  - Double tap: readable scale ↔ whole width. Edge fades show content beyond the box's edges.
+  - Text size in chat is the `--chat-font` custom property, set by pinch, A−/A+, or Reset
+    (`textsize.ts`).
+  - The viewport meta tag disables browser page zoom, since mobimux handles every pinch itself.
+- **App icons**: `public/mobimux.svg` (the favicon and the page's own logo); the manifest lists
+  PNGs only, as Android installs them most reliably: `mobimux-192.png` and `mobimux-512.png`, the
+  same bubble on a white square inside the maskable safe zone (`mobimux-512.png` serves as both
+  `any` and `maskable`), named after mobimux so no copy a browser kept from another program
+  served at the same address (an `icon-512.png`, say) stands in for them; rendered from the SVG
+  with headless Chrome. Chrome sends the chosen icon's bytes when it has the app packaged, so the
+  packaging server need not reach a private address.
+- **App identity**: the manifest's `id` is `/mobimux`, not the default (the start URL, `/`), so an
+  app installed earlier from the same address by another program is not taken for mobimux: Android
+  would keep that app's name and icon.
+- **Installable**: a web app manifest and a service worker (`public/sw.js`, only in a secure
+  context) that caches the app's own files, never conversation data: `/assets/` cache first (their
+  names change with their content), everything else network first. After a page loads from the
+  network, it drops cached `/assets/` files that neither the page nor its scripts name, so old
+  builds do not pile up on the phone.
+- **Offline input**: prompts wait in local storage with their sequence numbers, are re-sent on
+  reconnect, and are shown as pending bubbles until acknowledged (`ack`). One unacknowledged 15 s
+  after it was sent while connected is marked failed; Retry re-sends the same number. Edit marks it
+  withdrawn and sends `withdraw` (again after a reconnect, if needed); the server's `withdrawn
+  {client, seq, typed}` removes it, and `typed` means it was typed already.
+
+## Build and install
+
+- `rust-toolchain.toml` pins the stable channel with the `x86_64-unknown-linux-musl` target;
+  `.cargo/config.toml` names `musl-gcc` for aws-lc's C on the musl targets.
+- Build: frontend first (`npm ci && npm run build` in `web/`), then
+  `cargo build --release --target x86_64-unknown-linux-musl` on Linux or `cargo build --release`
+  on macOS, which embeds `web/dist/`.
+- Run behind `tailscale serve`. To start it with the machine on Linux, save this as
+  `~/.config/systemd/user/mobimux.service`:
+
+```ini
+[Unit]
+Description=mobimux
+
+[Service]
+ExecStart=%h/.local/bin/mobimux --allow-host your-machine.your-tailnet.ts.net
+Restart=always
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
+```
+
+and run `systemctl --user enable --now mobimux` (and `loginctl enable-linger $USER` once, so it
+runs while you are logged out).
+
+On a Mac, save this as `~/Library/LaunchAgents/mobimux.plist`, with `you` replaced by your user
+name (launchd does not understand `~`), and with the folder that holds tmux in `PATH`
+(`/opt/homebrew/bin` for Homebrew on Apple silicon):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>mobimux</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/you/.local/bin/mobimux</string>
+    <string>--allow-host</string>
+    <string>your-machine.your-tailnet.ts.net</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/Users/you/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+```
+
+and run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/mobimux.plist`. It starts when
+you log in.
+
+## Repository layout
+
+```
+Cargo.toml, rust-toolchain.toml, .cargo/config.toml (musl-gcc for aws-lc on musl)
+.github/workflows/   ci.yml (see CI)
+docs/screenshots/    the README's pictures, and make.sh, which renders them from an invented scene
+                     (stand-in agents, sessions.py) on a private tmux server and a throwaway mobimux
+src/                 backend (see Modules)
+  agents/            plugin contract, events and kit; claude/ and pi/, each with mod.rs,
+                     transcript.rs, icon.svg and README.md (see src/agents/README.md)
+    pi/extension/    companion pi extension (pid → session file and working/idle receipts)
+web/                 frontend (Vite)
+  vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
+  index.html
+  public/            manifest, service worker, icons
+  src/               main.ts (router), conn.ts (socket, outbox), tree.ts, rowgestures.ts
+                     (swipe, hold to select, drag on home page rows), labels.ts, chat.ts,
+                     term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
+                     textsize.ts, install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
+                     passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
+                     text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
+                     sessionpage.ts, edits.ts (an edited prompt's note), usage.ts (context and tokens), zoom.ts
+                     (gestures), markdown.ts, diff.ts, dom.ts, types.ts, style.css,
+                     theme-8bit.css
+```
+
+## CI
+
+`.github/workflows/ci.yml`, on every push, pull requests to main from forks, and release tags:
+
+- **gate**: a tag is a release only when it is on main and equals `[package] version` in
+  Cargo.toml (`0.2.0`, or `0.2.0-rc.1` for a pre-release); any other tag fails the run.
+- **test** (ubuntu-latest and macos-latest; format and docs on Linux only): the frontend first (`npm
+  ci`, `npm run check`, `npm run build`; the server embeds `web/dist`), then `cargo fmt --check`,
+  clippy with `-D warnings`, `cargo test`, and `cargo doc` with `-D warnings`, all `--locked`.
+- **linux**: static musl binaries on native runners, x86_64 (ubuntu-24.04) and aarch64
+  (ubuntu-24.04-arm), with `musl-gcc` for aws-lc's C. Each must be static (`file`), answer
+  `--version`, and is packed as `mobimux-linux-<arch>.tar.gz` with LICENSE, README.md and
+  the pi extension as `pi-extension/`.
+- **macos**: both architectures on macos-latest (arm64), `MACOSX_DEPLOYMENT_TARGET` 11.0. Each may
+  link only macOS's own libraries (`otool -L`); the arm64 one must keep its ad-hoc signature
+  (`codesign --verify`) and answer `--version`. Packed as `mobimux-macos-<arch>.tar.gz`,
+  with the same files.
+- **release** (release tags only): the archives and `SHA256SUMS` as a GitHub release; a version
+  with a `-` is a pre-release.
+
+Rust is pinned to the MSRV (`rust-version` in Cargo.toml, 1.100) through `RUSTUP_TOOLCHAIN`, over
+rust-toolchain.toml's `stable`, so new lints in a later stable cannot fail CI. No container image
+(it must share the host's tmux).
+
+## Later
+
+Designs for SPEC's Not yet items.
+
+- **Screen journal**: for agent panes without a transcript, append each finished turn read from the
+  screen to a per-pane JSONL journal under `${XDG_STATE_HOME:-~/.local/state}/mobimux/journal/`
+  (directory `0700`, files `0600`: they hold conversation text), keyed by tmux server, pane, and the
+  agent's pid and start time; matched on text so a repaint never adds a turn twice; deleted a day
+  after its agent ends. Needs a per-plugin screen dialect (prompt glyph, answer bullet, working
+  line) to split turns.
+- **Control mode**: one `tmux -C` client per server for `%output` (live terminal bytes, and a cue to
+  re-read screens instead of polling) and tree events. A control client with no size set does not
+  resize windows; `refresh-client -C WxH` would let mobimux resize an attached session and give the
+  size back by restoring it before detaching.
+
+## Prior art
+
+- **Codeman** ([Ark0N/Codeman](https://github.com/Ark0N/Codeman), MIT): the most detailed record of
+  tmux and agent pitfalls (`docs/architecture-invariants.md`, `src/foreign-tmux.ts`). Ideas and code
+  may be reused with attribution. It shows no chat for sessions it attaches to and blocks pinch
+  zoom.
+- **ChatMux** ([devswha/chatmux](https://github.com/devswha/chatmux)) and **handmux**
+  ([handmux/handmux](https://github.com/handmux/handmux)): AGPL-3.0. Read for ideas only;
+  never copy their code into this MIT project.
+
+## Open questions
+
+- pi locate without the companion extension: how often is the heuristic certain in practice?
+- Claude Code subagents of subagents (`spawnDepth` > 1): nest in the tree, or flatten?
+- Agent Teams (`~/.claude/teams/`): teammates as subagents, or their own rows?
+- Claude Code's `api-request-blob` records: whether the last answer of a turn reaches a blob before
+  the next prompt when no regular record is written.

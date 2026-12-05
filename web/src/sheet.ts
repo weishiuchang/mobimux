@@ -1,0 +1,119 @@
+// Bottom sheets: forms, menus, and questions that slide up over the page. The phone's back
+// gesture closes the top one.
+
+import { h } from "./dom";
+
+type Child = Node | string | null | undefined | false;
+
+/** Shows a sheet holding `children`. Returns a function that closes it and resolves once the
+ * sheet's history entry is gone, so what follows may navigate. */
+export function openSheet(...children: Child[]): () => Promise<void> {
+  const sheet = h("div", { class: "sheet" }, ...children);
+  const backdrop = h("div", { class: "sheet-backdrop" }, sheet);
+  let open = true;
+  let closed: () => void = () => {};
+  const gone = new Promise<void>((resolve) => (closed = resolve));
+  const remove = () => {
+    if (!open) return;
+    open = false;
+    backdrop.remove();
+    window.removeEventListener("popstate", remove);
+    window.removeEventListener("hashchange", remove);
+    closed();
+  };
+  const close = () => {
+    if (open) history.back();
+    return gone;
+  };
+  // Only a tap that starts on the backdrop closes the sheet: the finger lifting after the long
+  // press that opened it lands there too.
+  let downOnBackdrop = false;
+  backdrop.addEventListener("pointerdown", (e) => (downOnBackdrop = e.target === backdrop));
+  backdrop.addEventListener("click", (e) => {
+    if (e.target === backdrop && downOnBackdrop) close();
+  });
+  // Nor does the click that lifting finger makes choose what opened under it: inside the sheet, a
+  // click counts once a press started there (or from the keyboard, whose clicks have no detail).
+  let pressedInSheet = false;
+  sheet.addEventListener("pointerdown", () => (pressedInSheet = true), true);
+  sheet.addEventListener(
+    "click",
+    (e) => {
+      if (!pressedInSheet && e.detail > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
+  document.body.append(backdrop);
+  history.pushState({ sheet: true }, "");
+  window.addEventListener("popstate", remove);
+  // Navigating away (a link in the sheet) closes it too.
+  window.addEventListener("hashchange", remove);
+  sheet.querySelector<HTMLElement>("[autofocus]")?.focus();
+  return close;
+}
+
+interface MenuItem {
+  label: string;
+  run: () => void;
+  danger?: boolean;
+}
+
+/** A list of actions under a title. */
+export function menuSheet(title: string, items: MenuItem[]) {
+  const close = openSheet(
+    h("h2", null, title),
+    h(
+      "div",
+      { class: "menu" },
+      ...items.map((it) =>
+        h(
+          "button",
+          {
+            class: `menu-item${it.danger ? " danger" : ""}`,
+            onclick: () => close().then(it.run),
+          },
+          it.label,
+        ),
+      ),
+    ),
+  );
+}
+
+/** Asks before something that cannot be undone. */
+export function confirmSheet(title: string, text: string, action: string, run: () => void) {
+  const close = openSheet(
+    h("h2", null, title),
+    h("p", { class: "sheet-text" }, text),
+    h(
+      "div",
+      { class: "sheet-actions" },
+      h("button", { onclick: () => close() }, "Cancel"),
+      h("button", { class: "danger-btn", onclick: () => close().then(run) }, action),
+    ),
+  );
+}
+
+/** Asks for one line of text. */
+export function askText(title: string, label: string, value: string, done: (text: string) => void, action = "Save") {
+  const input = h("input", { type: "text", value, autocapitalize: "off", autocorrect: "off", spellcheck: "false", autofocus: true });
+  const close = openSheet(
+    h(
+      "form",
+      {
+        class: "sheet-form",
+        onsubmit: (e: Event) => {
+          e.preventDefault();
+          const text = input.value.trim();
+          close().then(() => text && done(text));
+        },
+      },
+      h("h2", null, title),
+      h("label", null, label, input),
+      h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => close() }, "Cancel"), h("button", { type: "submit", class: "primary" }, action)),
+    ),
+  );
+  input.select();
+}

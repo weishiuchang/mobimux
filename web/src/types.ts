@@ -1,0 +1,346 @@
+// Messages exchanged with the mobimux server. Kept in step with the Rust side by hand:
+// src/monitor.rs (tree), src/agents/mod.rs (events), src/screen.rs (blocks, dialogs),
+// src/views.rs and src/server.rs (messages).
+
+type State = "working" | "idle" | "asking";
+
+export interface Subagent {
+  id: string;
+  kind: string;
+  description: string;
+  done: boolean;
+  tool_use_id?: string;
+}
+
+export interface Agent {
+  kind: string;
+  title: string | null;
+  state: State;
+  source: "transcript" | "screen";
+  subagents: Subagent[];
+  /** One line on what the agent did last. */
+  preview: string | null;
+  /** The question or permission prompt it waits on. */
+  dialog: Dialog | null;
+  /** How full the model's context is, in percent. */
+  context: number | null;
+  /** When it entered its state, and when what it last did changed: seconds since the epoch, by
+   * the server's clock. */
+  since: number;
+  active_since: number;
+  /** Idle with a reply the user has not seen. */
+  unread: boolean;
+}
+
+export interface Pane {
+  key: string;
+  index: number;
+  cmd: string;
+  cwd: string;
+  agent?: Agent;
+  /** Asides forked from this pane's conversation. */
+  asides?: AsideRef[];
+}
+
+interface Win {
+  index: number;
+  name: string;
+  panes: Pane[];
+}
+
+export interface Session {
+  name: string;
+  owned: boolean;
+  /** An aside: shown with the conversation it was forked from, not in the tree. */
+  aside: boolean;
+  labels: string[];
+  /** Pinned to the top of the home page. */
+  pinned: boolean;
+  /** Archived: off the home page's list, under Archived, until unarchived. */
+  archived: boolean;
+  windows: Win[];
+}
+
+interface Server {
+  name: string;
+  sessions: Session[];
+}
+
+export interface Tree {
+  t: "tree";
+  host: string;
+  home: string;
+  servers: Server[];
+  folders: string[];
+  agents: string[];
+  /** Each agent's default command line for suggesting next prompts. */
+  suggest_defaults: Record<string, string>;
+  labels: string[];
+  /** What each label tells the agents started with it, for labels that have a brief. */
+  briefs: Record<string, string>;
+  settings: Settings;
+  /** Agents outside tmux, which another application runs: mobimux only reads them. */
+  outside: OutsideAgent[];
+}
+
+export interface OutsideAgent {
+  /** `proc:<pid>-<start time>`. */
+  key: string;
+  name: string;
+  cwd: string;
+  agent: Agent;
+}
+
+export type Theme = "system" | "dark" | "light" | "contrast" | "8bit";
+
+export interface Settings {
+  theme: Theme;
+  /** Prompts sent with one tap from above the composer. */
+  prompts: string[];
+  /** Suggested next prompts: on or off, and the command lines the user changed, by agent. */
+  suggest: { on: boolean; commands: Record<string, string> };
+  /** What the user starts often, each with one tap. */
+  templates: Template[];
+}
+
+/** A start the user saved. `session` and `prompt` are empty for none. */
+export interface Template {
+  name: string;
+  /** An agent's id, or `shell`. */
+  agent: string;
+  dir: string;
+  session: string;
+  labels: string[];
+  prompt: string;
+}
+
+/** An aside forked from the open conversation. */
+export interface AsideRef {
+  pane: string;
+  /** The index of the reply it is about among the conversation's events. */
+  at: number;
+  question: string;
+  state: State;
+  unread: boolean;
+}
+
+interface SystemStatus {
+  cpu: number | null;
+  cores: number;
+  memory: number | null;
+  memory_total_mb: number | null;
+  load: [number, number, number] | null;
+  uptime_s: number | null;
+}
+
+/** What mobimux itself uses. */
+interface ProcessStatus {
+  cpu: number | null;
+  rss_mb: number | null;
+  threads: number | null;
+  open_files: number | null;
+  binary_mb: number | null;
+  state_kb: number | null;
+}
+
+export interface Status {
+  t: "status";
+  client: string;
+  user: string | null;
+  listen: string;
+  version: string;
+  uptime_s: number;
+  system: SystemStatus;
+  process: ProcessStatus;
+}
+
+interface Diff {
+  path: string;
+  old: string;
+  new: string;
+}
+
+export type Ev =
+  | { k: "user"; text: string }
+  | { k: "assistant"; text: string }
+  | { k: "thinking"; text: string }
+  | { k: "tool"; id: string; name: string; summary: string; input?: string; diff?: Diff }
+  | { k: "result"; id: string; text: string; error: boolean }
+  | { k: "status"; text: string }
+  /** The agent's request failed; the turn stopped there. */
+  | { k: "error"; text: string };
+
+export type Block = { k: "text"; text: string } | { k: "table"; rows: string[][] };
+
+export interface Dialog {
+  question: string;
+  options: { n: number; label: string }[];
+  sig: string;
+}
+
+export interface ChatMeta {
+  t: "chat.meta";
+  pane: string;
+  sub: string | null;
+  session: string;
+  owned: boolean;
+  /** When its tmux session was created, in seconds since the epoch by the server's clock; null
+   * for an agent outside tmux. */
+  created: number | null;
+  cwd: string;
+  /** An agent outside tmux: read only. */
+  outside: boolean;
+  /** The key its session's own notification settings are kept under; null for subagents and
+   * agents outside tmux. */
+  notify_session: string | null;
+  agent: Agent | null;
+  state: State;
+  dialog: Dialog | null;
+  source: "transcript" | "screen";
+  asides: AsideRef[];
+  /** Set when this pane is an aside: the pane it was forked from (if open), and what about. */
+  aside: { main: string | null; at: number; question: string } | null;
+  /** Where the agent's token figures come from, for the context and tokens sheet. */
+  usage_note: string | null;
+  /** The agent's own commands the session page can type: starting over. */
+  commands: { clear: string | null };
+  /** Prompts waiting for the agent to finish its turn, and why they are held, if they are. */
+  queue: { items: Queued[]; held: string | null } | null;
+  /** What the agent's terminal shows below its input box: its mode, notices, model and tokens. */
+  footer: string[];
+}
+
+export interface Queued {
+  id: number;
+  text: string;
+}
+
+export interface TermMeta {
+  t: "term.meta";
+  pane: string;
+  session: string;
+  owned: boolean;
+  agent: Agent | null;
+  history: string;
+}
+
+/** A whole screen (`rows`), or the rows that changed since the last frame (`changed`). */
+export interface TermFrame {
+  t: "term.frame";
+  rows?: string[];
+  changed?: [number, string][];
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+  cursor: boolean;
+}
+
+/** The tokens of requests to the model, as the agent recorded them. */
+export interface Tokens {
+  input: number;
+  cache_read: number;
+  cache_write: number;
+  output: number;
+}
+
+/** What a conversation has used of its model; see the server's `Usage`. */
+/** One connection to mobimux; see the server's `devices::Conn`. Times are seconds since the
+ * epoch by the server's clock. */
+export interface DeviceConn {
+  id: number;
+  /** The name of the passkey it unlocked with; null once that passkey is removed. */
+  device: string | null;
+  /** That passkey's id. */
+  key: string | null;
+  ip: string;
+  /** The tailnet login, through tailscale serve. */
+  user: string | null;
+  user_agent: string;
+  since: number;
+  /** When it ended; null while open. */
+  until: number | null;
+}
+
+export interface Usage {
+  model: string | null;
+  /** How full the context is; null just after a compaction. */
+  context: number | null;
+  window: number | null;
+  requests: number;
+  total: Tokens;
+  /** US dollars, when the agent records it. */
+  cost: number | null;
+  /** How long the agent has spent on its turns in this conversation, from its transcript. */
+  working_secs: number;
+}
+
+export type ServerMsg =
+  | Tree
+  | ChatMeta
+  | { t: "chat.reset"; start: number; events: Ev[]; lead: { index: number; text: string } | null }
+  | { t: "chat.append"; events: Ev[] }
+  | { t: "chat.older"; start: number; events: Ev[] }
+  | { t: "chat.screen"; blocks: Block[] }
+  | { t: "chat.export"; text: string }
+  | { t: "chat.usage"; usage: Usage }
+  /** The devices connected now (oldest first) and the last that were (newest first). */
+  | { t: "devices"; this: number; live: DeviceConn[]; past: DeviceConn[]; keys: string[] }
+  /** Suggested next prompts for the latest turn; empty while none. */
+  | { t: "chat.suggest"; items: string[] }
+  /** A prompt not queued, or a queued one not sent: its text goes back to the composer. */
+  | { t: "queue.failed"; pane: string; text: string | null; error: string }
+  /** A queued prompt taken back. */
+  | { t: "queue.taken"; pane: string; id: number; text: string }
+  | Status
+  | TermMeta
+  | TermFrame
+  | { t: "ack"; client: string; seq: number; ok: boolean; error: string | null }
+  /** A prompt taken back; `typed` when it had reached the agent already. */
+  | { t: "withdrawn"; client: string; seq: number; typed: boolean }
+  | { t: "created"; pane: string; agent: string }
+  | { t: "gone"; pane: string }
+  | { t: "error"; text: string }
+  | { t: "pong" }
+  | { t: "hello"; build: string; script: string | null; push_key: string | null; now: number }
+  /** This phone's notification settings: its defaults, and the sessions with their own (by
+   * session key); both null when notifications are off on it. */
+  | { t: "push_state"; endpoint: string; prefs: PushPrefs | null; sessions: Record<string, PushPrefs> | null }
+  | { t: "push_tested" }
+  /** This page's login is locked: unlock with a passkey. */
+  | { t: "locked" }
+  | { t: "auth_state"; keys: PasskeyInfo[]; rule: LockRule }
+  | { t: "auth_code"; code: string }
+  /** Files and folders completing `text`, a word typed in `pane`'s composer. */
+  | { t: "completions"; pane: string; text: string; items: { text: string; dir: boolean }[] }
+  /** Which paths asked about with `look` are files (null: not a file, or not readable). */
+  | { t: "found"; pane: string; files: Record<string, FileInfo | null> };
+
+/** A file on the server: its kind, read from its content, and its size in bytes. */
+export interface FileInfo {
+  mime: string;
+  size: number;
+}
+
+/** When a login locks again. */
+export type LockRule = "daily" | "away" | "open";
+
+/** A passkey set up for this server. */
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  created: number;
+  last_used: number;
+  /** This page's login was made with it. */
+  this: boolean;
+}
+
+/** What this phone wants to be notified about. */
+export interface PushPrefs {
+  /** An agent waits on a question or a permission prompt. */
+  asking: boolean;
+  /** Every reply an agent writes. */
+  replies: boolean;
+  /** An agent stopped working. */
+  stopped: boolean;
+}

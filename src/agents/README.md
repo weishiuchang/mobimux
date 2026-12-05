@@ -1,0 +1,58 @@
+# Agent plugins
+
+Everything mobimux knows about one agent program lives in that agent's folder here, and nowhere
+else. The rest of mobimux works through the `AgentPlugin` and `Transcript` traits in
+[mod.rs](mod.rs) and never names an agent, so:
+
+- **A fix to one agent cannot break another.** Change only that agent's folder; its tests hold its
+  own transcripts and screens.
+- **A new agent is a new folder** plus one line in `registry()`.
+
+```
+agents/
+  mod.rs        the plugin contract: AgentPlugin, Transcript, Located, registry()
+  events.rs     the conversation every plugin reports and the page shows: Ev, Usage, Tokens, and
+                TurnClock, which a transcript feeds each record's time to fill Usage.working_secs
+  kit.rs        helpers for reading transcripts, shared by the plugins that want them
+  claude/       Claude Code
+  pi/           pi, with its companion pi extension in extension/
+```
+
+## What a plugin is
+
+| File | Holds |
+|---|---|
+| `mod.rs` | the `AgentPlugin`: recognising the process, how it starts (with a brief and a first prompt), finding its conversation, its commands, how its screen reads, its suggestion command |
+| `transcript.rs` | the `Transcript`: the agent's conversation file, fed one line at a time, turned into `Ev`s and `Usage` |
+| `icon.svg` | its icon, served at `/agent-icon/<id>.svg` |
+| `README.md` | what the plugin relies on in the agent's files and screens, and the agent version it was checked against |
+| anything else | the agent's own parts, such as pi's `extension/` |
+
+Shared code a plugin may use: `kit.rs` (tool input as text, results, diffs, readable API errors),
+`crate::screen` (numbered dialogs, an input box between horizontal rules, box-drawn tables),
+`crate::procs` (the process table, a process's folder, environment and start). A plugin that needs
+a shared helper to behave differently writes its own instead of changing the shared one.
+
+## Adding an agent
+
+1. Make `agents/<id>/` with `mod.rs`, `transcript.rs`, `icon.svg` and `README.md`, using `claude/`
+   or `pi/` as a pattern. `id` is the short name shown in the UI.
+2. Implement `AgentPlugin`. The rules every plugin keeps:
+   - `locate` returns a transcript only when it is **certain** it is this process's conversation
+     (a record naming the process, checked against `procs::start_label` so a reused pid never
+     matches). Unsure means none, and chat shows the screen.
+   - `transcript()` reads the file as it grows: `feed` gets each complete line once; `epoch`
+     changes when earlier events are replaced rather than appended.
+   - Every event is one of `Ev`'s kinds, so the page never needs to know the agent.
+   - `dialog`, `input_text` and `footer` read the agent's screen, usually with `crate::screen`'s
+     tools; leave them out if the agent draws no such thing.
+   - `start_args` adds a label brief to the agent's instructions and sends it a first prompt, as
+     its command line allows.
+   - `aside_args` starts a read-only copy of a conversation, or None.
+   - `suggest_command` runs the agent's own program headless, with no tools and no saved session,
+     reading the turn on stdin.
+3. Add it to `registry()` in `mod.rs`.
+4. Test it on its own: transcripts and screens written by hand (never a real conversation), in
+   its own `tests` modules.
+5. Document it: its `README.md`; SPEC.md's Agent support (what the user gets); README.md if the
+   user must install anything.

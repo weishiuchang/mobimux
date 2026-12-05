@@ -1,0 +1,9 @@
+{
+  "name": "mobimux-pi-receipt",
+  "private": true,
+  "type": "module",
+  "description": "Tells mobimux which session file each running pi uses",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./index.ts"] },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*" }
+}

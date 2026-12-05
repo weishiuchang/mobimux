@@ -1,0 +1,528 @@
+//! Things a browser asks mobimux to do to a pane or a session.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::agents::AgentPlugin;
+use crate::app::App;
+use crate::monitor::{PaneRec, pane_key, reply_mark};
+use crate::screen;
+use crate::store::session_key;
+use crate::tmux::{self, Server};
+
+/// The most of a prompt or reply quoted to an aside.
+const ASIDE_QUOTE: usize = 1500;
+
+/// When to look again whether a prompt was taken, after it was sent. Some agents ignore Enter
+/// for a while after their input box first appears.
+const SUBMIT_CHECKS: &[u64] = &[1500, 3000, 6000, 12000, 25000];
+
+fn pane(app: &App, key: &str) -> Result<PaneRec> {
+    app.pane(key).ok_or_else(|| anyhow!("That pane is gone"))
+}
+
+/// How many prompts per browser the ledger remembers.
+const LEDGER_KEEP: usize = 200;
+
+/// What became of a prompt a browser sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// Typed into the agent (or being typed).
+    Typed,
+    /// Taken back by the browser before it was typed.
+    Withdrawn,
+}
+
+/// The fate of each browser's recent prompts, by their sequence numbers. Each prompt is settled
+/// once: sending it again does nothing, and one taken back is never typed when it arrives late.
+#[derive(Default)]
+pub struct Ledger(HashMap<String, BTreeMap<u64, Fate>>);
+
+impl Ledger {
+    /// Settles a prompt as `fate` unless it already was; returns what it was before.
+    fn settle(&mut self, client: &str, seq: u64, fate: Fate) -> Option<Fate> {
+        let seqs = self.0.entry(client.to_string()).or_default();
+        if let Some(&was) = seqs.get(&seq) {
+            return Some(was);
+        }
+        seqs.insert(seq, fate);
+        while seqs.len() > LEDGER_KEEP {
+            seqs.pop_first();
+        }
+        None
+    }
+
+    /// Forgets a prompt that could not be typed, so sending it again tries again.
+    fn forget(&mut self, client: &str, seq: u64) {
+        if let Some(seqs) = self.0.get_mut(client) {
+            seqs.remove(&seq);
+        }
+    }
+}
+
+/// Sends a prompt to an agent: pasted as one piece, then Enter. Returns false when this
+/// browser already sent it, or took it back (same sequence number).
+pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &str) -> Result<bool> {
+    let rec = pane(app, key)?;
+    let text = text.trim_end_matches(['\r', '\n']);
+    if text.trim().is_empty() {
+        bail!("Nothing to send");
+    }
+    let settled = app
+        .prompts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settle(client, seq, Fate::Typed);
+    if settled.is_some() {
+        return Ok(false);
+    }
+    let sent = async {
+        rec.server.paste(&rec.info.pane_id, text).await?;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        rec.server.send_keys(&rec.info.pane_id, &["Enter"]).await
+    }
+    .await;
+    if let Err(e) = sent {
+        app.prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .forget(client, seq);
+        return Err(e);
+    }
+    if let Some(agent) = rec.agent {
+        tokio::spawn(confirm_submit(
+            agent.plugin,
+            rec.server,
+            rec.info.pane_id,
+            text.to_string(),
+        ));
+    }
+    Ok(true)
+}
+
+/// Takes back a prompt the browser sent, unless it was typed already: returns whether it was.
+pub fn withdraw(app: &App, client: &str, seq: u64) -> bool {
+    let was = app
+        .prompts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .settle(client, seq, Fate::Withdrawn);
+    was == Some(Fate::Typed)
+}
+
+/// Presses Enter again while the prompt still sits in the agent's input box.
+async fn confirm_submit(plugin: Arc<dyn AgentPlugin>, server: Server, pane: String, text: String) {
+    let mut waited = 0;
+    for &at in SUBMIT_CHECKS {
+        tokio::time::sleep(Duration::from_millis(at - waited)).await;
+        waited = at;
+        let Ok(screen) = server.screen_text(&pane).await else {
+            return;
+        };
+        let held = plugin
+            .input_text(&screen)
+            .is_some_and(|input| screen::holds_prompt(&input, &text));
+        if !held {
+            return;
+        }
+        tracing::info!(pane, "prompt still in the input box; pressing Enter again");
+        if server.send_keys(&pane, &["Enter"]).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Answers the dialog on screen with option `n`, if the same dialog is still there.
+pub async fn answer(app: &Arc<App>, key: &str, n: u32, sig: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    let plugin = rec
+        .agent
+        .as_ref()
+        .map(|a| a.plugin.clone())
+        .context("No agent runs in that pane")?;
+    let text = rec.server.screen_text(&rec.info.pane_id).await?;
+    let dialog = plugin.dialog(&text);
+    match dialog {
+        Some(d) if d.sig == sig && d.options.iter().any(|o| o.n == n) => {
+            rec.server
+                .send_literal(&rec.info.pane_id, &n.to_string())
+                .await?;
+            app.refresh.notify_one();
+            Ok(())
+        }
+        _ => bail!("That question is no longer on screen; nothing was sent"),
+    }
+}
+
+/// Types raw bytes into the pane, as a terminal would.
+pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    if data.is_empty() {
+        return Ok(());
+    }
+    rec.server
+        .send_bytes(&rec.info.pane_id, data.as_bytes())
+        .await
+}
+
+/// Resizes an owned session's window to the browser's terminal size.
+pub async fn fit(app: &Arc<App>, key: &str, cols: u32, rows: u32) -> Result<()> {
+    let rec = pane(app, key)?;
+    if !rec.info.owned {
+        bail!("Only sessions started from mobimux follow the screen size");
+    }
+    let (cols, rows) = (cols.clamp(20, 500), rows.clamp(5, 300));
+    if (cols, rows) != (rec.info.width, rec.info.height) {
+        rec.server
+            .resize_window(&rec.info.pane_id, cols, rows)
+            .await?;
+    }
+    Ok(())
+}
+
+/// What the user asks to start.
+pub struct Start<'a> {
+    /// An agent's id, or `shell`.
+    pub agent: &'a str,
+    pub dir: &'a str,
+    /// The session's name; empty for one made up from the agent and folder.
+    pub name: &'a str,
+    /// The session's labels: an agent started with labels that have briefs is given them.
+    pub labels: &'a [String],
+    /// What an agent is asked first; empty for nothing.
+    pub prompt: &'a str,
+}
+
+/// Starts an agent (or a shell) in a new session on the user's default tmux server, with its
+/// labels. Returns the new pane's key.
+pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
+    let dir = PathBuf::from(s.dir.trim());
+    if !dir.is_absolute() || !dir.is_dir() {
+        bail!("No such folder: {}", dir.display());
+    }
+    let argv = if s.agent == "shell" {
+        vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())]
+    } else {
+        let plugin = app.plugin(s.agent).context("Unknown agent")?;
+        let program = crate::procs::find_program(plugin.command())
+            .with_context(|| format!("`{}` is not installed", plugin.command()))?;
+        let brief = app.store.brief_for(s.labels);
+        let prompt = Some(s.prompt.trim()).filter(|p| !p.is_empty());
+        let mut argv = vec![program.to_string_lossy().into_owned()];
+        argv.extend(plugin.start_args(brief.as_deref(), prompt));
+        argv
+    };
+    let name = session_name(s.name, s.agent, &dir);
+    let server = Server {
+        socket: tmux::socket_dir(app.uid).join("default"),
+    };
+    let pane_id = server.new_owned_session(&name, &dir, &argv, &[]).await?;
+    if !s.labels.is_empty() {
+        app.store
+            .set_session_labels(&session_key(&server.name(), &name), s.labels)?;
+    }
+    app.refresh.notify_one();
+    Ok(pane_key(&server, &pane_id))
+}
+
+/// Archives the session holding the pane (off the home page's list until unarchived), or
+/// unarchives it.
+pub async fn archive(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
+    let rec = pane(app, key)?;
+    let session = &rec.info.session_id;
+    if on {
+        rec.server
+            .set_session_option(session, tmux::ARCHIVED_OPTION, "1")
+            .await?;
+    } else {
+        rec.server
+            .unset_session_option(session, tmux::ARCHIVED_OPTION)
+            .await?;
+    }
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Pins the session holding the pane to the top of the home page, or unpins it.
+pub fn pin(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
+    let rec = pane(app, key)?;
+    app.store
+        .set_pinned(&session_key(&rec.server.name(), &rec.info.session_name), on)?;
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Ends a session mobimux started.
+pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    rec.server.kill_session(&rec.info.session_id).await?;
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Renames the session holding the pane, and moves its labels along.
+pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        bail!("A session name needs 1 to 64 characters");
+    }
+    if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
+        bail!("A session name cannot contain a colon, a dot, or control characters");
+    }
+    if name == rec.info.session_name {
+        return Ok(());
+    }
+    rec.server
+        .rename_session(&rec.info.session_id, name)
+        .await?;
+    let server = rec.server.name();
+    let (from, to) = (
+        session_key(&server, &rec.info.session_name),
+        session_key(&server, name),
+    );
+    app.store.rename_session(&from, &to)?;
+    if let Some(push) = &app.push {
+        push.rename_session(&from, &to)?;
+    }
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Gives the session holding the pane exactly these labels.
+pub fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<()> {
+    let rec = pane(app, key)?;
+    app.store.set_session_labels(
+        &session_key(&rec.server.name(), &rec.info.session_name),
+        labels,
+    )?;
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Starts an aside: a copy of the pane agent's conversation, in a new session of the same tmux
+/// server, asked `question` about the reply at event `at` (`reply`, which answered `prompt`).
+/// Returns the new pane's key.
+pub async fn aside(
+    app: &Arc<App>,
+    key: &str,
+    at: usize,
+    prompt: &str,
+    reply: &str,
+    question: &str,
+) -> Result<String> {
+    let rec = pane(app, key)?;
+    let question = question.trim();
+    if question.is_empty() {
+        bail!("Ask a question first");
+    }
+    let agent = rec.agent.as_ref().context("No agent in that pane")?;
+    let transcript = agent
+        .located
+        .transcript
+        .as_ref()
+        .context("This agent's conversation file is unknown, so it cannot be copied")?;
+    let first = aside_prompt(prompt, reply, question);
+    let args = agent
+        .plugin
+        .aside_args(transcript, &first)
+        .context("This agent cannot copy its conversation")?;
+    let program = crate::procs::find_program(agent.plugin.command())
+        .with_context(|| format!("`{}` is not installed", agent.plugin.command()))?;
+    let dir = agent
+        .cwd
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&rec.info.path));
+    let argv: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
+        .chain(args)
+        .collect();
+    let name = session_name(
+        &format!(
+            "aside-{}-{}",
+            clean_name(&rec.info.session_name, 16),
+            stamp()
+        ),
+        "",
+        &dir,
+    );
+    let at = at.to_string();
+    let of = transcript.to_string_lossy();
+    let pane_id = rec
+        .server
+        .new_owned_session(
+            &name,
+            &dir,
+            &argv,
+            &[
+                (tmux::ASIDE_OF_OPTION, &of),
+                (tmux::ASIDE_AT_OPTION, &at),
+                (tmux::ASIDE_QUESTION_OPTION, &one_line(question, 200)),
+            ],
+        )
+        .await?;
+    app.refresh.notify_one();
+    Ok(pane_key(&rec.server, &pane_id))
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// `text` as a Markdown quote, cut to `ASIDE_QUOTE` characters.
+fn quote(text: &str) -> String {
+    let text = text.trim();
+    let mut cut: String = text.chars().take(ASIDE_QUOTE).collect();
+    if text.chars().count() > ASIDE_QUOTE {
+        cut.push_str(" …");
+    }
+    cut.lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first prompt of an aside: what it is, the reply it is about (last, so it reads as the
+/// subject), the prompt that reply answered, and the question.
+fn aside_prompt(prompt: &str, reply: &str, question: &str) -> String {
+    format!(
+        "Aside: this is a side question about one of your earlier replies in this conversation. \
+         Answer it here, without changing any files or carrying on with the main task.\n\n\
+         That reply answered this prompt:\n{}\n\nThe reply:\n{}\n\nQuestion: {question}",
+        quote(prompt),
+        quote(reply)
+    )
+}
+
+/// Remembers that the user has seen an agent's latest reply: an aside's in its own session, any
+/// other's in the store, by its conversation.
+pub async fn seen(app: &Arc<App>, key: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    let Some(agent) = &rec.agent else {
+        return Ok(());
+    };
+    let Some(mark) = reply_mark(agent) else {
+        return Ok(());
+    };
+    match (&rec.info.aside, &agent.located.transcript) {
+        (Some(aside), _) if mark != aside.seen => {
+            rec.server
+                .set_session_option(&rec.info.session_id, tmux::ASIDE_SEEN_OPTION, &mark)
+                .await?;
+        }
+        (None, Some(t)) => {
+            let t = t.to_string_lossy();
+            if app.store.seen(&t).as_deref() == Some(mark.as_str()) {
+                return Ok(());
+            }
+            app.store.set_seen(&t, &mark)?;
+        }
+        _ => return Ok(()),
+    }
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Characters safe in a tmux session name, at most `max` of them.
+fn clean_name(s: &str, max: usize) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(max)
+        .collect()
+}
+
+/// Four digits that differ between sessions started at different seconds.
+fn stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 10000)
+        .unwrap_or(0)
+}
+
+/// A tmux session name from the user's choice, or `<agent>-<folder>`, with only safe characters
+/// and a suffix that keeps it unique enough.
+fn session_name(wanted: &str, agent: &str, dir: &Path) -> String {
+    let clean = |s: &str| clean_name(s, 32);
+    let wanted = clean(wanted.trim());
+    if !wanted.trim_matches('-').is_empty() {
+        return wanted;
+    }
+    let folder = dir
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{}-{}-{}", clean(agent), clean(&folder), stamp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_prompt_is_settled_once() {
+        let mut l = Ledger::default();
+        assert_eq!(l.settle("a", 5, Fate::Typed), None);
+        // Sent again (a retry, or a resend after reconnecting): not typed twice.
+        assert_eq!(l.settle("a", 5, Fate::Typed), Some(Fate::Typed));
+        // An earlier prompt arriving after a later one is still typed.
+        assert_eq!(l.settle("a", 4, Fate::Typed), None);
+        // Taken back before it arrived: it is not typed when it does.
+        assert_eq!(l.settle("a", 6, Fate::Withdrawn), None);
+        assert_eq!(l.settle("a", 6, Fate::Typed), Some(Fate::Withdrawn));
+        // Taken back too late.
+        assert_eq!(l.settle("a", 5, Fate::Withdrawn), Some(Fate::Typed));
+        // A prompt that failed is forgotten, so a retry types it.
+        l.forget("a", 4);
+        assert_eq!(l.settle("a", 4, Fate::Typed), None);
+        // Other browsers have their own numbers.
+        assert_eq!(l.settle("b", 5, Fate::Typed), None);
+        for seq in 100..100 + LEDGER_KEEP as u64 + 10 {
+            l.settle("a", seq, Fate::Typed);
+        }
+        assert_eq!(l.0["a"].len(), LEDGER_KEEP);
+    }
+
+    #[test]
+    fn session_names_are_safe() {
+        assert_eq!(
+            session_name("my work!", "claude", Path::new("/x")),
+            "my-work-"
+        );
+        let auto = session_name("  ", "pi", Path::new("/home/u/my.proj"));
+        assert!(auto.starts_with("pi-my-proj-"), "{auto}");
+        assert!(auto.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    }
+
+    #[test]
+    fn an_aside_prompt_quotes_the_reply_and_its_prompt() {
+        let p = aside_prompt(
+            "fix the build\nthen test",
+            "Fixed it.\nUsed tokio.",
+            "why tokio?",
+        );
+        assert!(p.starts_with("Aside: "), "{p}");
+        assert!(
+            p.contains("prompt:\n> fix the build\n> then test\n\n"),
+            "{p}"
+        );
+        assert!(
+            p.contains("The reply:\n> Fixed it.\n> Used tokio.\n\nQuestion: "),
+            "{p}"
+        );
+        assert!(p.ends_with("Question: why tokio?"), "{p}");
+    }
+}

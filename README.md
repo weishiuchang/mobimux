@@ -1,0 +1,95 @@
+# mobimux
+
+<p align="center">
+  <img src="docs/screenshots/home.png" width="320" alt="The home page: one agent asking to proceed, one working, two idle">
+  <img src="docs/screenshots/chat.png" width="320" alt="A chat: a prompt, folded tool calls, and a reply with a table">
+</p>
+
+I wanted to be able to interact with my agents running on my home servers from my phone. I prefer
+TUIs so I run numerous instances of claude-code and pi in tmuxes already, and I just need something
+to present those agents in a chat-like format and form factor with easy to zoom gestures. I tried
+a few FOSS projects, but they were all missing critical features in some aspect or another, so I
+just had AI write one for me for my needs.
+
+Right now it supports claude-code and pi (through a pi extension). I plan on adding support for
+more harnesses in the future. Here's how I run my setup:
+
+- tailscale
+- this backend rust service running on a linux/macOS server
+- my android phone
+- claude-code and pi agents in tmux
+
+Tmux is needed only if you want to send prompts from your phone. Mobimux will show a read-only
+view of agents running outside of tmuxes.
+
+## What sets it apart
+
+- **Your agents as they already run.** mobimux finds Claude Code and pi in the tmux sessions you
+  started yourself; nothing to wrap or relaunch. Agents outside tmux show read only.
+- **A real chat, not a scraped terminal.** Conversations come from the agent's own transcript:
+  bubbles, folded tool calls, diffs. When there is no transcript, it shows the agent's screen.
+- **Made for small screens and tired eyes.** Big text by default; pinch to zoom the conversation;
+  wide tables and code zoom and pan on their own, or go full screen.
+- **Answer without opening a chat.** An agent's question shows on the home page with its answers
+  as buttons, and a permission prompt's notification has Yes and No.
+- **Queue the next prompt** to send when the agent finishes its turn.
+- **Asides**: ask about any reply in a read-only copy of the conversation, without steering the
+  agent.
+- **Hands-free**: replies are read aloud, and you answer by voice.
+- **Labels with briefs**: a label's brief goes into the instructions of every agent started with
+  it.
+- **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
+  which a suspect passkey can be revoked.
+- **One program on the server**, beside tmux: no database, no Node, no other service.
+
+## Setup
+
+1. Get `mobimux` for your system from the
+   [releases](https://github.com/weishiuchang/mobimux/releases) and put it in `~/.local/bin/` (on
+   a Mac, run `xattr -d com.apple.quarantine ~/.local/bin/mobimux` once), or build it (see
+   [Build and install](DESIGN.md#build-and-install)). It needs tmux.
+2. Run it, and put it on your tailnet with HTTPS:
+   ```bash
+   mobimux --allow-host your-machine.your-tailnet.ts.net
+   tailscale serve --bg --https=443 http://127.0.0.1:7820
+   ```
+3. Set up the first passkey. On the server:
+   ```bash
+   mobimux enroll
+   ```
+   It prints a setup code and a QR code. Scan the QR code with your phone (or open
+   `https://your-machine.your-tailnet.ts.net` and type the code under **Set up this device**), tap
+   **Create passkey**, and confirm with your fingerprint. The code works once, for 10 minutes.
+   - Serve on another port: `mobimux enroll --url https://your-machine.your-tailnet.ts.net:8443`.
+   - The passkey belongs to that host name: open mobimux by name, not by IP address.
+   - More devices: **Settings → Passkey lock → Add another device** on a device that is in, or
+     `mobimux enroll` again. Lost every passkey: `mobimux enroll`.
+4. For pi, link the extension that tells mobimux which session file each pi uses:
+   `ln -s "$PWD/pi-extension" ~/.pi/agent/extensions/mobimux-receipt` from the unpacked release.
+
+To start it with the machine, see [Build and install](DESIGN.md#build-and-install) for a systemd
+unit and a launchd agent. Logs: `journalctl --user -u mobimux`.
+
+## Design
+
+- **One Rust binary** (axum) with the TypeScript frontend embedded; static on Linux.
+- **No state of its own to lose.** Every 1.5 s it rebuilds the list of agents from tmux and the
+  process table; conversations come from the agents' transcript files. What mobimux adds to a
+  session (owned, archived, what an aside is about) is kept as tmux session options, so a restart
+  loses nothing. Only labels and settings live in a small JSON file.
+- **Agents are plugins.** Each agent's support lives in its own folder under `src/agents/`;
+  adding one changes nothing else.
+- **Typing goes through tmux**: a bracketed paste, then Enter, exactly as if you typed it. Each
+  prompt carries a sequence number, so a flaky phone connection never sends it twice.
+- **Private by layers.** It listens only on localhost; Tailscale Serve gives it HTTPS and keeps it
+  to your tailnet; a WebAuthn passkey guards every connection. Traffic through Tailscale Funnel is
+  refused unless you start it with `--allow-funnel`.
+- **Notifications** are standard Web Push, signed with the server's own key; they pass through
+  Chrome's push service encrypted.
+
+More: [SPEC.md](SPEC.md) (what it does), [DESIGN.md](DESIGN.md) (how), [AUTH.md](AUTH.md) (the
+passkey lock).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

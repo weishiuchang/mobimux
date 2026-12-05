@@ -1,0 +1,1088 @@
+// The main page: every agent in the user's tmux, sorted or grouped by what it needs from the user
+// (an answer, a reply read, nothing yet), pinned sessions first, with their subagents and asides,
+// filtered by the label chosen in the chips under the header or the drawer; archived sessions fold
+// at the end. Its + button starts agents, from a form or a saved template.
+
+import { conn } from "./conn";
+import { copyText, h, onLongPress, shortPath, toast } from "./dom";
+import { replyTo } from "./drafts";
+import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { briefOf, chooseLabel, chosenLabel, editBrief, manageLabels, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
+import { showAbout } from "./settings";
+import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
+import type { Agent, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Template, Tree } from "./types";
+
+const OPEN_KEY = "mobimux.openGroups";
+/** Set once the user has swiped a row or put the tip away. */
+const TIP_KEY = "mobimux.tipRows";
+/** The agents the user started last, newest first, offered when nothing runs. */
+const RECENT_KEY = "mobimux.recentStarts";
+/** How this device sorts the agents. */
+const SORT_KEY = "mobimux.sort";
+/** The group of agents outside tmux, collapsed until opened. */
+const OUTSIDE_GROUP = "outside";
+/** The group of panes that run no agent, collapsed until opened. */
+const OTHERS_GROUP = "others";
+/** The fold of archived sessions. */
+const ARCHIVED_GROUP = "archived";
+/** Context this full shows amber, and this full red and "nearly full", as in a chat's meter. */
+const CTX_WARN = 50;
+const CTX_BAD = 80;
+
+/** The home page's groups, in order: what needs the user first. */
+type Group = "asking" | "unread" | "working" | "idle";
+const GROUPS: { id: Group; name: string }[] = [
+  { id: "asking", name: "Needs you" },
+  { id: "unread", name: "Finished, unread" },
+  { id: "working", name: "Working" },
+  { id: "idle", name: "Idle" },
+];
+
+type Sort = "name" | "recent" | "status";
+const SORTS: { id: Sort; name: string }[] = [
+  { id: "name", name: "Name" },
+  { id: "recent", name: "Recent change" },
+  { id: "status", name: "What needs you" },
+];
+/** By name, the default: rows stay where they are as agents change state. */
+function sortChoice(): Sort {
+  const s = localStorage.getItem(SORT_KEY);
+  return s === "recent" || s === "status" ? s : "name";
+}
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
+
+let latest: Tree | null = null;
+let home = "";
+/** Prompts answered from the home page, by their signature, so a repaint before the agent moves
+ * on does not offer them again. */
+const answered = new Set<string>();
+
+/** Remembers the tree for views that need it before their own data arrives. */
+export function watchTree(onTree: (t: Tree) => void) {
+  conn.on((m: ServerMsg) => {
+    if (m.t === "tree") {
+      latest = m;
+      home = m.home;
+      onTree(m);
+    }
+  });
+}
+
+export function currentTree(): Tree | null {
+  return latest;
+}
+
+/** The session holding a pane, from the latest tree. */
+export function sessionOf(paneKey: string): Session | null {
+  for (const server of latest?.servers ?? []) {
+    for (const session of server.sessions) {
+      if (session.windows.some((w) => w.panes.some((p) => p.key === paneKey))) return session;
+    }
+  }
+  return null;
+}
+
+/** An agent's icon, with its name as the text that stands for it. */
+export function agentIcon(kind: string): HTMLElement {
+  return h("img", { class: "agent-icon", src: `/agent-icon/${encodeURIComponent(kind)}.svg`, alt: kind, title: kind });
+}
+
+/** Asks for a session's new name. */
+export function renameSession(paneKey: string, current: string) {
+  askText("Rename session", "tmux session name", current, (name) => {
+    if (name !== current) conn.send({ t: "rename", pane: paneKey, name });
+  });
+}
+
+function openGroups(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(OPEN_KEY) ?? "[]") as string[]);
+  } catch {
+    return new Set();
+  }
+}
+
+function toggleGroup(id: string) {
+  const s = openGroups();
+  if (s.has(id)) s.delete(id);
+  else s.add(id);
+  localStorage.setItem(OPEN_KEY, JSON.stringify([...s]));
+}
+
+interface Start {
+  agent: string;
+  dir: string;
+}
+
+function recentStarts(): Start[] {
+  try {
+    return JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]") as Start[];
+  } catch {
+    return [];
+  }
+}
+
+/** What to start: a template without its name. */
+type StartReq = Omit<Template, "name">;
+
+/** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. */
+function start(s: StartReq) {
+  if (s.agent !== "shell") {
+    const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
+  }
+  conn.send({ t: "create", agent: s.agent, dir: s.dir, name: s.session, labels: s.labels, prompt: s.prompt });
+}
+
+/** Starts an agent in a folder, with nothing else. */
+const startIn = (agent: string, dir: string) => start({ agent, dir, session: "", labels: [], prompt: "" });
+
+/** The command that attaches a terminal on the computer to the pane's session, at the pane; null
+ * when the pane is gone. Names are quoted for the shell when they need it. */
+function attachCommand(paneKey: string): string | null {
+  const q = (s: string) => (/^[\w@%+=,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+  for (const server of latest?.servers ?? []) {
+    for (const session of server.sessions) {
+      for (const win of session.windows) {
+        const pane = win.panes.find((p) => p.key === paneKey);
+        if (!pane) continue;
+        const socket = server.name === "default" ? "" : `-L ${q(server.name)} `;
+        return `tmux ${socket}attach -t ${q(paneLabel(session, win.index, pane))}`;
+      }
+    }
+  }
+  return null;
+}
+
+/** Copies the command that continues a session in a terminal on the computer. */
+export function continueOnComputer(paneKey: string) {
+  const cmd = attachCommand(paneKey);
+  if (cmd) copyText(cmd, `Copied: ${cmd}. Paste it in a terminal on the computer.`);
+}
+
+/** Whether a session shows under the chosen label. */
+function shown(session: Session, label: string | null): boolean {
+  if (session.aside) return false;
+  if (label === null) return true;
+  if (label === UNLABELLED) return session.labels.length === 0;
+  return session.labels.includes(label);
+}
+
+/** A pane's name on the home page: its session's, with the window and pane when it has several. */
+function paneLabel(session: Session, win: number, pane: Pane): string {
+  const panes = session.windows.reduce((n, w) => n + w.panes.length, 0);
+  return panes === 1 ? session.name : `${session.name}:${win}.${pane.index}`;
+}
+
+/** An agent's row on the home page. */
+interface Listed {
+  pane: Pane & { agent: Agent };
+  session: Session;
+  server: string;
+  name: string;
+  group: Group;
+}
+
+/** The agents the home page lists, in its order, under the chosen label and sort. Questions show
+ * whatever the label; an aside shows only when it asks (it is otherwise under its conversation). */
+function listed(t: Tree, label: string | null, sort: Sort): Listed[] {
+  const out: Listed[] = [];
+  for (const server of t.servers) {
+    for (const session of server.sessions) {
+      if (session.archived) continue;
+      for (const win of session.windows) {
+        for (const pane of win.panes) {
+          const agent = pane.agent;
+          if (!agent) continue;
+          const group = groupOf(agent);
+          const show = group === "asking" ? !session.aside || !!agent.dialog : shown(session, label);
+          if (show) out.push({ pane: { ...pane, agent }, session, server: server.name, name: paneLabel(session, win.index, pane), group });
+        }
+      }
+    }
+  }
+  const rank = (g: Group) => GROUPS.findIndex((x) => x.id === g);
+  const recent = (a: Listed, b: Listed) => b.pane.agent.since - a.pane.agent.since;
+  // Pinned sessions first: in the list, or within their group.
+  const pin = (a: Listed, b: Listed) => Number(b.session.pinned) - Number(a.session.pinned);
+  return out.sort(
+    sort === "name"
+      ? (a, b) => pin(a, b) || byName(a.name, b.name)
+      : sort === "recent"
+        ? (a, b) => pin(a, b) || recent(a, b)
+        : (a, b) => rank(a.group) - rank(b.group) || pin(a, b) || recent(a, b),
+  );
+}
+
+function groupOf(a: Agent): Group {
+  if (a.state === "asking") return "asking";
+  if (a.state === "working") return "working";
+  return a.unread ? "unread" : "idle";
+}
+
+/** A length of time: "45 s", "12 min", "3 h", "2 d". */
+function span(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h`;
+  return `${Math.floor(s / 86400)} d`;
+}
+
+/** A running time to the second: "12s", "1m 12s", "1h 3m". */
+function clock(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+/** What a time on the page says, `since` seconds since the epoch by the server's clock. */
+function timeText(kind: string, since: number): string {
+  const s = conn.serverNow() - since;
+  switch (kind) {
+    case "working":
+      return `working · ${span(s)}`;
+    case "finished":
+      return s < 60 ? "finished just now" : `finished ${span(s)} ago`;
+    case "idle":
+      return `idle · ${span(s)}`;
+    default:
+      return clock(s);
+  }
+}
+
+/** An element whose text is a time that counts on while the page is open. */
+function timed(tag: "span", cls: string, kind: string, since: number): HTMLElement {
+  return h(tag, { class: cls, "data-kind": kind, "data-since": since }, timeText(kind, since));
+}
+
+export function treeView(root: HTMLElement): () => void {
+  const dot = h("span", { class: "dot" });
+  const host = h("div", { class: "subtitle host" });
+  const header = h(
+    "header",
+    null,
+    h("button", { class: "icon", title: "Labels", onclick: () => openDrawer(() => render()) }, "☰"),
+    h(
+      "button",
+      { class: "titles brand", title: "Addresses", onclick: () => showAbout() },
+      h("div", { class: "title" }, h("img", { class: "brand-icon", src: "/mobimux.svg", alt: "" }), "mobimux"),
+      host,
+    ),
+    h("a", { class: "icon status-link", href: "#/status", title: "Connection status" }, dot),
+    h("a", { class: "icon", href: "#/settings", title: "Settings" }, "⚙"),
+  );
+  const bar = h("nav", { class: "label-bar", "aria-label": "Labels", hidden: true });
+  const body = h("div", { class: "tree" });
+  const fab = h("button", { class: "fab", title: "Start an agent", "aria-label": "Start an agent", onclick: () => openNew() }, "+");
+
+  // Selection mode: a hold on a row selects it, then taps select more, for the selection bar's
+  // actions. The phone's back gesture leaves it.
+  /** The pane keys of the rows selected; null when not selecting. */
+  let selected: Set<string> | null = null;
+  const selCount = h("span", { class: "select-count", "aria-live": "polite" });
+  const selBar = h(
+    "header",
+    { class: "select-bar", hidden: true },
+    h("button", { class: "icon", title: "Leave selection", "aria-label": "Leave selection", onclick: () => void endSelect() }, crossIcon()),
+    selCount,
+    h("button", { class: "select-act", onclick: () => labelSelected() }, tagIcon(), "Label"),
+    h("button", { class: "select-act end", onclick: () => endSelected() }, crossIcon(), "End"),
+    h("button", { class: "icon", title: "More", "aria-label": "More", onclick: () => selectMenu() }, "⋯"),
+  );
+  root.append(header, selBar, bar, body, fab);
+  /** A tree arrived while a finger was on a row: drawn once it lifts. */
+  let waiting = false;
+
+  function render() {
+    const t = latest;
+    if (!t) {
+      body.replaceChildren(h("div", { class: "empty" }, "Connecting…"));
+      return;
+    }
+    if (rowBusy()) {
+      waiting = true;
+      return;
+    }
+    waiting = false;
+    const keys = new Set<string>();
+    const label = chosenLabel(t.labels);
+    host.textContent = label === null ? t.host : `${t.host} · ${label === UNLABELLED ? "no label" : label}`;
+    renderBar(t, label);
+    const open = openGroups();
+    const servers = t.servers.filter((s) => s.sessions.some((x) => !x.aside));
+    const manyServers = servers.length > 1;
+    const others: HTMLElement[] = [];
+    // Archived sessions' rows, and whether one of their agents needs the user.
+    const archived: HTMLElement[] = [];
+    let archivedAsking = 0;
+    let agentsInTmux = 0;
+    for (const server of t.servers) {
+      for (const session of server.sessions) {
+        for (const win of session.windows) {
+          for (const pane of win.panes) {
+            keys.add(pane.key);
+            if (pane.agent && !session.aside) agentsInTmux++;
+            if (!shown(session, label)) continue;
+            const name = paneLabel(session, win.index, pane);
+            const where = manyServers ? server.name : null;
+            if (session.archived) {
+              if (pane.agent?.state === "asking") archivedAsking++;
+              archived.push(pane.agent ? agentRow(pane, pane.agent, name, session, where) : otherRow(pane, name, session, where));
+            } else if (!pane.agent) others.push(otherRow(pane, name, session, where));
+          }
+        }
+      }
+    }
+    const sort = sortChoice();
+    const agents = listed(t, label, sort);
+    const row = (l: Listed) =>
+      l.session.aside && l.pane.agent.dialog
+        ? asideAsking(l.pane, l.pane.agent.dialog, l.name)
+        : agentRow(l.pane, l.pane.agent, l.name, l.session, manyServers ? l.server : null);
+    body.replaceChildren();
+    const empty = !agentsInTmux && label === null && !t.outside.length;
+    if (empty) body.append(welcome(t));
+    if ((agents.length || others.length) && !empty && !localStorage.getItem(TIP_KEY)) body.append(rowTip(t.labels.length > 0));
+    if (agents.length) body.append(sortLine(sort));
+    // One list, by name or the latest to change first; or a section per group.
+    if (sort !== "status" && agents.length) body.append(h("section", { class: "group all", "aria-label": "Agents" }, ...agents.map(row)));
+    for (const g of sort === "status" ? GROUPS : []) {
+      const rows = agents.filter((l) => l.group === g.id);
+      if (!rows.length) continue;
+      body.append(
+        h(
+          "section",
+          { class: `group ${g.id}`, "aria-label": g.name },
+          h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), `${g.name} · ${rows.length}`),
+          ...rows.map(row),
+        ),
+      );
+    }
+    if (archived.length) {
+      const archivedOpen = open.has(ARCHIVED_GROUP);
+      body.append(
+        h(
+          "section",
+          { class: "group archived" },
+          h(
+            "button",
+            { class: "others-toggle", "aria-expanded": `${archivedOpen}`, onclick: () => (toggleGroup(ARCHIVED_GROUP), render()) },
+            `${archivedOpen ? "▾" : "▸"} Archived · ${archived.length}`,
+            archivedAsking ? h("span", { class: "state asking" }, `${archivedAsking} needs you`) : null,
+          ),
+          ...(archivedOpen ? archived : []),
+        ),
+      );
+    }
+    if (others.length) {
+      const othersOpen = open.has(OTHERS_GROUP);
+      body.append(
+        h(
+          "section",
+          { class: "group others" },
+          h(
+            "button",
+            { class: "others-toggle", "aria-expanded": `${othersOpen}`, onclick: () => (toggleGroup(OTHERS_GROUP), render()) },
+            `${othersOpen ? "▾" : "▸"} ${others.length} other pane${others.length === 1 ? "" : "s"}`,
+          ),
+          ...(othersOpen ? others : []),
+        ),
+      );
+    }
+    // Agents another application runs, outside tmux: listed last, collapsed, and never labelled.
+    if (label === null && t.outside.length) {
+      const outsideOpen = open.has(OUTSIDE_GROUP);
+      body.append(
+        h(
+          "section",
+          { class: "group outside" },
+          h(
+            "button",
+            { class: "others-toggle outside-toggle", "aria-expanded": `${outsideOpen}`, onclick: () => (toggleGroup(OUTSIDE_GROUP), render()) },
+            `${outsideOpen ? "▾" : "▸"} Outside tmux (view only): ${t.outside.length}`,
+          ),
+          ...(outsideOpen ? t.outside.map(outsideRow) : []),
+        ),
+      );
+    }
+    if (!body.childElementCount) body.append(h("div", { class: "empty" }, "No sessions with this label."));
+    // Rows whose panes have gone are no longer selected.
+    if (selected) for (const k of selected) if (!keys.has(k)) selected.delete(k);
+    showSelection();
+  }
+
+  /** Selects the row of `key`, or unselects it, entering selection mode if need be. */
+  function select(key: string) {
+    if (!selected) {
+      selected = new Set();
+      history.pushState({ select: true }, "");
+    }
+    if (!selected.delete(key)) selected.add(key);
+    showSelection();
+  }
+
+  /** Leaves selection mode, taking its history entry back. Resolves once it is gone, so what
+   * follows may open a sheet. */
+  function endSelect(): Promise<void> {
+    if (!selected) return Promise.resolve();
+    selected = null;
+    showSelection();
+    if (!history.state?.select) return Promise.resolve();
+    return new Promise((resolve) => {
+      window.addEventListener("popstate", () => resolve(), { once: true });
+      history.back();
+    });
+  }
+
+  /** The back gesture took the selection's history entry: leave selection mode. A sheet's entry,
+   * above it, leaves it be. */
+  const onPop = () => {
+    if (selected && !history.state?.select) {
+      selected = null;
+      showSelection();
+    }
+  };
+  window.addEventListener("popstate", onPop);
+
+  /** Shows the selection: the bar for the header, and which rows are selected. An empty one ends. */
+  function showSelection() {
+    if (selected && !selected.size) return void endSelect();
+    const on = selected !== null;
+    root.classList.toggle("selecting", on);
+    header.hidden = on;
+    selBar.hidden = !on;
+    fab.hidden = on;
+    for (const w of body.querySelectorAll<HTMLElement>(".swipe[data-key]")) {
+      const sel = !!selected?.has(w.dataset.key ?? "");
+      w.classList.toggle("selected", sel);
+      w.querySelector(".row")?.setAttribute("aria-selected", `${sel}`);
+    }
+    if (on) {
+      const n = chosen().length;
+      selCount.textContent = `${n} selected`;
+    }
+  }
+
+  /** The sessions selected, each once, by one of its selected panes. */
+  function chosen(): { pane: Pane; session: Session }[] {
+    const out = new Map<Session, { pane: Pane; session: Session }>();
+    for (const server of latest?.servers ?? []) {
+      for (const session of server.sessions) {
+        for (const pane of session.windows.flatMap((w) => w.panes)) {
+          if (selected?.has(pane.key) && !out.has(session)) out.set(session, { pane, session });
+        }
+      }
+    }
+    return [...out.values()];
+  }
+
+  function labelSelected() {
+    const targets = chosen().map((c) => ({ pane: c.pane.key, session: c.session }));
+    pickLabels(targets, latest?.labels ?? [], () => void endSelect());
+  }
+
+  function endSelected() {
+    endSessions(chosen(), () => void endSelect());
+  }
+
+  /** The selection bar's other actions: select every row shown, pin or archive the sessions, and
+   * for one session, what its menu offers besides labels and ending. */
+  function selectMenu() {
+    const c = chosen();
+    const one = c.length === 1 ? c[0] : null;
+    const allPinned = c.every((x) => x.session.pinned);
+    const allArchived = c.every((x) => x.session.archived);
+    const each = (t: string, on: boolean) => () => {
+      for (const x of c) conn.send({ t, pane: x.pane.key, on });
+      void endSelect();
+    };
+    menuSheet(one ? one.session.name : `${c.length} sessions`, [
+      {
+        label: "Select all shown",
+        run: () => {
+          for (const w of body.querySelectorAll<HTMLElement>(".swipe[data-key]")) selected?.add(w.dataset.key ?? "");
+          showSelection();
+        },
+      },
+      { label: allPinned ? "Unpin" : "Pin to the top", run: each("pin", !allPinned) },
+      { label: allArchived ? "Unarchive" : "Archive", run: each("archive", !allArchived) },
+      ...(one
+        ? [
+            { label: "Rename session", run: () => void endSelect().then(() => renameSession(one.pane.key, one.session.name)) },
+            { label: "Copy folder path", run: () => copyText(one.pane.cwd, "Folder path copied") },
+            { label: "Continue on the computer", run: () => continueOnComputer(one.pane.key) },
+          ]
+        : []),
+    ]);
+  }
+
+  /** The sort in use, which a tap changes. */
+  function sortLine(sort: Sort): HTMLElement {
+    const choose = () =>
+      menuSheet(
+        "Sort agents by",
+        SORTS.map((s) => ({
+          label: `${s.id === sort ? "✓ " : ""}${s.name}`,
+          run: () => {
+            if (s.id === "name") localStorage.removeItem(SORT_KEY);
+            else localStorage.setItem(SORT_KEY, s.id);
+            render();
+          },
+        })),
+      );
+    return h(
+      "div",
+      { class: "sort-line" },
+      h("button", { class: "sort-btn", "aria-label": `Sort: ${SORTS.find((s) => s.id === sort)!.name}. Change`, onclick: choose }, `Sort: ${SORTS.find((s) => s.id === sort)!.name} ▾`),
+    );
+  }
+
+  /** The label chips under the header: tap one to show only its sessions, hold one to rename
+   * or delete it, drop a session on one to give it that label. */
+  function renderBar(t: Tree, label: string | null) {
+    bar.hidden = !t.labels.length;
+    if (bar.hidden) return;
+    const sessions = t.servers.flatMap((s) => s.sessions).filter((s) => !s.aside && !s.archived);
+    const scroll = bar.scrollLeft;
+    const chip = (value: string | null, name: string, count: number | null, drop: boolean) => {
+      const el = h(
+        "button",
+        {
+          class: `label-chip${label === value ? " on" : ""}`,
+          "aria-pressed": `${label === value}`,
+          "data-drop-label": drop && value !== null ? value : undefined,
+          onclick: () => {
+            chooseLabel(label === value ? null : value);
+            render();
+          },
+        },
+        name,
+        count === null ? null : h("span", { class: "chip-count" }, String(count)),
+      );
+      if (drop && value !== null) onLongPress(el, () => labelMenu(value));
+      return el;
+    };
+    bar.replaceChildren(
+      chip(null, "All", sessions.length, false),
+      ...t.labels.map((l) => chip(l, l, sessions.filter((s) => s.labels.includes(l)).length, true)),
+      chip(UNLABELLED, "No label", sessions.filter((s) => !s.labels.length).length, false),
+      h("button", { class: "label-chip edit", title: "Edit labels", "aria-label": "Edit labels", onclick: () => manageLabels() }, pencilIcon()),
+    );
+    bar.scrollLeft = scroll;
+  }
+
+  /** A label chip's menu. */
+  function labelMenu(label: string) {
+    menuSheet(`Label: ${label}`, [
+      { label: "Rename label", run: () => askText("Rename label", "Label", label, (to) => to !== label && conn.send({ t: "label_rename", from: label, to })) },
+      { label: latest?.briefs[label] ? "Edit brief" : "Add a brief", run: () => editBrief(label) },
+      {
+        label: "Delete label",
+        danger: true,
+        run: () =>
+          confirmSheet(`Delete the label "${label}"?`, "Its sessions keep running; they just lose the label.", "Delete label", () =>
+            conn.send({ t: "label_delete", name: label }),
+          ),
+      },
+      { label: "Edit labels…", run: () => manageLabels() },
+    ]);
+  }
+
+  /** What the home page shows when no agent runs: what mobimux does and a way to start one. */
+  function welcome(t: Tree): HTMLElement {
+    const recent = recentStarts().filter((s) => t.agents.includes(s.agent));
+    const offers = (recent.length ? recent : t.agents.map((agent) => ({ agent, dir: t.home }))).slice(0, 3);
+    return h(
+      "section",
+      { class: "welcome" },
+      h("img", { class: "welcome-icon", src: "/mobimux.svg", alt: "" }),
+      h("h2", null, "No agents running yet"),
+      h(
+        "p",
+        null,
+        "Start one here and talk to it like a chat. Agents you start yourself in tmux on ",
+        h("b", null, t.host),
+        " show up here on their own, within a few seconds.",
+      ),
+      t.settings.templates.length ? h("div", { class: "group-name" }, "Your templates") : null,
+      ...t.settings.templates.map((tp) => templateButton(tp, () => start(tp))),
+      h("div", { class: "group-name" }, recent.length ? "Start again" : "Start one"),
+      ...offers.map((s) =>
+        h(
+          "button",
+          { class: "welcome-start", onclick: () => startIn(s.agent, s.dir) },
+          agentIcon(s.agent),
+          h("span", { class: "welcome-start-text" }, h("span", { class: "welcome-agent" }, s.agent), h("span", { class: "welcome-dir" }, shortPath(s.dir, home))),
+          h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
+        ),
+      ),
+      h("button", { class: "welcome-other", onclick: () => openNew() }, "Start something else…"),
+      h(
+        "div",
+        { class: "welcome-tips" },
+        h("div", { class: "group-name" }, "Good to know"),
+        h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
+        h("p", null, "Swipe an agent to label, rename or end it, or to reply. Hold one to select several."),
+      ),
+    );
+  }
+
+  /** A tip on what rows do, until the user swipes one or puts it away. */
+  function rowTip(labels: boolean): HTMLElement {
+    return h(
+      "div",
+      { class: "row-tip" },
+      h(
+        "span",
+        null,
+        "Swipe a session left to label, rename or end it, or right to reply. Hold one to select several",
+        labels ? "; hold one and drag it onto a label above to label it." : ".",
+      ),
+      h(
+        "button",
+        {
+          onclick: () => {
+            localStorage.setItem(TIP_KEY, "1");
+            render();
+          },
+        },
+        "Got it",
+      ),
+    );
+  }
+
+  /** The question an agent waits on, with a button per answer. */
+  function dialogBox(pane: Pane, d: Dialog): HTMLElement {
+    const done = answered.has(d.sig);
+    return h(
+      "div",
+      { class: "row-dialog" },
+      h("div", { class: "dialog-q" }, d.question || "The agent is asking"),
+      ...d.options.map((o) =>
+        h(
+          "button",
+          {
+            class: "dialog-opt",
+            disabled: done,
+            onclick: (e: Event) => {
+              answered.add(d.sig);
+              for (const b of (e.currentTarget as HTMLElement).parentElement!.querySelectorAll("button")) b.disabled = true;
+              conn.send({ t: "answer", pane: pane.key, n: o.n, sig: d.sig });
+            },
+          },
+          `${o.n}. ${o.label}`,
+        ),
+      ),
+    );
+  }
+
+  /** An aside waiting on a question: answered here as well as under its conversation. */
+  function asideAsking(pane: Pane, d: Dialog, name: string): HTMLElement {
+    return h(
+      "div",
+      { class: "agent-group asking" },
+      h(
+        "a",
+        { class: "row agent asking", href: `#/chat/${pane.key}` },
+        h("div", { class: "row-top" }, h("span", { class: "aside-tag", title: "Aside" }, asideIcon()), h("span", { class: "row-title" }, name), h("span", { class: "state asking" }, "needs you")),
+      ),
+      dialogBox(pane, d),
+    );
+  }
+
+  /** A pinned session's mark, beside its name. */
+  function pinMark(session: Session): HTMLElement | null {
+    return session.pinned ? h("span", { class: "pin-mark", title: "Pinned", "aria-label": "Pinned" }, pinIcon()) : null;
+  }
+
+  function chips(session: Session): HTMLElement | null {
+    return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l))) : null;
+  }
+
+  /** Ends sessions, once the user confirms. `done` runs once they are sent. */
+  function endSessions(targets: { pane: Pane; session: Session }[], done: () => void = () => {}) {
+    const kill = () => {
+      for (const t of targets) conn.send({ t: "kill", pane: t.pane.key });
+      done();
+    };
+    if (targets.length === 1) {
+      const { pane, session } = targets[0];
+      const what = pane.agent ? `${pane.agent.kind} and everything else running in it` : "everything running in it";
+      confirmSheet(
+        `End "${session.name}"?`,
+        session.owned
+          ? `This ends the tmux session and stops ${what}.`
+          : `mobimux did not start this session. Ending it closes all its windows and stops ${what}, as if you ran tmux kill-session.`,
+        "End session",
+        kill,
+      );
+      return;
+    }
+    const names = (l: string[]) => (l.length === 1 ? l[0] : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`);
+    const foreign = targets.filter((t) => !t.session.owned).map((t) => t.session.name);
+    confirmSheet(
+      `End ${targets.length} sessions?`,
+      `This ends ${names(targets.map((t) => t.session.name))}, and stops everything running in them.` +
+        (foreign.length ? ` mobimux did not start ${names(foreign)}: ending ${foreign.length === 1 ? "it closes all its" : "them closes all their"} windows, as if you ran tmux kill-session.` : ""),
+      "End sessions",
+      kill,
+    );
+  }
+
+  /** The menu of a row, for a right click. */
+  function rowMenu(pane: Pane, session: Session) {
+    menuSheet(session.name, [
+      { label: "Select", run: () => select(pane.key) },
+      { label: session.pinned ? "Unpin" : "Pin to the top", run: () => conn.send({ t: "pin", pane: pane.key, on: !session.pinned }) },
+      { label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) },
+      { label: "Rename session", run: () => renameSession(pane.key, session.name) },
+      { label: "Labels…", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) },
+      { label: "Copy folder path", run: () => copyText(pane.cwd, "Folder path copied") },
+      { label: "Continue on the computer", run: () => continueOnComputer(pane.key) },
+      { label: "End session", danger: true, run: () => endSessions([{ pane, session }]) },
+    ]);
+  }
+
+  /** A session's row with its gestures: swipe for its actions or a reply, hold to select it,
+   * drag onto a label chip. */
+  function gestures(row: HTMLElement, pane: Pane, session: Session, reply: boolean): HTMLElement {
+    return swipeRow(pane.key, row, {
+      name: session.name,
+      actions: [
+        { label: "Label", icon: tagIcon(), kind: "label", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) },
+        {
+          label: session.archived ? "Unarchive" : "Archive",
+          icon: archiveIcon(),
+          kind: "archive",
+          run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }),
+        },
+        { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
+        { label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) },
+      ],
+      reply: reply ? () => replyTo(pane.key) : null,
+      menu: () => rowMenu(pane, session),
+      selecting: () => selected !== null,
+      select: () => select(pane.key),
+      // A selected row dropped on a label gives it to every session selected.
+      drop: (l) => {
+        const targets = selected?.has(pane.key) ? chosen() : [{ pane, session }];
+        const without = targets.filter((t) => !t.session.labels.includes(l));
+        for (const t of without) conn.send({ t: "labels", pane: t.pane.key, labels: [...t.session.labels, l] });
+        const what = targets.length === 1 ? session.name : `${targets.length} sessions`;
+        toast(without.length ? `Labelled ${what}: ${l}` : `${what} already ${targets.length === 1 ? "has" : "have"} the label ${l}`);
+        if (selected?.has(pane.key)) void endSelect();
+      },
+      swiped: () => {
+        localStorage.setItem(TIP_KEY, "1");
+        body.querySelector(".row-tip")?.remove();
+      },
+    });
+  }
+
+  /** The long-press menu of an aside's row. */
+  function asideMenu(a: AsideRef) {
+    menuSheet(`Aside: ${a.question}`, [
+      { label: "Open aside", run: () => (location.hash = `#/chat/${a.pane}`) },
+      {
+        label: "Delete aside",
+        danger: true,
+        run: () =>
+          confirmSheet(
+            "Delete this aside?",
+            "This ends the aside's session and removes it from the conversation. The main conversation is not affected.",
+            "Delete aside",
+            () => conn.send({ t: "kill", pane: a.pane }),
+          ),
+      },
+    ]);
+  }
+
+  /** What an agent's row says of its state, with how long it has been so. */
+  function stateTag(a: Agent): HTMLElement {
+    if (a.state === "asking") return h("span", { class: "state asking" }, "needs you");
+    const kind = a.state === "working" ? "working" : a.unread ? "finished" : "idle";
+    return timed("span", `state ${kind === "finished" ? "unread" : a.state}`, kind, a.since);
+  }
+
+  /** How full the agent's context is, as a bar. */
+  function contextLine(c: number): HTMLElement {
+    const level = c >= CTX_BAD ? " bad" : c >= CTX_WARN ? " warn" : "";
+    return h(
+      "div",
+      { class: `row-ctx${level}` },
+      h("span", null, "Context"),
+      h("span", { class: "ctx-bar" }, h("span", { class: "ctx-fill", style: `width: ${c}%` })),
+      h("span", null, c >= CTX_BAD ? `${c}% · nearly full` : `${c}%`),
+    );
+  }
+
+  function agentRow(pane: Pane, agent: Agent, label: string, session: Session, server: string | null): HTMLElement {
+    const open = openGroups();
+    const running = agent.subagents.filter((s) => !s.done);
+    const finished = agent.subagents.filter((s) => s.done);
+    const finishedId = `${pane.key}:finished`;
+    const working = agent.state === "working";
+    const main = h(
+      "a",
+      { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}`, href: `#/chat/${pane.key}` },
+      h("div", { class: "row-top" }, agentIcon(agent.kind), h("span", { class: "row-title" }, label), pinMark(session), stateTag(agent)),
+      h(
+        "div",
+        { class: "row-bottom" },
+        h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)),
+        h(
+          "span",
+          { class: "row-label" },
+          // The agent's own name for the conversation, when it has one of its own.
+          [agent.title && agent.title !== session.name ? agent.title : "", server ? `tmux: ${server}` : "", session.owned ? "mobimux" : "", agent.source === "screen" ? "screen" : ""]
+            .filter(Boolean)
+            .join(" · "),
+        ),
+      ),
+      working && agent.preview
+        ? h(
+            "div",
+            { class: "row-activity" },
+            h("span", { class: "spinner", "aria-hidden": "true" }),
+            h("span", { class: "activity-text" }, agent.preview),
+            timed("span", "activity-time", "clock", agent.active_since),
+          )
+        : agent.preview
+          ? h("div", { class: "row-preview" }, agent.preview)
+          : null,
+      agent.context === null ? null : contextLine(agent.context),
+      chips(session),
+    );
+    const asideRow = (a: AsideRef) => {
+      const row = h(
+        "a",
+        { class: `row sub aside ${a.state}${a.unread ? " unread" : ""}`, href: `#/chat/${a.pane}` },
+        h("span", { class: "sub-state" }, a.state === "working" ? "…" : a.unread ? "●" : "✓"),
+        h("span", { class: "aside-tag", title: "Aside", "aria-label": "Aside" }, asideIcon()),
+        h("span", { class: "row-title" }, a.question),
+        a.unread ? h("span", { class: "state unread" }, "new reply") : a.state === "asking" ? h("span", { class: "state asking" }, "needs you") : null,
+      );
+      onLongPress(row, () => asideMenu(a));
+      return row;
+    };
+    const subRow = (s: Agent["subagents"][number]) =>
+      h(
+        "a",
+        { class: `row sub ${s.done ? "done" : "working"}`, href: `#/chat/${pane.key}/${s.id}` },
+        h("span", { class: "sub-state" }, s.done ? "✓" : "◐"),
+        h("span", { class: "kind" }, s.kind),
+        h("span", { class: "row-title" }, s.description),
+      );
+    return h(
+      "div",
+      { class: `agent-group ${agent.state}` },
+      gestures(main, pane, session, true),
+      agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
+      ...running.map(subRow),
+      ...(pane.asides ?? []).map(asideRow),
+      finished.length
+        ? h(
+            "button",
+            { class: "sub-toggle", onclick: () => (toggleGroup(finishedId), render()) },
+            `${open.has(finishedId) ? "▾" : "▸"} ${finished.length} finished subagent${finished.length === 1 ? "" : "s"}`,
+          )
+        : null,
+      ...(open.has(finishedId) ? finished.map(subRow) : []),
+    );
+  }
+
+  /** An agent outside tmux: its conversation to read, and its running subagents. Its questions
+   * are for the application that runs it, so it never shows as needing you. */
+  function outsideRow(o: OutsideAgent): HTMLElement {
+    const a = o.agent;
+    const state = a.state === "asking" ? "waiting" : a.state;
+    return h(
+      "div",
+      { class: "agent-group" },
+      h(
+        "a",
+        { class: `row agent outside ${state}`, href: `#/chat/${o.key}` },
+        h("div", { class: "row-top" }, agentIcon(a.kind), h("span", { class: "row-title" }, o.name), h("span", { class: `state ${state}` }, state)),
+        h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(o.cwd, home)), h("span", { class: "row-label" }, "view only")),
+        a.preview ? h("div", { class: "row-preview" }, a.preview) : null,
+      ),
+      ...a.subagents
+        .filter((s) => !s.done)
+        .map((s) =>
+          h(
+            "a",
+            { class: "row sub working", href: `#/chat/${o.key}/${s.id}` },
+            h("span", { class: "sub-state" }, "◐"),
+            h("span", { class: "kind" }, s.kind),
+            h("span", { class: "row-title" }, s.description),
+          ),
+        ),
+    );
+  }
+
+  function otherRow(pane: Pane, label: string, session: Session, server: string | null): HTMLElement {
+    const row = h(
+      "a",
+      { class: "row other", href: `#/term/${pane.key}` },
+      h("div", { class: "row-top" }, h("span", { class: "kind" }, pane.cmd), h("span", { class: "row-title" }, label), pinMark(session)),
+      h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)), server ? h("span", { class: "row-label" }, `tmux: ${server}`) : null),
+      chips(session),
+    );
+    return h("div", { class: "agent-group" }, gestures(row, pane, session, false));
+  }
+
+  /** A template's one-tap start: its name, agent, folder and labels. A hold offers to edit or
+   * delete it. */
+  function templateButton(tp: Template, go: () => void): HTMLElement {
+    const btn = h(
+      "button",
+      { class: "welcome-start", type: "button", onclick: go },
+      agentIcon(tp.agent),
+      h(
+        "span",
+        { class: "welcome-start-text" },
+        h("span", { class: "welcome-agent" }, tp.name),
+        h("span", { class: "welcome-dir" }, [shortPath(tp.dir, home), ...tp.labels].join(" · ")),
+      ),
+      h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
+    );
+    onLongPress(btn, () => templateMenu(tp));
+    return btn;
+  }
+
+  function templateMenu(tp: Template) {
+    menuSheet(`Template: ${tp.name}`, [
+      { label: "Start", run: () => start(tp) },
+      { label: "Edit template", run: () => openNew(tp) },
+      {
+        label: "Delete template",
+        danger: true,
+        run: () => confirmSheet(`Delete the template "${tp.name}"?`, "Sessions started from it keep running.", "Delete template", () => conn.send({ t: "template_delete", name: tp.name })),
+      },
+    ]);
+  }
+
+  /** The start sheet: the templates to start with one tap, then a form for the agent, folder,
+   * session name, labels and first prompt, which can be saved as a template. `from` fills the
+   * form with a template, to change it. */
+  function openNew(from?: Template) {
+    const t = latest;
+    if (!t) return;
+    const agentSel = h("select", null, ...t.agents.map((a) => h("option", { value: a }, a)), h("option", { value: "shell" }, "shell"));
+    if (from) agentSel.value = from.agent;
+    const listId = "folders";
+    const dir = h("input", { type: "text", list: listId, placeholder: "/path/to/project", value: from?.dir ?? t.folders.at(-1) ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    // Labels: a template's, else the label the home page shows.
+    const shownLabel = chosenLabel(t.labels);
+    const picked = new Set(from ? from.labels : shownLabel !== null && shownLabel !== UNLABELLED ? [shownLabel] : []);
+    const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showBrief() });
+    const labelChips = h("div", { class: "start-labels" });
+    const briefNote = h("p", { class: "hint" });
+    const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
+    const promptRow = h("label", null, "First prompt", prompt);
+    const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
+    const isShell = () => agentSel.value === "shell";
+    function showBrief() {
+      const brief = isShell() ? "" : briefOf(labels());
+      briefNote.hidden = !brief;
+      briefNote.textContent = brief ? `The agent is also told its labels' brief: ${brief}` : "";
+      promptRow.hidden = isShell();
+    }
+    function drawLabels() {
+      labelChips.replaceChildren(
+        ...t!.labels.map((l) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: `label-chip${picked.has(l) ? " on" : ""}`,
+              "aria-pressed": `${picked.has(l)}`,
+              onclick: () => {
+                if (!picked.delete(l)) picked.add(l);
+                drawLabels();
+              },
+            },
+            l,
+          ),
+        ),
+      );
+      showBrief();
+    }
+    agentSel.addEventListener("change", showBrief);
+    drawLabels();
+    const req = (): StartReq => ({ agent: agentSel.value, dir: dir.value.trim(), session: name.value.trim(), labels: labels(), prompt: isShell() ? "" : prompt.value.trim() });
+    const saveTemplate = () => {
+      const r = req();
+      close().then(() =>
+        askText(
+          "Save as template",
+          "Template name",
+          from?.name ?? "",
+          (n) => {
+            conn.send({ t: "template_save", template: { name: n, ...r } });
+            // Saved under a new name, it replaces the template it was edited from.
+            if (from && from.name !== n) conn.send({ t: "template_delete", name: from.name });
+            toast(`Saved the template ${n}`);
+          },
+        ),
+      );
+    };
+    const templates = from ? [] : t.settings.templates;
+    const close = openSheet(
+      templates.length ? h("h2", null, "Start a template") : null,
+      templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => close().then(() => start(tp))))) : null,
+      templates.length ? h("p", { class: "hint" }, "Hold a template to edit or delete it.") : null,
+      h(
+        "form",
+        {
+          class: "sheet-form",
+          onsubmit: (e: Event) => {
+            e.preventDefault();
+            const r = req();
+            close().then(() => start(r));
+          },
+        },
+        h("h2", null, from ? `Template: ${from.name}` : "Start an agent"),
+        h("label", null, "Agent", agentSel),
+        h("label", null, "Folder", dir, h("datalist", { id: listId }, ...t.folders.map((f) => h("option", { value: f })))),
+        h("label", null, "Session name", name),
+        h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, newLabel),
+        briefNote,
+        promptRow,
+        h(
+          "div",
+          { class: "sheet-actions" },
+          h("button", { type: "button", onclick: () => close() }, "Cancel"),
+          h("button", { type: "button", onclick: saveTemplate }, from ? "Save template" : "Save as template"),
+          h("button", { type: "submit", class: "primary" }, "Start"),
+        ),
+      ),
+    );
+  }
+
+  const off = conn.on((m: ServerMsg) => {
+    if (m.t === "tree") render();
+  });
+  const offSettled = onRowSettled(() => {
+    if (waiting) render();
+  });
+  const offStatus = conn.onStatus((online) => dot.classList.toggle("online", online));
+  // Times on the page count on between trees.
+  const ticker = window.setInterval(() => {
+    for (const el of body.querySelectorAll<HTMLElement>("[data-since]")) {
+      el.textContent = timeText(el.dataset.kind ?? "", Number(el.dataset.since));
+    }
+  }, 1000);
+  render();
+  return () => {
+    off();
+    offSettled();
+    offStatus();
+    clearInterval(ticker);
+    window.removeEventListener("popstate", onPop);
+  };
+}
