@@ -14,7 +14,7 @@ import { chatView } from "./chat";
 import { devicesView } from "./devices";
 import { pruneDrafts } from "./drafts";
 import { conn } from "./conn";
-import { toast } from "./dom";
+import { h, toast } from "./dom";
 import "./install";
 import "./passkey";
 import { nameHere, takeHandoff } from "./servers";
@@ -111,6 +111,15 @@ watchTree((t) => {
   pruneDrafts(new Set(t.servers.flatMap((s) => s.sessions.flatMap((se) => se.windows.flatMap((w) => w.panes.map((p) => p.key))))));
 });
 takeHandoff();
+// Through the relay, while mobimux's computer is away: say so, and since when. The page connects
+// by itself once it is back.
+const away = h("div", { class: "away-bar", role: "status", hidden: true });
+document.body.append(away);
+conn.onAway((since) => {
+  away.hidden = since === undefined;
+  const when = since ? ` since ${new Date(since * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}` : "";
+  away.textContent = since === undefined ? "" : `mobimux's computer is away${when}. This page connects when it is back.`;
+});
 window.addEventListener("hashchange", route);
 conn.start();
 watchForUpdate();

@@ -10,6 +10,7 @@ pki/
 push.json
 state.json
 auth.json
+identity.key
 devices.json
 control.sock
 uploads/
@@ -19,3 +20,4 @@ suggest/
 .env
 .env.*
 .DS_Store
+/web/.test-build/

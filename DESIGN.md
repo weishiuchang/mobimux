@@ -9,6 +9,10 @@ design as it is, not its history. Designs for SPEC's Not yet items are under [La
 ```
 phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static binary, runs as the user)
    TypeScript UI     WebSocket + static assets     │
+        │                                         ├── relay link (optional, --relay): one
+        └──HTTPS──▶ relay (Cloudflare Worker, ◀───┤     WebSocket out to the user's relay,
+                    Durable Object)               │     carrying every phone connection
+        (every page connection is sealed end to end, page ⇄ mobimux, whichever way it comes)
                                                   ├── monitor: every 1.5 s, tmux panes + processes → tree
                                                   ├── agent plugins: claude, pi
                                                   │     └── transcript followers (~/.claude, ~/.pi)
@@ -22,14 +26,18 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
 - **Backend**: Rust, one binary with the frontend's built assets embedded: static (musl) on
   Linux, linked only to the system's own libraries on macOS.
 - **Frontend**: TypeScript, built by Vite into static assets. Talks to the backend over one
-  WebSocket per page.
+  secure channel per page (a Noise handshake inside a WebSocket; [RELAY.md](RELAY.md)).
+- **Relay** (`relay/`, optional): a Cloudflare Worker and Durable Object the user deploys, which
+  carries sealed channels it cannot read between phones and a mobimux that keeps one link to it.
+  Design, threat model and costs in [RELAY.md](RELAY.md).
 - **State**: derived from the source on every refresh. The tree comes from tmux and the process
   table, conversations from the agents' transcripts or screens. Which sessions it created, which the
   user archived, and what each aside is about, are kept in tmux itself as session options
   (`@mobimux-owned`, `@mobimux-archived`, `@mobimux-aside-of`, `-at`, `-question`, `-seen`), so they
   survive mobimux restarts and live exactly as long as the session. Besides the store (labels and
   settings, which tmux cannot hold across reboots; see Store), mobimux writes only the passkey
-  logins, the push key and subscribers, the last 10 connections (`devices.json`), uploads, and the
+  logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
+  subscribers, the last 10 connections (`devices.json`), uploads, and the
   suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the last
   theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
@@ -54,6 +62,9 @@ security relevant; nothing for what a few lines do.
 | Web Push message encryption (RFC 8291) | `web-push-native` (no default features), pure Rust |
 | the server's push key, VAPID signatures (RFC 8292) | `p256` (`ecdsa`, `pkcs8`, `pem`) |
 | HTTPS to push services | `reqwest` with `rustls` on `aws-lc-rs`, `http`, `base64` |
+| the secure channel (Noise `IK`, X25519, AES-GCM, SHA-256) | `snow` (no default features: those three only), `curve25519-dalek` for the identity key's public half |
+| the relay link | `tokio-tungstenite` (`handshake` only), `tokio-rustls` with `rustls-platform-verifier` (the system's certificates), `p256` for the relay key |
+| routing sealed and relayed requests through the router | `tower` (`util`, already under axum) |
 
 `web-push-native`'s own VAPID support pulls in BoringSSL through `jwt-simple`, so the short ES256
 token is signed with `p256` instead. TLS uses rustls's aws-lc-rs provider, whose default key
@@ -90,13 +101,16 @@ commands; it is the terminal emulator, and mobimux never re-implements one.
 | File | Role |
 |---|---|
 | `main.rs` | command line, refusal to listen on a network address without the explicit flag |
-| `auth.rs` | the passkey lock: setup codes, passkeys, logins and their cookies, waits after failures ([AUTH.md](AUTH.md)) |
-| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address, start time, devices |
+| `auth.rs` | the passkey lock: setup codes, passkeys, logins by device key, waits after failures ([AUTH.md](AUTH.md)) |
+| `secure.rs` | the secure channel's crypto: mobimux's identity key, the Noise handshake's responder, sealing and opening messages |
+| `channel.rs` | one channel whatever carries it: the handshake, then a page (`server.rs`) or one sealed HTTP request through the router |
+| `relay.rs` | the link to the relay: proof with the relay key, reconnecting, streams to channels, plain requests to the router |
+| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address and relay, identity key, start time, devices |
 | `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
 | `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, the tree |
 | `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (libproc, `sysctl`) |
 | `tmux.rs` | socket discovery and every tmux command mobimux runs |
-| `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), numbered dialogs, an input box between rules; plugins pick theirs |
+| `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
 | `views.rs` | chat and terminal view tasks, one per open view |
 | `actions.rs` | prompts with the submit check, dialog answers, keys, fit, create (with labels, brief and first prompt), archive, pin, kill, rename, labels, asides, seen |
@@ -109,7 +123,7 @@ commands; it is the terminal emulator, and mobimux never re-implements one.
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `complete.rs` | name completion for the composer |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
-| `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, the client's address, the WebSocket protocol |
+| `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
 ### tmux
 
@@ -157,8 +171,10 @@ commands; it is the terminal emulator, and mobimux never re-implements one.
   repeat is dropped, and a prompt withdrawn before it arrived is never typed. A prompt that failed
   is forgotten, so sending the same number again tries again. Per number rather than a high-water
   mark, so prompts can be retried or withdrawn in any order.
-- **Dialog answers**: the choice is sent only if a fresh capture still shows a dialog with the same
-  signature (question and options).
+- **Dialog answers**: the answer is sent only if a fresh capture still shows a dialog with the same
+  signature (question, steps answered, options and which are picked) that offers it (`Text` only to
+  a `free` option, `Next`/`Back` only with `nav`). The plugin's `dialog_keys` turns it into keys,
+  sent 250 ms apart (the agent redraws between them; a named key may repeat, `send-keys -N`).
 
 ### Process tree
 
@@ -190,7 +206,8 @@ trait AgentPlugin: Send + Sync {
     fn suggest_env(&self, pid: u32) -> Vec<(String, String)>;   // default: none
     fn clear_command(&self) -> Option<&'static str>;
     // How the agent's screen reads; each defaults to "draws none".
-    fn dialog(&self, screen: &str) -> Option<Dialog>;     // a numbered question to answer
+    fn dialog(&self, screen: &str) -> Option<Dialog>;     // a question to answer
+    fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key>; // default: Pick's number
     fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
     fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
     fn usage_note(&self) -> &'static str;          // where its token figures come from
@@ -206,13 +223,17 @@ trait Transcript: Send {
 ```
 
 `Usage` is `{model, context, window, requests, total: {input, cache_read, cache_write, output},
-cost, working_secs}`. `context` is the latest reply's input, cache and output tokens summed (what
-the next request starts from), None after a compaction until a reply says. `working_secs` comes
+cost, working_secs, turn, previous_turn}`. `context` is the latest reply's input, cache and
+output tokens summed (what the next request starts from), None after a compaction until a reply
+says. `working_secs` comes
 from `TurnClock` (`agents/events.rs`), which each plugin feeds a record's time (its top-level
 `timestamp`, read by `utc_millis`, a dependency-free RFC 3339 UTC parser) with the events that
 record added: a new `User` event closes the turn under way and starts one; any other event moves
 the turn's end; records that add nothing do not. pi feeds each entry once, whatever branch it is
-on, as it counts tokens. The view sends it as
+on, as it counts tokens. `turn` and `previous_turn` (`Tokens`, null before a prompt) come from
+`TurnTokens`, fed the same records' events with the total after each: a new `User` event makes
+the turn under way's tokens `previous_turn` and starts `turn` from the total then, so a turn is
+what its requests added to the total (pi's on every branch). The view sends it as
 `chat.usage` whenever it changes.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
@@ -230,9 +251,12 @@ are in its folder: [Claude Code](src/agents/claude/README.md), [pi](src/agents/p
 - Reads `capture-pane` output, not the raw stream (agents repaint in place).
 - Box-drawing tables (`┌─┬─┐`, `│`, `├─┼─┤`, `└─┴─┘`, and the ASCII `+---+` form) become table
   blocks with their cells (multi-line cells joined); the rest stays text blocks.
-- Dialogs come from the plugin's `dialog` (`screen::numbered_dialog`: in the last 30 lines,
-  options numbered 1..n with the agent's marker on one of them). The dialog's signature is checked
-  again before an answer is sent.
+- Dialogs come from the plugin's `dialog` (Claude Code's in `agents/claude/dialog.rs`, with its
+  form layout in that plugin's README). A `Dialog` is `{question, options: [{n, label,
+  description, picked, check, free}], sig, steps: [{title, done}], nav}`: the whole text above
+  the options, each option's explanation, ticks and checkboxes, the option taking typed text, and
+  a form's questions with Back/Next. Inputs are `DialogInput::{Pick(n), Text(n, text), Next,
+  Back}`. The dialog's signature is checked again before an answer is sent.
 - **tmux history is not enough** (measured on tmux 3.6): pi runs on the alternate screen, so tmux
   keeps no history for it (`history_size=0`). Claude Code runs on the normal screen, limited by
   `history-limit` (2000 lines by default), and in-place repaints can leave duplicate rows. Chat from
@@ -426,31 +450,55 @@ is unread.
 
 - Binds `127.0.0.1:7820` by default. Another address requires `--allow-plain-http` (for an HTTPS
   proxy on another machine).
+- **Secure channel** ([src/secure.rs](src/secure.rs), [src/channel.rs](src/channel.rs),
+  [web/src/noise.ts](web/src/noise.ts), [web/src/channel.ts](web/src/channel.ts); protocol,
+  kinds and reasoning in [RELAY.md](RELAY.md)): `/ws` (or a relay stream) first sends the text
+  frame `{"t":"carrier","online":true}`; the page answers with Noise `IK` message 1 (its device
+  key, sealed to mobimux's `identity.key`, and a replayable first payload: `{kind: "page", msgs}`
+  with view requests, or `{kind: "http", method, path, headers}`), mobimux with message 2, then
+  every frame is binary and sealed (`J` JSON or `B` bytes, in Noise messages of at most 64 KiB). A
+  handshake for another key is closed unanswered; the page then compares `GET /key` with its pin.
+  `channel::Device` carries the device key into the router for sealed requests.
 - **Passkey lock** ([src/auth.rs](src/auth.rs), [web/src/passkey.ts](web/src/passkey.ts); design
-  and threats in [AUTH.md](AUTH.md)): webauthn-rs passkeys and `__Host-mobimux` login cookies in
-  `<state>/auth.json` (0600). `POST /auth/register/start {code}` → `{id, options}`,
-  `/auth/register/finish {id, name, credential}`, `/auth/login/start` → `{id, options}`,
-  `/auth/login/finish {id, credential}`; the finishes set the cookie. The relying party is the
-  `Origin`'s host. Always on: `/ws` sends `hello` then `locked` and closes for a page without an
-  unlocked login, and re-checks every 20 s and on `visible {on: true}`; `/upload` and `/file` answer
-  401. Every ceremony step is a try by its source (tailnet login, else client address); failures
-  set Fibonacci waits (answered 429), and unfinished ceremonies are capped per source. `mobimux enroll [--url]` asks the running server over `<state>/control.sock`, which answers a setup code and the `--allow-host` names, one per line; it prints the code and a QR code of `<url or https://first host>/#/setup/<code>`.
-  Logins' last-seen times are saved every minute and at stop, not on every page change.
-- **Funnel** (`funnel_refusal`, first in `guard`): Tailscale Serve sets `Tailscale-Funnel-Request:
+  and threats in [AUTH.md](AUTH.md)): webauthn-rs passkeys and logins by device key in
+  `<state>/auth.json` (0600). A page's channel answers the handshake with `hello {…, locked}`;
+  locked, it serves only `auth_register_start {code}` → `auth_options {id, options}`,
+  `auth_register_finish {id, name, credential}`, `auth_login_start` → `auth_options`,
+  `auth_login_finish {id, credential}` (a finish only for a step this channel started), answering
+  `auth_error {text, wait}` or `unlocked`, and `locked` to anything else; unlocked, it re-checks
+  every 20 s and on `visible {on: true}`, and on locking sends `locked` and is back to the steps.
+  The relying party is the page's `Origin` host. `/upload`, `/file` and `/answer` answer 401
+  without an unlocked `Device`. Every ceremony step is a try by its source (tailnet login, else
+  client address); failures set Fibonacci waits (`wait: true`), unfinished ceremonies are capped
+  per source, and through the relay 10 wrong codes end all codes. `mobimux enroll [--url]` asks
+  the running server over `<state>/control.sock`, which answers a setup code, the identity key and
+  the addresses (`https://` plus each `--allow-host`, the relay first under `--no-listen`), one per
+  line; it prints the code and a QR code of `<address>/#/setup/<code>/<key>`. Logins' last-seen
+  times are saved every minute and at stop, not on every page change.
+- **Relay link** ([src/relay.rs](src/relay.rs), [relay/src/index.ts](relay/src/index.ts)):
+  `--relay <url>` adds the relay's host to the allowed hosts and keeps a WebSocket to
+  `<url>/_relay/host`, answering the Durable Object's `challenge {nonce}` with `proof {sig}`
+  (ECDSA P-256 over `mobimux-relay-v1:<nonce>`, `pki/relay.pem`), then carrying frames
+  `[u8 type][u32 stream][payload]`: `OPEN_WS` becomes a channel with the same Host and Origin
+  checks as `/ws`, `OPEN_HTTP` (GET and HEAD only) goes through the router, answered `HTTP_HEAD`,
+  `HTTP_BODY`, `HTTP_END`. It pings every 20 s (answered by the relay's runtime), takes the link
+  for dead 10 s after an unanswered ping, and reconnects after 1, 2, 4… up to 30 s.
+  `--no-listen` (requires `--relay`) binds no port.
+- **Funnel** (`from_funnel`, first in `guard`): Tailscale Serve sets `Tailscale-Funnel-Request:
   ?1` on requests from Funnel and deletes any client copy, along with the identity headers
   ([serve headers](https://tailscale.com/s/serve-headers); `addTailscaleIdentityHeaders` in
   tailscale's `ipn/ipnlocal/serve.go`). mobimux listens on loopback, so only Serve can add it; on
   another address, a client that adds it only gets itself refused. Without `--allow-funnel` such
-  requests get 403; with it, `/auth/register/*` still does. Serve also sets (replaces, never
-  appends) `X-Forwarded-For` to the client address, Funnel's included, which is why `Peer` takes
-  its first entry.
+  requests get 403; with it, a page from Funnel (`Peer::funnel`) is refused
+  `auth_register_start`. Serve also sets (replaces, never appends) `X-Forwarded-For` to the client
+  address, Funnel's included, which is why `peer_of` takes its first entry.
 - **Body limits**: `DefaultBodyLimit` of 64 KiB for every route. `/upload` takes the body as a
   stream, checks the lock, then reads at most 25 MiB (`uploads::MAX_BYTES`), so a locked request
   never makes the server buffer a file.
 - **Log** (`tracing` to stdout, colours only on a terminal; `RUST_LOG` overrides
   `mobimux=info`): starts and stops, passkeys set up or removed, failed passkey tries with their
   source, refused hosts and origins, uploads saved (their paths), notifications sent, and errors.
-  Never login cookies, setup codes, passkeys, push endpoints (reqwest errors are logged without
+  Never device keys, setup codes, passkeys, push endpoints (reqwest errors are logged without
   their URL) or prompts. Notifications no phone wants, and requests refused from Funnel, only at
   debug.
 - **Stopping**: Ctrl-C or SIGTERM saves what is only in memory and exits at once; it does not wait
@@ -463,17 +511,19 @@ is unread.
   `no-referrer`.
 - `POST /upload?name=<file name>` with the file as the body (at most 25 MB; 413 past it)
   saves it as `<state>/uploads/<secs>-<n>-<safe name>` (0600, folder 0700) and answers
-  `{"path": …}`; each upload first deletes uploads older than 14 days. HTTP rather than the
-  WebSocket, so a large file streams without framing of our own. The composer uploads each file when
+  `{"path": …}`; each upload first deletes uploads older than 14 days. Sealed in a channel of its
+  own (`sealedFetch`), sent in 64 KiB pieces as the socket drains, so a large file does not hold
+  up the page's channel. The composer uploads each file when
   it is picked or pasted, and the prompt names them in trailing `Attached: <path>` lines, which the
   chat splits back out to show chips and to edit a prompt again.
-- **`POST /answer {pane, n, sig}`**: answers a prompt for a notification's button (the service
-  worker has no WebSocket), as the `answer` message does: 204, 401 when locked, 409 when that
+- **`POST /answer {pane, n, sig}`**: answers a prompt for a notification's button, sealed by the
+  service worker, as the `answer` message does: 204, 401 when locked, 409 when that
   prompt is no longer on screen. A push for `Kind::Asking` carries `answers` (the prompt's first
   and last options, `{n, title}`, titles cut at the first comma or bracket and at 24 characters)
   and `sig`; the service worker shows them as notification actions `answer:<n>`.
 - **`GET /file?pane=&path=[&download=true]`** ([src/files.rs](src/files.rs)): a file from disk,
-  for an unlocked login only (401 otherwise). The path is resolved like completion's (the agent's
+  for a sealed request from an unlocked device only (401 otherwise); the service worker seals the
+  page's (images, video ranges, a file opened in its own tab), keeping the response's headers. The path is resolved like completion's (the agent's
   cwd, else the pane's, else home; `~/`; absolute). Only regular files (links followed): folders,
   devices and pipes are 404. The kind comes from the first 8 KiB: a signature (`infer`), else UTF-8
   text without NULs (with the extension's text kind, or `text/plain`), else the extension, else
@@ -482,8 +532,8 @@ is unread.
   is `inline` (or `attachment`) with the UTF-8 name; `Cache-Control: private, no-cache`. Its own
   CSP, `sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src
   'unsafe-inline'`, replaces the page's: the file is a document of an opaque origin with no
-  script, so HTML or SVG an agent wrote cannot act as mobimux with the login cookie.
-  `SameSite=Strict` keeps another site's link or image from carrying the cookie.
+  script, so HTML or SVG an agent wrote cannot run as mobimux's page (and reach its device key).
+  Another site's link or image reaches no file: it carries no seal.
 - Assets come from the embedded set only; paths without an extension get `index.html`. Hashed
   assets are cached as immutable, everything else `no-cache`. The build writes a Brotli (`.br`)
   and a gzip (`.gz`) copy of each script and style sheet (`precompress` in `vite.config.ts`, with
@@ -493,10 +543,11 @@ is unread.
 - **The client's address**: the peer address, or, when the peer is loopback (Tailscale Serve on
   the same machine), the first `X-Forwarded-For` entry and the `Tailscale-User-Login` header.
   Headers from any other peer are ignored.
-- One WebSocket per page carries JSON, at most 1 MiB per message. A page has at most one open view.
+- One channel per page carries JSON, at most 1 MiB per message. A page has at most one open view.
   Client → server (`t`): `chat {pane, sub}`, `older {before}`, `term {pane}`, `unview`, `fit {pane,
   cols, rows}`, `keys {pane, data}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
-  `answer {pane, n, sig}`, `create {agent, dir, name, labels, prompt}` (empty name and prompt for
+  `answer {pane, n, sig, text?}` (with `text`, the option that takes typed text), `dialog_move
+  {pane, sig, back}` (a form's next or previous question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for
   none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
   {pane, labels}`, `label_create {name}`, `label_rename {from, to}`, `label_delete {name}`,
   `label_brief {name, brief}`, `template_save {template}`, `template_delete {name}`, `theme
@@ -508,7 +559,8 @@ option, any other's in the store by transcript), `export`, `ping`, `push_subscri
   defaults), `push_unsubscribe {endpoint}`, `push_get {endpoint}`,
   `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane, text}`, `look {pane, paths}` (at
   most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`,
-  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, push_key, now}` (first, on every connection),
+  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, push_key, now, locked}` (the handshake's answer),
+  `unlocked`, `auth_options {id, options}`, `auth_error {text, wait}`,
   `tree` (with labels, settings including the saved prompts, and each agent's `dialog`),
   `chat.meta`, `chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown),
   `chat.usage {usage}`, `chat.suggest {items}`,
@@ -673,7 +725,8 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `chat.meta.created`, by `conn.serverNow`). Cards, in order: Chat, Session (actions with icons),
   Stats, Asides, Labels and brief. Its own swipe
   right (same rules, no `.zbox` exception) goes back. Working time is `Usage.working_secs`; tokens
-  sent are `input + cache_read + cache_write`, received `output`.
+  sent are `input + cache_read + cache_write`, received `output`; per turn uses `Usage.turn` when
+  the chat is idle, else `previous_turn` (the turn under way is not finished).
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
@@ -694,7 +747,7 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   with `speech.ts` (`once`: not continuous, so a pause ends it), and matches a spoken answer to a
   dialog option by number word, digit, ordinal or the label's first words (`optionSaid`). It
   holds a screen wake lock while on.
-- **Sharing in** (`public/sw.js`, `share.ts`): the manifest's `share_target` posts
+- **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
   it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
   per line, and each file's name and type) in the `mobimux-share` cache, which activation keeps,
@@ -791,11 +844,19 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **App identity**: the manifest's `id` is `/mobimux`, not the default (the start URL, `/`), so an
   app installed earlier from the same address by another program is not taken for mobimux: Android
   would keep that app's name and icon.
-- **Installable**: a web app manifest and a service worker (`public/sw.js`, only in a secure
-  context) that caches the app's own files, never conversation data: `/assets/` cache first (their
-  names change with their content), everything else network first. After a page loads from the
-  network, it drops cached `/assets/` files that neither the page nor its scripts name, so old
-  builds do not pile up on the phone.
+- **Installable**: a web app manifest and a service worker (`src/sw.ts`, built on its own into
+  `/sw.js` as one classic script by `serviceWorker` in `vite.config.ts`; only in a secure context)
+  that caches the app's own files, never conversation data: `/assets/` cache first (their names
+  change with their content), everything else network first, and the cache also when the network
+  answers an error (the relay's page while mobimux is away). After a page loads from the network,
+  it drops cached `/assets/` files that neither the page nor its scripts name, so old builds do
+  not pile up on the phone. It also seals `/file`, `/upload` and `/answer` requests
+  (`sealedFetch`).
+- **Keys** (`keys.ts`): the device key and the pinned mobimux key in IndexedDB (`mobimux`/`keys`),
+  shared by the page and the service worker; a setup link's key is pinned before the first
+  channel when none is, else after the lock screen's **Trust the key from the link**.
+- **Away** (`main.ts`): the relay's `{"t":"carrier","online":false,"since"}` shows a bar saying
+  since when mobimux's computer is away, until a channel opens.
 - **Offline input**: prompts wait in local storage with their sequence numbers, are re-sent on
   reconnect, and are shown as pending bubbles until acknowledged (`ack`). One unacknowledged 15 s
   after it was sent while connected is marked failed; Retry re-sends the same number. Edit marks it
@@ -868,11 +929,16 @@ src/                 backend (see Modules)
   agents/            plugin contract, events and kit; claude/ and pi/, each with mod.rs,
                      transcript.rs, icon.svg and README.md (see src/agents/README.md)
     pi/extension/    companion pi extension (pid → session file and working/idle receipts)
+relay/               the relay: src/index.ts (Worker and Durable Object), wrangler.jsonc with no
+                     account or domain in it, see RELAY.md
 web/                 frontend (Vite)
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html
-  public/            manifest, service worker, icons
-  src/               main.ts (router), conn.ts (socket, outbox), tree.ts, rowgestures.ts
+  public/            manifest, icons
+  src/               main.ts (router), conn.ts (the page's channel, outbox), noise.ts (Noise on
+                     WebCrypto; noise.test.ts and noise.vector.json hold it to snow's bytes),
+                     channel.ts (a channel over /ws, sealedFetch), keys.ts (device key, pin),
+                     sw.ts (service worker), tree.ts, rowgestures.ts
                      (swipe, hold to select, drag on home page rows), labels.ts, chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      textsize.ts, install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
@@ -890,7 +956,8 @@ web/                 frontend (Vite)
 - **gate**: a tag is a release only when it is on main and equals `[package] version` in
   Cargo.toml (`0.2.0`, or `0.2.0-rc.1` for a pre-release); any other tag fails the run.
 - **test** (ubuntu-latest and macos-latest; format and docs on Linux only): the frontend first (`npm
-  ci`, `npm run check`, `npm run build`; the server embeds `web/dist`), then `cargo fmt --check`,
+  ci`, `npm run check`, `npm test`, `npm run build`; the server embeds `web/dist`), the relay's
+  type check (`npm ci`, `npm run check` in `relay/`), then `cargo fmt --check`,
   clippy with `-D warnings`, `cargo test`, and `cargo doc` with `-D warnings`, all `--locked`.
 - **linux**: static musl binaries on native runners, x86_64 (ubuntu-24.04) and aarch64
   (ubuntu-24.04-arm), with `musl-gcc` for aws-lc's C. Each must be static (`file`), answer

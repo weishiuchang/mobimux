@@ -4,6 +4,7 @@
 // at the end. Its + button starts agents, from a form or a saved template.
 
 import { conn } from "./conn";
+import { dialogView } from "./dialog";
 import { copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
 import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
@@ -654,29 +655,10 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
-  /** The question an agent waits on, with a button per answer. */
+  /** The question an agent waits on, answered from its row. */
   function dialogBox(pane: Pane, d: Dialog): HTMLElement {
-    const done = answered.has(d.sig);
-    return h(
-      "div",
-      { class: "row-dialog" },
-      h("div", { class: "dialog-q" }, d.question || "The agent is asking"),
-      ...d.options.map((o) =>
-        h(
-          "button",
-          {
-            class: "dialog-opt",
-            disabled: done,
-            onclick: (e: Event) => {
-              answered.add(d.sig);
-              for (const b of (e.currentTarget as HTMLElement).parentElement!.querySelectorAll("button")) b.disabled = true;
-              conn.send({ t: "answer", pane: pane.key, n: o.n, sig: d.sig });
-            },
-          },
-          `${o.n}. ${o.label}`,
-        ),
-      ),
-    );
+    // Answered from here: kept off through repaints until the agent moves on.
+    return h("div", { class: "row-dialog" }, ...dialogView(pane.key, d, answered.has(d.sig), () => answered.add(d.sig)));
   }
 
   /** An aside waiting on a question: answered here as well as under its conversation. */

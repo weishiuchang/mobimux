@@ -1,6 +1,7 @@
 // Chat mode: an agent's conversation as message bubbles, with a composer.
 
 import { conn, type Pending } from "./conn";
+import { dialogView } from "./dialog";
 import { lineDiff } from "./diff";
 import { copyText, h, onLongPress, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
@@ -261,10 +262,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const list = h("div", { class: "msgs" });
   const screenBox = h("div", { class: "screen", hidden: true });
   const pendingBox = h("div", { class: "pending" });
+  // The agent is working: its typing dots, with its interrupt (Esc) beside them.
+  const stopBtn = h("button", { class: "stop", title: "Interrupt (Esc)", "aria-label": "Interrupt (Esc)", onclick: () => conn.send({ t: "keys", pane, data: "\x1b" }) }, "■");
   const typing = h(
     "div",
     { class: "msg agent typing", hidden: true, "aria-label": "The agent is working" },
     h("div", { class: "bubble" }, h("span", { class: "tdot" }), h("span", { class: "tdot" }), h("span", { class: "tdot" })),
+    readOnly ? "" : stopBtn,
   );
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
   const queueBox = h("div", { class: "pending queue", hidden: true });
@@ -279,7 +283,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const downJumps = h("div", { class: "jumps down" }, toBubble, toBottom);
   const dialogBox = h("div", { class: "dialog", hidden: true });
   const input = h("textarea", { rows: 1, placeholder: readOnly ? "" : "Message the agent", enterkeyhint: "enter" });
-  const stopBtn = h("button", { class: "stop", hidden: true, title: "Interrupt (Esc)", onclick: () => conn.send({ t: "keys", pane, data: "\x1b" }) }, "■");
   const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
   onLongPress(sendBtn, () => sendChoice());
   const picker = h("input", { type: "file", multiple: true, hidden: true });
@@ -300,7 +303,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     ? h("div", { class: "composer note" }, "Subagent conversation · ", h("a", { href: `#/chat/${pane}` }, "back to the agent"))
     : outside
     ? h("div", { class: "composer note" }, "View only: another application runs this agent, outside tmux")
-    : h("div", { class: "composer" }, attachBtn, picker, input, micBtn, stopBtn, sendBtn);
+    : h("div", { class: "composer" }, attachBtn, picker, input, micBtn, sendBtn);
   // Hands-free: replies read aloud, then the user's answer heard and sent.
   const hands = handsFree({
     state: () => ({ state: meta?.state ?? "idle", dialog: meta?.dialog ?? null }),
@@ -313,7 +316,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     },
     answer: (n) => {
       const d = meta?.dialog;
-      if (d) answerDialog(d.sig, n);
+      if (!d) return;
+      for (const b of dialogBox.querySelectorAll("button")) b.disabled = true;
+      conn.send({ t: "answer", pane, n, sig: d.sig });
     },
   });
   const completion = readOnly
@@ -1069,7 +1074,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       h("span", { class: `source ${m.source}` }, m.source === "transcript" ? "transcript" : "screen"),
     );
     titles.classList.toggle("tappable", !readOnly);
-    stopBtn.hidden = m.state !== "working";
     const working = sub ? !!subInfo && !subInfo.done : m.state === "working";
     if (working && typing.hidden) {
       const stick = atBottom();
@@ -1180,12 +1184,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     input.focus();
   }
 
-  /** Answers the question showing, by its option's number. */
-  function answerDialog(sig: string, n: number) {
-    for (const b of dialogBox.querySelectorAll("button")) b.disabled = true;
-    conn.send({ t: "answer", pane, n, sig });
-  }
-
   function renderDialog() {
     const d = readOnly ? null : meta?.dialog;
     const wasShown = !dialogBox.hidden;
@@ -1199,19 +1197,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     // A new question: flashed unless it was there when the chat opened.
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
-    dialogBox.replaceChildren(
-      h("div", { class: "dialog-q" }, d.question || "The agent is asking"),
-      ...d.options.map((o) =>
-        h(
-          "button",
-          {
-            class: "dialog-opt",
-            onclick: () => answerDialog(d.sig, o.n),
-          },
-          `${o.n}. ${o.label}`,
-        ),
-      ),
-    );
+    dialogBox.replaceChildren(...dialogView(pane, d));
   }
 
   // ---- prompts: shown with their files, and a long press to edit and send again ----

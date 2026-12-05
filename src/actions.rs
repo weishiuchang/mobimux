@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::agents::AgentPlugin;
 use crate::app::App;
 use crate::monitor::{PaneRec, pane_key, reply_mark};
-use crate::screen;
+use crate::screen::{self, DialogInput, Key};
 use crate::store::session_key;
 use crate::tmux::{self, Server};
 
@@ -136,8 +136,8 @@ async fn confirm_submit(plugin: Arc<dyn AgentPlugin>, server: Server, pane: Stri
     }
 }
 
-/// Answers the dialog on screen with option `n`, if the same dialog is still there.
-pub async fn answer(app: &Arc<App>, key: &str, n: u32, sig: &str) -> Result<()> {
+/// Gives `input` to the dialog on screen, if the same dialog is still there and offers it.
+pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str) -> Result<()> {
     let rec = pane(app, key)?;
     let plugin = rec
         .agent
@@ -145,18 +145,38 @@ pub async fn answer(app: &Arc<App>, key: &str, n: u32, sig: &str) -> Result<()> 
         .map(|a| a.plugin.clone())
         .context("No agent runs in that pane")?;
     let text = rec.server.screen_text(&rec.info.pane_id).await?;
-    let dialog = plugin.dialog(&text);
-    match dialog {
-        Some(d) if d.sig == sig && d.options.iter().any(|o| o.n == n) => {
-            rec.server
-                .send_literal(&rec.info.pane_id, &n.to_string())
-                .await?;
-            app.refresh.notify_one();
-            Ok(())
-        }
-        _ => bail!("That question is no longer on screen; nothing was sent"),
+    let Some(d) = plugin.dialog(&text).filter(|d| d.sig == sig) else {
+        bail!("That question is no longer on screen; nothing was sent");
+    };
+    let offered = match &input {
+        DialogInput::Pick(n) => d.options.iter().any(|o| o.n == *n),
+        DialogInput::Text(n, _) => d.options.iter().any(|o| o.n == *n && o.free),
+        DialogInput::Next | DialogInput::Back => d.nav,
+    };
+    let keys = plugin.dialog_keys(&text, &input);
+    if !offered || keys.is_empty() {
+        bail!("That question does not take this answer; nothing was sent");
     }
+    for (i, k) in keys.iter().enumerate() {
+        // The agent redraws between keys (a picked option opens its text box).
+        if i > 0 {
+            tokio::time::sleep(KEY_GAP).await;
+        }
+        match k {
+            Key::Text(t) => rec.server.send_literal(&rec.info.pane_id, t).await?,
+            Key::Named(name, times) => {
+                rec.server
+                    .send_key_times(&rec.info.pane_id, name, *times)
+                    .await?
+            }
+        }
+    }
+    app.refresh.notify_one();
+    Ok(())
 }
+
+/// The pause between the keys of one answer.
+const KEY_GAP: Duration = Duration::from_millis(250);
 
 /// Types raw bytes into the pane, as a terminal would.
 pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {

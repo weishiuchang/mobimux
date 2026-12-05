@@ -264,6 +264,14 @@ impl Server {
     }
 
     /// Types literal text, one key per character.
+    /// Presses the named key `times` times.
+    pub async fn send_key_times(&self, pane: &str, key: &str, times: u32) -> Result<()> {
+        let n = times.to_string();
+        self.run(&["send-keys", "-t", pane, "-N", &n, key])
+            .await
+            .map(drop)
+    }
+
     pub async fn send_literal(&self, pane: &str, text: &str) -> Result<()> {
         self.run(&["send-keys", "-t", pane, "-l", text])
             .await

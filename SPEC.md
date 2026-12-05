@@ -409,7 +409,8 @@ agents in tmux).
   missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
-  less motion).
+  less motion). Beside the dots, a stop button sends the agent's interrupt (Esc); chats that are
+  view only show the dots alone.
 - **History**: the whole conversation is available by scrolling up, loaded as the user goes.
 - **Branches**: for agents whose conversations branch (pi), chat shows the branch the agent is on.
 
@@ -498,8 +499,10 @@ order, each shown where it applies:
     file, so it survives mobimux restarts, and spans every session that continued the
     conversation.
   - **Tokens sent** (fresh, cache read and cache written) and **Tokens received** (written by the
-    model), both estimates, as in Context and tokens; then how full the context is, the cost where
-    recorded, and the model. **Token details** opens the Context and tokens sheet.
+    model), both estimates, as in Context and tokens; **Tokens per turn**, sent and received by the
+    latest finished turn (from one prompt to the next; while the agent is on a turn, the one
+    before it), shown once there is one; then how full the context is, the cost where recorded,
+    and the model. **Token details** opens the Context and tokens sheet.
   - Conversations read from the screen show neither time working nor tokens, and say why.
 - **Asides** (main conversations read from a transcript): each aside, newest first, with its
   question and whether it needs the user, is thinking, has a new reply, or was read; a tap opens
@@ -569,7 +572,6 @@ An aside asks about one reply without steering the main conversation.
 - What the user has typed but not sent stays in the composer, per pane, on that device: after
   leaving the chat, reloading, or closing the app. Sending clears it; it is dropped when the pane
   closes.
-- The composer offers the agent's interrupt (Esc) while the agent works.
 - **Files and screenshots**: the paper clip beside the composer picks files (the phone offers its
   photos, camera and files), and pasting a copied image into the composer attaches it. Each is
   uploaded at once and shows above the composer with a picture of it (for images), whether it is
@@ -635,6 +637,16 @@ An aside asks about one reply without steering the main conversation.
 - **Questions and permission prompts** appear as a card with one button per choice. mobimux checks
   that the prompt is still on screen before sending the choice; if it is gone, it says so and sends
   nothing.
+  - The card shows everything the prompt says above its choices (a long question whole, a
+    permission prompt's command), and each choice with its explanation, however tall the prompt is
+    on the agent's screen.
+  - A choice given earlier is ticked. Where several may be picked, choices are checkboxes, turned
+    on and off with a tap.
+  - A choice that takes the user's own words (Claude Code's **Type something**) opens a text box in
+    its place, holding what it holds already; **Send** or Enter gives it.
+  - A form of several questions (Claude Code's AskUserQuestion) shows each question's title, ticked
+    once answered, and **‹ Back** and **Next ›** to move between them. After
+    the last comes the agent's review of the answers, sent with its **Submit answers**.
 - **Holding ➤** offers **Send now** and **Add to saved prompts** (the text, without files, as a
   new chip; the composer keeps it; a prompt there already, or a full list, is said so).
 - **Queue the next prompt**: while the agent works (or waits on a question), holding ➤ also offers
@@ -721,7 +733,7 @@ An aside asks about one reply without steering the main conversation.
   its first letter, and the start of the agent's message (up to 300 characters, Markdown marks
   dropped). "Needs you" messages start with "Needs you:" and the question on screen.
 - **Needs you**: when an agent starts waiting on a question or a permission prompt. A permission
-  prompt's notification has two buttons, its first and last choices named shortly (for Claude
+  prompt's notification (not a form of questions, nor checkboxes) has two buttons, its first and last choices named shortly (for Claude
   Code: **Yes** and **No**), which answer it without opening mobimux. If mobimux is locked, or the
   prompt is no longer on screen, the button opens the chat instead. Android may run the buttons
   without unlocking the phone; mobimux's own lock rule still applies.
@@ -814,7 +826,34 @@ From the drawer: the devices connected to mobimux, now and lately.
 ## Access and security
 
 - mobimux listens only on the machine itself by default. The user reaches it remotely through a
-  private network (such as Tailscale's serve) or a reverse proxy they control.
+  private network (such as Tailscale's serve) or a reverse proxy they control, through a relay of
+  their own on Cloudflare (below), or both.
+- **Encrypted end to end**, on every way in: everything between the page and mobimux (the
+  conversations, what is typed, files, passkey steps) is sealed so that only mobimux and that
+  browser can read it. A proxy, a relay or the network in between sees only the app's own files
+  (the same for everyone), mobimux's public key, and how much passes when. A browser trusts the
+  mobimux key it first met, or the one in a setup link; if mobimux's key ever changes, the page
+  does not connect and says so, and the device is set up again with a setup link (whose key it
+  trusts after the user says so on the lock screen). Needs a browser with X25519 in WebCrypto
+  (Chrome 133, Safari 17, Firefox 130, or newer).
+- **Relay** (optional): a Cloudflare Worker the user deploys to their own account, under a name or
+  domain they choose at install (nothing in mobimux names one). With `--relay <address>`, mobimux
+  keeps a connection to it whenever the network allows, and phones open mobimux at the relay's
+  address from anywhere, with no private network. It suits a laptop that moves between networks
+  and sleeps.
+  - The relay passes what it cannot read, and keeps one thing: when mobimux was last connected.
+  - While mobimux's computer is away (asleep, offline), the installed app still opens from the
+    phone's cache, and a bar says mobimux's computer is away and since when; the page connects by
+    itself when it is back. A page opened fresh in the browser meanwhile gets a short page saying
+    the same.
+  - Only mobimux can connect to the relay as mobimux: it proves it holds the relay key, whose
+    public half the user gives the relay at install (`mobimux relay-key`).
+  - `--no-listen` turns off mobimux's own port: the relay is the only way in.
+  - The relay's address is a site of its own to the browser: a phone sets up its passkey there
+    (with a setup code, through the relay), and installs the app and turns notifications on there,
+    apart from the tailnet address.
+  - Whoever controls the Cloudflare account serves the page's code, so it must be guarded like the
+    machine itself.
 - **Passkey lock**, always on: the agents can be reached only from a device that has a passkey for
   this server (kept in the phone's password manager, such as Google Password Manager) and has
   unlocked with it: fingerprint, face or screen lock. A fresh install shows only the lock screen.
@@ -823,7 +862,10 @@ From the drawer: the devices connected to mobimux, now and lately.
     **Lock now** in Settings locks at once.
   - A locked page shows only a lock screen: **Unlock** asks for the fingerprint (at once, on a
     device that unlocked before), and **Set up this device** takes a one-time code. Nothing of the
-    user's (conversations, sessions, settings) reaches a locked page, and it cannot upload.
+    user's (conversations, sessions, settings) reaches a locked page, and it cannot upload. Once it
+    unlocks, the page carries on where it was, without reloading.
+  - A login belongs to the browser: its own key, which the browser keeps and never lets out, not a
+    cookie. Clearing the site's data logs that browser out (its passkey still unlocks it).
   - A code comes from `mobimux enroll` on the server (the only way to set up the first device, and
     the way back in when every passkey is lost), or from **Add another device** on a device that is
     in. It works once, for 10 minutes. It is eight letters and digits (`XXXX-XXXX`), none that
@@ -831,11 +873,14 @@ From the drawer: the devices connected to mobimux, now and lately.
   - `mobimux enroll` also prints a QR code of a link to mobimux with the code in it: scanned with
     the phone's camera, it opens the lock screen with the code filled in, and one tap on **Create
     passkey** sets the phone up. The link points at `https://` and the first host name mobimux
-    answers to, or at the address given with `--url`. The page takes the code out of the address
-    at once, so it stays in no history; a device that is already in says so and ignores it.
+    answers to (the relay's address first when it is the only way in), or at the address given
+    with `--url`. It carries mobimux's public key too, so the phone checks it reached this
+    mobimux. The page takes the code and key out of the address at once, so they stay in no
+    history; a device that is already in says so and ignores the code.
   - After a wrong code or a failed unlock, the next try from the same address must wait 1 second,
     then 1, 2, 3, 5, 8… (at most 15 minutes) after each further failure; the lock screen says how
-    long. A success starts it over.
+    long. A success starts it over. Through the relay, where tries can come from any address on
+    the internet, 10 wrong codes in all also end every code made so far.
   - Removing a device's passkey locks it out within half a minute. The last passkey cannot be
     removed.
   - A passkey belongs to the address it was made at (the host name, not the port). A new port
@@ -861,7 +906,7 @@ From the drawer: the devices connected to mobimux, now and lately.
   them on: to the browser's push service, encrypted for that phone. mobimux sends them to known
   push services only, whatever a browser asks.
 - mobimux serves the machine's files (see Files from the server) only to a device that is
-  unlocked, and only to its own pages. A served file can never run script as mobimux: an HTML or
+  unlocked, and only to its own pages, through the end-to-end encryption. A served file can never run script as mobimux: an HTML or
   SVG file an agent wrote shows without any of its scripts. It writes uploads only into its own
   state folder, under names it makes, and takes them only from its own pages.
 
@@ -876,11 +921,19 @@ From the drawer: the devices connected to mobimux, now and lately.
   - `--allow-host <name>`, repeatable: a host name it answers to besides the machine's own, such as
     its Tailscale name.
   - `--allow-funnel`: answer requests from the public internet (see Access and security).
+  - `--relay <address>`: also reach phones through the user's relay; `--no-listen` (only with
+    `--relay`): no port of mobimux's own.
   - `mobimux enroll [--url <address>]`: prints a one-time code, and a QR code, for setting up a
     device's passkey on the running server.
+  - `mobimux relay-key`: prints the public half of mobimux's relay key, for the relay's
+    configuration.
+- **The relay** installs from the repository's `relay` folder with Cloudflare's Wrangler, on the
+  Workers Free plan: the user picks its name (or domain), gives it the relay key, deploys it, and
+  starts mobimux with its address. The status page shows the relay and whether mobimux is
+  connected to it.
   - `--version` and `--help`.
-- What it keeps (labels, settings, passkeys, which replies were read, files sent from the phone)
-  stays in the user's own state folder, readable only by them.
+- What it keeps (labels, settings, passkeys, which replies were read, files sent from the phone,
+  its own keys) stays in the user's own state folder, readable only by them.
 - Runs as the user, not as root. Only the user's own tmux servers and agents are visible.
 - mobimux's logo is a powder-blue chat bubble with a violet outline, holding an "=". The page can
   be installed to a phone's home screen as an app, with the logo on white for its icon.
@@ -892,6 +945,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   page or losing scroll position.
 - When the phone wakes or its network comes back, the page checks its connection and, if the
   connection died silently while the phone slept, reconnects within a few seconds.
+- Through the relay, mobimux reconnects by itself after a drop, a network change or the laptop
+  waking (within about half a minute), and the phones' pages follow.
 - Restarting mobimux loses nothing: what it shows comes from tmux and the agents' own files. Chat
   from the screen shows only what is on screen now.
 - A slow or stuck agent, a huge transcript, or a pane full of output never makes the page or the

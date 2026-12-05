@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build",
-    "dev": "vite"
+    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.sw.json",
+    "build": "npm run check && vite build",
+    "dev": "vite",
+    "test": "rm -rf .test-build && tsc -p tsconfig.test.json && node --test .test-build/*.test.js"
   },
   "dependencies": {
     "@xterm/xterm": "^6.0.0",
@@ -14,6 +15,7 @@
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",
+    "@types/node": "^22.20.7",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
   }

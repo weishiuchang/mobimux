@@ -1,8 +1,12 @@
-// The one WebSocket to the server: reconnects by itself, re-opens the current view, and keeps
-// prompts in local storage until the server confirms them, so none is lost or typed twice. A
-// prompt still on its way can be taken back to edit, and one that failed can be sent again. While
-// the server says this page's login is locked, it stays away until the page is unlocked.
+// The page's one secure channel to mobimux (channel.ts): reconnects by itself, re-opens the
+// current view, and keeps prompts in local storage until the server confirms them, so none is lost
+// or typed twice. A prompt still on its way can be taken back to edit, and one that failed can be
+// sent again. While the server says this page's login is locked, the channel stays open for the
+// passkey steps only, and the page carries on in place once they let it in.
 
+import { connect, HandshakeFailed, type SecureSocket } from "./channel";
+import { announcedKey, pinned } from "./keys";
+import { JSON_KIND } from "./noise";
 import type { ServerMsg } from "./types";
 
 export interface Pending {
@@ -34,9 +38,16 @@ function clientId(): string {
 const PROBE_MS = 3000;
 /** How long a sent prompt may go unconfirmed, while connected, before it shows as not sent. */
 const ACK_MS = 15000;
+/** How often a page in sight that has heard nothing pings: Cloudflare closes a WebSocket idle for
+ * 100 seconds, which would cost a page on the relay a new handshake. */
+const KEEPALIVE_MS = 30000;
+
+/** Whether two keys are the same. */
+const sameKey = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 class Conn {
-  private ws: WebSocket | null = null;
+  private sock: SecureSocket | null = null;
+  private connecting = false;
   private listeners = new Set<Listener>();
   private statusListeners = new Set<(online: boolean) => void>();
   private outboxListeners = new Set<(items: Pending[]) => void>();
@@ -49,6 +60,9 @@ class Conn {
 
   private retryTimer = 0;
   private probeTimer = 0;
+  private keepaliveTimer = 0;
+  /** When the server last said anything. */
+  private heardAt = 0;
   private pongWaiters: (() => void)[] = [];
   /** When each unconfirmed prompt was last sent, on this page. */
   private sentAt = new Map<number, number>();
@@ -60,54 +74,138 @@ class Conn {
   /** Whether the server now runs a different build than this page came from. */
   updated = false;
   private updateListeners = new Set<() => void>();
-  /** The server locked this page out; no reconnecting until it is unlocked. */
+  /** The server says this page's login is locked: only the passkey steps until it is in. */
   locked = false;
   /** The user locked it, from this page: no fingerprint prompt at once. */
   private lockedHere = false;
   private lockListeners = new Set<(ask: boolean) => void>();
+  /** mobimux is away, as the relay says: since when (null when it does not know); undefined
+   * while it is not known to be away. */
+  away: number | null | undefined = undefined;
+  private awayListeners = new Set<(since: number | null | undefined) => void>();
+  /** mobimux announces another key than the one this browser trusts. */
+  identityChanged = false;
+  private identityListeners = new Set<() => void>();
 
   start() {
     clearTimeout(this.retryTimer);
-    if (this.locked) return;
-    const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
-    const ws = new WebSocket(url);
-    this.ws = ws;
-    ws.onopen = () => {
-      this.retry = 500;
-      this.setOnline(true);
-      if (document.visibilityState === "hidden") ws.send(JSON.stringify({ t: "visible", on: false }));
-      if (this.view) ws.send(JSON.stringify(this.view));
-      for (const p of this.outbox()) {
-        if (p.withdrawn) this.sendWithdraw(p);
-        else if (!p.error) this.sendPrompt(p);
-      }
-    };
-    ws.onmessage = (e) => {
-      clearTimeout(this.probeTimer);
-      const m = JSON.parse(e.data) as ServerMsg;
-      if (m.t === "ack" && m.client === this.client) this.acked(m.seq, m.ok, m.error);
-      if (m.t === "withdrawn" && m.client === this.client) this.forget(m.seq);
-      if (m.t === "pong") for (const w of this.pongWaiters.splice(0)) w();
-      if (m.t === "locked") this.lockOut();
-      if (m.t === "hello") {
-        this.pushKey = m.push_key;
-        this.skew = m.now - Date.now() / 1000;
-        this.checkBuild(m.build, m.script);
-      }
-      for (const l of this.listeners) l(m);
-    };
-    ws.onclose = () => this.dropped(ws);
+    if (this.sock || this.connecting) return;
+    this.connecting = true;
+    // The view goes with the handshake, so it opens without another round trip.
+    const first = this.view && !this.locked ? [this.view] : [];
+    connect({ kind: "page", msgs: first }, { offline: (since) => this.setAway(since) }).then(
+      ({ hello, sock }) => {
+        this.connecting = false;
+        this.sock = sock;
+        this.retry = 500;
+        this.setAway(undefined);
+        this.setIdentityChanged(false);
+        sock.onClose(() => this.dropped(sock));
+        const h = JSON.parse(new TextDecoder().decode(hello)) as ServerMsg & { t: "hello" };
+        this.setOnline(true);
+        this.keepAlive();
+        this.received(h);
+        if (h.locked) this.lockOut();
+        else this.entered(first.length > 0);
+        // What came after the handshake, in order, once it has been dealt with.
+        sock.listen((kind, body) => {
+          if (kind === JSON_KIND) this.received(JSON.parse(new TextDecoder().decode(body)) as ServerMsg);
+        });
+      },
+      (e: unknown) => {
+        this.connecting = false;
+        if (e instanceof HandshakeFailed) void this.checkIdentity();
+        this.retryLater();
+      },
+    );
   }
 
-  private dropped(ws: WebSocket) {
-    if (this.ws !== ws) return;
-    ws.onclose = null;
-    ws.onmessage = null;
-    this.ws = null;
+  /** The page is in, on a new channel or after unlocking: says whether it is in sight (which
+   * counts it as here), opens its view and sends what waits in the outbox. */
+  private entered(viewSent: boolean) {
+    this.send({ t: "visible", on: document.visibilityState !== "hidden" });
+    if (this.view && !viewSent) this.send(this.view);
+    for (const p of this.outbox()) {
+      if (p.withdrawn) this.sendWithdraw(p);
+      else if (!p.error) this.sendPrompt(p);
+    }
+  }
+
+  private received(m: ServerMsg) {
     clearTimeout(this.probeTimer);
+    this.heardAt = performance.now();
+    if (m.t === "ack" && m.client === this.client) this.acked(m.seq, m.ok, m.error);
+    if (m.t === "withdrawn" && m.client === this.client) this.forget(m.seq);
+    if (m.t === "pong") for (const w of this.pongWaiters.splice(0)) w();
+    if (m.t === "locked") this.lockOut();
+    if (m.t === "unlocked") {
+      this.locked = false;
+      this.entered(false);
+    }
+    if (m.t === "hello") {
+      this.pushKey = m.push_key;
+      this.skew = m.now - Date.now() / 1000;
+      this.checkBuild(m.build, m.script);
+    }
+    for (const l of this.listeners) l(m);
+  }
+
+  private dropped(sock: SecureSocket) {
+    if (this.sock !== sock) return;
+    this.sock = null;
+    clearTimeout(this.probeTimer);
+    clearInterval(this.keepaliveTimer);
     this.setOnline(false);
+    this.retryLater();
+  }
+
+  private keepAlive() {
+    clearInterval(this.keepaliveTimer);
+    this.keepaliveTimer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && performance.now() - this.heardAt >= KEEPALIVE_MS) this.send({ t: "ping" });
+    }, KEEPALIVE_MS / 3);
+  }
+
+  private retryLater() {
+    clearTimeout(this.retryTimer);
     this.retryTimer = window.setTimeout(() => this.start(), this.retry);
     this.retry = Math.min(this.retry * 2, 5000);
+  }
+
+  /** After a handshake mobimux did not answer: whether it now announces another key than the one
+   * this browser trusts. Only setting the device up again (a new setup link) trusts the new one. */
+  private async checkIdentity() {
+    try {
+      const [mine, theirs] = await Promise.all([pinned(), announcedKey()]);
+      this.setIdentityChanged(!!mine && !sameKey(mine, theirs));
+    } catch {
+      // Unreachable: the next try tells.
+    }
+  }
+
+  private setIdentityChanged(v: boolean) {
+    if (v === this.identityChanged) return;
+    this.identityChanged = v;
+    for (const l of this.identityListeners) l();
+  }
+
+  /** Calls `l` when mobimux's key stops or starts matching the one this browser trusts. */
+  onIdentity(l: () => void): () => void {
+    this.identityListeners.add(l);
+    return () => this.identityListeners.delete(l);
+  }
+
+  private setAway(since: number | null | undefined) {
+    if (since === this.away) return;
+    this.away = since;
+    for (const l of this.awayListeners) l(since);
+  }
+
+  /** Calls `l` (at once, too) with whether mobimux is away, as the relay says. */
+  onAway(l: (since: number | null | undefined) => void): () => void {
+    this.awayListeners.add(l);
+    l(this.away);
+    return () => this.awayListeners.delete(l);
   }
 
   private lockOut() {
@@ -131,29 +229,39 @@ class Conn {
     this.send({ t: "auth_lock" });
   }
 
-  /** The page was unlocked: connect again with the new login. */
-  unlocked() {
-    this.locked = false;
-    this.reconnect();
+  /** Sends `m` and waits for the server's next message of one of the kinds `answers`. */
+  ask(m: object, answers: ServerMsg["t"][], ms = 30000): Promise<ServerMsg> {
+    if (!this.sock) return Promise.reject(new Error("Not connected to mobimux: try again in a moment."));
+    return new Promise((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        off();
+        reject(new Error("mobimux did not answer."));
+      }, ms);
+      const off = this.on((r) => {
+        if (!answers.includes(r.t)) return;
+        clearTimeout(timer);
+        off();
+        resolve(r);
+      });
+      this.send(m);
+    });
   }
 
   /** After the phone wakes or the network returns: a socket can look open long after it died, so
    * ask the server for a reply and start over at once if none comes. */
   private probe() {
-    if (this.locked) return;
-    const ws = this.ws;
-    if (!ws) {
+    const sock = this.sock;
+    if (!sock) {
       this.retry = 500;
       this.start();
       return;
     }
-    if (ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({ t: "ping" }));
+    this.send({ t: "ping" });
     clearTimeout(this.probeTimer);
     this.probeTimer = window.setTimeout(() => {
-      ws.close();
+      sock.close();
       this.retry = 0;
-      this.dropped(ws);
+      this.dropped(sock);
     }, PROBE_MS);
   }
 
@@ -178,10 +286,10 @@ class Conn {
 
   /** Starts over at once, without waiting for the next retry. */
   reconnect() {
-    if (this.ws) {
-      const ws = this.ws;
-      ws.close();
-      this.dropped(ws);
+    if (this.sock) {
+      const sock = this.sock;
+      sock.close();
+      this.dropped(sock);
     }
     clearTimeout(this.retryTimer);
     this.retry = 500;
@@ -190,7 +298,7 @@ class Conn {
 
   /** How long the server takes to answer, in milliseconds; null when not connected. */
   roundTrip(): Promise<number | null> {
-    if (this.ws?.readyState !== WebSocket.OPEN) return Promise.resolve(null);
+    if (!this.sock) return Promise.resolve(null);
     const sent = performance.now();
     return new Promise((resolve) => {
       this.pongWaiters.push(() => resolve(performance.now() - sent));
@@ -234,7 +342,7 @@ class Conn {
   }
 
   send(m: object) {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(m));
+    void this.sock?.sendJson(m);
   }
 
   /** Opens a view (chat or terminal); it is re-opened after every reconnect. */
@@ -292,7 +400,7 @@ class Conn {
   }
 
   private sendPrompt(p: Pending) {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    if (!this.sock || this.locked) return;
     this.sentAt.set(p.seq, performance.now());
     this.send({ t: "prompt", pane: p.pane, client: this.client, seq: p.seq, text: p.text });
     this.watchAcks();

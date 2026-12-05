@@ -1,6 +1,6 @@
-//! Tools for reading what an agent drew on its screen. Each plugin picks the ones that fit its
-//! agent (see `AgentPlugin::dialog`, `input_text` and `footer`); the table reader serves chat from
-//! the screen for every agent.
+//! Tools for reading what an agent drew on its screen, and the dialogs plugins read from it. Each
+//! plugin picks the tools that fit its agent (see `AgentPlugin::dialog`, `input_text` and
+//! `footer`); the table reader serves chat from the screen for every agent.
 
 use serde::Serialize;
 
@@ -12,23 +12,58 @@ pub enum Block {
     Table { rows: Vec<Vec<String>> },
 }
 
-/// A question or permission prompt on screen, answered by typing an option's number.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A question or permission prompt on screen, answered by picking an option.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Dialog {
+    /// Everything the dialog says above its options, wrapped lines joined; paragraphs apart.
     pub question: String,
     pub options: Vec<DialogOption>,
     /// Identifies this dialog, so an answer is sent only while the same dialog is on screen.
     pub sig: String,
+    /// The questions of a form, when the dialog is one of several.
+    pub steps: Vec<DialogStep>,
+    /// Whether the user can move between the steps (`DialogInput::Next`, `Back`).
+    pub nav: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DialogOption {
     pub n: u32,
     pub label: String,
+    /// What the option means, as the agent explains it under its label; empty when it does not.
+    pub description: String,
+    /// Picked already: a ticked checkbox, or the answer given earlier to this question.
+    pub picked: bool,
+    /// A checkbox: picking it turns it on or off, and several may be on.
+    pub check: bool,
+    /// The option takes text the user types (`DialogInput::Text`).
+    pub free: bool,
 }
 
-/// Dialogs are looked for only in this many lines at the bottom of the screen.
-const DIALOG_WINDOW: usize = 30;
+/// One question of a form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DialogStep {
+    pub title: String,
+    pub done: bool,
+}
+
+/// What the user does in a dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogInput<'a> {
+    Pick(u32),
+    /// Picks an option that takes text, with this text.
+    Text(u32, &'a str),
+    Next,
+    Back,
+}
+
+/// Key presses for an agent: text typed as it is, or a named key (tmux's name, such as `Enter`)
+/// pressed this many times.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    Text(String),
+    Named(&'static str, u32),
+}
 
 /// Splits a screen into text and tables. Trailing blank lines are dropped.
 pub fn blocks(screen: &str) -> Vec<Block> {
@@ -161,83 +196,6 @@ fn merge_row_lines(lines: &[Vec<String>]) -> Vec<String> {
                 .join("\n")
         })
         .collect()
-}
-
-/// Finds a numbered-option dialog near the bottom of the screen, such as
-///
-/// ```text
-///  Do you want to proceed?
-///  ❯ 1. Yes
-///    2. No, and tell the agent what to do instead (esc)
-/// ```
-///
-/// `marker` is the agent's selection glyph; a list without it on one option is not a dialog.
-pub fn numbered_dialog(screen: &str, marker: char) -> Option<Dialog> {
-    let lines: Vec<&str> = screen.trim_end().lines().collect();
-    let from = lines.len().saturating_sub(DIALOG_WINDOW);
-    let window = &lines[from..];
-
-    // Scan upward for the last run of options numbered 1..n. Lines between options (wrapped
-    // labels, descriptions) are skipped.
-    let mut options: Vec<(usize, DialogOption, bool)> = Vec::new();
-    for (idx, line) in window.iter().enumerate().rev() {
-        let Some((n, label, marked)) = option_line(line, marker) else {
-            continue;
-        };
-        if options
-            .first()
-            .is_some_and(|(_, first, _)| n + 1 != first.n)
-        {
-            options.clear();
-        }
-        options.insert(0, (idx, DialogOption { n, label }, marked));
-        if n == 1 {
-            break;
-        }
-    }
-    if options.len() < 2 || options[0].1.n != 1 || !options.iter().any(|(_, _, m)| *m) {
-        return None;
-    }
-    let first_line = options[0].0;
-    let question = window[..first_line]
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .find(|l| !l.is_empty() && !is_border(l))
-        .unwrap_or("")
-        .to_string();
-    let options: Vec<DialogOption> = options.into_iter().map(|(_, o, _)| o).collect();
-    let sig = std::iter::once(question.as_str())
-        .chain(options.iter().map(|o| o.label.as_str()))
-        .collect::<Vec<_>>()
-        .join("\u{1f}");
-    Some(Dialog {
-        question,
-        options,
-        sig,
-    })
-}
-
-/// `❯ 1. Yes` or `  2. No` → (number, label, marked).
-fn option_line(line: &str, marker: char) -> Option<(u32, String, bool)> {
-    let t = line
-        .trim_start()
-        .trim_start_matches(['│', '|'])
-        .trim_start();
-    let (marked, t) = match t.strip_prefix(marker) {
-        Some(rest) => (true, rest.trim_start()),
-        None => (false, t),
-    };
-    let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() || digits.len() > 2 {
-        return None;
-    }
-    let rest = t[digits.len()..].strip_prefix(". ")?;
-    let label = rest.trim().trim_end_matches(['│', '|']).trim().to_string();
-    if label.is_empty() {
-        return None;
-    }
-    Some((digits.parse().ok()?, label, marked))
 }
 
 /// The most footer lines kept, and characters in each.
@@ -373,31 +331,6 @@ done";
     fn leaves_an_unclosed_box_as_text() {
         let screen = "┌────┐\n│ hi │";
         assert!(matches!(blocks(screen)[..], [Block::Text { .. }]));
-    }
-
-    #[test]
-    fn reads_a_numbered_dialog() {
-        let screen = "\
- Delete the build folder?
-   rm -rf build
- Are you sure?
- > 1. Yes
-   2. Yes, always
-   3. No
-";
-        let d = numbered_dialog(screen, '>').unwrap();
-        assert_eq!(d.question, "Are you sure?");
-        assert_eq!(
-            d.options.iter().map(|o| o.n).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
-        assert_eq!(d.options[1].label, "Yes, always");
-    }
-
-    #[test]
-    fn a_numbered_list_without_the_marker_is_not_a_dialog() {
-        let screen = "Steps:\n 1. Build\n 2. Test\n";
-        assert!(numbered_dialog(screen, '>').is_none());
     }
 
     #[test]

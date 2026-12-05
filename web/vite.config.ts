@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
-import { defineConfig, type Plugin } from "vite";
+import { build, defineConfig, type Plugin } from "vite";
 
 /** Writes a Brotli and a gzip copy beside each built script and style sheet. The server sends the
  * one a browser takes, so a phone downloads a fifth of the bytes after each update. */
@@ -20,8 +20,31 @@ function precompress(): Plugin {
   };
 }
 
+/** Builds the service worker on its own into `/sw.js`: one file with all it uses (the secure
+ * channel's code too), as a classic script, since not every browser runs a service worker that is
+ * a module. Its name never changes: the browser checks it for updates by that name. */
+function serviceWorker(): Plugin {
+  return {
+    name: "mobimux-service-worker",
+    apply: "build",
+    async closeBundle() {
+      await build({
+        configFile: false,
+        logLevel: "warn",
+        build: {
+          outDir: "dist",
+          emptyOutDir: false,
+          copyPublicDir: false,
+          target: "es2022",
+          lib: { entry: "src/sw.ts", formats: ["iife"], name: "mobimuxServiceWorker", fileName: () => "sw.js" },
+        },
+      });
+    },
+  };
+}
+
 export default defineConfig({
   build: { outDir: "dist", emptyOutDir: true, sourcemap: false, target: "es2022" },
-  plugins: [precompress()],
+  plugins: [precompress(), serviceWorker()],
   server: { proxy: { "/ws": { target: "ws://127.0.0.1:7820", ws: true } } },
 });

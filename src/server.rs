@@ -1,9 +1,12 @@
-//! The web server: the app's pages, and one WebSocket per open page.
+//! The web server: the app's files, `/ws` for each page's secure channel (`channel.rs`), and the
+//! requests a page seals into a channel of their own (`/file`, `/upload`, `/answer`). The same
+//! router serves what comes through the relay (`relay.rs`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::Router;
 use axum::body::Body;
 use axum::body::Bytes;
@@ -23,8 +26,11 @@ use tokio::task::JoinHandle;
 use crate::actions;
 use crate::app::App;
 use crate::auth::{self, Access};
+use crate::channel::{self, Carrier, Device, DeviceKey, Frame, Opener, Peer};
 use crate::push;
 use crate::queue;
+use crate::screen::DialogInput;
+use crate::secure;
 use crate::system;
 use crate::uploads;
 use crate::views::{self, ChatReq};
@@ -43,13 +49,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/agent-icon/{file}", get(agent_icon))
         .route("/file", get(file))
         .route("/answer", post(answer_prompt))
-        .route("/auth/register/start", post(register_start))
-        .route("/auth/register/finish", post(register_finish))
-        .route("/auth/login/start", post(login_start))
-        .route("/auth/login/finish", post(login_finish))
+        .route("/key", get(identity_key))
         .route("/upload", post(upload))
         .fallback(get(asset))
-        // Passkey steps and answers are small; an upload reads its own body, once unlocked.
+        // Answers are small; an upload reads its own body, once unlocked.
         .layer(DefaultBodyLimit::max(BODY_MAX))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
@@ -59,7 +62,7 @@ pub fn router(app: Arc<App>) -> Router {
 const BODY_MAX: usize = 64 * 1024;
 
 /// Host name from a `Host` header or an origin, without port or scheme.
-fn host_of(value: &str) -> &str {
+pub fn host_of(value: &str) -> &str {
     let v = value.split_once("://").map_or(value, |(_, rest)| rest);
     let v = v.split('/').next().unwrap_or(v);
     if let Some(rest) = v.strip_prefix('[') {
@@ -70,7 +73,7 @@ fn host_of(value: &str) -> &str {
         .map_or(v, |(host, _)| host)
 }
 
-fn allowed(app: &App, host: &str) -> bool {
+pub fn allowed(app: &App, host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
         || app
             .allowed_hosts
@@ -78,22 +81,13 @@ fn allowed(app: &App, host: &str) -> bool {
             .any(|h| h.eq_ignore_ascii_case(host))
 }
 
-/// Why a request from the public internet is refused, if it is. Tailscale marks every request
-/// that came through Funnel with `Tailscale-Funnel-Request`, dropping any copy the client sent
-/// (<https://tailscale.com/s/serve-headers>); mobimux listens only on loopback, so
-/// nothing else can add it. Passkeys are set up only from the tailnet, even with Funnel allowed:
-/// a setup code then never has to stand alone against the internet.
-fn funnel_refusal(allow_funnel: bool, headers: &HeaderMap, path: &str) -> Option<&'static str> {
-    if !headers.contains_key("tailscale-funnel-request") {
-        return None;
-    }
-    if !allow_funnel {
-        return Some(
-            "mobimux is not open to the internet. Start it with --allow-funnel to allow that.",
-        );
-    }
-    path.starts_with("/auth/register/")
-        .then_some("Set up a passkey from your tailnet, not over the internet.")
+/// Whether a request came from the public internet through Tailscale Funnel. Tailscale marks
+/// every such request with `Tailscale-Funnel-Request`, dropping any copy the client sent
+/// (<https://tailscale.com/s/serve-headers>); mobimux listens only on loopback, so nothing else
+/// can add it. Passkeys are set up only from the tailnet, even with Funnel allowed (see
+/// `register_start`): a setup code then never has to stand alone against Funnel's internet.
+fn from_funnel(headers: &HeaderMap) -> bool {
+    headers.contains_key("tailscale-funnel-request")
 }
 
 /// Refuses requests for a host name mobimux does not serve (DNS rebinding), WebSocket
@@ -101,10 +95,14 @@ fn funnel_refusal(allow_funnel: bool, headers: &HeaderMap, path: &str) -> Option
 /// allowed.
 async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let headers = req.headers();
-    if let Some(why) = funnel_refusal(app.allow_funnel, headers, req.uri().path()) {
+    if from_funnel(headers) && !app.allow_funnel {
         // Quietly: the internet's scanners would fill the log.
-        tracing::debug!(path = req.uri().path(), "refused: {why}");
-        return (StatusCode::FORBIDDEN, why).into_response();
+        tracing::debug!(path = req.uri().path(), "refused: from Funnel");
+        return (
+            StatusCode::FORBIDDEN,
+            "mobimux is not open to the internet. Start it with --allow-funnel to allow that.",
+        )
+            .into_response();
     }
     let host = headers
         .get(header::HOST)
@@ -207,12 +205,12 @@ struct UploadQuery {
 async fn upload(
     State(app): State<Arc<App>>,
     Query(q): Query<UploadQuery>,
-    headers: HeaderMap,
+    device: Option<Extension<Device>>,
     body: Body,
 ) -> Response {
     // Checked before the body is read: a locked request never gets memory for its file.
-    if app.auth.access(auth::cookie_of(&headers).as_deref()) == Access::Locked {
-        return (StatusCode::UNAUTHORIZED, "Locked: unlock mobimux first").into_response();
+    if let Some(refusal) = locked(&app, device.as_ref()) {
+        return refusal;
     }
     let Ok(body) = axum::body::to_bytes(body, uploads::MAX_BYTES).await else {
         let mb = uploads::MAX_BYTES / 1024 / 1024;
@@ -275,14 +273,11 @@ struct FileQuery {
 async fn file(
     State(app): State<Arc<App>>,
     Query(q): Query<FileQuery>,
+    device: Option<Extension<Device>>,
     headers: HeaderMap,
 ) -> Response {
-    if app.auth.access(auth::cookie_of(&headers).as_deref()) == Access::Locked {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "Locked: open mobimux and unlock it first.",
-        )
-            .into_response();
+    if let Some(refusal) = locked(&app, device.as_ref()) {
+        return refusal;
     }
     let (cwd, home) = folders(&app, q.pane.as_deref());
     let Some(path) = crate::files::resolve(&cwd, home.as_deref(), &q.path) else {
@@ -389,145 +384,44 @@ struct AnswerBody {
     sig: String,
 }
 
-/// `POST /answer {pane, n, sig}`: answers a prompt from a notification's button (the service
-/// worker has no WebSocket). 401 when locked, 409 when that prompt is no longer on screen.
+/// `POST /answer {pane, n, sig}`: answers a prompt from a notification's button, sealed by the
+/// service worker. 401 when locked, 409 when that prompt is no longer on screen.
 async fn answer_prompt(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    device: Option<Extension<Device>>,
     axum::Json(a): axum::Json<AnswerBody>,
 ) -> Response {
-    if app.auth.access(auth::cookie_of(&headers).as_deref()) == Access::Locked {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "Locked: open mobimux and unlock it first.",
-        )
-            .into_response();
+    if let Some(refusal) = locked(&app, device.as_ref()) {
+        return refusal;
     }
-    match actions::answer(&app, &a.pane, a.n, &a.sig).await {
+    match actions::answer(&app, &a.pane, DialogInput::Pick(a.n), &a.sig).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
     }
 }
 
-/// The page's origin, as passkeys are bound to it. The guard has already checked it is one of
-/// mobimux's own.
-fn origin(headers: &HeaderMap) -> Option<&str> {
-    headers.get(header::ORIGIN).and_then(|h| h.to_str().ok())
+/// A 401 unless the request was sealed by a device that is in: what serves files and acts for
+/// the user comes only through the secure channel.
+fn locked(app: &App, device: Option<&Extension<Device>>) -> Option<Response> {
+    match device {
+        Some(Extension(Device(d))) if app.auth.access(d) == Access::Unlocked => None,
+        _ => Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                "Locked: open mobimux and unlock it first.",
+            )
+                .into_response(),
+        ),
+    }
 }
 
-/// A refused passkey step: 429 while the address must wait, 400 otherwise.
-fn refused(e: anyhow::Error) -> Response {
-    let status = if e.downcast_ref::<auth::TooSoon>().is_some() {
-        StatusCode::TOO_MANY_REQUESTS
-    } else {
-        StatusCode::BAD_REQUEST
-    };
-    (status, e.to_string()).into_response()
-}
-
-/// A JSON answer that also sets the login cookie.
-fn logged_in(cookie: &str) -> Response {
+/// `GET /key`: mobimux's public key, which pages pin and seal their channels to.
+async fn identity_key(State(app): State<Arc<App>>) -> Response {
     (
-        [(header::SET_COOKIE, auth::set_cookie(cookie))],
-        axum::Json(json!({ "ok": true })),
+        [(header::CACHE_CONTROL, "no-cache")],
+        app.identity.public_text(),
     )
         .into_response()
-}
-
-/// Who a passkey step comes from, for its wait after failed tries: the tailnet login when Serve
-/// names one, else the address.
-fn who(app: &App, addr: SocketAddr, headers: &HeaderMap) -> String {
-    let peer = Peer::of(app, addr, headers);
-    peer.user.unwrap_or(peer.ip)
-}
-
-#[derive(Deserialize)]
-struct RegisterStart {
-    code: String,
-}
-
-async fn register_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    axum::Json(q): axum::Json<RegisterStart>,
-) -> Response {
-    let Some(origin) = origin(&headers) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    match app
-        .auth
-        .register_start(&who(&app, addr, &headers), origin, &q.code)
-    {
-        Ok((id, options)) => axum::Json(json!({ "id": id, "options": options })).into_response(),
-        Err(e) => refused(e),
-    }
-}
-
-#[derive(Deserialize)]
-struct RegisterFinish {
-    id: String,
-    name: String,
-    credential: webauthn_rs::prelude::RegisterPublicKeyCredential,
-}
-
-async fn register_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    axum::Json(q): axum::Json<RegisterFinish>,
-) -> Response {
-    let Some(origin) = origin(&headers) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let who = who(&app, addr, &headers);
-    match app
-        .auth
-        .register_finish(&who, origin, &q.id, &q.name, &q.credential)
-    {
-        Ok(cookie) => logged_in(&cookie),
-        Err(e) => refused(e),
-    }
-}
-
-async fn login_start(
-    State(app): State<Arc<App>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(origin) = origin(&headers) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    match app.auth.login_start(&who(&app, addr, &headers), origin) {
-        Ok((id, options)) => axum::Json(json!({ "id": id, "options": options })).into_response(),
-        Err(e) => refused(e),
-    }
-}
-
-#[derive(Deserialize)]
-struct LoginFinish {
-    id: String,
-    credential: webauthn_rs::prelude::PublicKeyCredential,
-}
-
-async fn login_finish(
-    State(app): State<Arc<App>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    axum::Json(q): axum::Json<LoginFinish>,
-) -> Response {
-    let Some(origin) = origin(&headers) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    let who = who(&app, addr, &headers);
-    let old = auth::cookie_of(&headers);
-    match app
-        .auth
-        .login_finish(&who, origin, &q.id, &q.credential, old.as_deref())
-    {
-        Ok(cookie) => logged_in(&cookie),
-        Err(e) => refused(e),
-    }
 }
 
 /// An agent plugin's icon, as `/agent-icon/<id>.svg`.
@@ -576,59 +470,94 @@ fn main_script() -> Option<&'static str> {
         .as_deref()
 }
 
-/// Who is on the other end of a connection, as far as the server can tell.
-struct Peer {
-    ip: String,
-    /// The browser, as its `User-Agent` names it; empty when it does not.
-    user_agent: String,
-    /// The tailnet login, when the connection came through tailscale serve.
-    user: Option<String>,
-    /// Whether the page may reach the agents, as its login cookie said when it connected.
-    access: Access,
-}
-
-impl Peer {
-    /// A connection from loopback came through a local proxy (tailscale serve), which names the
-    /// real client in its headers; headers from anyone else are not trusted.
-    fn of(app: &App, addr: SocketAddr, headers: &HeaderMap) -> Self {
-        let access = app.auth.access(auth::cookie_of(headers).as_deref());
-        let header = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let user_agent = header("user-agent").unwrap_or_default();
-        if !addr.ip().is_loopback() {
-            return Peer {
-                ip: addr.ip().to_string(),
-                user_agent,
-                user: None,
-                access,
-            };
-        }
-        let forwarded = header("x-forwarded-for")
-            .and_then(|v| v.split(',').next().map(|ip| ip.trim().to_string()));
-        Peer {
-            ip: forwarded.unwrap_or_else(|| addr.ip().to_string()),
-            user_agent,
-            user: header("tailscale-user-login"),
-            access,
-        }
+/// Who is on the other end of a direct connection. One from loopback came through a local proxy
+/// (tailscale serve), which names the real client in its headers; headers from anyone else are
+/// not trusted. The guard has checked the origin is one of mobimux's own.
+fn peer_of(addr: SocketAddr, headers: &HeaderMap) -> Peer {
+    let header = |name: header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let loopback = addr.ip().is_loopback();
+    let forwarded = header(header::HeaderName::from_static("x-forwarded-for"))
+        .filter(|_| loopback)
+        .and_then(|v| v.split(',').next().map(|ip| ip.trim().to_string()));
+    Peer {
+        ip: forwarded.unwrap_or_else(|| addr.ip().to_string()),
+        user_agent: header(header::USER_AGENT).unwrap_or_default(),
+        user: header(header::HeaderName::from_static("tailscale-user-login")).filter(|_| loopback),
+        origin: header(header::ORIGIN).unwrap_or_default(),
+        host: header(header::HOST)
+            .map(|h| host_of(&h).to_string())
+            .unwrap_or_default(),
+        funnel: from_funnel(headers),
+        relay: false,
     }
 }
 
+/// `/ws`: a page's secure channel, carried by this WebSocket.
 async fn ws(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    let peer = Peer::of(&app, addr, &headers);
+    let peer = peer_of(addr, &headers);
     upgrade
         .max_message_size(1 << 20)
-        .on_upgrade(move |socket| connection(app, peer, socket))
+        .on_upgrade(move |socket| carry(app, peer, socket))
+}
+
+/// Carries a channel on a WebSocket of mobimux's own: says the carrier is up (the relay says it
+/// for its own), then passes frames both ways.
+async fn carry(app: Arc<App>, peer: Peer, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (to_page, mut outbox) = mpsc::channel::<Frame>(64);
+    let (inbox, from_page) = mpsc::channel::<Frame>(64);
+    let online = json!({"t": "carrier", "online": true}).to_string();
+    let writer = tokio::spawn(async move {
+        if sink.send(Message::Text(online.into())).await.is_err() {
+            return;
+        }
+        while let Some(f) = outbox.recv().await {
+            let m = match f {
+                Frame::Text(t) => Message::Text(t.into()),
+                Frame::Bin(b) => Message::Binary(b.into()),
+            };
+            if sink.send(m).await.is_err() {
+                return;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    let reader = tokio::spawn(async move {
+        while let Some(Ok(m)) = stream.next().await {
+            let f = match m {
+                Message::Text(t) => Frame::Text(t.to_string()),
+                Message::Binary(b) => Frame::Bin(b.to_vec()),
+                Message::Close(_) => break,
+                _ => continue,
+            };
+            if inbox.send(f).await.is_err() {
+                break;
+            }
+        }
+    });
+    channel::serve(
+        app,
+        peer,
+        Carrier {
+            tx: to_page,
+            rx: from_page,
+        },
+    )
+    .await;
+    reader.abort();
+    // Let the last messages out before the socket closes.
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
 
 /// Messages from the page.
@@ -687,10 +616,18 @@ enum In {
         client: String,
         seq: u64,
     },
+    /// Picks option `n` of the dialog `sig`; with `text`, the option that takes text.
     Answer {
         pane: String,
         n: u32,
         sig: String,
+        text: Option<String>,
+    },
+    /// Moves to the next question of the dialog `sig`'s form, or `back` to the one before.
+    DialogMove {
+        pane: String,
+        sig: String,
+        back: bool,
     },
     /// Starts an agent or a shell: in `dir`, named `name` (or a made-up name when empty), with
     /// these labels, asked `prompt` first.
@@ -843,6 +780,23 @@ enum In {
     AuthCode,
     /// Locks this page's login now.
     AuthLock,
+    /// Starts setting up a passkey on a locked page, with a setup code.
+    AuthRegisterStart {
+        code: String,
+    },
+    /// Finishes it: the page is in.
+    AuthRegisterFinish {
+        id: String,
+        name: String,
+        credential: Box<webauthn_rs::prelude::RegisterPublicKeyCredential>,
+    },
+    /// Starts unlocking a locked page with a passkey.
+    AuthLoginStart,
+    /// Finishes it: the page is in.
+    AuthLoginFinish {
+        id: String,
+        credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+    },
 }
 
 struct View {
@@ -850,16 +804,18 @@ struct View {
     requests: Option<mpsc::Sender<ChatReq>>,
 }
 
-async fn connection(app: Arc<App>, peer: Peer, socket: WebSocket) {
-    let (mut sink, mut stream) = socket.split();
-    let (out, mut rx) = mpsc::channel::<String>(256);
-    let mut writer = tokio::spawn(async move {
-        while let Some(m) = rx.recv().await {
-            if sink.send(Message::Text(m.into())).await.is_err() {
-                break;
-            }
-        }
-    });
+/// A page's channel: its handshake is answered with `hello`, then it runs locked (only the
+/// passkey steps) or unlocked (everything), changing in place as it unlocks and locks. `first`:
+/// view requests from the handshake, run at once when the page is in.
+pub async fn page(
+    app: Arc<App>,
+    peer: Peer,
+    device: DeviceKey,
+    opened: secure::Opened,
+    first: Vec<serde_json::Value>,
+    carrier: Carrier,
+) {
+    let in_now = app.auth.access(&device) == Access::Unlocked;
     // Tells the page which build it talks to, so a page from an older build offers to reload.
     let hello = json!({
         "t": "hello",
@@ -871,42 +827,202 @@ async fn connection(app: Arc<App>, peer: Peer, socket: WebSocket) {
         "now": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
+        "locked": !in_now,
     });
-    let _ = out.send(hello.to_string()).await;
-    let key = match &peer.access {
-        Access::Unlocked(hash) => app.auth.key_of(hash),
-        Access::Locked => None,
+    let Ok((sealer, mut opener)) =
+        channel::open(opened, hello.to_string().as_bytes(), carrier).await
+    else {
+        return;
     };
-    let none = if peer.access == Access::Locked {
-        "(locked)"
-    } else {
-        "(unnamed)"
+    let (out, mut rx) = mpsc::channel::<String>(256);
+    let writer = {
+        let sealer = sealer.clone();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if !sealer.send(secure::JSON, m.as_bytes()).await {
+                    break;
+                }
+            }
+        })
     };
+    let key = app.auth.key_of(&device);
     tracing::info!(
         ip = %peer.ip,
-        device = key.as_ref().map_or(none, |(_, name)| name.as_str()),
+        device = key.as_ref().map_or("(unknown)", |(_, name)| name.as_str()),
         key = key.as_ref().map_or("-", |(id, _)| auth::short_key(id)),
+        locked = !in_now,
+        relay = peer.relay,
         user = peer.user.as_deref().unwrap_or("-"),
         user_agent = %peer.user_agent,
         "new connection"
     );
-    let login = match &peer.access {
-        Access::Locked => {
-            let _ = out.send(locked_msg()).await;
-            // Let the writer send it before the socket closes.
-            drop(out);
-            let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
-            return;
+    // View requests from the handshake: only those that change nothing, as it could be replayed.
+    let mut first: Vec<In> = first
+        .into_iter()
+        .filter_map(|m| serde_json::from_value(m).ok())
+        .filter(|m| matches!(m, In::Chat { .. } | In::Term { .. } | In::Ping))
+        .collect();
+    // The page knows it is locked from `hello`; later it hears of each change.
+    let mut told_locked = !in_now;
+    loop {
+        if app.auth.access(&device) == Access::Locked {
+            if !told_locked {
+                let _ = out.send(locked_msg()).await;
+            }
+            if !locked_page(&app, &peer, &device, &out, &mut opener).await {
+                break;
+            }
+            let _ = out.send(json!({"t": "unlocked"}).to_string()).await;
+            told_locked = false;
         }
-        Access::Unlocked(hash) => {
-            app.auth.connected(hash);
-            hash.clone()
+        let ended = unlocked_page(
+            &app,
+            &peer,
+            &device,
+            &out,
+            &mut opener,
+            std::mem::take(&mut first),
+        )
+        .await;
+        if ended == Ended::Closed {
+            break;
+        }
+    }
+    // Let a last message reach the page before the channel closes.
+    drop(out);
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
+}
+
+/// How an unlocked page's time ended.
+#[derive(PartialEq, Eq)]
+enum Ended {
+    Closed,
+    Locked,
+}
+
+/// The next message from the page, or None once it has gone.
+async fn next_msg(opener: &mut Opener, out: &views::Out) -> Option<Option<In>> {
+    let (kind, body) = opener.recv().await?;
+    if kind != secure::JSON {
+        return Some(None);
+    }
+    match serde_json::from_slice::<In>(&body) {
+        Ok(m) => Some(Some(m)),
+        Err(e) => {
+            tracing::debug!("a bad request: {e}");
+            let _ = out
+                .send(json!({"t": "error", "text": "Bad request"}).to_string())
+                .await;
+            Some(None)
+        }
+    }
+}
+
+/// A passkey step finished on another channel than the one it started on, or after the page
+/// reconnected.
+const STEP_ENDED: &str = "That passkey step has ended: try again.";
+
+/// A locked page: only the passkey steps, until one lets it in (true) or it goes (false).
+async fn locked_page(
+    app: &App,
+    peer: &Peer,
+    device: &str,
+    out: &views::Out,
+    opener: &mut Opener,
+) -> bool {
+    // Steps this channel started: another cannot finish them.
+    let mut started: Vec<String> = Vec::new();
+    let send = |v: serde_json::Value| {
+        let out = out.clone();
+        async move {
+            let _ = out.send(v.to_string()).await;
         }
     };
-    let conn_id = app
-        .devices
-        .opened(key, peer.ip.clone(), peer.user.clone(), &peer.user_agent);
-    let mut visible = true;
+    loop {
+        let Some(msg) = next_msg(opener, out).await else {
+            return false;
+        };
+        let Some(msg) = msg else { continue };
+        let who = peer.who();
+        let result = match msg {
+            In::Ping => {
+                send(json!({"t": "pong"})).await;
+                continue;
+            }
+            In::PageError { text } => {
+                let text: String = text.chars().take(1000).collect();
+                tracing::warn!(%text, "error in a page");
+                continue;
+            }
+            In::AuthRegisterStart { code } => {
+                if peer.funnel {
+                    Err(anyhow::anyhow!(
+                        "Set up a passkey from your tailnet, not over the internet."
+                    ))
+                } else {
+                    app.auth
+                        .register_start(&who, &peer.origin, &code, peer.relay)
+                        .map(|(id, options)| {
+                            started.push(id.clone());
+                            Some(json!({"t": "auth_options", "id": id, "options": options}))
+                        })
+                }
+            }
+            In::AuthRegisterFinish {
+                id,
+                name,
+                credential,
+            } => {
+                if started.contains(&id) {
+                    app.auth
+                        .register_finish(&who, &peer.origin, &id, &name, &credential, device)
+                        .map(|()| None)
+                } else {
+                    Err(anyhow::anyhow!(STEP_ENDED))
+                }
+            }
+            In::AuthLoginStart => app
+                .auth
+                .login_start(&who, &peer.origin)
+                .map(|(id, options)| {
+                    started.push(id.clone());
+                    Some(json!({"t": "auth_options", "id": id, "options": options}))
+                }),
+            In::AuthLoginFinish { id, credential } => {
+                if started.contains(&id) {
+                    app.auth
+                        .login_finish(&who, &peer.origin, &id, &credential, device)
+                        .map(|()| None)
+                } else {
+                    Err(anyhow::anyhow!(STEP_ENDED))
+                }
+            }
+            _ => {
+                // A page that thought it was in: it hears again that it is not.
+                send(json!({"t": "locked"})).await;
+                continue;
+            }
+        };
+        match result {
+            Ok(Some(options)) => send(options).await,
+            Ok(None) => return true,
+            Err(e) => {
+                let wait = e.downcast_ref::<auth::TooSoon>().is_some();
+                send(json!({"t": "auth_error", "text": e.to_string(), "wait": wait})).await;
+            }
+        }
+    }
+}
+
+/// A page that is in: everything, until it goes or its login locks.
+async fn unlocked_page(
+    app: &Arc<App>,
+    peer: &Peer,
+    device: &str,
+    out: &views::Out,
+    opener: &mut Opener,
+    first: Vec<In>,
+) -> Ended {
     let tree = {
         let out = out.clone();
         let mut trees = app.tree.subscribe();
@@ -920,76 +1036,75 @@ async fn connection(app: Arc<App>, peer: Peer, socket: WebSocket) {
         })
     };
     let mut view: Option<View> = None;
+    for req in first {
+        handle(app, peer, device, out, &mut view, req).await;
+    }
+    // Counted as a device in sight, and listed, only from its first message: the handshake alone
+    // could be a recording replayed.
+    let mut visible = false;
+    let mut conn_id = None;
     let mut check = tokio::time::interval(LOCK_CHECK);
-    loop {
+    let ended = loop {
         let msg = tokio::select! {
-            msg = stream.next() => msg,
+            msg = next_msg(opener, out) => msg,
             _ = check.tick() => {
-                if !app.auth.still_unlocked(&login) {
-                    let _ = out.send(locked_msg()).await;
-                    break;
+                if app.auth.access(device) == Access::Locked {
+                    break Ended::Locked;
                 }
                 continue;
             }
         };
-        let Some(Ok(msg)) = msg else { break };
-        let Message::Text(text) = msg else {
-            if matches!(msg, Message::Close(_)) {
-                break;
+        let Some(msg) = msg else { break Ended::Closed };
+        let Some(req) = msg else { continue };
+        let id = *conn_id.get_or_insert_with(|| {
+            app.devices.opened(
+                app.auth.key_of(device),
+                peer.ip.clone(),
+                peer.user.clone(),
+                &peer.user_agent,
+            )
+        });
+        match req {
+            In::Devices => {
+                let (live, past) = app.devices.list();
+                // The passkeys there are, so the page offers to remove only those.
+                let keys = app.auth.key_ids();
+                let msg =
+                    json!({"t": "devices", "this": id, "live": live, "past": past, "keys": keys});
+                let _ = out.send(msg.to_string()).await;
             }
-            continue;
-        };
-        let Ok(req) = serde_json::from_str::<In>(&text) else {
-            let _ = out
-                .send(json!({"t": "error", "text": "Bad request"}).to_string())
-                .await;
-            continue;
-        };
-        if let In::Devices = req {
-            let (live, past) = app.devices.list();
-            // The passkeys there are, so the page offers to remove only those.
-            let keys = app.auth.key_ids();
-            let msg =
-                json!({"t": "devices", "this": conn_id, "live": live, "past": past, "keys": keys});
-            let _ = out.send(msg.to_string()).await;
-            continue;
-        }
-        if let In::Visible { on } = req {
-            if on != visible {
-                if !on {
-                    app.auth.disconnected(&login);
-                } else if !app.auth.still_unlocked(&login) {
-                    let _ = out.send(locked_msg()).await;
-                    visible = on;
-                    break;
-                } else {
-                    app.auth.connected(&login);
+            In::Visible { on } => {
+                if on != visible {
+                    if !on {
+                        app.auth.disconnected(device);
+                    } else if app.auth.access(device) == Access::Locked {
+                        break Ended::Locked;
+                    } else {
+                        app.auth.connected(device);
+                    }
                 }
+                visible = on;
             }
-            visible = on;
-            continue;
-        }
-        if let In::AuthLock = req {
-            if let Err(e) = app.auth.lock_now(&login) {
-                tracing::warn!("could not lock: {e:#}");
+            In::AuthLock => {
+                if let Err(e) = app.auth.lock_now(device) {
+                    tracing::warn!("could not lock: {e:#}");
+                }
+                break Ended::Locked;
             }
-            let _ = out.send(locked_msg()).await;
-            break;
+            req => handle(app, peer, device, out, &mut view, req).await,
         }
-        handle(&app, &peer, &out, &mut view, req).await;
-    }
+    };
     if visible {
-        app.auth.disconnected(&login);
+        app.auth.disconnected(device);
     }
-    app.devices.closed(conn_id);
+    if let Some(id) = conn_id {
+        app.devices.closed(id);
+    }
     if let Some(v) = view {
         v.task.abort();
     }
-    // Let a last "locked" reach the page before the socket closes.
-    drop(out);
-    let _ = tokio::time::timeout(Duration::from_secs(2), &mut writer).await;
     tree.abort();
-    writer.abort();
+    ended
 }
 
 /// The most paths one `look` checks.
@@ -1003,15 +1118,18 @@ fn locked_msg() -> String {
 }
 
 /// The passkeys and lock rule, for the settings page.
-fn auth_state(app: &App, peer: &Peer) -> serde_json::Value {
-    let mine = match &peer.access {
-        Access::Unlocked(h) => Some(h.as_str()),
-        Access::Locked => None,
-    };
-    json!({"t": "auth_state", "keys": app.auth.keys(mine), "rule": app.auth.rule()})
+fn auth_state(app: &App, device: &str) -> serde_json::Value {
+    json!({"t": "auth_state", "keys": app.auth.keys(device), "rule": app.auth.rule()})
 }
 
-async fn handle(app: &Arc<App>, peer: &Peer, out: &views::Out, view: &mut Option<View>, req: In) {
+async fn handle(
+    app: &Arc<App>,
+    peer: &Peer,
+    device: &str,
+    out: &views::Out,
+    view: &mut Option<View>,
+    req: In,
+) {
     let reply = |v: serde_json::Value| {
         let out = out.clone();
         async move {
@@ -1086,8 +1204,14 @@ async fn handle(app: &Arc<App>, peer: &Peer, out: &views::Out, view: &mut Option
             push_reply(app, &reply, &endpoint, r).await;
         }
         In::PushGet { endpoint } => push_reply(app, &reply, &endpoint, Ok(())).await,
-        // Handled by the connection itself.
-        In::Visible { .. } | In::Devices | In::AuthLock => {}
+        // Handled by the page's channel itself.
+        In::Visible { .. }
+        | In::Devices
+        | In::AuthLock
+        | In::AuthRegisterStart { .. }
+        | In::AuthRegisterFinish { .. }
+        | In::AuthLoginStart
+        | In::AuthLoginFinish { .. } => {}
         In::Look { pane, paths } => {
             let (cwd, home) = folders(app, Some(&pane));
             let found = tokio::task::spawn_blocking(move || {
@@ -1118,18 +1242,18 @@ async fn handle(app: &Arc<App>, peer: &Peer, out: &views::Out, view: &mut Option
             .unwrap_or_default();
             reply(json!({"t": "completions", "pane": pane, "text": text, "items": items})).await;
         }
-        In::AuthKeys => reply(auth_state(app, peer)).await,
+        In::AuthKeys => reply(auth_state(app, device)).await,
         In::AuthRemove { id } => {
             if let Err(e) = app.auth.remove(&id) {
                 reply(failed(e)).await;
             }
-            reply(auth_state(app, peer)).await;
+            reply(auth_state(app, device)).await;
         }
         In::AuthRule { rule } => {
             if let Err(e) = app.auth.set_rule(rule) {
                 reply(failed(e)).await;
             }
-            reply(auth_state(app, peer)).await;
+            reply(auth_state(app, device)).await;
         }
         In::AuthCode => match app.auth.new_code() {
             Ok(code) => reply(json!({"t": "auth_code", "code": code})).await,
@@ -1222,8 +1346,22 @@ async fn handle(app: &Arc<App>, peer: &Peer, out: &views::Out, view: &mut Option
             let typed = actions::withdraw(app, &client, seq);
             reply(json!({"t": "withdrawn", "client": client, "seq": seq, "typed": typed})).await;
         }
-        In::Answer { pane, n, sig } => {
-            if let Err(e) = actions::answer(app, &pane, n, &sig).await {
+        In::Answer { pane, n, sig, text } => {
+            let input = match &text {
+                Some(t) => DialogInput::Text(n, t),
+                None => DialogInput::Pick(n),
+            };
+            if let Err(e) = actions::answer(app, &pane, input, &sig).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::DialogMove { pane, sig, back } => {
+            let input = if back {
+                DialogInput::Back
+            } else {
+                DialogInput::Next
+            };
+            if let Err(e) = actions::answer(app, &pane, input, &sig).await {
                 reply(failed(e)).await;
             }
         }
@@ -1304,7 +1442,8 @@ async fn handle(app: &Arc<App>, peer: &Peer, out: &views::Out, view: &mut Option
                 "t": "status",
                 "client": peer.ip,
                 "user": peer.user,
-                "listen": app.listen.to_string(),
+                "listen": app.listen.map(|a| a.to_string()),
+                "relay": app.relay.as_ref().map(|r| json!({"url": r.url, "online": r.online()})),
                 "version": env!("CARGO_PKG_VERSION"),
                 "uptime_s": app.started.elapsed().as_secs(),
             });
@@ -1372,7 +1511,7 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderMap, accepts, funnel_refusal, host_of};
+    use super::{HeaderMap, accepts, host_of};
 
     #[test]
     fn reads_which_encodings_a_browser_takes() {
@@ -1387,24 +1526,6 @@ mod tests {
         assert!(accepts(&with("gzip, br;q=0.01"), "br"));
         assert!(!accepts(&with("gzip"), "br"));
         assert!(!accepts(&HeaderMap::new(), "gzip"));
-    }
-
-    #[test]
-    fn the_internet_is_refused_unless_allowed_and_never_sets_up_passkeys() {
-        let tailnet = HeaderMap::new();
-        let mut funnel = HeaderMap::new();
-        funnel.insert("Tailscale-Funnel-Request", "?1".parse().unwrap());
-        assert_eq!(funnel_refusal(false, &tailnet, "/ws"), None);
-        assert_eq!(
-            funnel_refusal(false, &tailnet, "/auth/register/start"),
-            None
-        );
-        assert!(funnel_refusal(false, &funnel, "/").is_some());
-        assert!(funnel_refusal(false, &funnel, "/auth/login/start").is_some());
-        assert_eq!(funnel_refusal(true, &funnel, "/ws"), None);
-        assert_eq!(funnel_refusal(true, &funnel, "/auth/login/finish"), None);
-        assert!(funnel_refusal(true, &funnel, "/auth/register/start").is_some());
-        assert!(funnel_refusal(true, &funnel, "/auth/register/finish").is_some());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 // Adding a viewer for another kind is one more case in `openFile`; the server serves every kind
 // the same way (`GET /file`, sandboxed, in parts when asked).
 
+import { sealedFetch } from "./channel";
 import { conn } from "./conn";
 import { copyText, h, onLongPress, toast } from "./dom";
 import { fileIcon } from "./icons";
@@ -137,7 +138,7 @@ async function share(pane: string, path: string, info: FileInfo) {
     return;
   }
   try {
-    const res = await fetch(fileUrl(pane, path));
+    const res = await sealedFetch(new Request(fileUrl(pane, path)));
     if (!res.ok) throw new Error(await res.text());
     const file = new File([await res.blob()], nameOf(path), { type: info.mime.split(";")[0] });
     if (!navigator.canShare?.({ files: [file] })) {
@@ -187,7 +188,7 @@ async function viewText(pane: string, path: string, info: FileInfo) {
   const part = info.size > TEXT_MAX;
   let text: string;
   try {
-    const res = await fetch(fileUrl(pane, path), part ? { headers: { Range: `bytes=0-${TEXT_MAX - 1}` } } : {});
+    const res = await sealedFetch(new Request(fileUrl(pane, path), part ? { headers: { Range: `bytes=0-${TEXT_MAX - 1}` } } : {}));
     if (!res.ok) throw new Error(await res.text());
     text = await res.text();
   } catch (e) {

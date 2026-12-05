@@ -10,7 +10,9 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, TurnClock, Usage, utc_millis};
+use crate::agents::{
+    Ev, INTERRUPTED, Tokens, Transcript, TurnClock, TurnTokens, Usage, utc_millis,
+};
 
 /// How the summary that replaces a compacted conversation begins.
 const COMPACT_SUMMARY_START: &str = "This session is being continued from a previous conversation";
@@ -30,6 +32,7 @@ pub struct ClaudeTranscript {
     replies: HashMap<String, Tokens>,
     usage: Usage,
     clock: TurnClock,
+    turns: TurnTokens,
     /// Whether this file's own conversation is a sidechain (a subagent's file), from its first
     /// reply: only its own replies say how full its context is.
     sidechain: Option<bool>,
@@ -57,6 +60,8 @@ impl Transcript for ClaudeTranscript {
             self.clock.saw(at, &self.events[before..]);
             self.usage.working_secs = self.clock.secs();
         }
+        self.turns.saw(&self.events[before..], self.usage.total);
+        self.turns.fill(&mut self.usage);
     }
 
     fn events(&self) -> &[Ev] {
@@ -492,6 +497,23 @@ mod tests {
         assert_eq!(u.cost, None);
         t.feed(r#"{"type":"system","subtype":"compact_boundary","content":"x","compactMetadata":{"preTokens":1112,"postTokens":300}}"#);
         assert_eq!(t.usage().context, Some(300));
+    }
+
+    #[test]
+    fn counts_the_latest_turns() {
+        let prompt = |text: &str| {
+            serde_json::json!({"type": "user", "message": {"content": text}}).to_string()
+        };
+        let mut t = ClaudeTranscript::default();
+        t.feed(&prompt("go"));
+        t.feed(&reply("m1", "claude-opus-5-5", false, (10, 0, 1000, 5)));
+        t.feed(&reply("m1", "claude-opus-5-5", false, (10, 0, 1000, 50)));
+        assert_eq!(t.usage().turn.map(|t| t.context()), Some(1060));
+        assert_eq!(t.usage().previous_turn, None);
+        t.feed(&prompt("more"));
+        t.feed(&reply("m2", "claude-opus-5-5", false, (2, 1060, 30, 20)));
+        assert_eq!(t.usage().turn.map(|t| t.context()), Some(1112));
+        assert_eq!(t.usage().previous_turn.map(|t| t.context()), Some(1060));
     }
 
     #[test]
