@@ -147,7 +147,8 @@ export interface Status {
   t: "status";
   client: string;
   user: string | null;
-  listen: string;
+  listen: string | null;
+  relay: { url: string; online: boolean } | null;
   version: string;
   uptime_s: number;
   system: SystemStatus;
@@ -173,9 +174,25 @@ export type Ev =
 export type Block = { k: "text"; text: string } | { k: "table"; rows: string[][] };
 
 export interface Dialog {
+  /** Everything the dialog says above its options; paragraphs apart. */
   question: string;
-  options: { n: number; label: string }[];
+  options: DialogOption[];
   sig: string;
+  /** The questions of a form, when this is one of several. */
+  steps: { title: string; done: boolean }[];
+  /** Back and Next move between the steps. */
+  nav: boolean;
+}
+
+export interface DialogOption {
+  n: number;
+  label: string;
+  description: string;
+  picked: boolean;
+  /** A checkbox: picking it turns it on or off. */
+  check: boolean;
+  /** Takes text the user types. */
+  free: boolean;
 }
 
 export interface ChatMeta {
@@ -273,6 +290,9 @@ export interface Usage {
   cost: number | null;
   /** How long the agent has spent on its turns in this conversation, from its transcript. */
   working_secs: number;
+  /** The tokens of the latest turn, the one under way included, and of the turn before it. */
+  turn: Tokens | null;
+  previous_turn: Tokens | null;
 }
 
 export type ServerMsg =
@@ -302,13 +322,19 @@ export type ServerMsg =
   | { t: "gone"; pane: string }
   | { t: "error"; text: string }
   | { t: "pong" }
-  | { t: "hello"; build: string; script: string | null; push_key: string | null; now: number }
+  /** mobimux's answer to the handshake: its build, and whether this page's login is locked. */
+  | { t: "hello"; build: string; script: string | null; push_key: string | null; now: number; locked: boolean }
   /** This phone's notification settings: its defaults, and the sessions with their own (by
    * session key); both null when notifications are off on it. */
   | { t: "push_state"; endpoint: string; prefs: PushPrefs | null; sessions: Record<string, PushPrefs> | null }
   | { t: "push_tested" }
   /** This page's login is locked: unlock with a passkey. */
   | { t: "locked" }
+  | { t: "unlocked" }
+  /** A passkey step's options for the browser, and the step's id. */
+  | { t: "auth_options"; id: string; options: { publicKey: unknown } }
+  /** A passkey step refused; `wait` when this address must wait before trying again. */
+  | { t: "auth_error"; text: string; wait: boolean }
   | { t: "auth_state"; keys: PasskeyInfo[]; rule: LockRule }
   | { t: "auth_code"; code: string }
   /** Files and folders completing `text`, a word typed in `pane`'s composer. */

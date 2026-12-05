@@ -2,6 +2,8 @@
 // mobimux's data folder; the prompt then names it on a line of its own, and the agent reads it
 // with its own tools.
 
+import { sealedFetch } from "./channel";
+
 /** The largest file the server takes (it says the same). */
 export const MAX_BYTES = 25 * 1024 * 1024;
 const LINE = "Attached: ";
@@ -18,7 +20,7 @@ export interface Attachment {
 /** Uploads a file and returns where the server saved it. */
 export async function upload(file: Blob, name: string): Promise<string> {
   if (file.size > MAX_BYTES) throw new Error(`larger than ${MAX_BYTES / 1024 / 1024} MB`);
-  const res = await fetch(`/upload?name=${encodeURIComponent(name)}`, { method: "POST", body: file });
+  const res = await sealedFetch(new Request(`/upload?name=${encodeURIComponent(name)}`, { method: "POST", body: file }));
   if (!res.ok) throw new Error((await res.text()) || `the server said ${res.status}`);
   return ((await res.json()) as { path: string }).path;
 }

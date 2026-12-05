@@ -12,12 +12,13 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
+mod dialog;
 mod transcript;
 
 use super::kit::str_field;
 use super::{AgentPlugin, LocateCtx, Located, Reported, Subagent, Transcript, Usage};
 use crate::procs::{self, Proc};
-use crate::screen::{self, Dialog};
+use crate::screen::{self, Dialog, DialogInput, Key};
 use transcript::ClaudeTranscript;
 
 /// Subagents listed per agent, newest first.
@@ -147,15 +148,27 @@ impl AgentPlugin for Claude {
     }
 
     fn dialog(&self, screen: &str) -> Option<Dialog> {
-        screen::numbered_dialog(screen, '❯')
+        dialog::read(screen)
     }
 
+    fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key> {
+        dialog::keys(screen, input)
+    }
+
+    // A dialog takes the input box's place, between rules of its own: what is between and below
+    // them is the dialog, not a prompt or a footer.
     fn input_text(&self, screen: &str) -> Option<String> {
-        screen::ruled_input(screen)
+        match dialog::read(screen) {
+            Some(_) => None,
+            None => screen::ruled_input(screen),
+        }
     }
 
     fn footer(&self, screen: &str) -> Vec<String> {
-        screen::below_ruled_input(screen)
+        match dialog::read(screen) {
+            Some(_) => Vec::new(),
+            None => screen::below_ruled_input(screen),
+        }
     }
 
     fn usage_note(&self) -> &'static str {
@@ -297,7 +310,7 @@ mod tests {
    3. No, and tell Claude what to do differently (esc)
 ";
         let d = claude.dialog(permission).unwrap();
-        assert_eq!(d.question, "Do you want to proceed?");
+        assert!(d.question.ends_with("Do you want to proceed?"));
         assert_eq!(d.options.len(), 3);
         assert_eq!(d.options[1].label, "Yes, and don't ask again");
     }

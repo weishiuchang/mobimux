@@ -178,8 +178,8 @@ mod tests {
             dialog: question.map(|q| {
                 &*Box::leak(Box::new(Dialog {
                     question: q.to_string(),
-                    options: Vec::new(),
                     sig: "s".into(),
+                    ..Default::default()
                 }))
             }),
         }

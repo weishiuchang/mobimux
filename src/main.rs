@@ -4,6 +4,7 @@ mod actions;
 mod agents;
 mod app;
 mod auth;
+mod channel;
 mod complete;
 mod devices;
 mod files;
@@ -12,7 +13,9 @@ mod notify;
 mod procs;
 mod push;
 mod queue;
+mod relay;
 mod screen;
+mod secure;
 mod server;
 mod store;
 mod suggest;
@@ -49,6 +52,14 @@ struct Args {
     /// from the tailnet.
     #[arg(long)]
     allow_funnel: bool,
+    /// Also reach phones through this relay (a Cloudflare Worker you deploy, see RELAY.md), such
+    /// as `https://mobimux-relay.<your-subdomain>.workers.dev`. mobimux keeps a connection open to
+    /// it whenever the network allows.
+    #[arg(long, value_name = "URL")]
+    relay: Option<String>,
+    /// Do not listen on a port of mobimux's own: phones reach it only through --relay.
+    #[arg(long, requires = "relay")]
+    no_listen: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -63,10 +74,24 @@ enum Command {
         #[arg(long)]
         url: Option<String>,
     },
+    /// Prints the public half of mobimux's relay key (made on first use), for the relay's
+    /// HOST_KEY secret.
+    RelayKey,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    // Before logging starts: the key alone on standard output, to pipe into `wrangler secret put`.
+    if let Some(Command::RelayKey) = args.command {
+        let state = store::Store::open_default();
+        let dir = state
+            .path()
+            .parent()
+            .context("the state file has no folder")?;
+        println!("{}", relay::public_text(&relay::key(dir)?));
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -75,15 +100,15 @@ async fn main() -> Result<()> {
         // Colours only on a terminal: the journal would keep their escape codes.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
-    let args = Args::parse();
     let store = store::Store::open_default();
     let state_dir = store
         .path()
         .parent()
         .map(std::path::Path::to_path_buf)
         .context("the state file has no folder")?;
-    if let Some(Command::Enroll { url }) = args.command {
-        return auth::enroll(&state_dir, url.as_deref());
+    match args.command {
+        Some(Command::Enroll { url }) => return auth::enroll(&state_dir, url.as_deref()),
+        Some(Command::RelayKey) | None => {}
     }
     if !args.bind.is_loopback() && !args.allow_plain_http {
         bail!(
@@ -93,6 +118,28 @@ async fn main() -> Result<()> {
         );
     }
     let addr = SocketAddr::new(args.bind, args.port);
+    let listen = (!args.no_listen).then_some(addr);
+    let identity = secure::Identity::open(&state_dir)?;
+    let relay = match &args.relay {
+        Some(url) => {
+            let relay = std::sync::Arc::new(relay::Relay::new(url)?);
+            Some((relay, relay::key(&state_dir)?))
+        }
+        None => None,
+    };
+    let mut allowed_hosts = args.allow_hosts.clone();
+    // The addresses a phone may open mobimux at, for `mobimux enroll`'s link: the relay first
+    // when it is the only way in.
+    let mut urls: Vec<String> = args
+        .allow_hosts
+        .iter()
+        .map(|h| format!("https://{h}"))
+        .collect();
+    if let Some((r, _)) = &relay {
+        allowed_hosts.push(r.host().to_string());
+        let at = if listen.is_some() { urls.len() } else { 0 };
+        urls.insert(at, r.url.clone());
+    }
     let push = push::Push::open(&state_dir).map(Some).unwrap_or_else(|e| {
         tracing::warn!("notifications are off: {e:#}");
         None
@@ -102,27 +149,43 @@ async fn main() -> Result<()> {
     tokio::spawn(auth::serve_control(
         auth.clone(),
         state_dir,
-        args.allow_hosts.clone(),
+        identity.public_text(),
+        urls,
     ));
     tokio::spawn(auth::Auth::keep_saved(auth.clone()));
     let app = app::App::new(
-        args.allow_hosts,
-        args.allow_funnel,
-        addr,
+        app::Net {
+            allowed_hosts,
+            allow_funnel: args.allow_funnel,
+            listen,
+            relay: relay.as_ref().map(|(r, _)| r.clone()),
+            identity,
+        },
         store,
         push,
         auth.clone(),
         devices,
     );
     tokio::spawn(monitor::run(app.clone()));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("listening on {addr}"))?;
-    tracing::info!("mobimux listening on http://{addr}");
-    let serve = axum::serve(
-        listener,
-        server::router(app).into_make_service_with_connect_info::<SocketAddr>(),
-    );
+    if let Some((r, key)) = relay {
+        tokio::spawn(relay::run(app.clone(), r, key));
+    }
+    let serve = async {
+        let Some(addr) = listen else {
+            tracing::info!("mobimux listens on no port of its own: only through the relay");
+            return std::future::pending::<Result<()>>().await;
+        };
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("listening on {addr}"))?;
+        tracing::info!("mobimux listening on http://{addr}");
+        axum::serve(
+            listener,
+            server::router(app).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    };
     tokio::select! {
         r = serve => r?,
         // Open pages hold their WebSockets for ever, so waiting for connections to end would hang

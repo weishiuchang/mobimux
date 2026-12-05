@@ -112,6 +112,38 @@ pub struct Usage {
     /// How long the agent has spent on its turns, in seconds: from each prompt to the last thing
     /// the agent recorded before the next one. See `TurnClock`.
     pub working_secs: u64,
+    /// The tokens of the latest turn, the one under way included, and of the turn before it.
+    /// See `TurnTokens`.
+    pub turn: Option<Tokens>,
+    pub previous_turn: Option<Tokens>,
+}
+
+/// Splits a conversation's tokens by turn: a turn's tokens are what its requests added to the
+/// total, from its prompt to the next prompt.
+#[derive(Default)]
+pub struct TurnTokens {
+    /// The total when the latest turn started.
+    start: Option<Tokens>,
+    /// The finished turn before it.
+    previous: Option<Tokens>,
+}
+
+impl TurnTokens {
+    /// Takes what one transcript record added to the conversation, with the total so far.
+    pub fn saw(&mut self, new: &[Ev], total: Tokens) {
+        if new.iter().any(|e| matches!(e, Ev::User { .. })) {
+            if let Some(start) = self.start {
+                self.previous = Some(total.minus(start));
+            }
+            self.start = Some(total);
+        }
+    }
+
+    /// Writes the turns' tokens into `u`, from its total.
+    pub fn fill(&self, u: &mut Usage) {
+        u.turn = self.start.map(|s| u.total.minus(s));
+        u.previous_turn = self.previous;
+    }
 }
 
 /// Adds up the time an agent spends on its turns, from the times its transcript records: a turn
@@ -213,5 +245,29 @@ mod tests {
         c.saw(600_000, &prompt); // ten minutes idle between turns
         c.saw(610_500, &reply);
         assert_eq!(c.secs(), 40);
+    }
+
+    #[test]
+    fn splits_tokens_by_turn() {
+        let prompt = [Ev::User { text: "go".into() }];
+        let t = |input| Tokens {
+            input,
+            ..Tokens::default()
+        };
+        let mut u = Usage::default();
+        let mut turns = TurnTokens::default();
+        // Before any prompt: no turn.
+        u.total = t(5);
+        turns.saw(&[], u.total);
+        turns.fill(&mut u);
+        assert_eq!((u.turn, u.previous_turn), (None, None));
+        turns.saw(&prompt, u.total);
+        u.total = t(105);
+        turns.fill(&mut u);
+        assert_eq!((u.turn, u.previous_turn), (Some(t(100)), None));
+        turns.saw(&prompt, u.total);
+        u.total = t(135);
+        turns.fill(&mut u);
+        assert_eq!((u.turn, u.previous_turn), (Some(t(30)), Some(t(100))));
     }
 }

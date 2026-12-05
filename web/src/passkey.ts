@@ -1,15 +1,20 @@
 // Passkeys: setting one up, unlocking with one, and the lock screen shown when the server says
 // this page's login is locked. The browser and phone do the fingerprint or screen lock; the server
-// checks the result (see src/auth.rs).
+// checks the result (see src/auth.rs). Every step goes over the page's secure channel, and a
+// success lets in this browser's device key, the one that channel was opened with.
 
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import { lockIcon } from "./icons";
+import { pin, pinFromLink } from "./keys";
 import type { ServerMsg } from "./types";
 
-/** A setup code from the link `mobimux enroll` prints as a QR code (`#/setup/<code>`), until the
- * lock screen takes it. */
+/** A setup code from the link `mobimux enroll` prints as a QR code (`#/setup/<code>/<key>`),
+ * until the lock screen takes it. */
 let linkedCode = "";
+/** mobimux's key from such a link, when it differs from the one this browser trusts: trusted only
+ * when the user says so on the lock screen. */
+let linkedKey = "";
 /** Whether this page is in: the server sends the tree only then. */
 let inside = false;
 /** Fills a code into the lock screen while it is shown. */
@@ -17,13 +22,23 @@ let fillLock: ((code: string) => void) | null = null;
 
 const ALREADY_IN = "This device is already set up: the setup code was not used";
 
-/** Takes a setup link's code out of the address at once (so it stays in no history) and puts it
- * where it belongs. Runs before the page routes, at load and on every change of address. */
+/** Takes a setup link's code and key out of the address at once (so they stay in no history)
+ * and puts them where they belong. The key is pinned at once on a browser that trusts none yet,
+ * before the page's channel opens; one that differs from the trusted key waits for the user.
+ * Runs before the page routes, at load and on every change of address. */
 function takeLinkedCode() {
-  const m = location.hash.match(/^#\/setup\/([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})$/);
+  const m = location.hash.match(/^#\/setup\/([A-Za-z0-9]{4}-?[A-Za-z0-9]{4})(?:\/([A-Za-z0-9_-]{43}))?$/);
   if (!m) return;
   history.replaceState(null, "", "#/");
   const code = m[1].toUpperCase();
+  const key = m[2];
+  if (key) {
+    void pinFromLink(key).then((r) => {
+      linkedKey = r === "differs" ? key : "";
+      if (linkedKey) showLock(false);
+      refreshKeyNote?.();
+    });
+  }
   if (fillLock) fillLock(code);
   else if (inside) toast(ALREADY_IN);
   else linkedCode = code;
@@ -53,10 +68,17 @@ function passkeysUnsupported(): string | null {
  * once on the lock screen. */
 const HAS_PASSKEY = "mobimux.hasPasskey";
 
-async function post(path: string, body: object): Promise<unknown> {
-  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  if (!r.ok) throw new Error((await r.text()) || `The server said ${r.status}`);
-  return r.json();
+/** One passkey step: its answer, or the server's reason for refusing it. */
+async function step(m: object): Promise<ServerMsg> {
+  const r = await conn.ask(m, ["auth_options", "auth_error", "unlocked"]);
+  if (r.t === "auth_error") throw new Error(r.text);
+  return r;
+}
+
+/** A step's options for the browser. */
+function optionsOf(r: ServerMsg): { id: string; options: { publicKey: unknown } } {
+  if (r.t !== "auth_options") throw new Error("mobimux answered out of turn.");
+  return r;
 }
 
 /** A message a person can act on, for a failed passkey prompt. */
@@ -88,8 +110,8 @@ function deviceName(): string {
 async function createPasskey(name: string, code: string): Promise<void> {
   const why = passkeysUnsupported();
   if (why) throw new Error(why);
-  const start = (await post("/auth/register/start", { code })) as { id: string; options: { publicKey: PublicKeyCredentialCreationOptionsJSON } };
-  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(start.options.publicKey);
+  const start = optionsOf(await step({ t: "auth_register_start", code }));
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(start.options.publicKey as PublicKeyCredentialCreationOptionsJSON);
   let cred: Credential | null;
   try {
     cred = await navigator.credentials.create({ publicKey });
@@ -97,7 +119,7 @@ async function createPasskey(name: string, code: string): Promise<void> {
     throw new Error(trouble(e, false));
   }
   if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was made.");
-  await post("/auth/register/finish", { id: start.id, name, credential: cred.toJSON() });
+  await step({ t: "auth_register_finish", id: start.id, name, credential: cred.toJSON() });
   localStorage.setItem(HAS_PASSKEY, "1");
 }
 
@@ -105,8 +127,8 @@ async function createPasskey(name: string, code: string): Promise<void> {
 async function unlock(): Promise<void> {
   const why = passkeysUnsupported();
   if (why) throw new Error(why);
-  const start = (await post("/auth/login/start", {})) as { id: string; options: { publicKey: PublicKeyCredentialRequestOptionsJSON } };
-  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(start.options.publicKey);
+  const start = optionsOf(await step({ t: "auth_login_start" }));
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(start.options.publicKey as PublicKeyCredentialRequestOptionsJSON);
   let cred: Credential | null;
   try {
     cred = await navigator.credentials.get({ publicKey });
@@ -114,7 +136,7 @@ async function unlock(): Promise<void> {
     throw new Error(trouble(e, true));
   }
   if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was given.");
-  await post("/auth/login/finish", { id: start.id, credential: cred.toJSON() });
+  await step({ t: "auth_login_finish", id: start.id, credential: cred.toJSON() });
   localStorage.setItem(HAS_PASSKEY, "1");
 }
 
@@ -155,7 +177,6 @@ function showLock(ask: boolean) {
     try {
       await step();
       hideLock();
-      conn.unlocked();
     } catch (e) {
       note.textContent = e instanceof Error ? e.message : String(e);
     } finally {
@@ -164,12 +185,41 @@ function showLock(ask: boolean) {
     }
   }
   unlockBtn.onclick = () => void run(unlock);
+  // mobimux's key: changed since this browser first trusted it, or another in a setup link.
+  const keyNote = h("div", { class: "lock-key", role: "alert" });
+  refreshKeyNote = () => {
+    keyNote.replaceChildren();
+    if (linkedKey) {
+      keyNote.append(
+        h("p", null, "This setup link names another mobimux key than the one this browser trusts. Trust it only if you just ran mobimux enroll on your own server."),
+        h(
+          "button",
+          {
+            class: "wide",
+            onclick: () =>
+              void pin(linkedKey).then(() => {
+                linkedKey = "";
+                refreshKeyNote?.();
+                conn.reconnect();
+              }),
+          },
+          "Trust the key from the link",
+        ),
+      );
+    } else if (conn.identityChanged) {
+      keyNote.append(
+        h("p", null, "mobimux's key has changed since this browser first connected, so it does not connect. If you reinstalled mobimux, run mobimux enroll on the server and open its link here."),
+      );
+    }
+  };
+  refreshKeyNote();
   screen = h(
     "div",
     { class: "lock-screen", role: "dialog", "aria-modal": "true", "aria-label": "mobimux is locked" },
     h("div", { class: "lock-icon" }, lockIcon()),
     h("h1", null, "mobimux is locked"),
     h("p", { class: "hint" }, "Unlock with your fingerprint or screen lock."),
+    keyNote,
     unlockBtn,
     note,
     setup,
@@ -198,9 +248,20 @@ function hideLock() {
   screen?.remove();
   screen = null;
   fillLock = null;
+  refreshKeyNote = null;
 }
 
+/** Shows the lock screen's note about mobimux's key afresh, while it is shown. */
+let refreshKeyNote: (() => void) | null = null;
+
 conn.onLocked((ask) => showLock(ask));
+conn.onIdentity(() => {
+  if (conn.identityChanged) showLock(false);
+  refreshKeyNote?.();
+});
+conn.on((m) => {
+  if (m.t === "unlocked" || (m.t === "hello" && !m.locked)) hideLock();
+});
 
 /** Locks this page's login now (from Settings). */
 export function lockNow() {

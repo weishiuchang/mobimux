@@ -9,7 +9,9 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, TurnClock, Usage, utc_millis};
+use crate::agents::{
+    Ev, INTERRUPTED, Tokens, Transcript, TurnClock, TurnTokens, Usage, utc_millis,
+};
 
 struct Entry {
     parent: Option<String>,
@@ -38,6 +40,7 @@ pub struct PiTranscript {
     epoch: u64,
     usage: Usage,
     clock: TurnClock,
+    turns: TurnTokens,
 }
 
 impl Transcript for PiTranscript {
@@ -69,6 +72,10 @@ impl Transcript for PiTranscript {
             if let Some(c) = cost {
                 u.cost = Some(u.cost.unwrap_or(0.0) + c);
             }
+        }
+        if new {
+            self.turns.saw(&events, self.usage.total);
+            self.turns.fill(&mut self.usage);
         }
         let mark = match reply {
             Some((t, _, provider, model)) => Some(Mark::Reply {
@@ -355,6 +362,9 @@ mod tests {
         assert_eq!(u.total.input, 390);
         assert_eq!(u.total.output, 35);
         assert_eq!(u.cost, Some(1.0));
+        // A reply on another branch still belongs to the latest prompt's turn.
+        assert_eq!(u.turn.map(|t| t.input), Some(290));
+        assert_eq!(u.previous_turn.map(|t| t.input), Some(100));
         assert_eq!(u.model.as_deref(), Some("m1"));
         // Not in the catalog.
         assert_eq!(u.window, None);

@@ -40,9 +40,19 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   not read. The window comes from the model name: 1M from the 4.6 models on and 200K before, per
   [Anthropic's model table](https://platform.claude.com/docs/en/about-claude/models/overview),
   or 1M when `requestedModel` ends in `[1m]`.
-- **Screen**: dialogs are numbered options with `❯` on the selected one (`screen::numbered_dialog`);
-  the input box sits between the last two horizontal rules (`screen::ruled_input`), and the mode
-  and notices below it are the footer.
+- **Screen**: dialogs (`dialog.rs`) are numbered options with `❯` on the selected one, read from
+  the bottom 80 lines (a question form with long questions and descriptions is tall). The dialog's
+  text runs from its top rule or tab bar to option 1; long questions are quoted with `│`. An
+  AskUserQuestion form has a tab bar (`←  ☐ Color  ☒ Size  ✔ Submit  →`, arrows only with several
+  questions; `☒` answered), option descriptions indented under their labels, checkboxes `[ ]` /
+  `[✔]` when several may be picked (with a `Next` line under them), a tick after the answer given
+  earlier, a `Type something.` option, and `Chat about this` below a rule. Verified on Claude Code
+  2.1.337: a digit picks an option and moves to the next question (with one question, it sends
+  the answer), or turns a checkbox on or off; `Right` and `Left` move between questions; picking
+  `Type something.` opens a text box in its place that `Enter` sends; after the last question
+  comes `Review your answers` with `1. Submit answers` and `2. Cancel`. Otherwise the input box
+  sits between the last two horizontal rules (`screen::ruled_input`), and the mode and notices
+  below it are the footer; while a dialog shows, its rules are not an input box.
 - **Suggestions**: `claude -p --no-session-persistence --tools "" --strict-mcp-config
   --setting-sources project --output-format text --model {small_model}`, with `{small_model}`
   `haiku` and `{model}` the latest reply's. `--setting-sources project` keeps user hooks, plugins

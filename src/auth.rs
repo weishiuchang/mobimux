@@ -1,12 +1,14 @@
 //! Passkey login, always on: every connection to the agents needs a login made with a passkey, and
 //! the login locks again by the owner's chosen rule (once a day, after 15 minutes away, or every
-//! time mobimux is opened); a fingerprint unlocks it. Setting up a passkey takes a one-time code,
+//! time mobimux is opened); a fingerprint unlocks it. A login belongs to a browser's device key,
+//! which the secure channel proves (see `secure.rs`). Setting up a passkey takes a one-time code,
 //! from `mobimux enroll` on the server (the only way to the first passkey) or from Settings on a
 //! device that is in. The last passkey cannot be removed. Wrong codes and failed unlocks make the
-//! address they came from wait longer each time (Fibonacci seconds), until one succeeds.
+//! address they came from wait longer each time (Fibonacci seconds), until one succeeds; through
+//! the relay, 10 wrong codes in all end every live code.
 //!
-//! Kept in `auth.json` in the state folder (0600): passkeys (public keys, not secrets) and logins,
-//! each only as a SHA-256 hash of its cookie.
+//! Kept in `auth.json` in the state folder (0600): passkeys and logins by their device's key, all
+//! public keys, none of them secret.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,8 +29,6 @@ use webauthn_rs::prelude::{
 
 use crate::store::write_private;
 
-/// The login cookie: only over HTTPS (or localhost), never to scripts, never on other sites' requests.
-pub const COOKIE: &str = "__Host-mobimux";
 /// How long a one-time setup code works.
 const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a passkey prompt may take.
@@ -44,6 +44,8 @@ const MAX_SOURCES: usize = 4096;
 const LOGIN_KEEP: u64 = 90 * 24 * 3600;
 /// How often logins' last-seen times, kept in memory, are saved.
 const SAVE_EVERY: Duration = Duration::from_secs(60);
+/// Wrong setup codes from the relay, in all, that end every live code.
+const RELAY_CODE_TRIES: u32 = 10;
 /// Letters for setup codes: no 0/O or 1/I to confuse.
 const CODE_LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -85,8 +87,8 @@ struct Key {
 
 #[derive(Serialize, Deserialize)]
 struct Login {
-    /// SHA-256 of the cookie, hex.
-    hash: String,
+    /// The browser's device key, base64url.
+    device: String,
     /// The passkey it was made with.
     key: String,
     /// When the fingerprint was last given for it; 0 once locked by hand.
@@ -100,7 +102,8 @@ struct Data {
     user: Option<Uuid>,
     lock: LockRule,
     keys: Vec<Key>,
-    logins: Vec<Login>,
+    #[serde(default)]
+    device_logins: Vec<Login>,
 }
 
 enum Ceremony {
@@ -109,11 +112,10 @@ enum Ceremony {
     Login(PasskeyAuthentication),
 }
 
-/// Whether a request may reach the agents.
+/// Whether a device may reach the agents.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Access {
-    /// An unlocked login, by its hash.
-    Unlocked(String),
+    Unlocked,
     Locked,
 }
 
@@ -174,7 +176,7 @@ pub struct Auth {
     /// closes or goes out of sight, so they are saved every minute and at shutdown rather than each
     /// time: after a crash they are a little old, which only makes a login lock sooner.
     unsaved: AtomicBool,
-    /// Open WebSockets per login hash.
+    /// Open page connections per device.
     sockets: Mutex<HashMap<String, usize>>,
     /// Setup codes not yet used, as hashes, with when they stop working.
     codes: Mutex<Vec<(String, Instant)>>,
@@ -182,6 +184,8 @@ pub struct Auth {
     ceremonies: Mutex<HashMap<String, (Instant, String, Ceremony)>>,
     /// Failed tries per address.
     tries: Mutex<HashMap<String, Tries>>,
+    /// Wrong setup codes from the relay since its live codes last ended.
+    relay_misses: Mutex<u32>,
     /// One relying party per origin the page is opened at.
     parties: Mutex<HashMap<String, Arc<Webauthn>>>,
 }
@@ -240,6 +244,7 @@ impl Auth {
             codes: Mutex::default(),
             ceremonies: Mutex::default(),
             tries: Mutex::default(),
+            relay_misses: Mutex::default(),
             parties: Mutex::default(),
         }
     }
@@ -275,51 +280,39 @@ impl Auth {
         lock(&self.data).lock
     }
 
-    /// Whether the request carrying this cookie may reach the agents.
-    pub fn access(&self, cookie: Option<&str>) -> Access {
+    /// Whether this device may reach the agents now.
+    pub fn access(&self, device: &str) -> Access {
         let data = lock(&self.data);
-        let Some(hash) = cookie.map(sha256) else {
-            return Access::Locked;
-        };
-        let connected = lock(&self.sockets).get(&hash).is_some_and(|&n| n > 0);
-        match data.logins.iter().find(|l| l.hash == hash) {
-            Some(l) if data.lock.unlocked(l, connected, now()) => Access::Unlocked(hash),
+        let connected = lock(&self.sockets).get(device).is_some_and(|&n| n > 0);
+        match data.device_logins.iter().find(|l| l.device == device) {
+            Some(l) if data.lock.unlocked(l, connected, now()) => Access::Unlocked,
             _ => Access::Locked,
         }
     }
 
-    /// Whether a login (by hash) is still unlocked.
-    pub fn still_unlocked(&self, hash: &str) -> bool {
-        let data = lock(&self.data);
-        let connected = lock(&self.sockets).get(hash).is_some_and(|&n| n > 0);
-        data.logins
-            .iter()
-            .any(|l| l.hash == hash && data.lock.unlocked(l, connected, now()))
+    /// A page of this device came into sight.
+    pub fn connected(&self, device: &str) {
+        *lock(&self.sockets).entry(device.to_string()).or_default() += 1;
+        self.seen(device);
     }
 
-    /// A WebSocket of this login opened.
-    pub fn connected(&self, hash: &str) {
-        *lock(&self.sockets).entry(hash.to_string()).or_default() += 1;
-        self.seen(hash);
-    }
-
-    /// A WebSocket of this login closed: the time away starts now.
-    pub fn disconnected(&self, hash: &str) {
+    /// A page of this device closed or went out of sight: the time away starts now.
+    pub fn disconnected(&self, device: &str) {
         {
             let mut sockets = lock(&self.sockets);
-            if let Some(n) = sockets.get_mut(hash) {
+            if let Some(n) = sockets.get_mut(device) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
-                    sockets.remove(hash);
+                    sockets.remove(device);
                 }
             }
         }
-        self.seen(hash);
+        self.seen(device);
     }
 
-    fn seen(&self, hash: &str) {
+    fn seen(&self, device: &str) {
         let mut data = lock(&self.data);
-        if let Some(l) = data.logins.iter_mut().find(|l| l.hash == hash) {
+        if let Some(l) = data.device_logins.iter_mut().find(|l| l.device == device) {
             l.last_seen = now();
             self.unsaved.store(true, Ordering::Relaxed);
         }
@@ -444,15 +437,18 @@ impl Auth {
             .context("That took too long. Try again.")
     }
 
-    /// Starts setting up a passkey, allowed by a setup code.
+    /// Starts setting up a passkey, allowed by a setup code. `relay`: the try came through the
+    /// relay, where wrong codes also count towards ending every live code.
     pub fn register_start(
         &self,
         who: &str,
         origin: &str,
         code: &str,
+        relay: bool,
     ) -> Result<(String, CreationChallengeResponse)> {
         let code = sha256(&normal_code(code));
-        self.attempt(who, || self.check_code(&code, false))?;
+        self.attempt(who, || self.check_code(&code, false))
+            .inspect_err(|e| self.relay_miss(relay, e))?;
         let party = self.party(origin)?;
         let (user, exclude) = {
             let mut data = lock(&self.data);
@@ -472,7 +468,23 @@ impl Auth {
         Ok((id, options))
     }
 
-    /// Finishes setting up a passkey, using up its code; returns the new login's cookie.
+    /// Counts a wrong code from the relay; enough of them end every live code.
+    fn relay_miss(&self, relay: bool, e: &anyhow::Error) {
+        if !relay || e.downcast_ref::<TooSoon>().is_some() {
+            return;
+        }
+        let mut misses = lock(&self.relay_misses);
+        *misses += 1;
+        if *misses >= RELAY_CODE_TRIES {
+            *misses = 0;
+            lock(&self.codes).clear();
+            tracing::warn!(
+                "{RELAY_CODE_TRIES} wrong setup codes came through the relay: every code made so far is ended"
+            );
+        }
+    }
+
+    /// Finishes setting up a passkey, using up its code, and logs `device` in with it.
     pub fn register_finish(
         &self,
         who: &str,
@@ -480,7 +492,8 @@ impl Auth {
         id: &str,
         name: &str,
         credential: &RegisterPublicKeyCredential,
-    ) -> Result<String> {
+        device: &str,
+    ) -> Result<()> {
         let passkey = self.attempt(who, || {
             let Ceremony::Register(state, code) = self.recall(id)? else {
                 bail!("That was not a passkey setup.");
@@ -508,10 +521,11 @@ impl Auth {
             last_used: t,
             passkey,
         });
-        let cookie = Self::new_login(&mut data, &key)?;
+        Self::new_login(&mut data, &key, device);
         self.save(&data)?;
+        *lock(&self.relay_misses) = 0;
         tracing::info!("a passkey was set up");
-        Ok(cookie)
+        Ok(())
     }
 
     /// Starts unlocking with any of the passkeys set up.
@@ -535,15 +549,15 @@ impl Auth {
         Ok((self.remember(who, Ceremony::Login(state))?, options))
     }
 
-    /// Finishes unlocking; returns a fresh login cookie, replacing this browser's old one.
+    /// Finishes unlocking: `device` is logged in.
     pub fn login_finish(
         &self,
         who: &str,
         origin: &str,
         id: &str,
         credential: &PublicKeyCredential,
-        old: Option<&str>,
-    ) -> Result<String> {
+        device: &str,
+    ) -> Result<()> {
         self.attempt(who, || {
             let Ceremony::Login(state) = self.recall(id)? else {
                 bail!("That was not an unlock.");
@@ -559,33 +573,28 @@ impl Auth {
             };
             k.passkey.update_credential(&result);
             k.last_used = now();
-            if let Some(old) = old.map(sha256) {
-                data.logins.retain(|l| l.hash != old);
-            }
-            let cookie = Self::new_login(&mut data, &key)?;
-            self.save(&data)?;
-            Ok(cookie)
+            Self::new_login(&mut data, &key, device);
+            self.save(&data)
         })
     }
 
-    fn new_login(data: &mut Data, key: &str) -> Result<String> {
-        let cookie = URL_SAFE_NO_PAD.encode(random::<32>()?);
+    /// Logs `device` in with passkey `key`, in place of its earlier login.
+    fn new_login(data: &mut Data, key: &str, device: &str) {
         let t = now();
-        data.logins
-            .retain(|l| t.saturating_sub(l.last_seen) < LOGIN_KEEP);
-        data.logins.push(Login {
-            hash: sha256(&cookie),
+        data.device_logins
+            .retain(|l| l.device != device && t.saturating_sub(l.last_seen) < LOGIN_KEEP);
+        data.device_logins.push(Login {
+            device: device.to_string(),
             key: key.to_string(),
             verified: t,
             last_seen: t,
         });
-        Ok(cookie)
     }
 
-    /// Locks a login now; the next connection asks for the fingerprint.
-    pub fn lock_now(&self, hash: &str) -> Result<()> {
+    /// Locks a device's login now; it asks for the fingerprint again.
+    pub fn lock_now(&self, device: &str) -> Result<()> {
         let mut data = lock(&self.data);
-        if let Some(l) = data.logins.iter_mut().find(|l| l.hash == hash) {
+        if let Some(l) = data.device_logins.iter_mut().find(|l| l.device == device) {
             l.verified = 0;
         }
         self.save(&data)
@@ -597,12 +606,11 @@ impl Auth {
         self.save(&data)
     }
 
-    /// The passkeys, newest last, marking the one `hash`'s login was made with.
-    /// The passkey a login (by hash) was made with: its id and its name (the device, as the user
+    /// The passkey a device's login was made with: its id and its name (the device, as the user
     /// named it).
-    pub fn key_of(&self, hash: &str) -> Option<(String, String)> {
+    pub fn key_of(&self, device: &str) -> Option<(String, String)> {
         let data = lock(&self.data);
-        let login = data.logins.iter().find(|l| l.hash == hash)?;
+        let login = data.device_logins.iter().find(|l| l.device == device)?;
         data.keys
             .iter()
             .find(|k| k.id == login.key)
@@ -614,10 +622,13 @@ impl Auth {
         lock(&self.data).keys.iter().map(|k| k.id.clone()).collect()
     }
 
-    pub fn keys(&self, hash: Option<&str>) -> Vec<KeyInfo> {
+    /// The passkeys, newest last, marking the one `device`'s login was made with.
+    pub fn keys(&self, device: &str) -> Vec<KeyInfo> {
         let data = lock(&self.data);
-        let mine = hash
-            .and_then(|h| data.logins.iter().find(|l| l.hash == h))
+        let mine = data
+            .device_logins
+            .iter()
+            .find(|l| l.device == device)
             .map(|l| l.key.as_str());
         data.keys
             .iter()
@@ -646,7 +657,7 @@ impl Auth {
             .find(|k| k.id == id)
             .map(|k| k.name.clone());
         data.keys.retain(|k| k.id != id);
-        data.logins.retain(|l| l.key != id);
+        data.device_logins.retain(|l| l.key != id);
         self.save(&data)?;
         tracing::info!(
             key = short_key(id),
@@ -662,35 +673,14 @@ pub fn short_key(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
-/// The login cookie in a request's `Cookie` headers.
-pub fn cookie_of(headers: &axum::http::HeaderMap) -> Option<String> {
-    headers
-        .get_all(axum::http::header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(';'))
-        .filter_map(|c| c.trim().split_once('='))
-        .find(|(name, _)| *name == COOKIE)
-        .map(|(_, value)| value.to_string())
-}
-
-/// The `Set-Cookie` value for a login cookie.
-pub fn set_cookie(cookie: &str) -> String {
-    format!(
-        "{COOKIE}={cookie}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
-        400 * 24 * 3600
-    )
-}
-
 /// The control socket `mobimux enroll` asks the running server through, beside the state file.
 pub fn control_socket(dir: &Path) -> PathBuf {
     dir.join("control.sock")
 }
 
-/// Answers `mobimux enroll` on the control socket: each connection gets one new setup code.
-/// Answers `mobimux enroll` on `<state>/control.sock`: a new setup code on the first line, then the
-/// host names mobimux answers to besides localhost, one per line.
-pub async fn serve_control(auth: Arc<Auth>, dir: PathBuf, hosts: Vec<String>) {
+/// Answers `mobimux enroll` on `<state>/control.sock`: a new setup code on the first line,
+/// mobimux's public key on the second, then the addresses phones open it at, one per line.
+pub async fn serve_control(auth: Arc<Auth>, dir: PathBuf, key: String, urls: Vec<String>) {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
     let path = control_socket(&dir);
@@ -712,8 +702,8 @@ pub async fn serve_control(auth: Arc<Auth>, dir: PathBuf, hosts: Vec<String>) {
         };
         let answer = match auth.new_code() {
             Ok(code) => format!(
-                "{code}\n{}",
-                hosts.iter().map(|h| format!("{h}\n")).collect::<String>()
+                "{code}\n{key}\n{}",
+                urls.iter().map(|u| format!("{u}\n")).collect::<String>()
             ),
             Err(e) => format!("error: {e:#}\n"),
         };
@@ -722,8 +712,9 @@ pub async fn serve_control(auth: Arc<Auth>, dir: PathBuf, hosts: Vec<String>) {
 }
 
 /// `mobimux enroll`: asks the running server for a setup code and says how to use it, with a QR
-/// code of a link that opens mobimux at `url` (else at the first allowed host) with the code
-/// filled in. The code rides in the link's fragment, which the browser never sends.
+/// code of a link that opens mobimux at `url` (else at the relay or the first allowed host) with
+/// the code and mobimux's key filled in. They ride in the link's fragment, which the browser never
+/// sends; the key lets the phone check it reached this mobimux.
 pub fn enroll(dir: &Path, url: Option<&str>) -> Result<()> {
     use std::io::Read;
     let path = control_socket(dir);
@@ -736,11 +727,12 @@ pub fn enroll(dir: &Path, url: Option<&str>) -> Result<()> {
     if let Some(e) = code.strip_prefix("error: ") {
         bail!("{e}");
     }
+    let key = lines.next().unwrap_or_default().trim();
     let base = url
         .map(str::to_string)
-        .or_else(|| lines.next().map(|h| format!("https://{}", h.trim())));
+        .or_else(|| lines.next().map(|u| u.trim().to_string()));
     if let Some(base) = base {
-        let link = format!("{}/#/setup/{code}", base.trim_end_matches('/'));
+        let link = format!("{}/#/setup/{code}/{key}", base.trim_end_matches('/'));
         let qr = qrcode::QrCode::new(link.as_bytes()).context("making the QR code")?;
         let picture = qr
             .render::<qrcode::render::unicode::Dense1x2>()
@@ -766,7 +758,7 @@ mod tests {
 
     fn login(verified: u64, last_seen: u64) -> Login {
         Login {
-            hash: String::new(),
+            device: String::new(),
             key: String::new(),
             verified,
             last_seen,
@@ -809,18 +801,19 @@ mod tests {
         assert_eq!(backoff(u32::MAX), MAX_WAIT);
         let dir = std::env::temp_dir().join(format!("mobimux-auth-tries-{}", std::process::id()));
         let auth = Auth::open(&dir);
-        let wrong = || auth.register_start("1.2.3.4", "https://box.tail1.ts.net", "WRON-GCOD");
+        let wrong =
+            || auth.register_start("1.2.3.4", "https://box.tail1.ts.net", "WRON-GCOD", false);
         assert!(wrong().unwrap_err().downcast_ref::<TooSoon>().is_none());
         // Refused at once, without checking the code, while it waits; another address is not.
         assert!(wrong().unwrap_err().downcast_ref::<TooSoon>().is_some());
-        let other = auth.register_start("5.6.7.8", "https://box.tail1.ts.net", "WRON-GCOD");
+        let other = auth.register_start("5.6.7.8", "https://box.tail1.ts.net", "WRON-GCOD", false);
         assert!(other.unwrap_err().downcast_ref::<TooSoon>().is_none());
         assert_eq!(lock(&auth.tries)["1.2.3.4"].failures, 1);
         // A good code works once the wait is over, and forgets the failures.
         lock(&auth.tries).get_mut("1.2.3.4").unwrap().until = Instant::now();
         let code = auth.new_code().unwrap();
         assert!(
-            auth.register_start("1.2.3.4", "https://box.tail1.ts.net", &code)
+            auth.register_start("1.2.3.4", "https://box.tail1.ts.net", &code, false)
                 .is_ok()
         );
         assert!(!lock(&auth.tries).contains_key("1.2.3.4"));
@@ -838,12 +831,12 @@ mod tests {
         let auth = Auth::open(&dir);
         let code = auth.new_code().unwrap();
         let mine = auth
-            .register_start("me", "https://box.tail1.ts.net", &code)
+            .register_start("me", "https://box.tail1.ts.net", &code, false)
             .unwrap()
             .0;
         for _ in 0..(MAX_CEREMONIES * 2) {
             let code = auth.new_code().unwrap();
-            auth.register_start("them", "https://box.tail1.ts.net", &code)
+            auth.register_start("them", "https://box.tail1.ts.net", &code, false)
                 .unwrap();
         }
         let all = lock(&auth.ceremonies);
@@ -860,8 +853,7 @@ mod tests {
     fn locked_until_a_passkey_is_set_up() {
         let dir = std::env::temp_dir().join(format!("mobimux-auth-locked-{}", std::process::id()));
         let auth = Auth::open(&dir);
-        assert_eq!(auth.access(None), Access::Locked);
-        assert_eq!(auth.access(Some("anything")), Access::Locked);
+        assert_eq!(auth.access("anything"), Access::Locked);
         assert!(auth.login_start("me", "https://box.tail1.ts.net").is_err());
         assert!(auth.party("http://127.0.0.1:7820").is_err());
         assert!(auth.party("https://box.tail1.ts.net:8443").is_ok());
@@ -872,25 +864,49 @@ mod tests {
     fn last_seen_is_saved_by_flush_not_each_time() {
         let dir = std::env::temp_dir().join(format!("mobimux-auth-seen-{}", std::process::id()));
         let auth = Auth::open(&dir);
-        lock(&auth.data).logins.push(login(1, 1));
+        lock(&auth.data).device_logins.push(login(1, 1));
         auth.connected("");
         assert!(!auth.path.exists());
         auth.flush();
         let saved: Data =
             serde_json::from_str(&std::fs::read_to_string(&auth.path).unwrap()).unwrap();
-        assert!(saved.logins[0].last_seen > 1);
+        assert!(saved.device_logins[0].last_seen > 1);
         assert!(!auth.unsaved.load(Ordering::Relaxed));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn cookies_are_found_among_others() {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::COOKIE,
-            "a=1; __Host-mobimux=abc; b=2".parse().unwrap(),
+    fn wrong_codes_through_the_relay_end_every_code() {
+        let dir = std::env::temp_dir().join(format!("mobimux-auth-relay-{}", std::process::id()));
+        let auth = Auth::open(&dir);
+        let code = auth.new_code().unwrap();
+        for i in 0..RELAY_CODE_TRIES {
+            // A new address each time: the per-address waits do not stop this.
+            let who = format!("10.0.0.{i}");
+            assert!(
+                auth.register_start(&who, "https://relay.example", "WRON-GCOD", true)
+                    .is_err()
+            );
+        }
+        let late = auth.register_start("10.0.1.1", "https://relay.example", &code, true);
+        assert!(
+            late.unwrap_err()
+                .to_string()
+                .contains("wrong or has expired")
         );
-        assert_eq!(cookie_of(&h).as_deref(), Some("abc"));
-        assert!(set_cookie("x").contains("HttpOnly; SameSite=Strict"));
+        // Not counted from the tailnet.
+        let code = auth.new_code().unwrap();
+        for i in 0..RELAY_CODE_TRIES {
+            let who = format!("100.64.0.{i}");
+            assert!(
+                auth.register_start(&who, "https://box.tail1.ts.net", "WRON-GCOD", false)
+                    .is_err()
+            );
+        }
+        assert!(
+            auth.register_start("100.64.1.1", "https://box.tail1.ts.net", &code, false)
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

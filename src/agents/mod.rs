@@ -6,7 +6,7 @@ mod events;
 pub mod kit;
 mod pi;
 
-pub use events::{Diff, Ev, INTERRUPTED, Tokens, TurnClock, Usage, utc_millis};
+pub use events::{Diff, Ev, INTERRUPTED, Tokens, TurnClock, TurnTokens, Usage, utc_millis};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use crate::procs::Proc;
-use crate::screen::Dialog;
+use crate::screen::{Dialog, DialogInput, Key};
 
 /// A helper agent started inside an agent's process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -88,10 +88,18 @@ pub trait AgentPlugin: Send + Sync {
     fn locate(&self, ctx: &LocateCtx) -> Located;
     /// A fresh reader for this agent's transcript format.
     fn transcript(&self) -> Box<dyn Transcript>;
-    /// The question or permission prompt on this screen, answered by typing an option's number;
-    /// None when there is none, or the agent draws none. `screen` has tools for common layouts.
+    /// The question or permission prompt on this screen; None when there is none, or the agent
+    /// draws none. `screen` has tools for common layouts.
     fn dialog(&self, _screen: &str) -> Option<Dialog> {
         None
+    }
+    /// The keys that give `input` to the dialog `dialog` reads on `screen`, in order. By default
+    /// an option's number, and nothing for the inputs a plain dialog does not offer.
+    fn dialog_keys(&self, _screen: &str, input: &DialogInput) -> Vec<Key> {
+        match input {
+            DialogInput::Pick(n) => vec![Key::Text(n.to_string())],
+            _ => Vec::new(),
+        }
     }
     /// The text in the agent's input box on this screen; None when the screen shows no input box.
     /// After typing a prompt, mobimux presses Enter again while the prompt is still there.

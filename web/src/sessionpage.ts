@@ -9,7 +9,7 @@ import { briefOf, editBrief, pickLabels } from "./labels";
 import { confirmSheet } from "./sheet";
 import { archiveIcon, clearIcon, laptopIcon, pencilIcon, powerIcon, shareIcon } from "./icons";
 import { continueOnComputer, currentTree, renameSession, sessionOf } from "./tree";
-import type { ChatMeta, Usage } from "./types";
+import type { ChatMeta, Tokens, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
 
 /** What the session page needs from its chat. */
@@ -92,7 +92,9 @@ export function sessionPage(chat: SessionChat) {
   }
 
   function renderStats(m: ChatMeta | null, u: Usage | null) {
-    const sent = u ? u.total.input + u.total.cache_read + u.total.cache_write : 0;
+    const sent = (t: Tokens) => t.input + t.cache_read + t.cache_write;
+    // The latest finished turn: the one before while the agent is still on its latest.
+    const turn = u && (m?.state === "idle" ? u.turn : u.previous_turn);
     const share = u ? fullness(u) : null;
     fill(statsCard, 
       h("h2", null, "Stats"),
@@ -100,15 +102,16 @@ export function sessionPage(chat: SessionChat) {
       ...(u
         ? [
             kv("Working", duration(u.working_secs)),
-            kv("Tokens sent", `≈ ${compact(sent)}`),
+            kv("Tokens sent", `≈ ${compact(sent(u.total))}`),
             kv("Tokens received", `≈ ${compact(u.total.output)}`),
+            turn ? kv("Tokens per turn", `≈ ${compact(sent(turn))} sent · ${compact(turn.output)} received`) : null,
             share !== null ? kv("Context", `${Math.round(share * 100)}% full`) : null,
             u.cost !== null ? kv("Cost", `$${u.cost.toFixed(2)}`) : null,
             u.model ? kv("Model", u.model) : null,
             h(
               "p",
               { class: "hint" },
-              "Working is the time on the agent's turns in this conversation, from its prompts to its last step. Tokens are an estimate from what the agent recorded; sent counts the whole conversation each request carries.",
+              "Working is the time on the agent's turns in this conversation, from its prompts to its last step. Tokens are an estimate from what the agent recorded; sent counts the whole conversation each request carries; per turn is the latest finished turn's.",
             ),
             h("button", { class: "wide", onclick: () => showUsage(u, m?.usage_note ?? null) }, "Token details"),
           ]

@@ -1,0 +1,20 @@
+// The relay's Wrangler configuration. Nothing here names your account or a domain: `name` is the
+// Worker's name, which you choose; with workers.dev the relay's address is
+// https://<name>.<your-account-subdomain>.workers.dev. For a domain of your own, add a custom
+// domain route (see RELAY.md, "Installing the relay"). The relay key's public half is the HOST_KEY
+// secret: `npx wrangler secret put HOST_KEY`, with what `mobimux relay-key` prints.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "mobimux-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+  },
+  // SQLite storage: what the Workers Free plan offers Durable Objects.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Relay"] }],
+  // The relay keeps no logs of who connects.
+  "observability": { "enabled": false },
+  "upload_source_maps": false
+}

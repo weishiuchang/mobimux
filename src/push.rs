@@ -154,13 +154,18 @@ impl Note {
 
 /// The buttons a notification offers for a prompt: its first option (allow, yes) and its last
 /// (deny, no), each named shortly (`No, and tell the agent what to do instead (esc)` is `No`).
-/// Phones show at most two.
+/// Phones show at most two. None for a question form (one of several questions, checkboxes):
+/// a tap there would answer part of it blind.
 fn answers(d: &Dialog) -> Vec<serde_json::Value> {
+    if !d.steps.is_empty() || d.options.iter().any(|o| o.check) {
+        return Vec::new();
+    }
     let mut picked: Vec<&crate::screen::DialogOption> = d
         .options
         .first()
         .into_iter()
         .chain(d.options.last())
+        .filter(|o| !o.free)
         .collect();
     picked.dedup_by_key(|o| o.n);
     picked
@@ -237,10 +242,11 @@ fn decode(b64: &str) -> Result<Vec<u8>> {
     Ok(URL_SAFE_NO_PAD.decode(clean)?)
 }
 
-/// Loads the server's signing key, or makes one the first time. The key stays on this machine,
-/// readable only by the user; browsers subscribe against its public half, so a new key means
-/// every phone subscribes again.
-fn load_key(path: &Path) -> Result<SigningKey> {
+/// Loads one of the server's P-256 signing keys (`what` names it), or makes it the first time.
+/// The key stays on this machine, readable only by the user. Browsers subscribe against the push
+/// key's public half, so a new one means every phone subscribes again; the relay holds the relay
+/// key's.
+pub fn load_key(path: &Path, what: &str) -> Result<SigningKey> {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::read_to_string(path) {
         Ok(pem) => {
@@ -250,16 +256,16 @@ fn load_key(path: &Path) -> Result<SigningKey> {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             }
             SigningKey::from_pkcs8_pem(&pem)
-                .with_context(|| format!("reading the push key in {}", path.display()))
+                .with_context(|| format!("reading the {what} in {}", path.display()))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = SigningKey::random(&mut OsRng);
             let pem = key
                 .to_pkcs8_pem(LineEnding::LF)
-                .context("encoding the push key")?;
+                .with_context(|| format!("encoding the {what}"))?;
             write_private(path, pem.as_bytes())
-                .with_context(|| format!("saving the push key to {}", path.display()))?;
-            tracing::info!("made a push key in {}", path.display());
+                .with_context(|| format!("saving the {what} to {}", path.display()))?;
+            tracing::info!("made a {what} in {}", path.display());
             Ok(key)
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -270,7 +276,7 @@ impl Push {
     /// Opens push in mobimux's state folder: the key in `pki/vapid.pem`, the subscribers in
     /// `push.json`. Both are readable only by the user.
     pub fn open(dir: &Path) -> Result<Self> {
-        let key = load_key(&dir.join("pki").join("vapid.pem"))?;
+        let key = load_key(&dir.join("pki").join("vapid.pem"), "push key")?;
         let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_encoded_point(false).as_bytes());
         let path = dir.join("push.json");
         let subs = std::fs::read_to_string(&path)
@@ -731,6 +737,7 @@ mod tests {
         let opt = |n, label: &str| crate::screen::DialogOption {
             n,
             label: label.into(),
+            ..Default::default()
         };
         let d = Dialog {
             question: "Do you want to proceed?".into(),
@@ -740,6 +747,7 @@ mod tests {
                 opt(3, "No, and tell Claude what to do differently (esc)"),
             ],
             sig: "abc".into(),
+            ..Default::default()
         };
         assert_eq!(
             answers(&d),
@@ -757,6 +765,14 @@ mod tests {
             [json!({"n": 1, "title": "Continue with the instal…"})]
         );
         assert_eq!(short_label("(esc)"), "(esc)");
+        let form = Dialog {
+            steps: vec![crate::screen::DialogStep {
+                title: "Color".into(),
+                done: false,
+            }],
+            ..d.clone()
+        };
+        assert!(answers(&form).is_empty());
     }
 
     #[test]

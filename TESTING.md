@@ -81,7 +81,8 @@ agents, so no test costs money or touches the user's agents.
   them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
   width and back; pinch outside them and the A− / A+ buttons change text size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
-  page; typing dots while working.
+  page; typing dots while working, with the stop button beside them sending Esc (none in view-only
+  chats).
 - Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet.
 - The chevron appears when scrolled up and goes back to the latest message.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
@@ -96,10 +97,12 @@ agents, so no test costs money or touches the user's agents.
   and ⚙ does too; its cards come in order (Chat, Session, Stats, Asides, Labels and brief), with no
   card of the last response; every session action has an icon, and neither Pin nor Compact is among
   them; Up counts by the second; Working is the stand-in's turns (about a second and a half each,
-  not the time between them); tokens sent and received show as estimates; Asides says none yet, and
+  not the time between them); tokens sent and received show as estimates, and Tokens per turn shows the latest finished turn's
+  (the one before while the stand-in works); Asides says none yet, and
   **+ New** opens a new aside about the latest reply; Labels and brief shows the label with its
   brief, and its button fills the message box; Share the conversation is there, and the chat's
   header has no share button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+  The `TurnTokens` tests (in `events.rs` and each transcript) cover splitting tokens by turn.
   The `TurnClock` and `utc_millis` tests cover counting turns and not the time between, and reading
   transcript times; the tmux parser test covers `session_created`.
 - Flashes, on a test server: nothing flashes on opening the stand-in pi's chat or while it works;
@@ -139,7 +142,16 @@ agents, so no test costs money or touches the user's agents.
   prompt: the home page's Needs you group shows its question and three choices, and a tap answers it
   (the stand-in sees 1) and disables the buttons; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
-  answers (the stand-in sees 3). Saved prompts show as chips, a tap sends one to the agent, they
+  answers (the stand-in sees 3).
+- Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`,
+  a few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three
+  questions, a long question (70 words) on a 50-column window, a checkbox question, and one
+  question alone. The card shows the whole question, each option's description, the titles with
+  ticks as answered; a digit's option advances, **‹ Back** returns with the earlier answer ticked,
+  **Type something** sends typed text (and replaces text given before), checkboxes turn on and off
+  (also with the cursor left in the text box), **Next ›** moves on, and the review's **Submit
+  answers** ends with the answers Claude Code records (`toolUseResult.answers`). No notification
+  buttons for a form. The plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap sends one to the agent, they
   hide while typing, a long press fills the composer; removing and adding one in Settings changes
   the chips. Read aloud speaks a reply with its table named and stops on a second tap. On a chat, a
   swipe left stays, a short swipe right springs back, one from the screen's edge stays, one on a
@@ -256,18 +268,39 @@ agents, so no test costs money or touches the user's agents.
   the only passkey; a second device cannot upload; wrong codes are refused, a try at once gets
   "Wait 1 second", and the waits grow 1, 1, 2 seconds; a right code during a wait waits too, and
   after it, typed in lower case, sets the device up; Lock now shows the lock screen without asking,
-  and Unlock gets back in; removing the second device's passkey locks it out; the server refuses to
-  remove the last. Each lock rule, with the page out of sight and back; last-seen times saved at
-  SIGTERM.
+  and Unlock gets back in on the same WebSocket (the page opens no second one); removing the second
+  device's passkey locks it out; the server refuses to remove the last. Each lock rule, with the
+  page out of sight and back; last-seen times saved at SIGTERM. Unit tests (`channel.rs`): a new
+  device's channel says locked and answers anything but a passkey step with `locked`; a finish
+  for a step another channel started is refused; a wrong code makes a right one wait; options
+  come for a right code from another address.
+- End-to-end encryption, unit tests: `web/src/noise.test.ts` (`npm test`) and `secure.rs` produce
+  the same bytes for `noise.vector.json` (handshake and a message each way); long messages go in
+  pieces; a changed byte does not open; a handshake for another identity key is closed unanswered;
+  a sealed request from a locked device gets 401 with its body after the head. In a browser on a
+  test server: `/file` through the service worker answers 200 with its sandbox policy and 206 for
+  a range, an `<img>` of it shows, a sealed 200 KB upload saves, and the same `/file` unsealed
+  answers 401. After mobimux's `identity.key` is replaced, the page does not connect and the lock
+  screen says mobimux's key changed; a new `mobimux enroll` link then asks to trust its key, and
+  after that the existing passkey unlocks.
+- Relay, with `wrangler dev` in `relay/` (`--var HOST_KEY:$(mobimux relay-key)`, a test state
+  folder) and a test server started with `--relay http://localhost:8787 --no-listen`: the relay's
+  page says mobimux is away until it connects, then `/` and `/key` come through; the `mobimux
+  enroll` link opens at the relay and sets up a passkey there; a reload stays in; the file, image,
+  upload and unsealed checks above pass through the relay. Stopping mobimux shows the away bar with
+  the time; a reload shows the app from the cache with the bar; starting mobimux again connects
+  the page by itself. A link proving a wrong key is closed (`relay key` in mobimux's log). Unit
+  tests: the relay key's proof verifies with its public text in the r‖s form WebCrypto checks;
+  relay addresses must be `https://` (or `http://localhost`); 10 wrong setup codes through the
+  relay end every code, and the same from the tailnet do not.
 - Internet requests, on a test server, with curl adding `Tailscale-Funnel-Request: ?1` as Serve
-  does: without `--allow-funnel` the page and `/auth/login/start` answer 403 with the reason, and
-  the same requests without the header 200; with it, the page answers 200, the login step works,
-  `/auth/register/start` answers 403 while the same step from the tailnet gets to checking the
-  code, and a WebSocket opens and is told it is locked. Unit test: which requests are refused
-  with and without the flag.
-- Body limits, on a test server: 8 locked 25 MB uploads at once answer 401 and leave its
-  peak memory where it was; unlocked, 3 MB and 26,000,000 bytes save and
-  27,000,000 bytes answer 413; a 100 KB passkey step answers 413.
+  does: without `--allow-funnel` the page and `/ws` answer 403 with the reason, and the same
+  requests without the header 200; with it, the page answers 200 and a WebSocket opens. Unit test
+  (`channel.rs`): a page from Funnel is refused setting up a passkey, with the reason, and may
+  start unlocking.
+- Body limits, on a test server: 8 locked 25 MB sealed uploads at once answer 401 and leave its
+  peak memory where it was; unlocked, 3 MB and 26,000,000 bytes save and 27,000,000 bytes answer
+  413; a message over 1 MiB closes the page's channel.
 - Post-quantum TLS: the same rustls and aws-lc-rs versions negotiate `X25519MLKEM768` with
   fcm.googleapis.com and updates.push.services.mozilla.com, and `X25519` with web.push.apple.com.
 

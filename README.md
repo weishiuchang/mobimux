@@ -40,6 +40,9 @@ view of agents running outside of tmuxes.
   it.
 - **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
   which a suspect passkey can be revoked.
+- **Encrypted end to end**, phone to server, whatever carries it.
+- **Reach it from anywhere**, optionally, through a relay of your own on Cloudflare's free plan:
+  for a laptop that moves between networks and sleeps, with no VPN on the phone.
 - **One program on the server**, beside tmux: no database, no Node, no other service.
 
 ## Setup
@@ -70,6 +73,37 @@ view of agents running outside of tmuxes.
 To start it with the machine, see [Build and install](DESIGN.md#build-and-install) for a systemd
 unit and a launchd agent. Logs: `journalctl --user -u mobimux`.
 
+### Reach it from anywhere (optional relay)
+
+The relay is a small Cloudflare Worker you deploy to your own Cloudflare account (the free plan
+is enough). mobimux connects out to it whenever it has a network; your phone opens the relay's
+address. Everything between them is encrypted end to end, so the relay cannot read it, but whoever
+controls your Cloudflare account serves the page itself: protect that account with a security key.
+
+1. In `relay/` from the repository, with Node installed:
+   ```bash
+   npm ci
+   npx wrangler login
+   ```
+2. Choose your relay's name: edit `"name"` in `wrangler.jsonc`. Its address becomes
+   `https://<name>.<your-subdomain>.workers.dev` (or route a domain of your own to it in the
+   Cloudflare dashboard). Then deploy it and give it mobimux's relay key (a public key):
+   ```bash
+   npx wrangler deploy
+   mobimux relay-key | npx wrangler secret put HOST_KEY
+   ```
+3. Start mobimux with the relay's address, adding `--no-listen` if the relay should be the only
+   way in:
+   ```bash
+   mobimux --relay https://your-relay.your-subdomain.workers.dev
+   ```
+4. Set up your phone there: `mobimux enroll --url https://your-relay.your-subdomain.workers.dev`,
+   and scan the QR code as before. To your phone it is a site of its own, apart from the tailnet
+   address: install the app and turn on notifications there too.
+
+While the laptop is asleep or offline, the app still opens on the phone and says since when the
+laptop has been away; it connects again by itself when the laptop is back.
+
 ## Design
 
 - **One Rust binary** (axum) with the TypeScript frontend embedded; static on Linux.
@@ -84,11 +118,15 @@ unit and a launchd agent. Logs: `journalctl --user -u mobimux`.
 - **Private by layers.** It listens only on localhost; Tailscale Serve gives it HTTPS and keeps it
   to your tailnet; a WebAuthn passkey guards every connection. Traffic through Tailscale Funnel is
   refused unless you start it with `--allow-funnel`.
+- **Encrypted end to end.** Inside every connection, the page and mobimux run a Noise handshake:
+  the browser's own key (which never leaves it) proves which login it is, and everything after is
+  sealed for mobimux's key, which the phone learns from the setup QR code. A proxy or the relay
+  passes only what it cannot read; the relay remembers only when mobimux was last connected.
 - **Notifications** are standard Web Push, signed with the server's own key; they pass through
   Chrome's push service encrypted.
 
 More: [SPEC.md](SPEC.md) (what it does), [DESIGN.md](DESIGN.md) (how), [AUTH.md](AUTH.md) (the
-passkey lock).
+passkey lock), [RELAY.md](RELAY.md) (the relay and the encryption).
 
 ## Licence
 

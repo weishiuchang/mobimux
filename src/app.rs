@@ -39,8 +39,12 @@ pub struct App {
     pub allow_funnel: bool,
     /// Labels and settings.
     pub store: Store,
-    /// The address the server listens on.
-    pub listen: SocketAddr,
+    /// The address the server listens on, unless it does not (`--no-listen`).
+    pub listen: Option<SocketAddr>,
+    /// The relay phones reach mobimux through, when there is one.
+    pub relay: Option<Arc<crate::relay::Relay>>,
+    /// mobimux's own key, which every page's channel is sealed to.
+    pub identity: crate::secure::Identity,
     pub started: Instant,
     /// Notifications on the user's phones, unless their key could not be set up.
     pub push: Option<Arc<Push>>,
@@ -50,16 +54,30 @@ pub struct App {
     pub devices: crate::devices::Devices,
 }
 
+/// How phones reach mobimux, and the key their channels are sealed to.
+pub struct Net {
+    pub allowed_hosts: Vec<String>,
+    pub allow_funnel: bool,
+    pub listen: Option<SocketAddr>,
+    pub relay: Option<Arc<crate::relay::Relay>>,
+    pub identity: crate::secure::Identity,
+}
+
 impl App {
     pub fn new(
-        allowed_hosts: Vec<String>,
-        allow_funnel: bool,
-        listen: SocketAddr,
+        net: Net,
         store: Store,
         push: Option<Push>,
         auth: Arc<Auth>,
         devices: crate::devices::Devices,
     ) -> Arc<Self> {
+        let Net {
+            allowed_hosts,
+            allow_funnel,
+            listen,
+            relay,
+            identity,
+        } = net;
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
         let hostname = hostname().unwrap_or_else(|| "localhost".into());
@@ -80,6 +98,8 @@ impl App {
             allow_funnel,
             store,
             listen,
+            relay,
+            identity,
             started: Instant::now(),
             push: push.map(Arc::new),
             auth,

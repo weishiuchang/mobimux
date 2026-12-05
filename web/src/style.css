@@ -616,11 +616,30 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
   flex: none; background: var(--panel); border-top: 2px solid var(--warn); padding: 10px;
   display: flex; flex-direction: column; gap: 6px; max-height: 45dvh; overflow-y: auto;
 }
-.dialog-q { font-weight: 600; }
+.dialog-q { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dialog-steps { display: flex; flex-wrap: wrap; gap: 4px; }
+.dialog-step { font-size: 13px; padding: 2px 10px; border-radius: 99px; border: 1px solid var(--line); background: var(--panel2); color: var(--dim); }
+.dialog-step.done { color: var(--text); border-color: var(--accent); }
 .dialog-opt {
-  text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2);
+  display: flex; gap: 10px; align-items: baseline; text-align: left; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel2); color: var(--text);
 }
-.dialog-opt:disabled { opacity: .5; }
+.dialog-opt.picked { border: 2px solid var(--accent); }
+.dialog-opt:disabled, .dialog-move:disabled, .dialog-send:disabled { opacity: .5; }
+.dialog-mark { flex: none; min-width: 1.4em; color: var(--dim); }
+.dialog-opt.picked .dialog-mark { color: var(--accent); font-weight: 700; }
+.dialog-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.dialog-desc { font-size: .88em; color: var(--dim); }
+.dialog-typed { display: flex; gap: 6px; }
+.dialog-input {
+  flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; border: 2px solid var(--accent);
+  background: var(--bg); color: var(--text); font: inherit;
+}
+.dialog-send, .dialog-move {
+  padding: 10px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit;
+}
+.dialog-send { background: var(--accent); color: #fff; border-color: var(--accent); }
+.dialog-nav { display: flex; justify-content: space-between; gap: 8px; }
 
 .composer {
   flex: none; display: flex; align-items: flex-end; gap: 6px; padding: 8px; background: var(--panel); border-top: 1px solid var(--line);
@@ -631,10 +650,9 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
   flex: 1; resize: none; font: var(--chat-font)/1.4 system-ui, sans-serif; padding: 9px 12px; border-radius: 18px;
   border: 1px solid var(--line); background: var(--bg); color: var(--text); max-height: calc(var(--chat-font) * 1.4 * 6 + 20px);
 }
-.composer .send, .composer .stop {
+.composer .send {
   flex: none; width: 42px; height: 42px; border-radius: 50%; border: 0; font-size: 18px; color: #fff; background: var(--accent);
 }
-.composer .stop { background: var(--bad); font-size: 14px; }
 /* Saved prompts: one row of chips above the composer, scrolled sideways when they do not fit. */
 .quick-prompts { flex: none; display: flex; gap: 8px; overflow-x: auto; padding: 8px 8px 0; background: var(--panel); border-top: 1px solid var(--line); scrollbar-width: none; }
 .quick-prompts::-webkit-scrollbar { display: none; }
@@ -703,7 +721,11 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 }
 .turn-lead-text { color: var(--text); }
 /* The agent is working: three dots, like someone typing a reply. */
+.msg.typing { align-items: center; gap: 8px; }
 .msg.typing .bubble { width: auto; display: inline-flex; gap: 6px; padding: 12px 16px; }
+.msg.typing .stop {
+  flex: none; width: 38px; height: 38px; border-radius: 50%; border: 0; font-size: 14px; color: #fff; background: var(--bad);
+}
 .tdot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); animation: tdot 1.2s infinite ease-in-out; }
 .tdot:nth-child(2) { animation-delay: .15s; }
 .tdot:nth-child(3) { animation-delay: .3s; }
@@ -753,6 +775,14 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 #toasts { position: fixed; left: 0; right: 0; bottom: 90px; display: flex; flex-direction: column; align-items: center; gap: 6px; z-index: 40; pointer-events: none; }
 .toast { max-width: 90%; background: var(--panel2); border: 1px solid var(--line); padding: 8px 14px; border-radius: 10px; font-size: 14px; overflow-wrap: anywhere; box-shadow: 0 2px 10px #0006; }
 .toast.error { border-color: var(--bad); }
+
+/* Through the relay, while mobimux's computer is away. */
+.away-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 900; padding: 10px max(14px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-bottom)); background: var(--panel2); border-top: 1px solid var(--bad); font-size: 15px; text-align: center; }
+.away-bar[hidden] { display: none; }
+/* The lock screen's note about mobimux's key. */
+.lock-key { max-width: 26em; font-size: 16px; }
+.lock-key:empty { display: none; }
+.lock-key p { margin: 0 0 10px; color: var(--bad); }
 
 /* The lock screen: over everything until a passkey unlocks the page. */
 .lock-screen { position: fixed; inset: 0; z-index: 1000; background: var(--bg); color: var(--text); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left)); text-align: center; overflow-y: auto; }

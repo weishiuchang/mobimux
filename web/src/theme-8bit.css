@@ -121,7 +121,7 @@
 :root[data-theme="8bit"] button.primary,
 :root[data-theme="8bit"] .sheet-actions .primary,
 :root[data-theme="8bit"] .update-banner { background-color: var(--butter) !important; color: var(--text) !important; }
-:root[data-theme="8bit"] .composer .stop,
+:root[data-theme="8bit"] .msg.typing .stop,
 :root[data-theme="8bit"] .danger-btn { background-color: #ff8fa6 !important; color: var(--text) !important; }
 :root[data-theme="8bit"] .fab { box-shadow: var(--bevel), 5px 5px 0 var(--line); }
 /* A swiped row's actions keep their own colours: sky, butter, lilac, and End in the danger pink. */
