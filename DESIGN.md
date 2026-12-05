@@ -493,7 +493,10 @@ is unread.
   checks as `/ws`, `OPEN_HTTP` (GET and HEAD only) goes through the router, answered `HTTP_HEAD`,
   `HTTP_BODY`, `HTTP_END`. It pings every 20 s (answered by the relay's runtime), takes the link
   for dead 10 s after an unanswered ping, and reconnects after 1, 2, 4… up to 30 s.
-  `--no-listen` (requires `--relay`) binds no port.
+  `--no-listen` (requires `--relay`) binds no port. With `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
+  `_SECRET` set (both or neither, read once at start; `relay::Access` has no `Debug`), the upgrade
+  request carries `CF-Access-Client-Id` and `CF-Access-Client-Secret` for a relay behind Cloudflare
+  Access; a 302, 401 or 403 answer to the upgrade is logged as Access turning the link away.
 - **Funnel** (`from_funnel`, first in `guard`): Tailscale Serve sets `Tailscale-Funnel-Request:
   ?1` on requests from Funnel and deletes any client copy, along with the identity headers
   ([serve headers](https://tailscale.com/s/serve-headers); `addTailscaleIdentityHeaders` in
@@ -927,6 +930,19 @@ name (launchd does not understand `~`), and with the folder that holds tmux in `
 
 and run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/mobimux.plist`. It starts when
 you log in.
+
+For a relay behind Cloudflare Access, keep the service token in the login Keychain
+(`security add-generic-password -U -s mobimux-relay-access -a client-id -w`, then the same with
+`-a client-secret`; each prompts for the value) and let bash read it at start, so the plist holds
+no secret. `ProgramArguments` becomes:
+
+```xml
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>id=$(security find-generic-password -s mobimux-relay-access -a client-id -w) &amp;&amp; secret=$(security find-generic-password -s mobimux-relay-access -a client-secret -w) &amp;&amp; MOBIMUX_RELAY_ACCESS_CLIENT_ID=$id MOBIMUX_RELAY_ACCESS_CLIENT_SECRET=$secret exec /Users/you/.local/bin/mobimux --relay https://your-relay.example.com --no-listen</string>
+  </array>
+```
 
 ## Repository layout
 

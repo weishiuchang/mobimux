@@ -1,3 +1,5 @@
 /node_modules
 /.wrangler
 .dev.vars*
+# Your own deployment's settings (account, domain): deploy with `wrangler deploy -c wrangler.local.jsonc`.
+/wrangler.local.jsonc
