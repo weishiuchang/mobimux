@@ -110,6 +110,12 @@ pub trait AgentPlugin: Send + Sync {
     fn footer(&self, _screen: &str) -> Vec<String> {
         Vec::new()
     }
+    /// Whether the agent's input box is in a vim-style insert mode on this screen. There Esc only
+    /// leaves the mode, so interrupting takes a second Esc, and mobimux enters the mode again
+    /// (with `i`) after.
+    fn insert_mode(&self, _screen: &str) -> bool {
+        false
+    }
     /// Where the figures of the context and tokens sheet come from, for its note.
     fn usage_note(&self) -> &'static str {
         "Counted from what the agent recorded for each reply."

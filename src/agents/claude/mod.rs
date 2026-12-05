@@ -114,11 +114,7 @@ impl AgentPlugin for Claude {
         if str_field(&r, "procStart") != Some(&procs::start_label(ctx.proc.start)) {
             return Located::default();
         }
-        let reported = str_field(&r, "status").map(|s| match s {
-            "idle" => Reported::Idle,
-            "waiting" | "needs_user" | "needs_trust" | "blocked" => Reported::Asking,
-            _ => Reported::Working,
-        });
+        let reported = str_field(&r, "status").map(reported);
         // A name Claude Code derived for itself (for messaging between sessions) is no title.
         let title = str_field(&r, "name")
             .filter(|_| str_field(&r, "nameSource") != Some("derived"))
@@ -171,8 +167,26 @@ impl AgentPlugin for Claude {
         }
     }
 
+    // Vim mode (`/vim`) names its insert mode first in the footer.
+    fn insert_mode(&self, screen: &str) -> bool {
+        self.footer(screen)
+            .iter()
+            .any(|l| l.starts_with("-- INSERT --"))
+    }
+
     fn usage_note(&self) -> &'static str {
         "Counted from what Claude Code recorded for each reply. Claude Code records no cost, and on a subscription tokens are not billed one by one."
+    }
+}
+
+/// What a session file's `status` says. `shell` is idle with a background shell or task still
+/// running (Claude Code 2.1: `idle && backgroundTask ? "shell" : status`); there is no turn to
+/// interrupt.
+fn reported(status: &str) -> Reported {
+    match status {
+        "idle" | "shell" => Reported::Idle,
+        "waiting" | "needs_user" | "needs_trust" | "blocked" => Reported::Asking,
+        _ => Reported::Working,
     }
 }
 
@@ -269,6 +283,27 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_shell_is_idle() {
+        assert_eq!(reported("shell"), Reported::Idle);
+        assert_eq!(reported("idle"), Reported::Idle);
+        assert_eq!(reported("busy"), Reported::Working);
+        assert_eq!(reported("needs_user"), Reported::Asking);
+    }
+
+    #[test]
+    fn insert_mode_is_read_from_the_footer() {
+        let screen = |footer: &str| {
+            let rule = "─".repeat(40);
+            format!("● Done.\n{rule}\n❯ \n{rule}\n  {footer}\n")
+        };
+        let c = Claude::default();
+        assert!(c.insert_mode(&screen("-- INSERT -- ⏵⏵ bypass permissions on · ← 1 agent")));
+        assert!(!c.insert_mode(&screen("⏵⏵ bypass permissions on · esc to interrupt")));
+        assert!(!c.insert_mode(&screen("? for shortcuts")));
+        assert!(!c.insert_mode("no input box here\n-- INSERT --\n"));
+    }
 
     #[test]
     fn starts_with_a_brief_and_a_first_prompt() {

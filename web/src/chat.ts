@@ -24,6 +24,10 @@ import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
 import { zoomBox } from "./zoom";
 
+/** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
+ * stop. */
+const STOP_REST_MS = 10000;
+
 /** A swipe from this close to the screen's side is the phone's back gesture, not the chat's. */
 const SWIPE_EDGE = 24;
 /** How far a finger moves before a swipe is taken as sideways or a scroll. */
@@ -262,8 +266,27 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const list = h("div", { class: "msgs" });
   const screenBox = h("div", { class: "screen", hidden: true });
   const pendingBox = h("div", { class: "pending" });
-  // The agent is working: its typing dots, with its interrupt (Esc) beside them.
-  const stopBtn = h("button", { class: "stop", title: "Interrupt (Esc)", "aria-label": "Interrupt (Esc)", onclick: () => conn.send({ t: "keys", pane, data: "\x1b" }) }, "■");
+  // The agent is working: its typing dots, with its interrupt beside them. mobimux presses the
+  // agent's Esc once, so the button rests until the agent stops (or mobimux gives up waiting).
+  let stopTimer = 0;
+  const stopReady = () => {
+    clearTimeout(stopTimer);
+    stopBtn.disabled = false;
+  };
+  const stopBtn = h(
+    "button",
+    {
+      class: "stop",
+      title: "Interrupt",
+      "aria-label": "Interrupt",
+      onclick: () => {
+        stopBtn.disabled = true;
+        stopTimer = window.setTimeout(stopReady, STOP_REST_MS);
+        conn.send({ t: "interrupt", pane });
+      },
+    },
+    "■",
+  );
   const typing = h(
     "div",
     { class: "msg agent typing", hidden: true, "aria-label": "The agent is working" },
@@ -1079,7 +1102,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       const stick = atBottom();
       typing.hidden = false;
       if (stick) requestAnimationFrame(scrollToBottom);
-    } else if (!working) typing.hidden = true;
+    } else if (!working) {
+      typing.hidden = true;
+      stopReady();
+    }
     setScreenMode(m.source === "screen");
     if (subagentsChanged) for (const [id, card] of cards) card.setSubagent(pane, subagentFor(id));
     for (const t of turns.values()) renderFoot(t);

@@ -726,6 +726,7 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .msg.typing .stop {
   flex: none; width: 38px; height: 38px; border-radius: 50%; border: 0; font-size: 14px; color: #fff; background: var(--bad);
 }
+.msg.typing .stop:disabled { opacity: .45; }
 .tdot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); animation: tdot 1.2s infinite ease-in-out; }
 .tdot:nth-child(2) { animation-delay: .15s; }
 .tdot:nth-child(3) { animation-delay: .3s; }

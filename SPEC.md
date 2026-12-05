@@ -409,8 +409,11 @@ agents in tmux).
   missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
-  less motion). Beside the dots, a stop button sends the agent's interrupt (Esc); chats that are
-  view only show the dots alone.
+  less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
+  agent; chats that are view only show the dots alone. It interrupts once however often it is
+  tapped (the button rests, dimmed, until the agent stops), never presses anything while the agent
+  is not working, and works the same in Claude Code's vim mode, which it leaves INSERT mode for
+  and puts back in after.
 - **History**: the whole conversation is available by scrolling up, loaded as the user goes.
 - **Branches**: for agents whose conversations branch (pi), chat shows the branch the agent is on.
 

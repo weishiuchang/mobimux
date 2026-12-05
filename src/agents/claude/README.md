@@ -16,7 +16,8 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   under `projects/` if not there. `CLAUDE_CONFIG_DIR` in the process's environment (`/proc/<pid>/environ`; `KERN_PROCARGS2`) moves
   `~/.claude`.
 - **State**: `status` in the session file (`busy` and similar are working; `needs_user` and
-  similar are asking), plus the screen for dialogs.
+  similar are asking; `idle` and `shell`, idle with a background shell or task running, are
+  idle), plus the screen for dialogs.
 - **Transcript**: `user`, `assistant`, and `system` records; `isMeta` and `isCompactSummary` records
   are hidden; `system-reminder` blocks are stripped; slash commands and their output become notes;
   `isApiErrorMessage` assistant records become `error` events.

@@ -81,8 +81,14 @@ agents, so no test costs money or touches the user's agents.
   them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
   width and back; pinch outside them and the A− / A+ buttons change text size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
-  page; typing dots while working, with the stop button beside them sending Esc (none in view-only
-  chats).
+  page; typing dots while working, with the stop button beside them (none in view-only chats).
+- Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
+  foreground loop: five taps 120 ms apart interrupt it once ("Interrupted"), the button is dimmed
+  meanwhile, and no Rewind menu opens; in vim mode's INSERT the same, and INSERT is back after; in
+  NORMAL mode (as with vim mode off) one Esc. Unit test: Claude Code's footer with and without
+  `-- INSERT --`.
+- A Claude Code idle with a background task (its session file says `shell`) shows idle, not
+  working. Unit test: each `status` value's state.
 - Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet.
 - The chevron appears when scrolled up and goes back to the latest message.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box

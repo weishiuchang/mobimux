@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agents::AgentPlugin;
 use crate::app::App;
-use crate::monitor::{PaneRec, pane_key, reply_mark};
+use crate::monitor::{PaneRec, State, pane_key, reply_mark};
 use crate::screen::{self, DialogInput, Key};
 use crate::store::session_key;
 use crate::tmux::{self, Server};
@@ -177,6 +177,106 @@ pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str
 
 /// The pause between the keys of one answer.
 const KEY_GAP: Duration = Duration::from_millis(250);
+
+/// The least time between two Escs of one interrupt: two closer together open Claude Code's
+/// Rewind menu.
+const ESC_GAP: Duration = Duration::from_millis(500);
+/// How long to wait for a step of an interrupt to show: leaving insert mode, or the agent
+/// stopping.
+const LEAVE_WAIT: Duration = Duration::from_secs(1);
+const STOP_WAIT: Duration = Duration::from_secs(8);
+/// How often to look while waiting.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// Interrupts the agent's turn, as Esc does in the agent: only while it works, and once however
+/// often it is asked. A press while an interrupt is under way, until mobimux sees the agent stop,
+/// does nothing; so does one while it is not working, where Esc would mean something else (two
+/// open Claude Code's Rewind menu). In a vim-style insert mode it leaves the mode first, then
+/// enters it again.
+pub async fn interrupt(app: &Arc<App>, key: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    let agent = rec.agent.as_ref().context("No agent runs in that pane")?;
+    if agent.state != State::Working {
+        return Ok(());
+    }
+    let Some(_claim) = Interrupting::claim(app, key) else {
+        return Ok(());
+    };
+    let plugin = &agent.plugin;
+    let (server, pane_id) = (&rec.server, rec.info.pane_id.as_str());
+    let insert = plugin.insert_mode(&server.screen_text(pane_id).await?);
+    if insert {
+        server.send_keys(pane_id, &["Escape"]).await?;
+        let pressed = tokio::time::Instant::now();
+        let left = until(LEAVE_WAIT, || async {
+            server
+                .screen_text(pane_id)
+                .await
+                .is_ok_and(|s| !plugin.insert_mode(&s))
+        })
+        .await;
+        if !left {
+            bail!("The agent did not leave its insert mode, so it was not interrupted");
+        }
+        tokio::time::sleep_until(pressed + ESC_GAP).await;
+    }
+    server.send_keys(pane_id, &["Escape"]).await?;
+    if insert {
+        tokio::time::sleep(KEY_GAP).await;
+        server.send_keys(pane_id, &["i"]).await?;
+    }
+    let stopped = until(STOP_WAIT, || async {
+        app.refresh.notify_one();
+        app.pane(key)
+            .and_then(|p| p.agent)
+            .is_none_or(|a| a.state != State::Working)
+    })
+    .await;
+    if !stopped {
+        bail!("The agent is still working after Esc");
+    }
+    Ok(())
+}
+
+/// Whether `done` comes true within `wait`, looking every `LOOK_EVERY`.
+async fn until<F: Future<Output = bool>>(wait: Duration, done: impl Fn() -> F) -> bool {
+    let end = tokio::time::Instant::now() + wait;
+    loop {
+        if done().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+}
+
+/// A pane being interrupted, until dropped.
+struct Interrupting<'a> {
+    app: &'a App,
+    key: String,
+}
+
+impl<'a> Interrupting<'a> {
+    fn claim(app: &'a App, key: &str) -> Option<Self> {
+        let mut set = app.interrupting.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(key.to_string()).then(|| Interrupting {
+            app,
+            key: key.to_string(),
+        })
+    }
+}
+
+impl Drop for Interrupting<'_> {
+    fn drop(&mut self) {
+        self.app
+            .interrupting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
 
 /// Types raw bytes into the pane, as a terminal would.
 pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 //! State shared by the monitor and every browser connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
@@ -33,6 +33,8 @@ pub struct App {
     pub prompts: Mutex<Ledger>,
     /// Prompts waiting for their agents to finish a turn.
     queues: Mutex<Queues>,
+    /// The panes whose agents are being interrupted: a press meanwhile does nothing.
+    pub interrupting: Mutex<HashSet<String>>,
     /// Host names the server answers to, besides the loopback ones.
     pub allowed_hosts: Vec<String>,
     /// Whether requests from the public internet, through Tailscale Funnel, are answered.
@@ -94,6 +96,7 @@ impl App {
             refresh: Notify::new(),
             prompts: Mutex::default(),
             queues: Mutex::default(),
+            interrupting: Mutex::default(),
             allowed_hosts,
             allow_funnel,
             store,

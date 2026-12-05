@@ -586,6 +586,10 @@ enum In {
         pane: String,
         data: String,
     },
+    /// Interrupts the agent's turn (the chat's stop button).
+    Interrupt {
+        pane: String,
+    },
     Prompt {
         pane: String,
         client: String,
@@ -1287,6 +1291,15 @@ async fn handle(
             if let Err(e) = actions::keys(app, &pane, &data).await {
                 reply(failed(e)).await;
             }
+        }
+        // Takes seconds, waiting for the agent to stop: the page's other messages go on meanwhile.
+        In::Interrupt { pane } => {
+            let (app, out) = (app.clone(), out.clone());
+            tokio::spawn(async move {
+                if let Err(e) = actions::interrupt(&app, &pane).await {
+                    let _ = out.send(failed(e).to_string()).await;
+                }
+            });
         }
         In::Prompt {
             pane,

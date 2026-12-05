@@ -175,6 +175,15 @@ commands; it is the terminal emulator, and mobimux never re-implements one.
   signature (question, steps answered, options and which are picked) that offers it (`Text` only to
   a `free` option, `Next`/`Back` only with `nav`). The plugin's `dialog_keys` turns it into keys,
   sent 250 ms apart (the agent redraws between them; a named key may repeat, `send-keys -N`).
+- **Interrupt** (the stop button, `actions::interrupt`): Esc means more than interrupt in Claude
+  Code. In vim mode (a global setting) the first Esc only leaves INSERT mode, and two Escs within
+  about 0.3 s while idle open its Rewind menu; a blind Esc per tap did one or the other. So the
+  server presses it, and only while the agent's state is working; a pane being interrupted is
+  held in `App.interrupting` until the monitor sees the agent stop (8 s at most), and presses
+  meanwhile do nothing. When the plugin's `insert_mode` sees the mode on screen: Esc, wait for
+  the screen to leave it (1 s at most, else give up), Esc again at least 500 ms after the first,
+  then `i` to restore the mode. Otherwise one Esc. It runs in a task of its own, so the page's
+  other messages are not held up.
 
 ### Process tree
 
@@ -210,6 +219,7 @@ trait AgentPlugin: Send + Sync {
     fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key>; // default: Pick's number
     fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
     fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
+    fn insert_mode(&self, screen: &str) -> bool;  // a vim-style insert mode Esc would only leave
     fn usage_note(&self) -> &'static str;          // where its token figures come from
 }
 
@@ -545,7 +555,7 @@ is unread.
   Headers from any other peer are ignored.
 - One channel per page carries JSON, at most 1 MiB per message. A page has at most one open view.
   Client → server (`t`): `chat {pane, sub}`, `older {before}`, `term {pane}`, `unview`, `fit {pane,
-  cols, rows}`, `keys {pane, data}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
+  cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
   `answer {pane, n, sig, text?}` (with `text`, the option that takes typed text), `dialog_move
   {pane, sig, back}` (a form's next or previous question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for
   none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
