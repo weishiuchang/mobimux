@@ -927,7 +927,11 @@ From the drawer: the devices connected to mobimux, now and lately.
 ### Claude Code
 
 - Chat from the transcript, for agents mobimux started and for agents the user started by hand,
-  before and after the conversation is compacted.
+  before and after the conversation is compacted. A new Claude Code, before its first prompt, opens
+  as an empty chat ("No messages yet. Send a prompt to start the conversation."), with any
+  question it starts with (such as whether to trust the folder) in the question box; the
+  conversation appears as the first prompt writes it. A Claude Code run outside tmux is listed
+  only once it has a conversation.
 - Subagents listed on the home page and in chat, live and finished, each with its own
   conversation.
 - Background commands and monitors listed on the home page and in chat, running and ended, and

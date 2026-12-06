@@ -244,7 +244,8 @@ async fn scan(
                     peers_in_cwd: 0,
                     records_only: true,
                 });
-                let path = located.transcript.clone()?;
+                // Listed once there is a conversation to show: none for an agent not yet asked.
+                let path = located.transcript.clone().filter(|p| p.is_file())?;
                 let entry = tail(plugin.as_ref(), &path, old.remove(&path));
                 let tail = entry.1.clone();
                 new.insert(path.clone(), entry);

@@ -182,6 +182,12 @@ agents, so no test costs money or touches the user's agents.
 - The last prompt sent: no ↺ chip before anything is sent; after a typed prompt, a ↺ chip with it
   first, before the suggested and saved prompts; in another chat a tap fills the composer and sends nothing; a typed
   "continue" (a saved prompt) is not offered twice; the chip stays after a reload.
+- A new Claude Code (a stand-in named `claude` whose `~/.claude/sessions/<pid>.json` names a
+  session with no file yet): listed; its chat is an empty conversation from the transcript with
+  "No messages yet", not its screen; a trust prompt on its screen shows in the question box; once
+  its first prompt and reply are written to the file, the chat shows them and the note goes. The
+  stand-in Claude with no records still shows its screen. Unit test: `transcript_path` gives the
+  folder project's path before the file exists, and finds it under another key once it does.
 - Staying at the bottom (a conversation ending in a short reply after long ones): open, to the
   home page by back and by its address, and open again, at the bottom each time; then the area
   above the composer grows 70 px and the last bubble 300 px, and the view is still at the bottom

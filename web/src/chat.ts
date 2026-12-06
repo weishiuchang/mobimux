@@ -292,6 +292,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   );
   const earlier = h("button", { class: "earlier", hidden: true, onclick: () => loadOlder() }, "Load earlier messages");
   const list = h("div", { class: "msgs" });
+  /** Shown for a conversation with nothing in it yet (an agent just started). */
+  const emptyNote = h("p", { class: "chat-empty", hidden: true }, "No messages yet. Send a prompt to start the conversation.");
+  /** Whether the conversation has arrived, to tell an empty one from one still loading. */
+  let loaded = false;
+  const showEmpty = () => (emptyNote.hidden = !loaded || screenMode || next > 0);
   const screenBox = h("div", { class: "screen", hidden: true });
   const pendingBox = h("div", { class: "pending" });
   // The agent is working: its typing dots, with its interrupt beside them. mobimux presses the
@@ -323,7 +328,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   );
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
   const queueBox = h("div", { class: "pending queue", hidden: true });
-  const scroller = h("div", { class: "chat" }, earlier, list, screenBox, pendingBox, typing, queueBox);
+  const scroller = h("div", { class: "chat" }, earlier, emptyNote, list, screenBox, pendingBox, typing, queueBox);
   // Jumps: at the top right, to the start of the conversation and to the user's prompt above the
   // screen; at the bottom right, to the start of the message being read and to the latest one.
   const toStart = h("button", { class: "jump", hidden: true, title: "Start of the conversation", "aria-label": "Start of the conversation", onclick: () => jumpToStart() }, chevronsUpIcon());
@@ -1068,6 +1073,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (!readOnly) for (const t of turns.values()) renderFoot(t);
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
+    loaded = true;
+    showEmpty();
     showEnd(false);
     if (!readOnly) markSeen();
   }
@@ -1077,6 +1084,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     for (const ev of events) tail.add(ev, next++);
     if (events.length) lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
     settleDelivered(events);
+    showEmpty();
     if (tail.turn && !readOnly) renderFoot(tail.turn);
     if (stick) showEnd(true);
     else showJumps();
@@ -1170,6 +1178,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     screenBox.hidden = !on;
     list.hidden = on;
     earlier.hidden = on || first === 0;
+    showEmpty();
     if (!on) screenBox.replaceChildren();
   }
 

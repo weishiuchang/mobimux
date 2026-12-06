@@ -67,6 +67,7 @@ pub enum Reported {
 /// Where an agent's conversation is, when the plugin can tell for certain.
 #[derive(Clone, Debug, Default)]
 pub struct Located {
+    /// Its file, which a new conversation may not have written yet (until its first prompt).
     pub transcript: Option<PathBuf>,
     pub title: Option<String>,
     pub reported: Option<Reported>,

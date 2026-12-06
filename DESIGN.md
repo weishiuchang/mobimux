@@ -266,7 +266,11 @@ latest reply's, and its time from its prompt to its last event. The view sends i
 `chat.usage` whenever it changes.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
-principle 4). Every plugin produces the same events, so the UI never branches on the agent:
+principle 4). A transcript it is certain of may not exist yet (a Claude Code before its first
+prompt): the view follows it all the same (a missing file reads as no events), sending an empty
+`chat.reset`, and chat shows `.chat-empty` until events arrive (`showEmpty`: after the first
+reset, outside screen mode, while there are none). Agents outside tmux are listed only once their
+file exists. Every plugin produces the same events, so the UI never branches on the agent:
 `user`, `assistant` (Markdown), `thinking`, `tool` (id, name, one-line summary, input, diff),
 `result` (call id, text, error), `status` (a note in the flow), and `error` (a failed request,
 shown in red). Long inputs, results, and diffs are truncated at a few thousand characters.

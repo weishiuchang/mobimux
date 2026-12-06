@@ -13,7 +13,8 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   `/proc/<pid>/stat`; macOS: `ps -o lstart=` with `LC_ALL=C TZ=UTC`, as Claude Code's own code
   does), so a reused pid never maps to an old session. The transcript is
   `~/.claude/projects/<cwd with every non-alphanumeric → ->/<sessionId>.jsonl`, or found by name
-  under `projects/` if not there. `CLAUDE_CONFIG_DIR` in the process's environment (`/proc/<pid>/environ`; `KERN_PROCARGS2`) moves
+  under `projects/` if not there; before the first prompt writes it, the path it will have in the
+  folder's project, so chat opens empty rather than on the screen. `CLAUDE_CONFIG_DIR` in the process's environment (`/proc/<pid>/environ`; `KERN_PROCARGS2`) moves
   `~/.claude`.
 - **State**: `status` in the session file (`busy` and similar are working; `needs_user` and
   similar are asking; `idle` and `shell`, idle with a background shell or task running, are

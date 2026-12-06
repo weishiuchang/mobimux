@@ -138,16 +138,10 @@ impl AgentPlugin for Claude {
             };
         };
         let transcript = transcript_path(&config, cwd, session);
-        let subagents = transcript
-            .as_deref()
-            .map(|t| self.subagents(t))
-            .unwrap_or_default();
-        let tasks = transcript
-            .as_deref()
-            .map(|t| self.tasks(t, procs::start_unix_secs(ctx.proc.start)))
-            .unwrap_or_default();
+        let subagents = self.subagents(&transcript);
+        let tasks = self.tasks(&transcript, procs::start_unix_secs(ctx.proc.start));
         Located {
-            transcript,
+            transcript: Some(transcript),
             title,
             reported,
             subagents,
@@ -230,20 +224,24 @@ fn project_key(cwd: &str) -> String {
         .collect()
 }
 
-fn transcript_path(config: &Path, cwd: &str, session: &str) -> Option<PathBuf> {
+/// Where a conversation's file is, or, for a new one that Claude Code writes only at its first
+/// prompt, will be: in its folder's project.
+fn transcript_path(config: &Path, cwd: &str, session: &str) -> PathBuf {
     let projects = config.join("projects");
     let file = format!("{session}.jsonl");
     let direct = projects.join(project_key(cwd)).join(&file);
     if direct.is_file() {
-        return Some(direct);
+        return direct;
     }
     // The folder key can differ from the one computed here (a long or unusual path); the session
     // id is unique, so look for it in every project.
     fs::read_dir(&projects)
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .map(|e| e.path().join(&file))
         .find(|p| p.is_file())
+        .unwrap_or(direct)
 }
 
 impl Claude {
@@ -322,6 +320,21 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_conversation_is_where_its_file_will_be() {
+        let config = std::env::temp_dir().join(format!("mobimux-claude-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&config);
+        // Before its first prompt there is no file: the path in its folder's project.
+        let expected = config.join("projects/-home-me-my-app/s1.jsonl");
+        assert_eq!(transcript_path(&config, "/home/me/my.app", "s1"), expected);
+        // Written under another key: found there.
+        let elsewhere = config.join("projects/other-key/s1.jsonl");
+        fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        fs::write(&elsewhere, "").unwrap();
+        assert_eq!(transcript_path(&config, "/home/me/my.app", "s1"), elsewhere);
+        fs::remove_dir_all(&config).unwrap();
+    }
 
     #[test]
     fn a_background_shell_is_idle() {
