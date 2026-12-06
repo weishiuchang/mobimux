@@ -452,8 +452,8 @@ agents in tmux).
   - **↓** (bottom right, while scrolled up): the latest message.
   The buttons show half see-through as the conversation scrolls and at once start fading, over
   2 s, to faint (a tenth seen), still working when pressed; each scroll brings them back to half.
-  A message jumped to is placed at the top of the screen, just under ⇈ and ↑ when they show, so
-  they do not cover its start. Each jump glides there quickly (about a quarter to under half a
+  A message jumped to is placed at the top of the screen; ⇈ and ↑ may lie faintly over the end of
+  its first line. Each jump glides there quickly (about a quarter to under half a
   second, longer for further, slowing as it arrives), so the eye follows which way it went; at
   once when the phone asks for less motion. Touching the conversation stops a glide, and another
   press during one counts from where it was going.

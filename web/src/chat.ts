@@ -33,6 +33,9 @@ const STOP_REST_MS = 10000;
  * conversation to show it. */
 const DELIVERED_IDLE_MS = 15000;
 
+/** How far below the top of the screen a message jumped to starts, in pixels. */
+const LAND_GAP = 8;
+
 /** The prompt last sent from this device, in any chat: offered again above the composer. */
 const LAST_PROMPT_KEY = "mobimux.lastPrompt";
 
@@ -399,14 +402,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     glideTo(scroller.scrollHeight);
   };
   /** Shows the conversation's end as it comes in: the start of the last reply when it is too long
-   * to fit under the up jumps and nothing follows it (the agent is done), else the bottom. `glide`
+   * to fit on the screen and nothing follows it (the agent is done), else the bottom. `glide`
    * eases there; otherwise it is there at once (a chat just opened). */
   function showEnd(glide: boolean) {
     requestAnimationFrame(() => {
       const reply = typing.hidden ? lastReply?.el : null;
       if (reply?.isConnected) {
-        const room = upJumps.offsetHeight ? below(upJumps) + upJumps.offsetHeight : 0;
-        const top = scroller.scrollTop + below(reply) - room - 8;
+        const top = scroller.scrollTop + below(reply) - LAND_GAP;
         if (top < scroller.scrollHeight - scroller.clientHeight - 4) {
           parked = reply;
           seek = null;
@@ -515,11 +517,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     showJumps();
   }
 
-  /** Scrolls `el` to the top of the screen, just under the up jumps when they show, so they do
-   * not cover its start. */
+  /** Scrolls `el` to the top of the screen. The up jumps may lie over the end of its first line:
+   * they sit at the right edge and fade to faint, so the whole screen goes to reading. */
   function land(el: Element) {
-    const room = upJumps.offsetHeight ? below(upJumps) + upJumps.offsetHeight : 0;
-    glideTo(scroller.scrollTop + below(el) - room - 8);
+    glideTo(scroller.scrollTop + below(el) - LAND_GAP);
   }
 
   /** Scrolls to the user's nearest prompt above the screen, loading earlier pages until one is. */

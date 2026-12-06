@@ -86,9 +86,9 @@ agents, so no test costs money or touches the user's agents.
 
 - Jumps, with four prompts in a stand-in's chat: at the bottom, ⇈ and ↑ show at the top right, ⇈
   first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
-  table's ⤢ under it) puts the next earlier prompt just under them; ⇈ reaches scroll position 0 and
+  table's ⤢ under it) puts the next earlier prompt 8 px under the view's top; ⇈ reaches scroll position 0 and
   hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's start 8 px under the up jumps, then hides. The jumps show at opacity .5 at a
+  puts that message's start 8 px under the view's top, then hides. The jumps show at opacity .5 at a
   scroll and fade at once: below .5 within a second, .1 after 2 s; they still take a tap there,
   and are back at .5 on the next scroll.
 - Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
