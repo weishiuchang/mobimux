@@ -73,10 +73,8 @@ impl Transcript for PiTranscript {
                 u.cost = Some(u.cost.unwrap_or(0.0) + c);
             }
         }
-        if new {
-            self.turns.saw(&events, self.usage.total);
-            self.turns.fill(&mut self.usage);
-        }
+        // Turns are counted once the record's reply has set the context, below.
+        let turn_events = new.then(|| events.clone());
         let mark = match reply {
             Some((t, _, provider, model)) => Some(Mark::Reply {
                 context: t.context(),
@@ -103,6 +101,10 @@ impl Transcript for PiTranscript {
         self.leaf = Some(id);
         if !extends_branch {
             self.rebuild();
+        }
+        if let Some(events) = turn_events {
+            self.turns.saw(&events, &self.usage);
+            self.turns.fill(&mut self.usage);
         }
     }
 
@@ -354,6 +356,16 @@ mod tests {
         t.feed(&msg("c", Some("b"), "user", "more"));
         t.feed(&reply("d", "c", 200, 20, 0.25));
         assert_eq!(t.usage().context, Some(220));
+        // The first turn had no context before it; the second began with the first's.
+        let u = t.usage();
+        assert_eq!(
+            u.previous_turn.map(|t| (t.context_from, t.context_to)),
+            Some((None, Some(110)))
+        );
+        assert_eq!(
+            u.turn.map(|t| (t.context_from, t.context_to)),
+            Some((Some(110), Some(220)))
+        );
         // Back to "a" and asked again: that branch's context, every branch's spend.
         t.feed(&reply("e", "a", 90, 5, 0.25));
         let u = t.usage();
@@ -363,8 +375,11 @@ mod tests {
         assert_eq!(u.total.output, 35);
         assert_eq!(u.cost, Some(1.0));
         // A reply on another branch still belongs to the latest prompt's turn.
-        assert_eq!(u.turn.map(|t| t.input), Some(290));
-        assert_eq!(u.previous_turn.map(|t| t.input), Some(100));
+        assert_eq!(u.turn.map(|t| (t.tokens.input, t.requests)), Some((290, 2)));
+        assert_eq!(
+            u.previous_turn.map(|t| (t.tokens.input, t.requests)),
+            Some((100, 1))
+        );
         assert_eq!(u.model.as_deref(), Some("m1"));
         // Not in the catalog.
         assert_eq!(u.window, None);

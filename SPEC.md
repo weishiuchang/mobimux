@@ -434,6 +434,12 @@ agents in tmux).
   in the "When an agent stops" notification. A turn the user interrupted in pi shows "Interrupted".
 - **Live**: new turns appear as the agent writes them. The view stays at the bottom unless the user
   scrolled up. The header shows the agent's state.
+  - **A long last reply shows from its start**: when the agent is done (no typing dots) and its
+    last reply is too long to fit on the screen, the view puts the reply's start at the top
+    instead of its end at the bottom, so it reads from the beginning: as the reply arrives, as the
+    agent finishes, and when the chat is opened. It stays there until something comes after the
+    reply (a new message, or the typing dots as the agent works again), which shows the bottom as
+    usual, or until the user scrolls. While the agent works, the view follows the bottom.
 - **Jumps**: round buttons over the conversation, each shown only when it leads somewhere, above
   anything in the conversation (a table's buttons included):
   - **⇈** (top right): the very start of the conversation, loading every earlier part first (it
@@ -444,8 +450,8 @@ agents in tmux).
     screen is in, shown while that start is above the screen, for reading a long one from the
     beginning.
   - **↓** (bottom right, while scrolled up): the latest message.
-  The buttons are half see-through while the conversation scrolls, and fade to faint (a tenth
-  seen) 2 s after it stops, still working when pressed; they come back as it scrolls again.
+  The buttons show half see-through as the conversation scrolls and at once start fading, over
+  2 s, to faint (a tenth seen), still working when pressed; each scroll brings them back to half.
   A message jumped to is placed at the top of the screen, just under ⇈ and ↑ when they show, so
   they do not cover its start. Each jump glides there quickly (about a quarter to under half a
   second, longer for further, slowing as it arrives), so the eye follows which way it went; at
@@ -477,11 +483,18 @@ agents in tmux).
     from the conversation's file, so it survives mobimux restarts, and spans every session that
     continued the conversation.
   - An estimate of what the session has used: requests to the model, tokens read fresh, read from
-    the cache, written to the cache and written by the model, their sum, the **latest finished
-    turn**'s tokens sent and written (from one prompt to the next; while the agent is on a turn,
-    the one before it; once there is one), the cost when the agent records one (pi does, Claude
-    Code does not), and the model. pi's count includes every branch of the conversation. Requests
-    the agent makes on its own, and subagents' work, may be missing.
+    the cache, written to the cache and written by the model, their sum, **Tokens per turn**, the
+    cost when the agent records one (pi does, Claude Code does not), and the model. pi's count
+    includes every branch of the conversation. Requests the agent makes on its own, and subagents'
+    work, may be missing.
+  - **Tokens per turn** is the latest finished turn (from one prompt to the next; while the agent
+    is on a turn, the one before it; "None finished yet" before one has), as "27 requests ·
+    context +34k · 19k written": its requests to the model (one per step), how much it grew the
+    context (for a first turn, or one just after a compaction, the size the context reached), and
+    what the model wrote (replies, thinking and tool calls). Under it, smaller, what it sent and
+    how much of that was read from the cache ("7.6M sent, 99.5% from the cache"): each request
+    sends the whole conversation again, so this is large, and mostly cache reads at about a tenth
+    of the price.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
@@ -706,7 +719,12 @@ An aside asks about one reply without steering the main conversation.
   - A prompt taken back with **Edit** while on its way (below) is not marked, since the agent never
     saw it, unless it had reached the agent already.
 - A sent prompt shows at once as a faded bubble, "Sending…" (or "Waiting for connection…"), until
-  mobimux confirms the agent got it.
+  mobimux confirms the agent got it. Then it shows as sent, at full strength, at the end of the
+  conversation until the agent takes it in and its conversation shows it there: a working agent
+  takes in a prompt typed meanwhile at its next step, or when its turn ends. It stays through a
+  reload; the agent has it already, so it has no buttons. If the conversation never shows it (an
+  agent read from its screen, or one that recorded it differently), it goes once the agent has
+  been idle 15 seconds after it was sent.
   - **Edit**, while it is on its way, takes it back into the composer to change. mobimux makes sure
     it is then never typed, even if it reaches the server later; if it had reached the agent
     already, the page says so and the edit goes as a new prompt.

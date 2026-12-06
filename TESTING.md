@@ -88,9 +88,9 @@ agents, so no test costs money or touches the user's agents.
   first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
   table's ⤢ under it) puts the next earlier prompt just under them; ⇈ reaches scroll position 0 and
   hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's start 8 px under the up jumps, then hides. The jumps sit at opacity .5 while
-  scrolling, are at .1 about 2 s after scrolling stops, still take a tap there, and are back at .5
-  on the next scroll.
+  puts that message's start 8 px under the up jumps, then hides. The jumps show at opacity .5 at a
+  scroll and fade at once: below .5 within a second, .1 after 2 s; they still take a tap there,
+  and are back at .5 on the next scroll.
 - Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
   hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
   shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
@@ -147,8 +147,11 @@ agents, so no test costs money or touches the user's agents.
   button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
 - Context and tokens, from the chat header's meter on the stand-in pi: Up counts by the second;
   Working is the stand-in's turns (about a second and a half each, not the time between them);
-  the token rows show as estimates, and Latest finished turn shows the latest finished turn's (the
-  one before while the stand-in works).
+  the token rows show as estimates, and Tokens per turn shows the latest finished turn's (the one
+  before while the stand-in works; "None finished yet" before one has): "1 request · context 63k ·
+  900 written" over "62k sent, 96.1% from the cache" for the stand-in's single turn. Unit tests
+  check each turn's requests (one per reply, however many records), tokens and context from and
+  to, in `events.rs` and both transcripts.
   The `TurnTokens` tests (in `events.rs` and each transcript) cover splitting tokens by turn.
   The `TurnClock` and `utc_millis` tests cover counting turns and not the time between, and reading
   transcript times; the tmux parser test covers `session_created`.
@@ -173,6 +176,15 @@ agents, so no test costs money or touches the user's agents.
 ## Talking to the agent
 
 - A draft survives leaving the chat and reloading, and clears on sending.
+- Long replies (appended to stand-in conversation files at 412 × 860): idle, a 30-paragraph reply
+  lands with its start at the top; a short reply after it goes to the bottom; the next long one is
+  held too, and opening the chat lands at it; a short last reply leaves the bottom; while the
+  stand-in works, a long reply follows the bottom with the dots in view, and when its receipt says
+  idle the dots go and the view moves to the reply's start.
+- Sending to a working stand-in pi (which never records typed prompts): the bubble shows at once,
+  at 0.6 opacity, "Sending…"; once confirmed it is opaque, without buttons, while the stand-in
+  works and after a reload; when the prompt is appended to the stand-in's conversation file, it
+  shows once, as part of the conversation.
 - Sending on a bad network (the test holds or drops WebSocket messages): the bubble shows at once;
   Edit while the prompt is held takes it back and it is not typed when it arrives; Edit after it
   was typed says so; a lost prompt shows "Not sent" with Retry after 15 seconds, and Retry types it

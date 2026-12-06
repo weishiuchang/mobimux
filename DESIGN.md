@@ -256,10 +256,12 @@ from `TurnClock` (`agents/events.rs`), which each plugin feeds a record's time (
 `timestamp`, read by `utc_millis`, a dependency-free RFC 3339 UTC parser) with the events that
 record added: a new `User` event closes the turn under way and starts one; any other event moves
 the turn's end; records that add nothing do not. pi feeds each entry once, whatever branch it is
-on, as it counts tokens. `turn` and `previous_turn` (`Tokens`, null before a prompt) come from
-`TurnTokens`, fed the same records' events with the total after each: a new `User` event makes
-the turn under way's tokens `previous_turn` and starts `turn` from the total then, so a turn is
-what its requests added to the total (pi's on every branch). The view sends it as
+on, as it counts tokens. `turn` and `previous_turn` (`TurnUsage {requests, tokens, context_from,
+context_to}`, null before a prompt) come from `TurnTokens`, fed the same records' events with the
+usage after each (after the record's reply has set the context): a new `User` event makes the turn
+under way `previous_turn` and starts `turn` from the total, request count and context then, so a
+turn is what its requests added (pi's on every branch), and its context runs from the one it
+began with (null before the first reply or just after a compaction) to the latest reply's. The view sends it as
 `chat.usage` whenever it changes.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
@@ -640,6 +642,11 @@ option, any other's in the store by transcript), `export`, `ping`, `push_subscri
 - **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to
   visible, `online`, and a `pageshow` from the back-forward cache, the page sends `ping` and starts
   a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox.
+  A prompt the server confirms leaves the outbox for `mobimux.delivered` (`conn.delivered()`, at
+  most 30 minutes old), drawn at the end of its chat as an opaque `.msg.user.delivered` bubble
+  until a user message in `chat.append` (or the last two in `chat.reset`) contains its text,
+  whitespace collapsed (an agent may join prompts that came in together), or the chat's meta says
+  screen mode, or idle 15 s (`DELIVERED_IDLE_MS`) after it was confirmed.
   Types are written by hand on both sides (`agents/mod.rs`, `web/src/types.ts`).
 
 ```json
@@ -799,25 +806,33 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
 - **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter.
   Up is `chat.meta.created` by `conn.serverNow`, re-texted every second until the sheet leaves the
-  DOM; Working is `Usage.working_secs`; a turn's tokens sent are `input + cache_read +
-  cache_write`, written `output`, from `Usage.turn` when the chat is idle, else `previous_turn`
-  (the turn under way is not finished).
+  DOM; Working is `Usage.working_secs`; Tokens per turn (`turnText`) is from `Usage.turn` when the
+  chat is idle, else `previous_turn` (the turn under way is not finished): its requests, its
+  context change (`context_to - context_from`, or `context_to` alone when there was none before),
+  `output` written, and under that sent (`input + cache_read + cache_write`) with the cache read's
+  share.
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
   and • while `bubbleAtTop` finds a bubble starting above the view (two `elementFromPoint` probes at
   the view's top edge: left, for replies, and right of centre, clear of the up jumps, for prompts).
   ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
-  scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5; every
-  scroll removes `.idle` and restarts a `JUMPS_IDLE_MS` (2 s) timer that adds it (opacity .1), the
-  opacity easing between them. `land` puts a message just under the up
-  stack (or the top, when it is empty): ↑ lands the last `.msg.user` above the view, • the bubble
-  found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out (cubic) over 220 ms plus 1
-  ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a touch or wheel on the
-  scroller cancels it, a new jump first finishes it (`finishGlide`), and `prepend` shifts its ends
-  by the height added. Following new messages stays instant (`scrollToBottom`). With no prompt
-  above, it sets `seek` and asks for the page before, and `prepend` carries on the jump once it
-  arrives; ⇈ asks for pages until the first, then scrolls to 0. A new `reset` drops the jump.
+  scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5, with no
+  transition; every scroll removes `.idle`, reads the computed opacity (so the style applies .5) and
+  adds it back: opacity .1 with a 2 s transition, so the fade starts at once. `land` puts a message
+  just under the up stack (or the top, when it is empty): ↑ lands the last `.msg.user` above the
+  view, • the bubble found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out (cubic)
+  over 220 ms plus 1 ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a touch
+  or wheel on the scroller cancels it, a new jump first finishes it (`finishGlide`), and `prepend`
+  shifts its ends by the height added. Following new messages stays instant (`scrollToBottom`),
+  except a long last reply: `showEnd` (from `reset`, from `append` while `following()`, and as the
+  typing dots hide while following) lands `lastReply` (set when a batch ends on an assistant event)
+  under the up jumps, gliding (at once from `reset`), when the typing dots are hidden and that top
+  is above the bottom-most scroll; it then holds it as `parked`, which `following()` counts as at
+  the bottom, so the next append or the dots showing again go to the bottom. A touch or wheel on the
+  scroller, or any scroll to the bottom, lets it go. With no prompt above, it sets `seek` and asks
+  for the page before, and `prepend` carries on the jump once it arrives; ⇈ asks for pages until the
+  first, then scrolls to 0. A new `reset` drops the jump.
 - **Hands-free** (`handsfree.ts`): a controller the chat feeds its state, latest reply, a send
   and an answer; `changed(state)` is called from the chat's state changes. It reads with
   `speak.ts` (a counter tells its own reading's end from one stopped part way), listens once

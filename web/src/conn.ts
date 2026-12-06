@@ -24,6 +24,20 @@ type Listener = (m: ServerMsg) => void;
 const CLIENT_KEY = "mobimux.client";
 const SEQ_KEY = "mobimux.seq";
 const OUTBOX_KEY = "mobimux.outbox";
+/** Prompts the server typed that the agent's conversation does not show yet. */
+const DELIVERED_KEY = "mobimux.delivered";
+/** How long a delivered prompt is shown at most while the conversation does not have it. */
+const DELIVERED_MAX_MS = 30 * 60 * 1000;
+
+/** A prompt the server typed into the agent, shown until its conversation has it (a working
+ * agent takes it in at its next step, or when its turn ends). */
+export interface Delivered {
+  pane: string;
+  seq: number;
+  text: string;
+  /** When the server confirmed it, in milliseconds since the epoch. */
+  at: number;
+}
 
 function clientId(): string {
   let id = localStorage.getItem(CLIENT_KEY);
@@ -367,7 +381,29 @@ class Conn {
     for (const l of this.outboxListeners) l(items);
   }
 
-  /** Calls `l` whenever the queue of unconfirmed prompts changes. */
+  /** The prompts typed into agents that their conversations do not show yet. */
+  delivered(): Delivered[] {
+    try {
+      const all = JSON.parse(localStorage.getItem(DELIVERED_KEY) ?? "[]") as Delivered[];
+      return all.filter((d) => Date.now() - d.at < DELIVERED_MAX_MS);
+    } catch {
+      return [];
+    }
+  }
+
+  /** Stops showing delivered prompts: their conversation has them, or will not. */
+  dropDelivered(seqs: number[]) {
+    if (!seqs.length) return;
+    this.saveDelivered(this.delivered().filter((d) => !seqs.includes(d.seq)));
+    const items = this.outbox();
+    for (const l of this.outboxListeners) l(items);
+  }
+
+  private saveDelivered(items: Delivered[]) {
+    localStorage.setItem(DELIVERED_KEY, JSON.stringify(items));
+  }
+
+  /** Calls `l` whenever the queue of unconfirmed prompts, or the delivered ones, changes. */
   onOutbox(l: (items: Pending[]) => void): () => void {
     this.outboxListeners.add(l);
     l(this.outbox());
@@ -421,6 +457,11 @@ class Conn {
   private acked(seq: number, ok: boolean, error: string | null) {
     this.sentAt.delete(seq);
     const items = this.outbox();
+    // Typed into the agent: shown on, as delivered, until its conversation has it.
+    const p = items.find((x) => x.seq === seq);
+    if (ok && p && !p.withdrawn) {
+      this.saveDelivered([...this.delivered().filter((d) => d.seq !== seq), { pane: p.pane, seq, text: p.text, at: Date.now() }]);
+    }
     this.saveOutbox(
       ok
         ? items.filter((p) => p.seq !== seq)

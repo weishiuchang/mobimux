@@ -313,9 +313,20 @@ export interface Usage {
   cost: number | null;
   /** How long the agent has spent on its turns in this conversation, from its transcript. */
   working_secs: number;
-  /** The tokens of the latest turn, the one under way included, and of the turn before it. */
-  turn: Tokens | null;
-  previous_turn: Tokens | null;
+  /** The latest turn, the one under way included, and the turn before it. */
+  turn: TurnUsage | null;
+  previous_turn: TurnUsage | null;
+}
+
+/** One turn's part of the requests, from its prompt to the next prompt. */
+export interface TurnUsage {
+  /** One per step, each sending the whole conversation again. */
+  requests: number;
+  tokens: Tokens;
+  /** How full the context was as the turn began, and at its latest reply; null when not known
+   * (before the first reply, and just after a compaction). */
+  context_from: number | null;
+  context_to: number | null;
 }
 
 export type ServerMsg =

@@ -60,7 +60,7 @@ impl Transcript for ClaudeTranscript {
             self.clock.saw(at, &self.events[before..]);
             self.usage.working_secs = self.clock.secs();
         }
-        self.turns.saw(&self.events[before..], self.usage.total);
+        self.turns.saw(&self.events[before..], &self.usage);
         self.turns.fill(&mut self.usage);
     }
 
@@ -508,12 +508,23 @@ mod tests {
         t.feed(&prompt("go"));
         t.feed(&reply("m1", "claude-opus-5-5", false, (10, 0, 1000, 5)));
         t.feed(&reply("m1", "claude-opus-5-5", false, (10, 0, 1000, 50)));
-        assert_eq!(t.usage().turn.map(|t| t.context()), Some(1060));
+        // One reply in several records is one request.
+        let turn = t.usage().turn.unwrap();
+        assert_eq!((turn.tokens.context(), turn.requests), (1060, 1));
         assert_eq!(t.usage().previous_turn, None);
         t.feed(&prompt("more"));
         t.feed(&reply("m2", "claude-opus-5-5", false, (2, 1060, 30, 20)));
-        assert_eq!(t.usage().turn.map(|t| t.context()), Some(1112));
-        assert_eq!(t.usage().previous_turn.map(|t| t.context()), Some(1060));
+        let turn = t.usage().turn.unwrap();
+        assert_eq!((turn.tokens.context(), turn.requests), (1112, 1));
+        // From the context the turn began with to its latest reply's.
+        assert_eq!(
+            (turn.context_from, turn.context_to),
+            (Some(1060), Some(1112))
+        );
+        assert_eq!(
+            t.usage().previous_turn.map(|t| t.tokens.context()),
+            Some(1060)
+        );
     }
 
     #[test]

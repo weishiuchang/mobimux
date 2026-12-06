@@ -13,7 +13,8 @@ agents/
   mod.rs        the plugin contract: AgentPlugin, Transcript, Located, registry()
   events.rs     the conversation every plugin reports and the page shows: Ev, Usage, Tokens, and
                 TurnClock, which a transcript feeds each record's time to fill Usage.working_secs,
-                and TurnTokens, which it feeds each record's events to fill Usage.turn
+                and TurnTokens, which it feeds each record's events to fill Usage.turn (each
+                turn's requests, tokens and context from and to)
   kit.rs        helpers for reading transcripts, shared by the plugins that want them
   claude/       Claude Code
   pi/           pi, with its companion pi extension in extension/

@@ -112,36 +112,70 @@ pub struct Usage {
     /// How long the agent has spent on its turns, in seconds: from each prompt to the last thing
     /// the agent recorded before the next one. See `TurnClock`.
     pub working_secs: u64,
-    /// The tokens of the latest turn, the one under way included, and of the turn before it.
-    /// See `TurnTokens`.
-    pub turn: Option<Tokens>,
-    pub previous_turn: Option<Tokens>,
+    /// The latest turn, the one under way included, and the turn before it. See `TurnTokens`.
+    pub turn: Option<TurnUsage>,
+    pub previous_turn: Option<TurnUsage>,
 }
 
-/// Splits a conversation's tokens by turn: a turn's tokens are what its requests added to the
-/// total, from its prompt to the next prompt.
+/// One turn's part of the conversation's requests, from its prompt to the next prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct TurnUsage {
+    /// Requests to the model: one per step, each sending the whole conversation again.
+    pub requests: u64,
+    /// Their tokens summed.
+    pub tokens: Tokens,
+    /// How full the context was as the turn began, and at its latest reply; None when not known
+    /// (before the first reply, and just after a compaction).
+    pub context_from: Option<u64>,
+    pub context_to: Option<u64>,
+}
+
+/// Where the conversation stood as a turn began.
+#[derive(Clone, Copy)]
+struct TurnStart {
+    total: Tokens,
+    requests: u64,
+    context: Option<u64>,
+}
+
+/// Splits a conversation's requests by turn: a turn's are those from its prompt to the next.
 #[derive(Default)]
 pub struct TurnTokens {
-    /// The total when the latest turn started.
-    start: Option<Tokens>,
+    /// Where the latest turn started.
+    start: Option<TurnStart>,
     /// The finished turn before it.
-    previous: Option<Tokens>,
+    previous: Option<TurnUsage>,
 }
 
 impl TurnTokens {
-    /// Takes what one transcript record added to the conversation, with the total so far.
-    pub fn saw(&mut self, new: &[Ev], total: Tokens) {
+    /// Takes what one transcript record added to the conversation, with the usage so far.
+    pub fn saw(&mut self, new: &[Ev], u: &Usage) {
         if new.iter().any(|e| matches!(e, Ev::User { .. })) {
-            if let Some(start) = self.start {
-                self.previous = Some(total.minus(start));
+            if self.start.is_some() {
+                self.previous = self.latest(u);
             }
-            self.start = Some(total);
+            self.start = Some(TurnStart {
+                total: u.total,
+                requests: u.requests,
+                context: u.context,
+            });
         }
     }
 
-    /// Writes the turns' tokens into `u`, from its total.
+    /// The latest turn, as of `u`.
+    fn latest(&self, u: &Usage) -> Option<TurnUsage> {
+        let s = self.start?;
+        Some(TurnUsage {
+            requests: u.requests.saturating_sub(s.requests),
+            tokens: u.total.minus(s.total),
+            context_from: s.context,
+            context_to: u.context,
+        })
+    }
+
+    /// Writes the turns into `u`.
     pub fn fill(&self, u: &mut Usage) {
-        u.turn = self.start.map(|s| u.total.minus(s));
+        u.turn = self.latest(u);
         u.previous_turn = self.previous;
     }
 }
@@ -256,18 +290,37 @@ mod tests {
         };
         let mut u = Usage::default();
         let mut turns = TurnTokens::default();
+        // A reply's request: one more, its tokens added, the context it leaves.
+        let reply = |u: &mut Usage, turns: &mut TurnTokens, input: u64, context: u64| {
+            u.requests += 1;
+            u.total = u.total.plus(t(input));
+            u.context = Some(context);
+            turns.saw(&[], u);
+            turns.fill(u);
+        };
         // Before any prompt: no turn.
-        u.total = t(5);
-        turns.saw(&[], u.total);
-        turns.fill(&mut u);
+        reply(&mut u, &mut turns, 5, 5);
         assert_eq!((u.turn, u.previous_turn), (None, None));
-        turns.saw(&prompt, u.total);
-        u.total = t(105);
-        turns.fill(&mut u);
-        assert_eq!((u.turn, u.previous_turn), (Some(t(100)), None));
-        turns.saw(&prompt, u.total);
-        u.total = t(135);
-        turns.fill(&mut u);
-        assert_eq!((u.turn, u.previous_turn), (Some(t(30)), Some(t(100))));
+        // The first turn: two requests, growing the context from the reply before it.
+        turns.saw(&prompt, &u);
+        reply(&mut u, &mut turns, 40, 40);
+        reply(&mut u, &mut turns, 60, 60);
+        let first = TurnUsage {
+            requests: 2,
+            tokens: t(100),
+            context_from: Some(5),
+            context_to: Some(60),
+        };
+        assert_eq!((u.turn, u.previous_turn), (Some(first), None));
+        // The next: one request so far, and the first is the finished one.
+        turns.saw(&prompt, &u);
+        reply(&mut u, &mut turns, 30, 70);
+        let second = TurnUsage {
+            requests: 1,
+            tokens: t(30),
+            context_from: Some(60),
+            context_to: Some(70),
+        };
+        assert_eq!((u.turn, u.previous_turn), (Some(second), Some(first)));
     }
 }

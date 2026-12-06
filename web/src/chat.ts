@@ -28,8 +28,10 @@ import { zoomBox } from "./zoom";
 /** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
  * stop. */
 const STOP_REST_MS = 10000;
-/** How long after the conversation last scrolled the jump buttons fade to faint. */
-const JUMPS_IDLE_MS = 2000;
+
+/** How long an agent idles after a prompt was delivered before the chat stops waiting for its
+ * conversation to show it. */
+const DELIVERED_IDLE_MS = 15000;
 
 /** A swipe from this close to the screen's side is the phone's back gesture, not the chat's. */
 const SWIPE_EDGE = 24;
@@ -375,26 +377,57 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   const scrollerOf = () => scroller;
   const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  /** A long last reply held with its top in view, so it reads from its start: the chat follows
+   * the conversation from there as it would from the bottom. Let go when something comes after it
+   * (a message, or the typing dots), and when the user scrolls. */
+  let parked: HTMLElement | null = null;
+  /** Whether new messages should come into view: the chat is at the bottom, or holds a reply. */
+  const following = () => parked !== null || atBottom();
   const scrollToBottom = () => {
     seek = null;
+    parked = null;
     stopGlide();
     scroller.scrollTop = scroller.scrollHeight;
     showJumps();
   };
   const glideToBottom = () => {
     seek = null;
+    parked = null;
     glideTo(scroller.scrollHeight);
   };
-  // The jumps are half seen while the conversation scrolls, and faint once it has stood still.
-  let jumpsTimer = 0;
+  /** Shows the conversation's end as it comes in: the start of the last reply when it is too long
+   * to fit under the up jumps and nothing follows it (the agent is done), else the bottom. `glide`
+   * eases there; otherwise it is there at once (a chat just opened). */
+  function showEnd(glide: boolean) {
+    requestAnimationFrame(() => {
+      const reply = typing.hidden ? lastReply?.el : null;
+      if (reply?.isConnected) {
+        const room = upJumps.offsetHeight ? below(upJumps) + upJumps.offsetHeight : 0;
+        const top = scroller.scrollTop + below(reply) - room - 8;
+        if (top < scroller.scrollHeight - scroller.clientHeight - 4) {
+          parked = reply;
+          seek = null;
+          if (glide) glideTo(top);
+          else {
+            stopGlide();
+            scroller.scrollTop = top;
+            showJumps();
+          }
+          return;
+        }
+      }
+      scrollToBottom();
+    });
+  }
+  // Each scroll shows the jumps half seen, and they start fading to faint at once (the fade is
+  // `.jumps.idle`'s transition): taking the class off and reading the style puts them back at
+  // half before it goes on again.
   function wakeJumps() {
-    upJumps.classList.remove("idle");
-    downJumps.classList.remove("idle");
-    clearTimeout(jumpsTimer);
-    jumpsTimer = window.setTimeout(() => {
-      upJumps.classList.add("idle");
-      downJumps.classList.add("idle");
-    }, JUMPS_IDLE_MS);
+    for (const jumps of [upJumps, downJumps]) {
+      jumps.classList.remove("idle");
+      void getComputedStyle(jumps).opacity;
+      jumps.classList.add("idle");
+    }
   }
   wakeJumps();
   scroller.addEventListener("scroll", () => {
@@ -436,9 +469,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     stopGlide();
     if (g) scroller.scrollTop = g.to;
   }
-  // The user's own scrolling takes over.
-  scroller.addEventListener("touchstart", stopGlide, { passive: true });
-  scroller.addEventListener("wheel", stopGlide, { passive: true });
+  // The user's own scrolling takes over, and lets a held reply go.
+  const userScrolls = () => {
+    stopGlide();
+    parked = null;
+  };
+  scroller.addEventListener("touchstart", userScrolls, { passive: true });
+  scroller.addEventListener("wheel", userScrolls, { passive: true });
 
   /** Where a jump that needs earlier pages is headed, while they load. */
   let seek: "prompt" | "start" | null = null;
@@ -523,6 +560,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const turnOf = new WeakMap<Element, Turn>();
   /** The agent's replies in view, by event index, each with its footer. */
   const replies = new Map<number, Reply>();
+  /** The reply that is the conversation's last event, if the last event is a reply. */
+  let lastReply: Reply | null = null;
 
   /** In an aside: whether its own first question has been shown; turns before it were copied
    * from the main conversation. */
@@ -1006,19 +1045,24 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     next = start;
     if (lead && events[0]?.k !== "user") tail.continueTurn(lead);
     for (const ev of events) tail.add(ev, next++);
+    lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
+    // Reopened: a delivered prompt the agent has taken in is among its latest messages.
+    settleDelivered(events.filter((ev) => ev.k === "user").slice(-2));
     // Footers were drawn as their turns began: the last one now knows how its turn went.
     if (!readOnly) for (const t of turns.values()) renderFoot(t);
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
-    requestAnimationFrame(scrollToBottom);
+    showEnd(false);
     if (!readOnly) markSeen();
   }
 
   function append(events: Ev[]) {
-    const stick = atBottom();
+    const stick = following();
     for (const ev of events) tail.add(ev, next++);
+    if (events.length) lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
+    settleDelivered(events);
     if (tail.turn && !readOnly) renderFoot(tail.turn);
-    if (stick) requestAnimationFrame(scrollToBottom);
+    if (stick) showEnd(true);
     else showJumps();
   }
 
@@ -1114,6 +1158,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function updateMeta(m: ChatMeta) {
+    expireDelivered(m);
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
     meta = m;
@@ -1131,10 +1176,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     titles.classList.toggle("tappable", !readOnly);
     const working = sub ? !!subInfo && !subInfo.done : m.state === "working";
     if (working && typing.hidden) {
-      const stick = atBottom();
+      // The agent is on to more: the conversation's end, not a reply's start, is what to see.
+      const stick = following();
       typing.hidden = false;
       if (stick) requestAnimationFrame(scrollToBottom);
     } else if (!working) {
+      // Done: a long last reply is shown from its start.
+      if (!typing.hidden && following()) {
+        typing.hidden = true;
+        showEnd(true);
+      }
       typing.hidden = true;
       stopReady();
     }
@@ -1605,8 +1656,45 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     conn.withdraw(p.seq);
   }
 
+  /** A prompt as the conversation shows it, to tell a delivered one when it arrives there. */
+  const sameText = (t: string) => t.replace(/\s+/g, " ").trim();
+
+  /** Stops showing delivered prompts that the conversation's user messages `events` hold. */
+  function settleDelivered(events: Ev[]) {
+    const waiting = conn.delivered().filter((d) => d.pane === pane);
+    if (!waiting.length) return;
+    const done: number[] = [];
+    for (const ev of events) {
+      if (ev.k !== "user") continue;
+      const said = sameText(ev.text);
+      // An agent may put prompts that came in together into one message.
+      for (const d of waiting) {
+        if (!done.includes(d.seq) && said.includes(sameText(d.text))) done.push(d.seq);
+      }
+    }
+    conn.dropDelivered(done);
+  }
+
+  /** Stops showing delivered prompts the conversation will not show: the agent shows only its
+   * screen, or it has been idle a while since (it took them in, written some other way). */
+  function expireDelivered(m: ChatMeta) {
+    const stale = conn
+      .delivered()
+      .filter((d) => d.pane === pane && (m.source === "screen" || (m.state === "idle" && Date.now() - d.at > DELIVERED_IDLE_MS)));
+    conn.dropDelivered(stale.map((d) => d.seq));
+  }
+
   function renderPending(items: Pending[]) {
+    // Typed into the agent and waiting for it to take them in: as sent, opaque, with no actions.
+    const delivered = sub
+      ? []
+      : conn
+          .delivered()
+          .filter((d) => d.pane === pane)
+          .sort((a, b) => a.seq - b.seq)
+          .map((d) => h("div", { class: "msg user delivered" }, bubbleOf(d.text)));
     pendingBox.replaceChildren(
+      ...delivered,
       ...items
         .filter((p) => p.pane === pane && !p.withdrawn)
         .map((p) =>
@@ -1810,7 +1898,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   return () => {
     clearTimeout(flashTimer);
-    clearTimeout(jumpsTimer);
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();

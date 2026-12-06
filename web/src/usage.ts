@@ -4,7 +4,7 @@
 import { conn } from "./conn";
 import { duration, h } from "./dom";
 import { openSheet } from "./sheet";
-import type { ChatMeta, Tokens, Usage } from "./types";
+import type { ChatMeta, Tokens, TurnUsage, Usage } from "./types";
 
 /** How full the context is, 0 to 1, when both its size and the model's window are known. */
 export function fullness(u: Usage): number | null {
@@ -20,6 +20,28 @@ export function compact(n: number): string {
 
 /** Tokens a request sends: fresh, read from the cache, and written to it. */
 const sent = (t: Tokens) => t.input + t.cache_read + t.cache_write;
+
+/** A turn as the sheet shows it: its requests, how it grew the context (or, with nothing measured
+ * before it, the size it reached), what the model wrote, and under that what it sent (mostly from
+ * the cache). */
+function turnText(t: TurnUsage): HTMLElement {
+  const s = sent(t.tokens);
+  const { context_from: from, context_to: to } = t;
+  const context =
+    to === null ? null : from === null ? `context ${compact(to)}` : `context ${to < from ? "−" : "+"}${compact(Math.abs(to - from))}`;
+  const parts = [
+    `${t.requests} request${t.requests === 1 ? "" : "s"}`,
+    context,
+    `${compact(t.tokens.output)} written`,
+  ].filter((p) => p !== null);
+  const cached = s ? Math.round((t.tokens.cache_read / s) * 1000) / 10 : 0;
+  return h(
+    "span",
+    { class: "usage-turn" },
+    h("span", null, parts.join(" · ")),
+    h("span", { class: "usage-turn-sent" }, `${compact(s)} sent, ${cached}% from the cache`),
+  );
+}
 
 /** The Context and tokens sheet: how full the context is, how long the session has been up and
  * the agent working, and the tokens this conversation has used. `m` is the chat's meta. */
@@ -66,13 +88,14 @@ export function showUsage(u: Usage, m: ChatMeta | null) {
     row("Written to the cache", n(t.cache_write)),
     row("Written by the model", n(t.output)),
     row("All tokens", n(t.input + t.cache_read + t.cache_write + t.output)),
-    turn ? row("Latest finished turn", `${compact(sent(turn))} sent · ${compact(turn.output)} written`) : null,
+    // The latest finished turn's: always shown, so it is not missed before one has finished.
+    row("Tokens per turn", turn ? turnText(turn) : "None finished yet"),
     row("Cost", u.cost !== null ? `$${u.cost.toFixed(2)}` : "Not recorded"),
     row("Model", u.model ?? "Not known"),
     h(
       "p",
       { class: "usage-note" },
-      `${source} Every request sends the whole conversation, so its tokens count each time. Requests the agent makes on its own, and subagents' work, may be missing.`,
+      `${source} Every request sends the whole conversation, so its tokens count each time. Tokens per turn is the latest finished turn: its requests (one per step), how much it grew the context, and what the model wrote (replies, thinking and tool calls); what it sent is mostly read from the cache, at about a tenth of the price. Requests the agent makes on its own, and subagents' work, may be missing.`,
     ),
     h("div", { class: "sheet-actions" }, h("button", { type: "button", class: "primary", onclick: () => close() }, "Close")),
   );
