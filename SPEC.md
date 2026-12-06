@@ -526,9 +526,9 @@ unreadable size by default.
   the screen's very edge (the phone's back gesture), one in a table or code box that pans sideways
   or is zoomed (it pans the box), two fingers, and one while text is selected.
 - **Text size**: pinching on the conversation outside a box, or the A− / A+ buttons in chat
-  settings, change the text size of the whole chat, message box included, remembered on that device;
-  **Reset** returns to the default, which is large enough to read comfortably on a phone. The same
-  control is on the settings page.
+  settings, change the text size of the whole chat, message box and the agent's questions included,
+  remembered on that device; **Reset** returns to the default, which is large enough to read
+  comfortably on a phone. The same control is on the settings page.
 
 ### Turns
 

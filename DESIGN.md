@@ -943,7 +943,7 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   - Two fingers: zoom around their midpoint and pan; the page never sees them.
   - Double tap: readable scale ↔ whole width. Edge fades show content beyond the box's edges.
   - Text size in chat is the `--chat-font` custom property, set by pinch, A−/A+, or Reset
-    (`textsize.ts`).
+    (`textsize.ts`): the conversation, the message box, and the agent's question below it.
   - The viewport meta tag disables browser page zoom, since mobimux handles every pinch itself.
 - **App icons**: `public/mobimux.svg` (the favicon and the page's own logo); the manifest lists
   PNGs only, as Android installs them most reliably: `mobimux-192.png` and `mobimux-512.png`, the

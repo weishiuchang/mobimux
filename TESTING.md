@@ -107,7 +107,9 @@ agents, so no test costs money or touches the user's agents.
   sent while offline.
 - Gestures: tables and code open at full text size with an edge fade; one-finger sideways pan inside
   them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
-  width and back; pinch outside them and the A− / A+ buttons change text size.
+  width and back; pinch outside them and the A− / A+ buttons change text size. At 18 and 26 px, in
+  the light and 8-bit themes, the agent's question card (its question and options) is at the chat's
+  size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
 - Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
