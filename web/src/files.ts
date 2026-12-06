@@ -346,7 +346,7 @@ export async function toolFiles(text: string, pane: string): Promise<HTMLElement
 /** View file: asks for a path (with completion from the pane's folder) and opens that file. */
 export function askFile(pane: string) {
   const input = h("input", { type: "text", autocapitalize: "off", autocorrect: "off", spellcheck: "false", autofocus: true, placeholder: "src/main.rs or ~/notes.md" });
-  const completion = pathCompletion(input, pane, () => {});
+  const completion = pathCompletion(input, { pane }, () => {});
   const close = openSheet(
     h(
       "form",

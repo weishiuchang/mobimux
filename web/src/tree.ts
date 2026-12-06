@@ -9,6 +9,7 @@ import { copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
 import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { pathCompletion } from "./pathcomplete";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
@@ -22,8 +23,8 @@ const TIP_KEY = "mobimux.tipRows";
 const RECENT_KEY = "mobimux.recentStarts";
 /** How this device sorts the agents. */
 const SORT_KEY = "mobimux.sort";
-/** The agent program this device started last, picked first in the start sheet. */
-const START_AGENT_KEY = "mobimux.startAgent";
+/** The program and folder this device started last, filled in first in the start sheet. */
+const LAST_START_KEY = "mobimux.lastStart";
 /** The group of agents outside tmux, collapsed until opened. */
 const OUTSIDE_GROUP = "outside";
 /** The group of panes that run no agent, collapsed until opened. */
@@ -121,6 +122,16 @@ interface Start {
   dir: string;
 }
 
+/** What this device started last (an agent or a shell, and where), or null. */
+function lastStart(): Start | null {
+  try {
+    const s = JSON.parse(localStorage.getItem(LAST_START_KEY) ?? "null") as Start | null;
+    return s && typeof s.agent === "string" && typeof s.dir === "string" ? s : null;
+  } catch {
+    return null;
+  }
+}
+
 function recentStarts(): Start[] {
   try {
     return JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]") as Start[];
@@ -134,7 +145,7 @@ type StartReq = Omit<Template, "name">;
 
 /** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. */
 function start(s: StartReq) {
-  localStorage.setItem(START_AGENT_KEY, s.agent);
+  localStorage.setItem(LAST_START_KEY, JSON.stringify({ agent: s.agent, dir: s.dir }));
   if (s.agent !== "shell") {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
@@ -572,11 +583,14 @@ export function treeView(root: HTMLElement): () => void {
     const targets = selectedAgents();
     if (!targets.length) return toast("None of the selected sessions runs an agent", "error");
     const text = h("textarea", { rows: 3, maxlength: 4000, placeholder: "A prompt or a command, like /compact", autocapitalize: "off" });
+    // The agents have no one folder: only paths that name a place on their own complete.
+    const completion = pathCompletion(text, { rooted: true }, () => {});
     const saved = latest?.settings.prompts ?? [];
     const go = (later: boolean) => {
       const t = text.value.trim();
       if (!t) return toast("Type a prompt or pick a saved one first", "error");
       if (later && !conn.online) return toast("Not connected: nothing was queued", "error");
+      completion.stop();
       void close().then(() => {
         for (const a of targets) {
           if (later) conn.send({ t: "queue_add", pane: a.pane.key, text: t });
@@ -590,6 +604,7 @@ export function treeView(root: HTMLElement): () => void {
       h("h2", null, targets.length === 1 ? `Send to ${targets[0].session.name}` : `Send to ${targets.length} agents`),
       h("p", { class: "hint" }, names(targets.map((a) => a.session.name))),
       h("label", null, "Prompt or command", text),
+      completion.box,
       saved.length ? h("h3", { class: "sheet-sub" }, "Saved prompts") : null,
       saved.length
         ? h(
@@ -602,6 +617,7 @@ export function treeView(root: HTMLElement): () => void {
                   type: "button",
                   class: "label-chip",
                   onclick: (e: Event) => {
+                    completion.hide();
                     text.value = p;
                     for (const b of (e.currentTarget as HTMLElement).parentElement!.children) b.classList.toggle("on", b === e.currentTarget);
                   },
@@ -619,7 +635,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "div",
         { class: "sheet-actions" },
-        h("button", { type: "button", onclick: () => void close() }, "Cancel"),
+        h("button", { type: "button", onclick: () => (completion.stop(), void close()) }, "Cancel"),
         h("button", { type: "button", onclick: () => go(false) }, "Send now"),
         h("button", { type: "button", class: "primary", onclick: () => go(true) }, "When each finishes"),
       ),
@@ -1124,12 +1140,26 @@ export function treeView(root: HTMLElement): () => void {
     const t = latest;
     if (!t) return;
     const agentSel = h("select", null, ...t.agents.map((a) => h("option", { value: a }, a)), h("option", { value: "shell" }, "shell"));
-    // A template's agent, else the one this device started last.
-    const last = localStorage.getItem(START_AGENT_KEY);
-    const pick = from?.agent ?? last;
+    // A template's agent and folder, else those this device started last.
+    const last = lastStart();
+    const pick = from?.agent ?? last?.agent;
     if (pick && [...agentSel.options].some((o) => o.value === pick)) agentSel.value = pick;
-    const listId = "folders";
-    const dir = h("input", { type: "text", list: listId, placeholder: "/path/to/project", value: from?.dir ?? t.folders.at(-1) ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    const dir = h("input", { type: "text", placeholder: "~/path/to/project", value: from?.dir ?? last?.dir ?? t.folders.at(-1) ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    // Completes the folder from the server's home folder, the folders of running agents first.
+    const bare = (f: string) => f.replace(/\/+$/, "");
+    const folderCompletion = pathCompletion(
+      dir,
+      {
+        folder: {
+          known: (typed) =>
+            t.folders
+              .map((f) => (typed.startsWith("~") && (f === t.home || f.startsWith(`${t.home}/`)) ? `~${f.slice(t.home.length)}` : f))
+              .filter((f) => f.toLowerCase().startsWith(typed.toLowerCase()) && bare(f) !== bare(typed))
+              .map((f) => `${bare(f)}/`),
+        },
+      },
+      () => {},
+    );
     const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
     // Labels: a template's, else the label the home page shows.
     const shownLabel = chosenLabel(t.labels);
@@ -1172,7 +1202,7 @@ export function treeView(root: HTMLElement): () => void {
     const req = (): StartReq => ({ agent: agentSel.value, dir: dir.value.trim(), session: name.value.trim(), labels: labels(), prompt: isShell() ? "" : prompt.value.trim() });
     const saveTemplate = () => {
       const r = req();
-      close().then(() =>
+      leave().then(() =>
         askText(
           "Save as template",
           "Template name",
@@ -1187,9 +1217,14 @@ export function treeView(root: HTMLElement): () => void {
       );
     };
     const templates = from ? [] : t.settings.templates;
+    /** Closes the sheet, ending the folder's completion with it. */
+    const leave = () => {
+      folderCompletion.stop();
+      return close();
+    };
     const close = openSheet(
       templates.length ? h("h2", null, "Start a template") : null,
-      templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => close().then(() => start(tp))))) : null,
+      templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => leave().then(() => start(tp))))) : null,
       templates.length ? h("p", { class: "hint" }, "Hold a template to edit or delete it.") : null,
       h(
         "form",
@@ -1198,12 +1233,13 @@ export function treeView(root: HTMLElement): () => void {
           onsubmit: (e: Event) => {
             e.preventDefault();
             const r = req();
-            close().then(() => start(r));
+            leave().then(() => start(r));
           },
         },
         h("h2", null, from ? `Template: ${from.name}` : "Start an agent"),
         h("label", null, "Agent", agentSel),
-        h("label", null, "Folder", dir, h("datalist", { id: listId }, ...t.folders.map((f) => h("option", { value: f })))),
+        h("label", null, "Folder", dir),
+        folderCompletion.box,
         h("label", null, "Session name", name),
         h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, newLabel),
         instructionsNote,
@@ -1211,7 +1247,7 @@ export function treeView(root: HTMLElement): () => void {
         h(
           "div",
           { class: "sheet-actions" },
-          h("button", { type: "button", onclick: () => close() }, "Cancel"),
+          h("button", { type: "button", onclick: () => leave() }, "Cancel"),
           h("button", { type: "button", onclick: saveTemplate }, from ? "Save template" : "Save as template"),
           h("button", { type: "submit", class: "primary" }, "Start"),
         ),

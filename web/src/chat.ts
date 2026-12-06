@@ -366,7 +366,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   });
   const completion = readOnly
     ? null
-    : pathCompletion(input, pane, () => {
+    : pathCompletion(input, { pane }, () => {
         grow();
         setDraft(pane, input.value);
       });

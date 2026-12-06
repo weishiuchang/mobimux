@@ -597,7 +597,7 @@ is unread.
 option, any other's in the store by transcript), `export`, `ping`, `push_subscribe {endpoint, p256dh, auth, prefs}`,
   `push_prefs {endpoint, prefs}`, `push_session {endpoint, session, prefs | null}` (null: follow the
   defaults), `push_unsubscribe {endpoint}`, `push_get {endpoint}`,
-  `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane, text}`, `look {pane, paths}` (at
+  `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane | null, text, folders}`, `look {pane, paths}` (at
   most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`,
   `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key, now, locked}` (the handshake's
   answer; `version` is the crate's, for Settings' About),
@@ -689,11 +689,20 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   also reshapes things (square corners, outlines, shadows, bevels, the periwinkle header and pastel
   rainbow, blinking blocks) in its own `theme-8bit.css`, every rule scoped to its `data-theme`; it
   adds no font or image, so nothing new is fetched.
-- **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): 120 ms after typing
-  pauses, the word at the cursor goes as `complete {pane, text}`; the server reads the folder it
-  points into (relative to the agent's working folder, else the pane's; `~/` from `$HOME`) in a
+- **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
+  `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
+  file), `{rooted}` (Send a prompt to several agents: no pane, and only words starting `~` or `/x/`)
+  or `{folder}` (the start sheet). 120 ms after typing pauses, the word at the cursor goes as
+  `complete {pane, text, folders}`; the server reads the folder it points into (relative to the
+  agent's working folder, else the pane's, else, with no pane, `$HOME`; `~/` from `$HOME`) in a
   blocking task, at most 5000 entries, and answers `completions {pane, text, items: [{text, dir}]}`
-  (at most 40, sorted ignoring case). An answer for a word no longer at the cursor is dropped.
+  (at most 40, sorted ignoring case; folders only with `folders`). An answer for a word no longer at
+  the cursor is dropped. Folder mode (the start sheet's folder: `pane` null, `folders` true) takes
+  the whole field as the word, shows the tree's `folders` that match it at once (as `~/…` when the
+  field starts with `~`), and merges the server's answer into them in one alphabetical list.
+  `create` resolves its folder the same way (`files::resolve` from `$HOME`), so a completed `~/…`
+  starts there. The list stops listening once its field has left the page, as when the sheet closes
+  with the back gesture.
 - **Flashes** (`chat.ts`): `flash(el)` restarts a CSS animation (`.flash`: strong at once, fading
   out over 1 s). `flashForState` compares each `chat.meta` state with the last shown (none before
   the first, so opening a chat never flashes): to `asking` with no answer box, or to `idle`, the
@@ -721,8 +730,8 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since redrawing would
   take the row from under the gesture. The label chips (`.label-bar`) sit between the header and the
   scrolling list. The welcome's recent starts are `mobimux.recentStarts` in localStorage, the rows
-  tip's dismissal `mobimux.tipRows`, the program started last (picked first in the start sheet)
-  `mobimux.startAgent`. The start sheet (`openNew`) sends `create` with the ticked labels and the
+  tip's dismissal `mobimux.tipRows`, the program and folder started last (filled in first in the
+  start sheet) `mobimux.lastStart` (`{agent, dir}`). The start sheet (`openNew`) sends `create` with the ticked labels and the
   prompt, shows `instructionsOf` the labels (`labels.ts`, from the tree's `instructions`), and saves
   templates with `template_save`. `attachCommand` builds the `tmux attach` line from the tree (`-L`
   for a server other than `default`, the pane label as target, quoted for the shell when needed);

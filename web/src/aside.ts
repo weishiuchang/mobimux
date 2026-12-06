@@ -6,6 +6,7 @@ import { NEW_ASIDE_KEY } from "./chat";
 import { conn } from "./conn";
 import { h } from "./dom";
 import { renderMarkdown } from "./markdown";
+import { pathCompletion } from "./pathcomplete";
 import type { ServerMsg } from "./types";
 
 interface NewAside {
@@ -52,7 +53,9 @@ export function newAsideView(root: HTMLElement, pane: string, at: number): () =>
   const input = h("textarea", { rows: 1, placeholder: "Ask about this reply", enterkeyhint: "enter", autofocus: true });
   const sendBtn = h("button", { class: "send", title: "Ask", onclick: () => ask() }, "➤");
   const composer = h("div", { class: "composer" }, input, sendBtn);
-  root.append(header, bar, h("div", { class: "chat-wrap" }, scroller), composer);
+  // The aside reads files in the conversation's folder: their names complete from there.
+  const completion = pathCompletion(input, { pane }, () => grow());
+  root.append(header, bar, h("div", { class: "chat-wrap" }, scroller), completion.box, composer);
   requestAnimationFrame(() => (scroller.scrollTop = scroller.scrollHeight));
   input.focus();
 
@@ -73,6 +76,7 @@ export function newAsideView(root: HTMLElement, pane: string, at: number): () =>
     const question = input.value.trim();
     if (!question || asking) return;
     asking = true;
+    completion.hide();
     input.disabled = sendBtn.disabled = true;
     sent.replaceChildren(h("div", { class: "msg user pending" }, h("div", { class: "bubble" }, question), h("div", { class: "pending-note" }, "Starting the aside…")));
     typing.hidden = false;
@@ -91,5 +95,6 @@ export function newAsideView(root: HTMLElement, pane: string, at: number): () =>
   });
   return () => {
     off();
+    completion.stop();
   };
 }

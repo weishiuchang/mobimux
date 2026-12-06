@@ -50,9 +50,11 @@ agents, so no test costs money or touches the user's agents.
   them), and the new session has the label; in a running labelled agent's chat, the session page
   puts the instructions in the message box. The plugins' tests cover the arguments, the store's
   merging and dropping instructions.
-- Sorts: Created lists the newest session first; Label shows a section per label (a session with
-  two labels under both) and No label last. The start sheet picks the program this device started
-  last.
+- Sorts: Created lists the newest session first; Label shows a section per label (a session with two
+  labels under both) and No label last. The start sheet fills in the program and folder this device
+  started last. Its folder field, focused empty, lists the running agents' folders; `~/pro` adds
+  `~/projects/` (folders only, a file there is left out); a tap on it lists its folders; a folder
+  picked as `~/…` starts the session there; an absolute path completes too.
 - Start templates: Save as template keeps agent, folder, labels and prompt; the start sheet lists
   it; a tap starts it with its prompt; a hold deletes it after a confirmation. The store's tests
   cover replacing by name, the limit, and labels following renames and deletions.
@@ -172,7 +174,11 @@ agents, so no test costs money or touches the user's agents.
 - Completing names (made-up folders in a stand-in's working folder): a path in the middle of a
   sentence lists matches; a folder tap keeps the keyboard up and lists its contents; a file tap adds
   a space and closes the list; two letters list nothing, three do; Tab, Escape, other capitals; a
-  web address lists nothing; the draft survives a reload.
+  web address lists nothing; the draft survives a reload. A typed answer to a stand-in's question
+  with "Type something." completes a file of its folder in the home page row, and a tap stays on
+  the home page; a new aside's question completes `~/projects/ga`; in Send a prompt… to two
+  agents, `/comp` and `read proj` list nothing, `read ~/pro` lists `~/projects/` and a tap lists
+  inside it, and an absolute path completes.
 - Attach two files from the picker and paste a screenshot; they upload, stay with the draft after
   leaving the chat, and arrive in one prompt on a stand-in, saved privately; the sent prompt shows
   its files; a long press puts it back in the composer with them. An upload from another origin, or

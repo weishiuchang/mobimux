@@ -772,9 +772,13 @@ enum In {
         paths: Vec<String>,
     },
     /// Names of files and folders that complete `text`, a word typed in a pane's composer.
+    /// Completes a path: from the pane's folder, or, with no pane (the start sheet's folder), from
+    /// the home folder; with `folders`, folders only.
     Complete {
-        pane: String,
+        pane: Option<String>,
         text: String,
+        #[serde(default)]
+        folders: bool,
     },
     /// Asks for the passkeys and the lock rule.
     AuthKeys,
@@ -1239,14 +1243,18 @@ async fn handle(
             .unwrap_or_default();
             reply(json!({"t": "found", "pane": pane, "files": found})).await;
         }
-        In::Complete { pane, text } => {
-            if app.pane(&pane).is_none() {
+        In::Complete {
+            pane,
+            text,
+            folders: folders_only,
+        } => {
+            if pane.as_ref().is_some_and(|p| app.pane(p).is_none()) {
                 return;
             }
-            let (cwd, home) = folders(app, Some(&pane));
+            let (cwd, home) = folders(app, pane.as_deref());
             let typed = text.clone();
             let items = tokio::task::spawn_blocking(move || {
-                crate::complete::complete(&cwd, home.as_deref(), &typed)
+                crate::complete::complete(&cwd, home.as_deref(), &typed, folders_only)
             })
             .await
             .unwrap_or_default();

@@ -361,7 +361,7 @@ export type ServerMsg =
   | { t: "auth_state"; keys: PasskeyInfo[]; rule: LockRule }
   | { t: "auth_code"; code: string }
   /** Files and folders completing `text`, a word typed in `pane`'s composer. */
-  | { t: "completions"; pane: string; text: string; items: { text: string; dir: boolean }[] }
+  | { t: "completions"; pane: string | null; text: string; items: { text: string; dir: boolean }[] }
   /** Which paths asked about with `look` are files (null: not a file, or not readable). */
   | { t: "found"; pane: string; files: Record<string, FileInfo | null> };
 

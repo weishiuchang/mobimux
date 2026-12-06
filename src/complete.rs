@@ -1,5 +1,6 @@
-//! Completing file and folder names typed in the chat's composer, from the agent's working folder:
-//! `projects/mo` offers `projects/mobimux/`.
+//! Completing file and folder names typed in the chat's composer, from the agent's working folder
+//! (`projects/mo` offers `projects/mobimux/`), and folder names typed in the start sheet, from the
+//! home folder.
 
 use std::path::Path;
 
@@ -18,10 +19,11 @@ pub struct Item {
     pub dir: bool,
 }
 
-/// Names in the folder `typed` points into that start with its last part. Relative words are read
-/// from `cwd`, `~/` from `home`. Hidden names only when the last part starts with a dot. Matching
-/// is case-sensitive, or case-insensitive when that finds nothing.
-pub fn complete(cwd: &Path, home: Option<&Path>, typed: &str) -> Vec<Item> {
+/// Names in the folder `typed` points into that start with its last part; with `folders_only`,
+/// only folders. Relative words are read from `cwd`, `~/` from `home`. Hidden names only when the
+/// last part starts with a dot. Matching is case-sensitive, or case-insensitive when that finds
+/// nothing.
+pub fn complete(cwd: &Path, home: Option<&Path>, typed: &str, folders_only: bool) -> Vec<Item> {
     let (dir_part, base) = match typed.rfind('/') {
         Some(at) => typed.split_at(at + 1),
         None => ("", typed),
@@ -42,7 +44,7 @@ pub fn complete(cwd: &Path, home: Option<&Path>, typed: &str) -> Vec<Item> {
             }
             // Follows links, so a link to a folder completes as one.
             let dir = std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir());
-            Some((name, dir))
+            (dir || !folders_only).then_some((name, dir))
         })
         .collect();
     let pick = |exact: bool| {
@@ -97,7 +99,13 @@ mod tests {
         }
         std::fs::write(root.join("projects/mobile.txt"), "").unwrap();
         let texts = |typed: &str| -> Vec<String> {
-            complete(&root, Some(&root), typed)
+            complete(&root, Some(&root), typed, false)
+                .into_iter()
+                .map(|i| i.text)
+                .collect()
+        };
+        let folders = |typed: &str| -> Vec<String> {
+            complete(&root, Some(&root), typed, true)
                 .into_iter()
                 .map(|i| i.text)
                 .collect()
@@ -121,10 +129,12 @@ mod tests {
             [format!("{}/projects/other/", root.display())]
         );
         assert_eq!(texts("pro"), ["projects/"]);
+        assert_eq!(folders("projects/mo"), ["projects/mobimux/"]);
+        assert_eq!(folders("~/projects/M"), ["~/projects/Monday/"]);
         assert!(texts("projects/mobile.txt").is_empty());
         assert!(texts("nowhere/x").is_empty());
         assert!(
-            complete(&root, Some(&root), "projects/")
+            complete(&root, Some(&root), "projects/", false)
                 .iter()
                 .any(|i| i.dir)
         );

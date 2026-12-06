@@ -301,13 +301,19 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 ## Starting and closing agents
 
 - From the main page the user starts a new agent, or a plain shell: picks the program, the folder
-  (the folders of running agents and the home folder are offered), and optionally a session name,
-  **labels** (ticked from the existing ones, starting with the label the home page shows, or a new
-  one named there), and a **first prompt** the agent is sent as it starts (agents only). The labels'
-  instructions go to the agent (see Labels). The program picked first is the one (agent or shell)
-  this device started last, else the first agent; a template picks its own. mobimux creates a tmux
-  session for it on the user's normal tmux server, so `tmux attach` from any terminal reaches it
-  too.
+  (completed as it is typed, see below), and optionally a session name, **labels** (ticked from the
+  existing ones, starting with the label the home page shows, or a new one named there), and a
+  **first prompt** the agent is sent as it starts (agents only). The labels' instructions go to the
+  agent (see Labels). The program and folder filled in first are those this device started last
+  (from the sheet, a template or the empty home page), else the first agent and the last of the
+  offered folders in alphabetical order; a template fills in its own. mobimux creates a tmux session
+  for it on the user's normal tmux server, so `tmux attach` from any terminal reaches it too.
+- **The start sheet's folder completes as it is typed**: focused, it lists the folders of running
+  agents and the home folder; typing narrows them and adds the folders on the computer that match,
+  read from the home folder for `~/…` or a relative path, and from the root for `/…`. Files are not
+  offered. A tap (or Tab, for the first) puts a folder in and lists what is inside it, so a folder
+  deep down is reached a tap at a time; Escape closes the list. A folder may be given as `~/…` or
+  relative to the home folder, and starts there.
 - **Start templates**: **Save as template** in the start sheet saves what it holds under a name
   (saving under an existing name replaces it). The templates are listed at the top of the start
   sheet and on the empty home page, each with its folder and labels; a tap starts it at once. A
@@ -655,7 +661,12 @@ An aside asks about one reply without steering the main conversation.
   dimmed; at most 40). `projects/mo` offers `projects/mobimux/`. Tapping a folder puts it in and
   lists what is inside; tapping a file puts it in followed by a space. Tab takes the first, Escape
   closes the list. Hidden names only for words starting with a dot; capitals are ignored when
-  matching them exactly finds nothing; web addresses are left alone.
+  matching them exactly finds nothing; web addresses are left alone. Names complete the same way,
+  from the agent's working folder, in a new aside's question and in the box for a typed answer to
+  the agent's question (in the chat and in its home page row, with the list under the box). In
+  **Send a prompt…** to several agents, which have no one folder, only a word that names a place on
+  its own completes: `~/…`, or a path from the root once it has a second "/" (so a command such as
+  `/compact` lists nothing).
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
   text) turns what the user says into text in the composer, after anything already typed, live
   while they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If

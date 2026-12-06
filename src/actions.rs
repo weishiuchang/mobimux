@@ -359,7 +359,11 @@ pub struct Start<'a> {
 /// Starts an agent (or a shell) in a new session on the user's default tmux server, with its
 /// labels. Returns the new pane's key.
 pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
-    let dir = PathBuf::from(s.dir.trim());
+    // `~/…` and relative folders are taken from the home folder, as the start sheet completes them.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base = home.clone().unwrap_or_else(|| PathBuf::from("/"));
+    let dir = crate::files::resolve(&base, home.as_deref(), s.dir.trim())
+        .with_context(|| format!("No such folder: {}", s.dir.trim()))?;
     if !dir.is_absolute() || !dir.is_dir() {
         bail!("No such folder: {}", dir.display());
     }

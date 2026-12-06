@@ -4,6 +4,7 @@
 
 import { conn } from "./conn";
 import { h } from "./dom";
+import { pathCompletion } from "./pathcomplete";
 import type { Dialog } from "./types";
 
 /** The dialog's parts, filled in for `pane`; with `done`, its buttons off (answered already).
@@ -38,19 +39,22 @@ export function dialogView(pane: string, d: Dialog, done = false, sent?: () => v
     return b;
   });
   /** An option that takes text: a box in its place, holding what it holds already, sent with Send
-   * or Enter. */
+   * or Enter. A path in it completes from the agent's folder, with the list under the box. */
   function openText(b: HTMLButtonElement, n: number, typed: string) {
-    const input = h("input", { class: "dialog-input", type: "text", enterkeyhint: "send", "aria-label": "Your answer", value: typed });
+    const input = h("input", { class: "dialog-input", type: "text", enterkeyhint: "send", "aria-label": "Your answer", value: typed, autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    const completion = pathCompletion(input, { pane }, () => {});
     const go = () => {
       const text = input.value.trim();
-      if (text) send({ t: "answer", n, text });
+      if (!text) return;
+      completion.stop();
+      send({ t: "answer", n, text });
     };
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") go();
     });
     const ok = h("button", { class: "dialog-send", onclick: go }, "Send");
     buttons.push(ok);
-    b.replaceWith(h("div", { class: "dialog-typed" }, input, ok));
+    b.replaceWith(h("div", { class: "dialog-typed" }, input, ok), completion.box);
     input.focus();
   }
   const nav = d.nav

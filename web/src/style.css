@@ -567,7 +567,9 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .md-image { display: inline-block; max-width: 100%; }
 .tool-files { margin: 6px 0; }
 .tool-files-slot { display: none; }
-.sheet-form .completions { position: static; margin-bottom: 8px; }
+.sheet .completions { position: static; margin-bottom: 8px; }
+/* Under an answer's box, in a question shown in a chat or a row. */
+.dialog-typed + .completions { border: 1px solid var(--line); border-radius: 10px; }
 
 
 /* tool calls */
