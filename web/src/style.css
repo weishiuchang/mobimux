@@ -326,6 +326,17 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .pin-mark { flex: none; display: inline-flex; color: var(--dim); }
 .pin-mark .ico { width: 16px; height: 16px; }
 .sub-toggle { margin-left: 22px; }
+/* A background task: its description over what it said last, a stop button at the end. */
+.row.sub.task { text-decoration: none; color: inherit; }
+.task-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.task-text .row-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-news { font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-stop {
+  flex: none; width: 34px; height: 34px; border-radius: 50%; border: 0; font-size: 12px; color: #fff; background: var(--bad);
+}
+.tool-task { display: flex; align-items: center; gap: 8px; padding: 0 10px 8px; font-size: .85em; color: var(--dim); }
+.tool-task .task-news { flex: 1; min-width: 0; font-size: 1em; white-space: normal; }
+.tool-task.working .task-mark { color: var(--accent); }
 
 /* ---- sheet ---- */
 .sheet-backdrop { position: fixed; inset: 0; background: #0008; display: flex; align-items: flex-end; z-index: 20; }

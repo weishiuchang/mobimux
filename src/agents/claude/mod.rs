@@ -13,10 +13,11 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 mod dialog;
+mod tasks;
 mod transcript;
 
 use super::kit::str_field;
-use super::{AgentPlugin, LocateCtx, Located, Reported, Subagent, Transcript, Usage};
+use super::{AgentPlugin, LocateCtx, Located, Reported, Subagent, Task, Transcript, Usage};
 use crate::procs::{self, Proc};
 use crate::screen::{self, Dialog, DialogInput, Key};
 use transcript::ClaudeTranscript;
@@ -28,6 +29,8 @@ const SUBAGENT_LIMIT: usize = 30;
 pub struct Claude {
     /// Parsed subagent metadata by file, re-read only when the file changes.
     meta_cache: Mutex<HashMap<PathBuf, (SystemTime, Subagent)>>,
+    /// What each conversation has told of its background tasks, read on as it grows.
+    task_logs: Mutex<HashMap<PathBuf, tasks::TaskLog>>,
 }
 
 impl AgentPlugin for Claude {
@@ -131,11 +134,16 @@ impl AgentPlugin for Claude {
             .as_deref()
             .map(|t| self.subagents(t))
             .unwrap_or_default();
+        let tasks = transcript
+            .as_deref()
+            .map(|t| self.tasks(t, procs::start_unix_secs(ctx.proc.start)))
+            .unwrap_or_default();
         Located {
             transcript,
             title,
             reported,
             subagents,
+            tasks,
         }
     }
 
@@ -165,6 +173,10 @@ impl AgentPlugin for Claude {
             Some(_) => Vec::new(),
             None => screen::below_ruled_input(screen),
         }
+    }
+
+    fn runs_task(&self, task: &Task, args: &[String]) -> bool {
+        tasks::runs(&task.command, args)
     }
 
     // Vim mode (`/vim`) names its insert mode first in the footer.
@@ -227,6 +239,25 @@ fn transcript_path(config: &Path, cwd: &str, session: &str) -> Option<PathBuf> {
 }
 
 impl Claude {
+    /// The conversation's background tasks. Those its records leave running but that started
+    /// before the agent's process did (a conversation resumed) are gone: they ended with the
+    /// process that ran them.
+    fn tasks(&self, transcript: &Path, process_started: f64) -> Vec<Task> {
+        let mut logs = self.task_logs.lock().unwrap_or_else(|e| e.into_inner());
+        let log = logs.entry(transcript.to_path_buf()).or_default();
+        log.update(transcript);
+        log.tasks()
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                if t.ended.is_none() && (t.started as f64) < process_started.floor() {
+                    t.ended = Some("gone".to_string());
+                }
+                t
+            })
+            .collect()
+    }
+
     fn subagents(&self, transcript: &Path) -> Vec<Subagent> {
         let dir = transcript.with_extension("").join("subagents");
         let Ok(entries) = fs::read_dir(&dir) else {

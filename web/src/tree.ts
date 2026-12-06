@@ -12,7 +12,8 @@ import { briefOf, chooseLabel, chosenLabel, editBrief, manageLabels, openDrawer,
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
-import type { Agent, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Template, Tree } from "./types";
+import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
+import type { Agent, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
 
 const OPEN_KEY = "mobimux.openGroups";
 /** Set once the user has swiped a row or put the tip away. */
@@ -249,6 +250,8 @@ function timeText(kind: string, since: number): string {
       return s < 60 ? "finished just now" : `finished ${span(s)} ago`;
     case "idle":
       return `idle · ${span(s)}`;
+    case "running":
+      return `running · ${span(s)}`;
     default:
       return clock(s);
   }
@@ -806,6 +809,9 @@ export function treeView(root: HTMLElement): () => void {
     const running = agent.subagents.filter((s) => !s.done);
     const finished = agent.subagents.filter((s) => s.done);
     const finishedId = `${pane.key}:finished`;
+    const tasksRunning = agent.tasks.filter((t) => !t.ended);
+    const tasksEnded = agent.tasks.filter((t) => t.ended).reverse();
+    const tasksId = `${pane.key}:tasks`;
     const working = agent.state === "working";
     const main = h(
       "a",
@@ -864,6 +870,7 @@ export function treeView(root: HTMLElement): () => void {
       gestures(main, pane, session, true),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
       ...running.map(subRow),
+      ...tasksRunning.map((t) => taskRow(pane.key, t, true)),
       ...(pane.asides ?? []).map(asideRow),
       finished.length
         ? h(
@@ -873,6 +880,37 @@ export function treeView(root: HTMLElement): () => void {
           )
         : null,
       ...(open.has(finishedId) ? finished.map(subRow) : []),
+      tasksEnded.length
+        ? h(
+            "button",
+            { class: "sub-toggle", onclick: () => (toggleGroup(tasksId), render()) },
+            `${open.has(tasksId) ? "▾" : "▸"} ${tasksEnded.length} ended background task${tasksEnded.length === 1 ? "" : "s"}`,
+          )
+        : null,
+      ...(open.has(tasksId) ? tasksEnded.map((t) => taskRow(pane.key, t, true)) : []),
+    );
+  }
+
+  /** A background task under its agent: what it is, how long it has run or how it ended, what it
+   * said last, and a stop button while it runs (not for agents only read). Opens the chat. */
+  function taskRow(key: string, t: Task, stoppable: boolean): HTMLElement {
+    return h(
+      "a",
+      { class: `row sub task ${t.ended ? "done" : "working"}`, href: `#/chat/${key}` },
+      h("span", { class: "sub-state" }, taskMark(t)),
+      h("span", { class: "kind" }, t.kind),
+      h(
+        "div",
+        { class: "task-text" },
+        h("span", { class: "row-title" }, t.description),
+        h(
+          "span",
+          { class: "task-news" },
+          t.ended ? `${taskEnd(t)}${t.latest ? ` · ${t.latest}` : ""}` : timed("span", "task-time", "running", t.started),
+          t.ended || !taskNews(t) ? "" : ` · ${taskNews(t)}`,
+        ),
+      ),
+      stoppable && !t.ended ? taskStopButton(key, t) : null,
     );
   }
 
@@ -902,6 +940,7 @@ export function treeView(root: HTMLElement): () => void {
             h("span", { class: "row-title" }, s.description),
           ),
         ),
+      ...a.tasks.filter((t) => !t.ended).map((t) => taskRow(o.key, t, false)),
     );
   }
 

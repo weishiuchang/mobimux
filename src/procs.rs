@@ -120,6 +120,39 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         })
 }
 
+/// A process's arguments, as it was started.
+pub fn args(pid: u32) -> Option<Vec<String>> {
+    platform::args(pid)
+}
+
+/// Ends a process and what it started, with SIGTERM: its whole process group when it leads one,
+/// else it and its descendants one by one (never a group it only belongs to, which may hold its
+/// parent).
+pub fn terminate(table: &ProcTable, pid: u32) -> std::io::Result<()> {
+    let id = libc::pid_t::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: getpgid and kill take a pid and touch no memory of ours.
+    let leads = unsafe { libc::getpgid(id) } == id;
+    let targets: Vec<libc::pid_t> = if leads {
+        vec![-id]
+    } else {
+        table
+            .subtree(pid)
+            .iter()
+            .filter_map(|p| libc::pid_t::try_from(p.pid).ok())
+            .collect()
+    };
+    for t in targets {
+        // SAFETY: as above.
+        if unsafe { libc::kill(t, libc::SIGTERM) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// When a process started, in seconds since the Unix epoch.
 pub fn start_unix_secs(start: u64) -> f64 {
     platform::start_unix_secs(start)

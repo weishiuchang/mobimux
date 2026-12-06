@@ -50,6 +50,8 @@ a shared helper to behave differently writes its own instead of changing the sha
    - `start_args` adds a label brief to the agent's instructions and sends it a first prompt, as
      its command line allows.
    - `aside_args` starts a read-only copy of a conversation, or None.
+   - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
+     its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).
    - `suggest_command` runs the agent's own program headless, with no tools and no saved session,
      reading the turn on stdin.
 3. Add it to `registry()` in `mod.rs`.

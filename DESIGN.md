@@ -184,6 +184,14 @@ commands; it is the terminal emulator, and mobimux never re-implements one.
   the screen to leave it (1 s at most, else give up), Esc again at least 500 ms after the first,
   then `i` to restore the mode. Otherwise one Esc. It runs in a task of its own, so the page's
   other messages are not held up.
+- **Stopping a background task** (`actions::stop_task`): only a task the plugin says is running.
+  The agent's direct children whose arguments the plugin's `runs_task` matches; the newest is the
+  task's. `procs::terminate` sends it SIGTERM: to its process group when it leads one (Claude Code
+  starts each task as a group leader), else to it and each descendant, never to a group it only
+  belongs to (that could be the agent's). Signalling the agent instead would quit it (measured:
+  SIGINT ends Claude Code), and ending only the command a turn runs makes the agent retry it. The
+  agent records the task as failed, so `App.stopped_tasks` remembers what mobimux stopped and the
+  monitor says "stopped" for it (in memory: the transcript cannot say who stopped it).
 
 ### Process tree
 
@@ -206,7 +214,7 @@ trait AgentPlugin: Send + Sync {
     fn matches(&self, p: &Proc) -> bool;
     fn command(&self) -> &'static str;             // what to run in a new session
     fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String>; // labels' brief, first prompt
-    fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents
+    fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents, tasks
     fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
     fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>; // fork, read-only
@@ -220,6 +228,7 @@ trait AgentPlugin: Send + Sync {
     fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
     fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
     fn insert_mode(&self, screen: &str) -> bool;  // a vim-style insert mode Esc would only leave
+    fn runs_task(&self, task: &Task, args: &[String]) -> bool; // which child process runs a task
     fn usage_note(&self) -> &'static str;          // where its token figures come from
 }
 
@@ -558,7 +567,7 @@ is unread.
   Headers from any other peer are ignored.
 - One channel per page carries JSON, at most 1 MiB per message. A page has at most one open view.
   Client → server (`t`): `chat {pane, sub}`, `older {before}`, `term {pane}`, `unview`, `fit {pane,
-  cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
+  cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
   `answer {pane, n, sig, text?}` (with `text`, the option that takes typed text), `dialog_move
   {pane, sig, back}` (a form's next or previous question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for
   none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
@@ -857,7 +866,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **App identity**: the manifest's `id` is `/mobimux`, not the default (the start URL, `/`), so an
   app installed earlier from the same address by another program is not taken for mobimux: Android
   would keep that app's name and icon.
-- **Installable**: a web app manifest and a service worker (`src/sw.ts`, built on its own into
+- **Installable**: a web app manifest (linked with `crossorigin="use-credentials"`: browsers fetch a
+  manifest without cookies otherwise, so a login in front of the address, such as Cloudflare Access,
+  would answer its login page instead and Chrome could only add a shortcut) and a service worker
+  (`src/sw.ts`, built on its own into
   `/sw.js` as one classic script by `serviceWorker` in `vite.config.ts`; only in a secure context)
   that caches the app's own files, never conversation data: `/assets/` cache first (their names
   change with their content), everything else network first, and the cache also when the network

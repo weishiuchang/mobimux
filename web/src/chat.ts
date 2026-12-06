@@ -18,7 +18,8 @@ import { confirmSheet, menuSheet } from "./sheet";
 import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize";
 import { agentIcon, currentTree, renameSession } from "./tree";
 import { sessionPage } from "./sessionpage";
-import type { AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Usage } from "./types";
+import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
+import type { AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
@@ -60,6 +61,7 @@ class ToolCard {
   private body: HTMLElement;
   private stat: HTMLElement;
   private subLink: HTMLElement;
+  private taskLine: HTMLElement;
   private built = false;
   result: ResultEv | null = null;
 
@@ -70,6 +72,7 @@ class ToolCard {
   ) {
     this.stat = h("span", { class: "tool-stat" }, "…");
     this.subLink = h("span", { class: "tool-sub" });
+    this.taskLine = h("div", { class: "tool-task", hidden: true });
     const head = h(
       "button",
       { class: "tool-head", onclick: () => this.toggle() },
@@ -78,7 +81,7 @@ class ToolCard {
       this.stat,
     );
     this.body = h("div", { class: "tool-body", hidden: true });
-    this.el = h("div", { class: "tool" }, head, this.subLink, this.body);
+    this.el = h("div", { class: "tool" }, head, this.subLink, this.taskLine, this.body);
   }
 
   setResult(r: ResultEv) {
@@ -97,6 +100,21 @@ class ToolCard {
         { class: `sub-link ${s.done ? "done" : "working"}`, href: `#/chat/${pane}/${s.id}` },
         `${s.done ? "✓" : "◐"} ${s.kind}: ${s.description || "subagent"} ›`,
       ),
+    );
+  }
+
+  /** The background task this call started: running (with a stop button unless `readOnly`) or
+   * how it ended, and what it said last. */
+  setTask(pane: string, t: Task | undefined, readOnly: boolean) {
+    this.taskLine.replaceChildren();
+    this.taskLine.hidden = !t;
+    if (!t) return;
+    this.taskLine.className = `tool-task ${t.ended ? "done" : "working"}`;
+    const said = taskNews(t);
+    this.taskLine.append(
+      h("span", { class: "task-mark" }, taskMark(t)),
+      h("span", { class: "task-news" }, `${t.ended ? taskEnd(t) : `${t.kind} running`}${said && said !== taskEnd(t) ? ` · ${said}` : ""}`),
+      !t.ended && !readOnly ? taskStopButton(pane, t) : "",
     );
   }
 
@@ -481,6 +499,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   // ---- events ----
   const subagentFor = (toolId: string) => meta?.agent?.subagents.find((s) => s.tool_use_id === toolId);
+  const taskFor = (toolId: string) => meta?.agent?.tasks.find((t) => t.tool_use_id === toolId);
 
   /** Turns by their prompt's event index, for their footers, and by element. */
   const turns = new Map<number, Turn>();
@@ -575,6 +594,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
             orphanResults.delete(ev.id);
           }
           card.setSubagent(pane, subagentFor(ev.id));
+          card.setTask(pane, taskFor(ev.id), readOnly);
           if (!this.run || body.lastElementChild !== this.run.el) {
             this.run = new Run();
             body.append(this.run.el);
@@ -1084,6 +1104,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   function updateMeta(m: ChatMeta) {
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
+    const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
     meta = m;
     const agent = m.agent;
     const subInfo = sub ? agent?.subagents.find((s) => s.id === sub) : undefined;
@@ -1108,6 +1129,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     setScreenMode(m.source === "screen");
     if (subagentsChanged) for (const [id, card] of cards) card.setSubagent(pane, subagentFor(id));
+    if (tasksChanged) for (const [id, card] of cards) card.setTask(pane, taskFor(id), readOnly);
     for (const t of turns.values()) renderFoot(t);
     if (!readOnly) for (const r of replies.values()) renderReplyFoot(r);
     renderAsideBar();

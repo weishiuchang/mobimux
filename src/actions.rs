@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::agents::AgentPlugin;
 use crate::app::App;
 use crate::monitor::{PaneRec, State, pane_key, reply_mark};
+use crate::procs::{self, ProcTable};
 use crate::screen::{self, DialogInput, Key};
 use crate::store::session_key;
 use crate::tmux::{self, Server};
@@ -276,6 +277,44 @@ impl Drop for Interrupting<'_> {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.key);
     }
+}
+
+/// Stops an agent's background task by ending its process (with what it started), as the
+/// agent's own task stop would. The agent then records how it ended.
+pub async fn stop_task(app: &Arc<App>, key: &str, id: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    let agent = rec.agent.context("No agent runs in that pane")?;
+    let task = agent
+        .located
+        .tasks
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+        .context("That task is not in the conversation")?;
+    if task.ended.is_some() {
+        bail!("That task has ended already");
+    }
+    let (plugin, agent_pid) = (agent.plugin.clone(), agent.process.0);
+    tokio::task::spawn_blocking(move || {
+        let table = ProcTable::scan();
+        let found = table
+            .all()
+            .filter(|p| p.ppid == agent_pid)
+            .filter(|p| procs::args(p.pid).is_some_and(|a| plugin.runs_task(&task, &a)))
+            .max_by_key(|p| p.start)
+            .map(|p| p.pid);
+        let Some(pid) = found else {
+            bail!("Its process was not found, so nothing was stopped");
+        };
+        tracing::info!(task = task.id, pid, "stopping a background task");
+        procs::terminate(&table, pid).context("Stopping its process")
+    })
+    .await??;
+    app.stopped_tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string());
+    Ok(())
 }
 
 /// Types raw bytes into the pane, as a terminal would.

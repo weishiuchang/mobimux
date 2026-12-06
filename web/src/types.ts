@@ -12,12 +12,30 @@ export interface Subagent {
   tool_use_id?: string;
 }
 
+/** Work an agent left running in the background: a shell command, or a watch on one. */
+export interface Task {
+  id: string;
+  kind: "shell" | "monitor";
+  description: string;
+  tool_use_id: string;
+  /** When it started: seconds since the epoch, by the server's clock. */
+  started: number;
+  /** How it ended (completed, failed, killed, stopped, expired, timed out, gone); null while it
+   * runs. */
+  ended: string | null;
+  /** What it said last: a watch's latest event, or how it ended. */
+  latest: string | null;
+  events: number;
+}
+
 export interface Agent {
   kind: string;
   title: string | null;
   state: State;
   source: "transcript" | "screen";
   subagents: Subagent[];
+  /** Background tasks: those running, and the latest that ended, oldest first. */
+  tasks: Task[];
   /** One line on what the agent did last. */
   preview: string | null;
   /** The question or permission prompt it waits on. */
