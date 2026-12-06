@@ -367,7 +367,8 @@ The real terminal of the pane, in the browser.
   was opened.
 - Typing goes straight to the pane. On a phone, a key bar above the keyboard offers the keys a phone
   lacks: Esc, Tab, Shift+Tab, Ctrl (which applies to the next key), the four arrows and Enter, and
-  ⌨ to bring the phone's keyboard up.
+  ⌨ to bring the phone's keyboard up. The keys share the bar's width, so all of them fit a phone
+  held upright (the bar scrolls sideways only on a screen too narrow for that).
 - The header: back (‹), which returns to the agent's chat (or the home page, for a pane with no
   agent); the session's name, which a tap renames; ⤡ to fit the window to this screen (sessions
   mobimux started); and 💬 to the agent's chat.

@@ -294,6 +294,9 @@ agents, so no test costs money or touches the user's agents.
 
 ## Terminal
 
+- Terminal key bar at 412 px wide (the stand-in release session in terminal mode): all ten keys
+  on screen, each at least 34 px wide, ⏎ and ⌨ drawn large; ⏎ presses. Before, ⏎ and ⌨ were past
+  the right edge.
 - Terminal mode: opens readable at the cursor; owned session resizing with rotation; attached
   session fitted by scaling; pinch and pan; scrollback by dragging; key bar.
 

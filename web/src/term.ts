@@ -37,8 +37,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
   const inner = h("div", { class: "term-inner" });
   const box = h("div", { class: "term-box" }, inner);
 
-  const keyBtn = (label: string, data: string, title?: string) =>
-    h("button", { title: title ?? label, onclick: () => sendKeys(data) }, label);
+  const keyBtn = (label: string, data: string, title?: string, cls?: string) =>
+    h("button", { class: cls, title: title ?? label, onclick: () => sendKeys(data) }, label);
   const ctrlBtn = h("button", { class: "toggle", title: "Ctrl: applies to the next key", onclick: () => setCtrl(!ctrl) }, "Ctrl");
   const keybar = h(
     "div",
@@ -51,8 +51,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
     keyBtn("↓", "\x1b[B", "Down"),
     keyBtn("←", "\x1b[D", "Left"),
     keyBtn("→", "\x1b[C", "Right"),
-    keyBtn("⏎", "\r", "Enter"),
-    h("button", { title: "Keyboard", onclick: () => term.focus() }, "⌨"),
+    keyBtn("⏎", "\r", "Enter", "glyph"),
+    h("button", { class: "glyph", title: "Keyboard", onclick: () => term.focus() }, "⌨"),
   );
   root.append(header, box, keybar);
 
