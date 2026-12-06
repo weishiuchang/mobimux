@@ -98,7 +98,8 @@ impl App {
             tree,
             refresh: Notify::new(),
             prompts: Mutex::default(),
-            queues: Mutex::default(),
+            // Saved beside the state file, so queued prompts outlive a restart.
+            queues: Mutex::new(Queues::open(&store.path().with_file_name("queues.json"))),
             interrupting: Mutex::default(),
             stopped_tasks: Mutex::default(),
             allowed_hosts,

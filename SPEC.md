@@ -745,7 +745,12 @@ An aside asks about one reply without steering the main conversation.
     Resume does not apply when the agent changed: edit or remove the prompts instead. A pane that
     closes drops its queue, with a notification naming the first prompt.
   - At most 20 prompts wait per pane. Queuing needs a connection to the server (unlike sending,
-    which waits for one). Restarting mobimux drops queued prompts.
+    which waits for one).
+  - **Queued prompts outlive a restart of mobimux** (an update, a crash) and go on by themselves:
+    nothing asks the user to resume. A queue whose agent is still the same process carries on;
+    one whose agent changed meanwhile holds, as above. A prompt that was being sent at that moment
+    counts as sent and is never typed twice: if it still waits in the agent's input box, Enter is
+    pressed, as after any prompt.
 - **Suggested prompts**: after a turn ends with a reply, while a chat of it is open, the agent's own
   program is asked once, in the background, for 3 likely next prompts, shown first in the chip row
   (marked ✦, dashed). A tap puts one in the composer to change or send: suggestions are model output

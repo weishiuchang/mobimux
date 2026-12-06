@@ -219,7 +219,11 @@ agents, so no test costs money or touches the user's agents.
   a queued prompt sends at once. Unit tests: a pause between tool calls sends nothing, one prompt
   per finished turn, a prompt that sets no work going lets the next go after 15 s, a failed turn
   holds until resumed with one note, another agent in the pane holds for good, a closed pane drops
-  its queue with a note.
+  its queue with a note; read back from `queues.json`, a queue keeps its prompts and numbering and
+  goes on unheld for the same agent, a head being sent at the restart counts as sent (handed to
+  the submit check once) and the next waits out the 15 s, and another agent there holds it. Live:
+  two prompts queued for a working stand-in are in `queues.json`, and after the test server
+  restarts the chat shows both, not held.
 - Suggested prompts, on a test server with a stand-in pi that logs each suggestion run (its
   command line, folder and stdin) and answers with four lines, one a saved prompt: Settings shows
   the switch on with its warning, and the ⚙ both default commands; the idle agent's chat shows

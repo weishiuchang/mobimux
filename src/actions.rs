@@ -105,6 +105,22 @@ pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &st
     Ok(true)
 }
 
+/// Sees through a prompt sent to the agent in pane `key` before mobimux restarted: Enter again if
+/// it still sits in the input box, as after any prompt.
+pub fn finish_prompt(app: &App, key: &str, text: &str) {
+    let Some(rec) = app.pane(key) else {
+        return;
+    };
+    if let Some(agent) = rec.agent {
+        tokio::spawn(confirm_submit(
+            agent.plugin,
+            rec.server,
+            rec.info.pane_id,
+            text.to_string(),
+        ));
+    }
+}
+
 /// Takes back a prompt the browser sent, unless it was typed already: returns whether it was.
 pub fn withdraw(app: &App, client: &str, seq: u64) -> bool {
     let was = app

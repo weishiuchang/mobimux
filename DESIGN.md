@@ -37,9 +37,9 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   survive mobimux restarts and live exactly as long as the session. Besides the store (labels and
   settings, which tmux cannot hold across reboots; see Store), mobimux writes only the passkey
   logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
-  subscribers, the last 10 connections (`devices.json`), uploads, and the
-  suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the last
-  theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
+  subscribers, the last 10 connections (`devices.json`), queued prompts (`queues.json`), uploads,
+  and the suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the
+  last theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
 ## Backend
 
@@ -424,8 +424,15 @@ page: no more than the terminal view already allows.
 
 ### Queue
 
-`queue.rs`, run after each monitor scan, in memory: per pane, the prompts, the agent process they
-were queued for, and whether held and why. A scan sends the head once the agent has
+`queue.rs`, run after each monitor scan: per pane, the prompts, the agent process they were queued
+for (pid and start time, which name one process across mobimux restarts), and whether held and
+why. Each change is written whole (`write_private`) to `queues.json` beside the state file,
+only when what it holds changed: the items, process, title, agent, hold, whether the agent worked
+since the last send, when that send was (ms since the epoch, so the 15 s wait carries over), and
+whether the head was being sent. The step that starts a send writes before it is typed. Read back
+at start, a queue goes on as it was; a head that was being sent is dropped as sent and handed to
+`actions::finish_prompt` (the submit check: Enter again while it sits in the input box). An
+unreadable file starts empty. A scan sends the head once the agent has
 been idle for 4 s, and, after a send, only once the agent worked and stopped again or 15 s passed
 without it working. Before sending after a turn it checks `failed`: set, the queue is held. A
 different process in the pane holds it too; a pane missing for 10 s drops it. Each hold makes a

@@ -4,15 +4,21 @@
 //!
 //! A queue is held, and the user notified, when sending could go wrong: the last turn failed (an
 //! error or an interruption), sending failed, or the pane's agent is no longer the process the
-//! prompts were queued for. Only the user resumes it. Queues live in memory: restarting mobimux
-//! drops them.
+//! prompts were queued for. Only the user resumes it.
+//!
+//! Queues are saved to a file at each change, so they outlive a restart of mobimux and go on by
+//! themselves: a queue whose agent is still the same process carries on, and one whose agent
+//! changed meanwhile is held by the usual check. A prompt that was being sent when mobimux stopped
+//! counts as sent (pasting it is one step), and is finished like any sent prompt: Enter is pressed
+//! again if it still sits in the agent's input box. None is typed twice.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::actions;
 use crate::app::App;
@@ -32,7 +38,7 @@ const MAX_ITEMS: usize = 20;
 /// The ledger name queued prompts are typed under, so none is typed twice.
 const CLIENT: &str = "queue";
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Queued {
     pub id: u64,
     pub text: String,
@@ -58,9 +64,51 @@ struct PaneQueue {
     worked: bool,
     idle_since: Option<Instant>,
     sent_at: Option<Instant>,
+    /// When the last prompt went, in milliseconds since the epoch: `sent_at` as saved.
+    sent_ms: Option<u64>,
     /// The head is being typed.
     sending: bool,
     missing_since: Option<Instant>,
+}
+
+/// A queue as saved.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct SavedQueue {
+    items: Vec<Queued>,
+    process: (u32, u64),
+    title: String,
+    agent: String,
+    held: Option<String>,
+    worked: bool,
+    sent_ms: Option<u64>,
+    /// Its head was being typed when the file was written.
+    sending: bool,
+}
+
+/// The queues file.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Saved {
+    next: u64,
+    panes: BTreeMap<String, SavedQueue>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// A note that `q`, the queue of `pane`, is held or given up.
+fn held_note(pane: &str, q: &PaneQueue, body: String) -> Note {
+    Note {
+        kind: Kind::Held,
+        pane: pane.to_string(),
+        title: q.title.clone(),
+        body,
+        agent: q.agent.clone(),
+        repeats_reply: false,
+        dialog: None,
+    }
 }
 
 /// A prompt to type now.
@@ -74,9 +122,128 @@ pub struct Send {
 pub struct Queues {
     panes: HashMap<String, PaneQueue>,
     next: u64,
+    /// The file they are saved in; none in tests.
+    file: Option<PathBuf>,
+    /// What the file holds, so it is written only when that changes.
+    written: Vec<u8>,
+    /// Writing the file failed last time: said once, until it works again.
+    write_failed: bool,
+    /// Prompts that were being sent when mobimux stopped, by pane: to see through.
+    unfinished: Vec<(String, String)>,
 }
 
 impl Queues {
+    /// The queues saved in `path` (none when it is missing or unreadable), saved there from then
+    /// on.
+    pub fn open(path: &Path) -> Self {
+        let saved: Saved = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let mut queues = Queues {
+            file: Some(path.to_path_buf()),
+            ..Queues::default()
+        };
+        queues.restore(saved, Instant::now(), now_ms());
+        queues
+    }
+
+    /// Takes the queues back from their file's contents, read at `now` (`wall` in milliseconds
+    /// since the epoch).
+    fn restore(&mut self, saved: Saved, now: Instant, wall: u64) {
+        self.next = saved.next;
+        for (key, s) in saved.panes {
+            if s.items.is_empty() {
+                continue;
+            }
+            self.next = self
+                .next
+                .max(s.items.iter().map(|i| i.id).max().unwrap_or(0));
+            let mut q = PaneQueue {
+                items: s.items.into(),
+                process: s.process,
+                title: s.title,
+                agent: s.agent,
+                held: s.held,
+                worked: s.worked,
+                idle_since: None,
+                // A prompt sent moments before the restart still has its time to be taken up.
+                sent_at: s
+                    .sent_ms
+                    .and_then(|ms| now.checked_sub(Duration::from_millis(wall.saturating_sub(ms)))),
+                sent_ms: s.sent_ms,
+                sending: false,
+                missing_since: None,
+            };
+            // Its head was being sent: it counts as sent, and the agent has its time to take it up.
+            if s.sending
+                && let Some(head) = q.items.pop_front()
+            {
+                q.sent_at = Some(now);
+                q.sent_ms = Some(wall);
+                q.worked = false;
+                self.unfinished.push((key.clone(), head.text));
+            }
+            self.panes.insert(key, q);
+        }
+    }
+
+    /// The prompts that were being sent when mobimux stopped, by pane, once: `run` sees them
+    /// through.
+    pub fn take_unfinished(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.unfinished)
+    }
+
+    /// What the file holds for the queues as they are.
+    fn saved(&self) -> Saved {
+        Saved {
+            next: self.next,
+            panes: self
+                .panes
+                .iter()
+                .filter(|(_, q)| !q.items.is_empty())
+                .map(|(key, q)| {
+                    let s = SavedQueue {
+                        items: q.items.iter().cloned().collect(),
+                        process: q.process,
+                        title: q.title.clone(),
+                        agent: q.agent.clone(),
+                        held: q.held.clone(),
+                        worked: q.worked,
+                        sent_ms: q.sent_ms,
+                        sending: q.sending,
+                    };
+                    (key.clone(), s)
+                })
+                .collect(),
+        }
+    }
+
+    /// Writes the queues to their file, if what it holds has changed.
+    fn save(&mut self) {
+        let Some(path) = &self.file else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&self.saved()) else {
+            return;
+        };
+        if bytes == self.written {
+            return;
+        }
+        match crate::store::write_private(path, &bytes) {
+            Ok(()) => {
+                self.written = bytes;
+                self.write_failed = false;
+            }
+            Err(e) => {
+                if !self.write_failed {
+                    tracing::warn!(path = %path.display(), "queued prompts not saved: {e:#}");
+                }
+                self.write_failed = true;
+            }
+        }
+    }
+
     /// Queues `text` for the agent in `pane`.
     pub fn add(&mut self, pane: &str, rec: &PaneRec, text: &str) -> Result<u64> {
         let Some(agent) = &rec.agent else {
@@ -102,6 +269,7 @@ impl Queues {
                 worked: agent.state != State::Idle,
                 idle_since: None,
                 sent_at: None,
+                sent_ms: None,
                 sending: false,
                 missing_since: None,
             });
@@ -116,7 +284,9 @@ impl Queues {
             id: self.next,
             text: text.to_string(),
         });
-        Ok(self.next)
+        let id = self.next;
+        self.save();
+        Ok(id)
     }
 
     pub fn view(&self, pane: &str) -> Option<View> {
@@ -138,7 +308,9 @@ impl Queues {
         let Some(at) = q.items.iter().position(|i| i.id == id) else {
             bail!("That prompt was sent already");
         };
-        Ok(q.items.remove(at).map(|i| i.text).unwrap_or_default())
+        let text = q.items.remove(at).map(|i| i.text).unwrap_or_default();
+        self.save();
+        Ok(text)
     }
 
     /// Lets a held queue go on, once the agent is the one it was queued for.
@@ -153,6 +325,7 @@ impl Queues {
         // The failed turn is what held it: only a later turn counts.
         q.worked = false;
         q.idle_since = None;
+        self.save();
         Ok(())
     }
 
@@ -176,15 +349,7 @@ impl Queues {
             if q.items.is_empty() {
                 return false;
             }
-            let note = |q: &PaneQueue, body: String| Note {
-                kind: Kind::Held,
-                pane: key.clone(),
-                title: q.title.clone(),
-                body,
-                agent: q.agent.clone(),
-                repeats_reply: false,
-                dialog: None,
-            };
+            let note = |q: &PaneQueue, body: String| held_note(key, q, body);
             let Some(rec) = panes.get(key) else {
                 let since = *q.missing_since.get_or_insert(now);
                 if now.duration_since(since) < GONE_AFTER {
@@ -249,6 +414,8 @@ impl Queues {
             }
             true
         });
+        // Written before any of `sends` is typed, so a restart meanwhile knows it was under way.
+        self.save();
         (sends, notes)
     }
 
@@ -256,29 +423,25 @@ impl Queues {
     fn sent(&mut self, pane: &str, id: u64, result: &Result<bool>, now: Instant) -> Option<Note> {
         let q = self.panes.get_mut(pane)?;
         q.sending = false;
-        match result {
+        let note = match result {
             Ok(_) => {
                 q.items.retain(|i| i.id != id);
                 q.sent_at = Some(now);
+                q.sent_ms = Some(now_ms());
                 q.worked = false;
                 q.idle_since = None;
                 None
             }
             Err(e) => {
                 let why = format!("sending failed: {e}");
-                let note = Note {
-                    kind: Kind::Held,
-                    pane: pane.to_string(),
-                    title: q.title.clone(),
-                    body: format!("Queue held: {why}. {}.", waiting(q.items.len())),
-                    agent: q.agent.clone(),
-                    repeats_reply: false,
-                    dialog: None,
-                };
+                let body = format!("Queue held: {why}. {}.", waiting(q.items.len()));
+                let note = held_note(pane, q, body);
                 q.held = Some(why);
                 Some(note)
             }
-        }
+        };
+        self.save();
+        note
     }
 }
 
@@ -291,6 +454,11 @@ fn waiting(n: usize) -> String {
 
 /// Runs a scan's step: types what is due and sends the notes.
 pub fn run(app: &Arc<App>, panes: &HashMap<String, PaneRec>) {
+    // Prompts being sent when mobimux last stopped: Enter again if one still waits to be sent.
+    for (pane, text) in app.queues().take_unfinished() {
+        tracing::info!(pane, "finishing a queued prompt sent as mobimux stopped");
+        actions::finish_prompt(app, &pane, &text);
+    }
     let (sends, notes) = app.queues().step(panes, Instant::now());
     notify(app, notes);
     for s in sends {
@@ -495,6 +663,93 @@ mod tests {
         // Emptied, it starts afresh for the agent there now.
         q.add("p", &other, "more").unwrap();
         assert!(q.view("p").unwrap().held.is_none());
+    }
+
+    #[test]
+    fn queues_outlive_a_restart() {
+        let path =
+            std::env::temp_dir().join(format!("mobimux-queues-{}/queues.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut q = Queues::open(&path);
+        let a = q.add("p", &rec(State::Working, P, None), "first").unwrap();
+        q.add("p", &rec(State::Working, P, None), "second").unwrap();
+        // Read back: the same prompts, and new ones numbered after them.
+        let mut back = Queues::open(&path);
+        assert_eq!(back.view("p"), q.view("p"));
+        assert_eq!(
+            back.add("p", &rec(State::Working, P, None), "third")
+                .unwrap(),
+            a + 2
+        );
+        // The same agent, finished: it goes on, sending the first.
+        back.step(&scan(rec(State::Idle, P, None)), at(0));
+        let (sends, notes) = back.step(&scan(rec(State::Idle, P, None)), at(5));
+        assert_eq!(
+            sends.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert!(notes.is_empty());
+        // Stopped while sending it: it counts as sent, to be seen through, and the queue goes on
+        // without the user: the next waits for the agent to take the first up.
+        let mut after = Queues::open(&path);
+        assert_eq!(
+            after.take_unfinished(),
+            [("p".to_string(), "first".to_string())]
+        );
+        assert!(after.take_unfinished().is_empty());
+        let view = after.view("p").unwrap();
+        assert!(view.held.is_none());
+        assert_eq!(
+            view.items
+                .iter()
+                .map(|i| i.text.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "third"]
+        );
+        let (sends, notes) = after.step(&scan(rec(State::Idle, P, None)), Instant::now());
+        assert!(sends.is_empty() && notes.is_empty());
+        let soon = Instant::now() + SETTLE;
+        assert!(
+            after
+                .step(&scan(rec(State::Idle, P, None)), soon)
+                .0
+                .is_empty()
+        );
+        let (sends, _) = after.step(&scan(rec(State::Idle, P, None)), Instant::now() + PICKUP);
+        assert_eq!(
+            sends.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(),
+            ["second"]
+        );
+        // Another agent in the pane by then: held by the usual check.
+        let mut q = Queues::default();
+        q.restore(
+            Saved {
+                next: 1,
+                panes: BTreeMap::from([(
+                    "p".to_string(),
+                    SavedQueue {
+                        items: vec![Queued {
+                            id: 1,
+                            text: "x".into(),
+                        }],
+                        process: P,
+                        title: "alpha".into(),
+                        agent: "pi".into(),
+                        held: None,
+                        worked: true,
+                        sent_ms: None,
+                        sending: false,
+                    },
+                )]),
+            },
+            t0,
+            0,
+        );
+        let (_, notes) = q.step(&scan(rec(State::Idle, (11, 5), None)), t0);
+        assert!(notes[0].body.contains("the agent in this pane changed"));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
