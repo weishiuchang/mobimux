@@ -70,6 +70,19 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
+/// The process's arguments, as it was started.
+pub fn args(pid: u32) -> Option<Vec<String>> {
+    let mut buf = Vec::new();
+    let raw = procargs(pid_t(pid)?, &mut buf)?;
+    Some(
+        split_procargs(raw)?
+            .argv
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect(),
+    )
+}
+
 /// One variable from the process's environment as it was at exec.
 pub fn env_var(pid: u32, key: &str) -> Option<String> {
     let mut buf = Vec::new();

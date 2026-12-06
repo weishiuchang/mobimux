@@ -30,6 +30,30 @@ pub struct Subagent {
     pub transcript: PathBuf,
 }
 
+/// Work an agent left running in the background, a shell command or a watch on one, as its records
+/// tell it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Task {
+    pub id: String,
+    /// `shell` or `monitor`.
+    pub kind: &'static str,
+    pub description: String,
+    /// The tool call that started it, so chat can show it in place.
+    pub tool_use_id: String,
+    /// When it started, in seconds since the epoch.
+    pub started: u64,
+    /// How it ended (`completed`, `failed`, `killed`, `stopped`, `expired`, `timed out`, or
+    /// `gone`: its agent's process is a later one); None while it runs.
+    pub ended: Option<String>,
+    /// What it said last: a watch's latest event, or how it ended.
+    pub latest: Option<String>,
+    /// How many events it reported.
+    pub events: u32,
+    /// What it runs, which finds its process.
+    #[serde(skip)]
+    pub command: String,
+}
+
 /// What the agent itself reports about whether it is busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reported {
@@ -45,6 +69,8 @@ pub struct Located {
     pub title: Option<String>,
     pub reported: Option<Reported>,
     pub subagents: Vec<Subagent>,
+    /// Its background tasks, oldest first.
+    pub tasks: Vec<Task>,
 }
 
 /// What a plugin sees of an agent process.
@@ -109,6 +135,11 @@ pub trait AgentPlugin: Send + Sync {
     /// What the agent shows below its input box: its mode, notices, model, tokens.
     fn footer(&self, _screen: &str) -> Vec<String> {
         Vec::new()
+    }
+    /// Whether the process with these arguments, a child of the agent's, runs `task`: the one
+    /// stopping the task ends. By default none, so tasks cannot be stopped.
+    fn runs_task(&self, _task: &Task, _args: &[String]) -> bool {
+        false
     }
     /// Whether the agent's input box is in a vim-style insert mode on this screen. There Esc only
     /// leaves the mode, so interrupting takes a second Esc, and mobimux enters the mode again

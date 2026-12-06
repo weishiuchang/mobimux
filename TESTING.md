@@ -89,6 +89,15 @@ agents, so no test costs money or touches the user's agents.
   `-- INSERT --`.
 - A Claude Code idle with a background task (its session file says `shell`) shows idle, not
   working. Unit test: each `status` value's state.
+- Background tasks, on a test server with a real Claude Code (`--model haiku`) asked to start a
+  background loop and a Monitor: both show under the agent with counting times and the watch's
+  latest event and count; the chat shows both on their tool calls; stopping the shell from the
+  home page (after the confirmation) ends it within 2 s and it folds under "ended background
+  tasks" as stopped; the same for the watch; the agent shows idle meanwhile. Against the user's
+  own 12 MB transcript: every task, with how it ended, read in about 20 ms; the running watch's
+  process found by its command. Unit tests (`claude/tasks.rs`): a shell and a watch start,
+  report and end; a call run in the foreground is no task; expired, stopped and timed-out
+  watches; reading goes on from where it stopped and waits for whole lines; the process match.
 - Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet.
 - The chevron appears when scrolled up and goes back to the latest message.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box

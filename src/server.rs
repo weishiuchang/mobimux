@@ -590,6 +590,11 @@ enum In {
     Interrupt {
         pane: String,
     },
+    /// Stops one of the agent's background tasks.
+    TaskStop {
+        pane: String,
+        task: String,
+    },
     Prompt {
         pane: String,
         client: String,
@@ -1291,6 +1296,12 @@ async fn handle(
             if let Err(e) = actions::keys(app, &pane, &data).await {
                 reply(failed(e)).await;
             }
+        }
+        In::TaskStop { pane, task } => {
+            if let Err(e) = actions::stop_task(app, &pane, &task).await {
+                reply(failed(e)).await;
+            }
+            app.refresh.notify_one();
         }
         // Takes seconds, waiting for the agent to stop: the page's other messages go on meanwhile.
         In::Interrupt { pane } => {

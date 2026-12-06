@@ -25,6 +25,17 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   stored once), and after some compactions only there. Every content block is keyed (tool call and
   result by id, text and thinking by content), so a block shown from one kind of record is never
   shown again from the other.
+- **Background tasks** (`tasks.rs`): from the transcript, read on from where the last look stopped
+  (12 MB in about 20 ms the first time), parsing only lines that may concern a task. A `Bash` call
+  whose result has `toolUseResult.backgroundTaskId` (run in the background, or sent there with
+  Ctrl+B) is a shell task; a `Monitor` call whose result has `toolUseResult.taskId` a watch.
+  `<task-notification>` messages, queued as `queue-operation` `enqueue` records, report: `<status>`
+  (completed, failed, killed, stopped) ends a task with its `<summary>`; `<event>` is a watch's
+  news, and a bracketed one (`[Monitor expired …]`, `[Monitor timed out …]`, `[Monitor stopped …]`)
+  ends it. A successful `TaskStop` result stops one. A task left running that started before the
+  agent's process did (a resumed conversation) is gone. Claude Code runs each through
+  `bash -c '… eval '<command>' …'` (single quotes inside as `'"'"'`), in a process group of its
+  own: `runs_task` finds it by that text.
 - **Aside**: `--resume <sessionId> --fork-session --permission-mode plan <prompt>`. The fork gets a
   new session id and transcript; plan mode keeps it from editing or running commands. (Claude Code
   also has a hidden `--resume-session-at <message id>` that truncates at a turn, but only in print

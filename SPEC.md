@@ -74,6 +74,8 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - **Agent**: a supported coding-agent program running in a pane (Claude Code, pi).
 - **Subagent**: a helper an agent starts inside its own process (for example Claude Code's Task
   agents). It has no pane of its own.
+- **Background task**: work an agent left running while it goes on or waits: a shell command, or
+  a watch on one that reports events (Claude Code's background commands and monitors).
 - **Transcript**: the conversation record an agent writes to disk as it works.
 - **Server**: one running mobimux, on one machine. A user may run several (one per machine) and
   switch between them.
@@ -158,6 +160,15 @@ Archived sessions fold at the end. Grouped:
 - Each subagent row, nested under its agent, shows its kind, description, and whether it is still
   running. Finished subagents fold under their running siblings. What the user unfolded stays
   unfolded on that device.
+- Each running background task shows the same way under its agent: shell or monitor, its
+  description, how long it has run (counting), and a watch's latest event with how many it has
+  reported. A stop button beside it ends the task once the user confirms; the agent is told the
+  task ended and goes on. Ended tasks (the latest 20) fold under "ended background tasks", each
+  with how it ended: completed, failed (with the agent's reason), stopped, expired, or ended with
+  its agent (when the agent restarted). A task stopped from mobimux says "stopped" (until mobimux
+  restarts; the agent itself records it as failed). Tapping one opens the agent's chat. Agents
+  outside tmux show their running tasks, without a stop button. An agent idle with only
+  background tasks running counts as idle.
 - Panes running something other than a supported agent (a shell, an editor) are folded under
   "other panes"; they open in terminal mode only.
 - The page updates live as agents start, change state, and exit, and as subagents come and go,
@@ -361,6 +372,8 @@ agents in tmux).
   screen.
 - **Subagents** appear on the tool call that started them, as a link with their description and
   state, opening the subagent's own conversation (read only).
+- **Background tasks** show on the tool call that started them: running (with a watch's latest
+  event and a stop button, as on the home page) or how they ended.
 - **Compactions, slash commands, background task updates and branch summaries** show as small
   notes in the flow of the conversation.
 - **Errors**: when the agent's request fails (a rate limit, an overloaded or unreachable API), the
@@ -813,6 +826,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   before and after the conversation is compacted.
 - Subagents listed on the home page and in chat, live and finished, each with its own
   conversation.
+- Background commands and monitors listed on the home page and in chat, running and ended, and
+  stopped from there.
 - Its working, waiting and idle states come from what Claude Code itself reports.
 
 ### pi

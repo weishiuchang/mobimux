@@ -11,7 +11,7 @@ use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::agents::kit::one_line;
-use crate::agents::{AgentPlugin, Ev, INTERRUPTED, LocateCtx, Located, Reported, Subagent};
+use crate::agents::{AgentPlugin, Ev, INTERRUPTED, LocateCtx, Located, Reported, Subagent, Task};
 use crate::app::App;
 use crate::notify;
 use crate::procs::{self, ProcTable};
@@ -313,10 +313,11 @@ async fn scan(
         let agent = match (f.agent, located) {
             (Some((plugin, proc, cwd)), Some((located, tail))) => {
                 // The agent's own name for the conversation, else the title its file names.
-                let located = Located {
+                let mut located = Located {
                     title: located.title.or(tail.title.clone()),
                     ..located
                 };
+                stopped_here(app, &mut located.tasks);
                 let (text, fresh) = text.unwrap_or_default();
                 let hash = hash_str(&text);
                 let track = screens.entry(f.key.clone()).or_insert(ScreenTrack {
@@ -727,6 +728,8 @@ pub struct TreeAgent {
     /// `transcript` or `screen`: where chat mode reads the conversation from.
     pub source: &'static str,
     pub subagents: Vec<Subagent>,
+    /// Its background tasks: those running, and the latest that ended.
+    pub tasks: Vec<Task>,
     pub preview: Option<String>,
     /// The question or permission prompt it waits on, for the home page's Needs you list.
     pub dialog: Option<Dialog>,
@@ -737,6 +740,36 @@ pub struct TreeAgent {
     pub active_since: u64,
     /// Idle with a reply the user has not seen.
     pub unread: bool,
+}
+
+/// Says "stopped" for the tasks mobimux stopped that ended after: their agents record a failure.
+fn stopped_here(app: &App, tasks: &mut [Task]) {
+    let stopped = app.stopped_tasks.lock().unwrap_or_else(|e| e.into_inner());
+    for t in tasks
+        .iter_mut()
+        .filter(|t| t.ended.is_some() && stopped.contains(&t.id))
+    {
+        t.ended = Some("stopped".to_string());
+        t.latest = Some("Stopped from mobimux".to_string());
+    }
+}
+
+/// How many ended background tasks the page is told of, the latest.
+const TASKS_ENDED_SHOWN: usize = 20;
+
+/// The tasks the page is told of: every one running, and the latest ended ones, oldest first.
+fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
+    let ended = tasks.iter().filter(|t| t.ended.is_some()).count();
+    let mut skip = ended.saturating_sub(TASKS_ENDED_SHOWN);
+    tasks
+        .iter()
+        .filter(|t| {
+            let drop = t.ended.is_some() && skip > 0;
+            skip -= usize::from(drop);
+            !drop
+        })
+        .cloned()
+        .collect()
 }
 
 impl TreeAgent {
@@ -751,6 +784,7 @@ impl TreeAgent {
                 "screen"
             },
             subagents: a.located.subagents.clone(),
+            tasks: shown_tasks(&a.located.tasks),
             preview: a.preview.clone(),
             dialog: a.dialog.clone(),
             context: a.context,

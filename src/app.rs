@@ -35,6 +35,9 @@ pub struct App {
     queues: Mutex<Queues>,
     /// The panes whose agents are being interrupted: a press meanwhile does nothing.
     pub interrupting: Mutex<HashSet<String>>,
+    /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
+    /// process was ended), so mobimux says what happened. Forgotten on restart.
+    pub stopped_tasks: Mutex<HashSet<String>>,
     /// Host names the server answers to, besides the loopback ones.
     pub allowed_hosts: Vec<String>,
     /// Whether requests from the public internet, through Tailscale Funnel, are answered.
@@ -97,6 +100,7 @@ impl App {
             prompts: Mutex::default(),
             queues: Mutex::default(),
             interrupting: Mutex::default(),
+            stopped_tasks: Mutex::default(),
             allowed_hosts,
             allow_funnel,
             store,
