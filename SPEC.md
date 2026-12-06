@@ -181,8 +181,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: shows **Label**, **Pin** (**Unpin** for a pinned session), **Rename** and
-    **End** behind the row; a tap on one does it (End after a confirmation), a tap anywhere else
+  - **Swipe left**: shows **New**, **Pin** (**Unpin** for a pinned session), **Rename** and
+    **End** behind the row. **New** starts another session like it at once, as + does: its agent
+    (or a shell, for another pane) in its folder, with its labels; a tap on one does it (End after a confirmation), a tap anywhere else
     closes them. The row stays open when the page updates.
   - **Swipe right** (agents only): opens its chat with the keyboard up, to reply.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
@@ -223,7 +224,14 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     session once; agent actions reach every selected agent row.
 - **A long press on an aside's row** offers to open it or delete it (ending its session), after a
   confirmation.
-- A large **+** button at the bottom right starts a new agent or shell.
+- A large **+** button at the bottom right starts a new agent or shell in one tap: what this
+  device started last (its program, folder and labels; not its name or first prompt), at once,
+  opening its chat (a shell's terminal) as any start does. **Holding** it (or a right click) opens
+  the start sheet instead, as does a tap when this device has started nothing yet or the program
+  it started last is no longer installed.
+- **Starting at once** (+, or New on a row) shows "Started claude in ~/projects/mobimux" for 8
+  seconds with **Change**, which ends the new session and opens the start sheet filled in with it
+  (on the home page), and **Undo**, which ends it and returns to the home page.
 - **When no agent runs** in the user's tmux (and none outside it), the page says so and what
   mobimux does: start an agent here and talk to it like a chat; agents started by hand in tmux on
   this machine show up by themselves within a few seconds. It offers one-tap starts: the user's
@@ -250,9 +258,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 
 ### Labels
 
-- The user gives each session any number of labels from its menu or its swipe actions (ticks
-  existing ones, or names a new one), or by dragging its row onto a label chip; several sessions
-  at once from selection mode.
+- The user gives each session any number of labels from its menu (ticks existing ones, or names
+  a new one), or by dragging its row onto a label chip; several sessions at once from selection
+  mode.
 - **Label chips**, under the header whenever there are labels: **All**, every label, and **No
   label**, each with how many sessions it has, then ✎ (Create/edit labels). They scroll sideways
   and stay in place while the list scrolls. A tap shows only those sessions (a tap on the chosen

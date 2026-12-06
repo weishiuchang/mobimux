@@ -730,11 +730,17 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since redrawing would
   take the row from under the gesture. The label chips (`.label-bar`) sit between the header and the
   scrolling list. The welcome's recent starts are `mobimux.recentStarts` in localStorage, the rows
-  tip's dismissal `mobimux.tipRows`, the program and folder started last (filled in first in the
-  start sheet) `mobimux.lastStart` (`{agent, dir}`). The start sheet (`openNew`) sends `create` with the ticked labels and the
-  prompt, shows `instructionsOf` the labels (`labels.ts`, from the tree's `instructions`), and saves
-  templates with `template_save`. `attachCommand` builds the `tmux attach` line from the tree (`-L`
-  for a server other than `default`, the pane label as target, quoted for the shell when needed);
+  tip's dismissal `mobimux.tipRows`, the program, folder and labels started last (what + starts
+  again, and what the start sheet fills in first) `mobimux.lastStart` (`{agent, dir, labels}`).
+  `startNow` (+ and a row's New) sends `create` as the sheet does, then waits up to 30 s for the
+  `created` of that agent (or an `error`) to show `actionToast` (`dom.ts`) with Change and Undo;
+  both send `kill` for the new pane. Change opens the sheet through `openStartSheet` when the home
+  page is shown, else keeps the fill in `pendingSheet` and goes home, where the view opens it once
+  it has a tree. The + button's hold is its own timer (450 ms, as a row's), and a click after a hold
+  is eaten. The start sheet (`openNew`) sends `create` with the ticked labels and the prompt, shows
+  `instructionsOf` the labels (`labels.ts`, from the tree's `instructions`), and saves templates
+  with `template_save`. `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
+  server other than `default`, the pane label as target, quoted for the shell when needed);
   `continueOnComputer` copies it.
 - **Row gestures** (`rowgestures.ts`): pointer events, with window listeners for the rest of a
   press. A press past 10 px sideways (1.2 × more than down, not within 24 px of the screen's side)

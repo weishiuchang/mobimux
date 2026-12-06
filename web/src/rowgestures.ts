@@ -7,7 +7,7 @@ import { replyIcon, tagIcon } from "./icons";
 export interface RowAction {
   label: string;
   icon: Node;
-  /** Styles the button: `label`, `archive`, `rename` or `end`. */
+  /** Styles the button: `new`, `pin`, `rename` or `end`. */
   kind: string;
   run: () => void;
 }

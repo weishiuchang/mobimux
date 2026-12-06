@@ -124,9 +124,9 @@
 :root[data-theme="8bit"] .msg.typing .stop,
 :root[data-theme="8bit"] .danger-btn { background-color: #ff8fa6 !important; color: var(--text) !important; }
 :root[data-theme="8bit"] .fab { box-shadow: var(--bevel), 5px 5px 0 var(--line); }
-/* A swiped row's actions keep their own colours: sky, butter, lilac, and End in the danger pink. */
+/* A swiped row's actions keep their own colours: mint, butter, lilac, and End in the danger pink. */
 :root[data-theme="8bit"] .swipe-act { color: var(--text) !important; }
-:root[data-theme="8bit"] .swipe-act.label { background-color: var(--sky) !important; }
+:root[data-theme="8bit"] .swipe-act.new { background-color: var(--mint) !important; }
 :root[data-theme="8bit"] .swipe-act.pin { background-color: var(--butter) !important; }
 :root[data-theme="8bit"] .swipe-act.rename { background-color: var(--lilac) !important; }
 :root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }

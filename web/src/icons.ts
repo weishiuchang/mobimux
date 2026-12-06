@@ -89,6 +89,8 @@ export const laptopIcon = () => icon(["M5 5h14v10H5z", "M2.5 19h19"]);
 export const powerIcon = () => icon(["M12 3v8", "M7.5 6.5a7 7 0 1 0 9 0"]);
 /** A circular arrow: clear the session and start over. */
 export const clearIcon = () => icon(["M4.5 12a7.5 7.5 0 1 0 2.2 -5.3", "M4 4v4h4"]);
+/** A plus: start a new one. */
+export const plusIcon = () => icon(["M12 5v14M5 12h14"]);
 export const pinIcon = () => icon(["M9 3h6l-1 6 4 4H6l4-4z", "M12 13v8"]);
 
 /** A box with a lid: archive a session. */

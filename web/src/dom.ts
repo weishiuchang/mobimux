@@ -47,6 +47,34 @@ export function toast(text: string, kind: "info" | "error" = "info") {
   setTimeout(() => t.remove(), kind === "error" ? 6000 : 3000);
 }
 
+/** A message with buttons (such as Undo), up for 8 s so there is time to tap one. A tap runs its
+ * action and takes the message away. */
+export function actionToast(text: string, actions: { label: string; run: () => void }[]) {
+  const box = document.getElementById("toasts");
+  if (!box) return;
+  const t: HTMLElement = h(
+    "div",
+    { class: "toast with-actions", role: "status" },
+    h("span", { class: "toast-text" }, text),
+    ...actions.map((a) =>
+      h(
+        "button",
+        {
+          type: "button",
+          class: "toast-act",
+          onclick: () => {
+            t.remove();
+            a.run();
+          },
+        },
+        a.label,
+      ),
+    ),
+  );
+  box.append(t);
+  setTimeout(() => t.remove(), 8000);
+}
+
 /** A length of time in seconds, to the minute past an hour: "4m 12s", "3h 5m", "2d 4h". */
 export function duration(s: number): string {
   const d = Math.floor(s / 86400);
