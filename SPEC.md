@@ -197,14 +197,30 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - Until the user swipes a row or taps **Got it**, a tip above the groups says what these do.
 - **Selection mode**, for acting on several sessions at once: a selected row is outlined and tinted;
   a tap selects or unselects a row instead of opening it, and rows do not swipe. A bar takes the
-  header's place, and the + button hides: ✕ (leave), how many sessions are selected, **Label**,
-  **End** and ⋯. **Label** picks labels for all of them: a label some have and others not starts
-  half-ticked and, left so, stays as it is on each. **End** ends them all after one confirmation
-  that names them (and those mobimux did not start). ⋯ offers **Select all shown**, **Pin to the
-  top** (**Unpin** when all are pinned), **Archive** (**Unarchive** when all are archived), and for
-  one session, **Rename session**, **Copy folder path** and **Continue on the computer**. Selection
-  mode ends after Label, End or a drop, when the last row is unselected or its sessions end, and on
-  ✕ or the phone's back gesture. Two rows of one session count as that session once.
+  header's place, and the + button hides: ✕ (leave), how many sessions are selected, then each
+  action as its icon over its name: **Label**, **Pin** (**Unpin** when all are pinned),
+  **Archive** (**Unarchive** when all are archived), **End**, and ⋯.
+  - **Label** picks labels for all of them: a label some have and others not starts half-ticked
+    and, left so, stays as it is on each.
+  - **Pin** and **Archive** pin or archive every selected session (or, when all already are, take
+    it away).
+  - **End** ends them all after one confirmation that names them (and those mobimux did not
+    start).
+  - ⋯ offers **Select all shown**; for selected agents, **Send a prompt…** and **Reload
+    harness…**; and for one session, **Rename session**, **Copy folder path** and **Continue on
+    the computer**.
+  - **Send a prompt…** opens a box for any prompt or command (such as `/compact`), with the saved
+    prompts as chips under it that fill the box, to send as is or change. It names the agents it
+    goes to, and sends to each: **When each finishes** (the default) queues it, as holding ➤ does,
+    so each agent gets it once its turn ends (an idle one at once) after anything already queued;
+    **Send now** sends it at once, which steers a working agent.
+  - **Reload harness…**, after one confirmation that names the agents (and those it leaves out,
+    which run no agent that can reload), queues each agent's reload command, as the session page's
+    Reload harness does.
+  - A queue that refuses a prompt (it is full, or its agent changed) says so, naming the session.
+  - Selection mode ends after any of these actions or a drop, when the last row is unselected or
+    its sessions end, and on ✕ or the phone's back gesture. Two rows of one session count as that
+    session once; agent actions reach every selected agent row.
 - **A long press on an aside's row** offers to open it or delete it (ending its session), after a
   confirmation.
 - A large **+** button at the bottom right starts a new agent or shell.
