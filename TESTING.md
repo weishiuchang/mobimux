@@ -27,6 +27,9 @@ agents, so no test costs money or touches the user's agents.
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
   Recent change is one list; the choice is kept after a reload.
+- Picked labels show in every theme: in the start sheet, a ticked label's background differs
+  from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
+  contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
   until Start; a row's swipe shows New, Pin, Rename, End, and New opens the sheet filled in with its
