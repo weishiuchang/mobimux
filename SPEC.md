@@ -475,26 +475,31 @@ agents in tmux).
   compaction it shows "–" until the next reply; when the model's window is not known it shows the
   tokens instead ("352k"). It shows only for conversations read from a transcript, once there is a
   reply. Tapping it opens **Context and tokens**:
-  - How full the context is, in tokens of the window.
-  - **Time**: **Up**, how long the tmux session has existed (counting while open; not for agents
-    outside tmux), and **Working**, the time the agent spent on its turns in this conversation,
-    from each prompt to the last thing it recorded before the next prompt. Time between turns does
-    not count; time waiting on the user's answer to a question within a turn does. Working is read
-    from the conversation's file, so it survives mobimux restarts, and spans every session that
-    continued the conversation.
-  - An estimate of what the session has used: requests to the model, tokens read fresh, read from
-    the cache, written to the cache and written by the model, their sum, **Tokens per turn**, the
-    cost when the agent records one (pi does, Claude Code does not), and the model. pi's count
-    includes every branch of the conversation. Requests the agent makes on its own, and subagents'
-    work, may be missing.
-  - **Tokens per turn** is the latest finished turn (from one prompt to the next; while the agent
-    is on a turn, the one before it; "None finished yet" before one has), as "27 requests ·
-    context +34k · 19k written": its requests to the model (one per step), how much it grew the
-    context (for a first turn, or one just after a compaction, the size the context reached), and
-    what the model wrote (replies, thinking and tool calls). Under it, smaller, what it sent and
-    how much of that was read from the cache ("7.6M sent, 99.5% from the cache"): each request
-    sends the whole conversation again, so this is large, and mostly cache reads at about a tenth
-    of the price.
+  - **How full the context is**, large, with what of ("101k of 1M tokens"), its bar, and under
+    that the room left at the latest finished turn's pace ("Room for about 39 more turns like the
+    last", when that turn grew the context and the window is known) and how many times the
+    conversation was compacted.
+  - **This turn, so far** (only while the agent works) and **Latest turn** (when it is idle; while
+    it works, **The turn before**; "None finished yet." before one has), a turn running from one
+    prompt to the next: its **Time** (from the prompt to the last thing the agent recorded),
+    **Requests** to the model (one per step), how it changed the **Context** ("+23k" over "78k →
+    101k"; for a first turn, or one just after a compaction, the size it reached, "none measured
+    before it"), what the model **Wrote** (replies, thinking and tool calls), what it **Sent**
+    with, smaller, how much of that was read from the cache, written into it and read fresh (each
+    left out under 0.1%), and its **Cost** when the agent records one.
+  - **Whole session**: **Turns**; **Working**, the time the agent spent on its turns in this
+    conversation (time between turns does not count; time waiting on the user's answer within a
+    turn does), read from the conversation's file so it survives mobimux restarts and spans every
+    session that continued the conversation; **Up**, how long the tmux session has existed
+    (counting while open; not for agents outside tmux); **Requests**; **Written**; **Sent** with
+    its cache share; **Cost** (pi records one, Claude Code does not: "Not recorded"); and the
+    **Model**, with its provider under it where the agent names one. Working, Requests and Cost
+    show, smaller, about how much a turn, once there is more than one.
+  - Token counts are short ("5.4k", "352k", "1.21M"), and short times leave out empty units ("9s").
+  - **What these mean**, folded until tapped, explains the figures: each request sends the whole
+    conversation again, so Sent is large and mostly cheap cache reads; how the agent's records are
+    counted (pi's every branch); and that it is an estimate, since requests the agent makes on its
+    own, and subagents' work, may be missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the

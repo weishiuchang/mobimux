@@ -145,16 +145,19 @@ agents, so no test costs money or touches the user's agents.
   instructions shows the label with its instructions, Edit label opens the editor, and its button
   fills the message box; Share the conversation is there, and the chat's header has no share
   button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
-- Context and tokens, from the chat header's meter on the stand-in pi: Up counts by the second;
-  Working is the stand-in's turns (about a second and a half each, not the time between them);
-  the token rows show as estimates, and Tokens per turn shows the latest finished turn's (the one
-  before while the stand-in works; "None finished yet" before one has): "1 request · context 63k ·
-  900 written" over "62k sent, 96.1% from the cache" for the stand-in's single turn. Unit tests
-  check each turn's requests (one per reply, however many records), tokens and context from and
-  to, in `events.rs` and both transcripts.
-  The `TurnTokens` tests (in `events.rs` and each transcript) cover splitting tokens by turn.
-  The `TurnClock` and `utc_millis` tests cover counting turns and not the time between, and reading
-  transcript times; the tmux parser test covers `session_created`.
+- Context and tokens (412 × 915), after two turns with growing context and costs are appended to
+  the stand-in pi garden's conversation: "101k of 1M tokens" and "Room for about 39 more turns like
+  the last"; Latest turn "1m 20s", 2 requests, context "+23k" over "78k → 101k", sent "192k" over
+  "88.5% from the cache, 11.5% into it", cost "$0.46"; Whole session 3 turns, working "6m 40s"
+  over "about 2m 13s a turn", requests and cost a turn, the model over its provider; no turn under
+  way. On the working api-docs: This turn, so far ("2m 0s", context "101k" over "none measured
+  before it") and The turn before "None finished yet.". What these mean opens on a tap. Unit tests:
+  `Turns` in `events.rs` counts turns and their time, not the time between, a record that shows
+  nothing does not stretch a turn, a prompt with no time is timed from the next record that has
+  one, and requests, tokens, context from and to and cost split by turn; both transcripts check
+  their turns (one request per reply however many records, Claude Code's cost none) and count
+  compactions (pi's once when its file is read again); `utc_millis` reads transcript times; the tmux
+  parser test covers `session_created`.
 - Flashes, on a test server: nothing flashes on opening the stand-in pi's chat or while it works;
   when it finishes, its latest bubble flashes once, fading out over 1 s; the stand-in Claude's
   question, there on opening, does not flash; answered, and asked again 4 s later, it flashes so

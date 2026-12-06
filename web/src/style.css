@@ -837,15 +837,24 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .ctx-btn.warn .ctx-fill, .usage-context.warn .ctx-fill { background: var(--warn); }
 .ctx-btn.bad .ctx-fill, .usage-context.bad .ctx-fill { background: var(--bad); }
 .ctx-btn.bad { border-color: var(--bad); }
-.usage-context { display: flex; flex-direction: column; gap: 6px; margin: 4px 0; }
+.usage-context { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 4px; }
 .usage-context .ctx-bar { height: 10px; border-radius: 5px; }
-.usage-big { font-size: 30px; font-weight: 700; }
-.usage-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 17px; }
-.usage-value { font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
-/* A turn: what it did, and under it, smaller, what it sent. */
-.usage-turn { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
-.usage-turn-sent { font-size: 14px; font-weight: 400; color: var(--dim); }
-.usage-note { color: var(--dim); font-size: 16px; margin: 8px 0; }
+/* The share in large type, and beside it what it is of. */
+.usage-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.usage-big { font-size: 30px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.usage-of { color: var(--dim); font-size: 16px; text-align: right; }
+.usage-context .usage-of:last-child { text-align: left; }
+.usage-row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 17px; }
+.usage-row:last-of-type { border-bottom: 0; }
+.usage-label { flex: none; }
+/* A value, and under it, smaller, what explains it. */
+.usage-value { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; min-width: 0; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+.usage-sub { font-size: 14px; font-weight: 400; color: var(--dim); }
+.usage-none { color: var(--dim); font-size: 16px; margin: 6px 0; }
+/* What the figures mean: folded away, open on a tap. */
+.usage-help { margin: 14px 0 4px; color: var(--dim); font-size: 16px; }
+.usage-help summary { min-height: 40px; display: flex; align-items: center; color: var(--accent); font-weight: 600; cursor: pointer; }
+.usage-help p { margin: 6px 0; }
 
 /* Prompts queued for when the agent finishes. */
 .msg.queued .bubble { opacity: .85; outline: 2px dashed var(--line); outline-offset: 2px; }

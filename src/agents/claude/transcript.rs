@@ -10,9 +10,7 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{
-    Ev, INTERRUPTED, Tokens, Transcript, TurnClock, TurnTokens, Usage, utc_millis,
-};
+use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
 
 /// How the summary that replaces a compacted conversation begins.
 const COMPACT_SUMMARY_START: &str = "This session is being continued from a previous conversation";
@@ -31,8 +29,7 @@ pub struct ClaudeTranscript {
     /// repeating the usage so far.
     replies: HashMap<String, Tokens>,
     usage: Usage,
-    clock: TurnClock,
-    turns: TurnTokens,
+    turns: Turns,
     /// Whether this file's own conversation is a sidechain (a subagent's file), from its first
     /// reply: only its own replies say how full its context is.
     sidechain: Option<bool>,
@@ -56,11 +53,8 @@ impl Transcript for ClaudeTranscript {
         };
         let before = self.events.len();
         self.take(&v);
-        if let Some(at) = str_field(&v, "timestamp").and_then(utc_millis) {
-            self.clock.saw(at, &self.events[before..]);
-            self.usage.working_secs = self.clock.secs();
-        }
-        self.turns.saw(&self.events[before..], &self.usage);
+        let at = str_field(&v, "timestamp").and_then(utc_millis);
+        self.turns.saw(at, &self.events[before..], &self.usage);
         self.turns.fill(&mut self.usage);
     }
 
@@ -124,6 +118,7 @@ impl ClaudeTranscript {
             }
             Some("system") => match str_field(v, "subtype") {
                 Some("compact_boundary") => {
+                    self.usage.compactions += 1;
                     self.usage.context = v
                         .get("compactMetadata")
                         .and_then(|m| m.get("postTokens"))
@@ -496,7 +491,7 @@ mod tests {
         assert_eq!(u.window, Some(1_000_000));
         assert_eq!(u.cost, None);
         t.feed(r#"{"type":"system","subtype":"compact_boundary","content":"x","compactMetadata":{"preTokens":1112,"postTokens":300}}"#);
-        assert_eq!(t.usage().context, Some(300));
+        assert_eq!((t.usage().context, t.usage().compactions), (Some(300), 1));
     }
 
     #[test]
@@ -525,6 +520,8 @@ mod tests {
             t.usage().previous_turn.map(|t| t.tokens.context()),
             Some(1060)
         );
+        // Two prompts; Claude Code records no cost.
+        assert_eq!((t.usage().turns, turn.cost), (2, None));
     }
 
     #[test]

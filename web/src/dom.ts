@@ -82,6 +82,7 @@ export function duration(s: number): string {
   const m = Math.floor((s % 3600) / 60);
   if (d) return `${d}d ${hrs}h`;
   if (hrs) return `${hrs}h ${m}m`;
+  if (!m) return `${Math.floor(s % 60)}s`;
   return `${m}m ${Math.floor(s % 60)}s`;
 }
 

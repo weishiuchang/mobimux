@@ -9,9 +9,7 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{
-    Ev, INTERRUPTED, Tokens, Transcript, TurnClock, TurnTokens, Usage, utc_millis,
-};
+use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
 
 struct Entry {
     parent: Option<String>,
@@ -39,8 +37,7 @@ pub struct PiTranscript {
     events: Vec<Ev>,
     epoch: u64,
     usage: Usage,
-    clock: TurnClock,
-    turns: TurnTokens,
+    turns: Turns,
 }
 
 impl Transcript for PiTranscript {
@@ -59,10 +56,6 @@ impl Transcript for PiTranscript {
         let reply = reply_usage(&v);
         let new = !self.entries.contains_key(&id);
         // Every branch was paid for, and worked on; a file read again from the start is not.
-        if new && let Some(at) = str_field(&v, "timestamp").and_then(utc_millis) {
-            self.clock.saw(at, &events);
-            self.usage.working_secs = self.clock.secs();
-        }
         if let Some((t, cost, ..)) = &reply
             && new
         {
@@ -83,6 +76,9 @@ impl Transcript for PiTranscript {
             }),
             None => (str_field(&v, "type") == Some("compaction")).then_some(Mark::Compacted),
         };
+        if new && matches!(mark, Some(Mark::Compacted)) {
+            self.usage.compactions += 1;
+        }
         let extends_branch = parent == self.leaf;
         if extends_branch {
             self.events.extend(events.iter().cloned());
@@ -103,7 +99,8 @@ impl Transcript for PiTranscript {
             self.rebuild();
         }
         if let Some(events) = turn_events {
-            self.turns.saw(&events, &self.usage);
+            let at = str_field(&v, "timestamp").and_then(utc_millis);
+            self.turns.saw(at, &events, &self.usage);
             self.turns.fill(&mut self.usage);
         }
     }
@@ -377,17 +374,21 @@ mod tests {
         // A reply on another branch still belongs to the latest prompt's turn.
         assert_eq!(u.turn.map(|t| (t.tokens.input, t.requests)), Some((290, 2)));
         assert_eq!(
-            u.previous_turn.map(|t| (t.tokens.input, t.requests)),
-            Some((100, 1))
+            u.previous_turn
+                .map(|t| (t.tokens.input, t.requests, t.cost)),
+            Some((100, 1, Some(0.5)))
         );
+        assert_eq!(u.turn.and_then(|t| t.cost), Some(0.5));
+        assert_eq!((u.turns, u.compactions), (2, 0));
         assert_eq!(u.model.as_deref(), Some("m1"));
         // Not in the catalog.
         assert_eq!(u.window, None);
         t.feed(r#"{"type":"compaction","id":"f","parentId":"e","summary":"s"}"#);
-        assert_eq!(t.usage().context, None);
+        assert_eq!((t.usage().context, t.usage().compactions), (None, 1));
         // The same file read again from the start adds nothing.
         t.feed(&reply("b", "a", 100, 10, 0.5));
-        assert_eq!(t.usage().requests, 3);
+        t.feed(r#"{"type":"compaction","id":"f","parentId":"e","summary":"s"}"#);
+        assert_eq!((t.usage().requests, t.usage().compactions), (3, 1));
     }
 
     #[test]

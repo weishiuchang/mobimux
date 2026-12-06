@@ -109,15 +109,19 @@ pub struct Usage {
     pub cost: Option<f64>,
     /// The provider of `model`, where the agent names one.
     pub provider: Option<String>,
+    /// Compactions so far, which replaced the conversation with a summary.
+    pub compactions: u64,
+    /// Prompts so far: the turns, the one under way included. See `Turns`.
+    pub turns: u64,
     /// How long the agent has spent on its turns, in seconds: from each prompt to the last thing
-    /// the agent recorded before the next one. See `TurnClock`.
+    /// the agent recorded before the next one.
     pub working_secs: u64,
-    /// The latest turn, the one under way included, and the turn before it. See `TurnTokens`.
+    /// The latest turn, the one under way included, and the turn before it.
     pub turn: Option<TurnUsage>,
     pub previous_turn: Option<TurnUsage>,
 }
 
-/// One turn's part of the conversation's requests, from its prompt to the next prompt.
+/// One turn: from its prompt to the next prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct TurnUsage {
     /// Requests to the model: one per step, each sending the whole conversation again.
@@ -128,37 +132,70 @@ pub struct TurnUsage {
     /// (before the first reply, and just after a compaction).
     pub context_from: Option<u64>,
     pub context_to: Option<u64>,
+    /// How long the agent spent on it, in seconds: from its prompt to the last thing it recorded.
+    pub secs: u64,
+    /// What its requests cost, in US dollars, where the agent records one.
+    pub cost: Option<f64>,
 }
 
 /// Where the conversation stood as a turn began.
 #[derive(Clone, Copy)]
 struct TurnStart {
+    /// When its prompt was recorded (or, if not, the first thing after it that was), and the
+    /// latest thing in it, in milliseconds.
+    time: Option<(i64, i64)>,
     total: Tokens,
     requests: u64,
     context: Option<u64>,
+    cost: Option<f64>,
 }
 
-/// Splits a conversation's requests by turn: a turn's are those from its prompt to the next.
+impl TurnStart {
+    /// The turn's time so far, in milliseconds.
+    fn ms(&self) -> u64 {
+        self.time.map_or(0, |(s, l)| (l - s).max(0) as u64)
+    }
+}
+
+/// Splits a conversation into turns, each from a prompt to the next: how many there have been,
+/// the time the agent spent on them, and each one's part of the requests. A turn's time runs from
+/// its prompt to the last thing the agent recorded in it, so time waiting on the user's answer to
+/// a question within a turn counts, and time between turns does not.
 #[derive(Default)]
-pub struct TurnTokens {
+pub struct Turns {
+    /// Prompts so far.
+    count: u64,
     /// Where the latest turn started.
     start: Option<TurnStart>,
-    /// The finished turn before it.
+    /// Finished turns' time, in milliseconds.
+    done_ms: u64,
+    /// The finished turn before the latest.
     previous: Option<TurnUsage>,
 }
 
-impl TurnTokens {
-    /// Takes what one transcript record added to the conversation, with the usage so far.
-    pub fn saw(&mut self, new: &[Ev], u: &Usage) {
+impl Turns {
+    /// Takes what one transcript record, recorded at `at_ms` when it says, added to the
+    /// conversation, with the usage after it.
+    pub fn saw(&mut self, at_ms: Option<i64>, new: &[Ev], u: &Usage) {
         if new.iter().any(|e| matches!(e, Ev::User { .. })) {
-            if self.start.is_some() {
+            if let Some(s) = &self.start {
+                self.done_ms += s.ms();
                 self.previous = self.latest(u);
             }
+            self.count += 1;
             self.start = Some(TurnStart {
+                time: at_ms.map(|at| (at, at)),
                 total: u.total,
                 requests: u.requests,
                 context: u.context,
+                cost: u.cost,
             });
+        } else if !new.is_empty()
+            && let (Some(s), Some(at)) = (&mut self.start, at_ms)
+        {
+            // A record that shows nothing does not stretch the turn.
+            let (start, last) = s.time.get_or_insert((at, at));
+            *last = (*last).max(at).max(*start);
         }
     }
 
@@ -170,50 +207,17 @@ impl TurnTokens {
             tokens: u.total.minus(s.total),
             context_from: s.context,
             context_to: u.context,
+            secs: s.ms() / 1000,
+            cost: u.cost.map(|c| (c - s.cost.unwrap_or(0.0)).max(0.0)),
         })
     }
 
     /// Writes the turns into `u`.
     pub fn fill(&self, u: &mut Usage) {
+        u.turns = self.count;
+        u.working_secs = (self.done_ms + self.start.map_or(0, |s| s.ms())) / 1000;
         u.turn = self.latest(u);
         u.previous_turn = self.previous;
-    }
-}
-
-/// Adds up the time an agent spends on its turns, from the times its transcript records: a turn
-/// runs from its prompt to the last event before the next prompt. Time waiting on the user's
-/// answer to a question within a turn counts; time between turns does not.
-#[derive(Default)]
-pub struct TurnClock {
-    /// When the turn under way started, and the latest event in it, in milliseconds.
-    turn: Option<(i64, i64)>,
-    /// Finished turns, in milliseconds.
-    done: u64,
-}
-
-impl TurnClock {
-    /// Takes what one transcript record at `at_ms` added to the conversation.
-    pub fn saw(&mut self, at_ms: i64, new: &[Ev]) {
-        if new.iter().any(|e| matches!(e, Ev::User { .. })) {
-            self.close();
-            self.turn = Some((at_ms, at_ms));
-        } else if !new.is_empty()
-            && let Some((_, last)) = &mut self.turn
-        {
-            *last = (*last).max(at_ms);
-        }
-    }
-
-    fn close(&mut self) {
-        if let Some((start, last)) = self.turn.take() {
-            self.done += (last - start).max(0) as u64;
-        }
-    }
-
-    /// The turns' time so far, the one under way included, in seconds.
-    pub fn secs(&self) -> u64 {
-        let open = self.turn.map_or(0, |(s, l)| (l - s).max(0) as u64);
-        (self.done + open) / 1000
     }
 }
 
@@ -270,39 +274,52 @@ mod tests {
     fn counts_turns_not_the_time_between_them() {
         let prompt = [Ev::User { text: "go".into() }];
         let reply = [Ev::Assistant { text: "ok".into() }];
-        let mut c = TurnClock::default();
-        c.saw(0, &reply); // before any prompt: no turn
-        c.saw(1_000, &prompt);
-        c.saw(31_000, &reply);
-        c.saw(61_000, &[]); // a record that shows nothing does not stretch the turn
-        assert_eq!(c.secs(), 30);
-        c.saw(600_000, &prompt); // ten minutes idle between turns
-        c.saw(610_500, &reply);
-        assert_eq!(c.secs(), 40);
+        let u = Usage::default();
+        let mut turns = Turns::default();
+        let secs = |turns: &Turns| {
+            let mut u = Usage::default();
+            turns.fill(&mut u);
+            (u.turns, u.working_secs, u.turn.map(|t| t.secs))
+        };
+        turns.saw(Some(0), &reply, &u); // before any prompt: no turn
+        assert_eq!(secs(&turns), (0, 0, None));
+        turns.saw(Some(1_000), &prompt, &u);
+        turns.saw(Some(31_000), &reply, &u);
+        turns.saw(Some(61_000), &[], &u); // a record that shows nothing does not stretch the turn
+        assert_eq!(secs(&turns), (1, 30, Some(30)));
+        turns.saw(Some(600_000), &prompt, &u); // ten minutes idle between turns
+        turns.saw(Some(610_500), &reply, &u);
+        assert_eq!(secs(&turns), (2, 40, Some(10)));
+        // A prompt recorded with no time: its turn is timed from the first thing after it that was.
+        turns.saw(None, &prompt, &u);
+        turns.saw(Some(700_000), &reply, &u);
+        turns.saw(Some(705_000), &reply, &u);
+        assert_eq!(secs(&turns), (3, 45, Some(5)));
     }
 
     #[test]
-    fn splits_tokens_by_turn() {
+    fn splits_requests_by_turn() {
         let prompt = [Ev::User { text: "go".into() }];
         let t = |input| Tokens {
             input,
             ..Tokens::default()
         };
         let mut u = Usage::default();
-        let mut turns = TurnTokens::default();
-        // A reply's request: one more, its tokens added, the context it leaves.
-        let reply = |u: &mut Usage, turns: &mut TurnTokens, input: u64, context: u64| {
+        let mut turns = Turns::default();
+        // A reply's request: one more, its tokens and cost added, the context it leaves.
+        let reply = |u: &mut Usage, turns: &mut Turns, input: u64, context: u64| {
             u.requests += 1;
             u.total = u.total.plus(t(input));
             u.context = Some(context);
-            turns.saw(&[], u);
+            u.cost = Some(u.cost.unwrap_or(0.0) + input as f64 / 100.0);
+            turns.saw(None, &[], u);
             turns.fill(u);
         };
         // Before any prompt: no turn.
         reply(&mut u, &mut turns, 5, 5);
-        assert_eq!((u.turn, u.previous_turn), (None, None));
+        assert_eq!((u.turns, u.turn, u.previous_turn), (0, None, None));
         // The first turn: two requests, growing the context from the reply before it.
-        turns.saw(&prompt, &u);
+        turns.saw(None, &prompt, &u);
         reply(&mut u, &mut turns, 40, 40);
         reply(&mut u, &mut turns, 60, 60);
         let first = TurnUsage {
@@ -310,17 +327,33 @@ mod tests {
             tokens: t(100),
             context_from: Some(5),
             context_to: Some(60),
+            secs: 0,
+            cost: Some(1.0),
         };
-        assert_eq!((u.turn, u.previous_turn), (Some(first), None));
+        assert_eq!((u.turns, u.turn, u.previous_turn), (1, Some(first), None));
         // The next: one request so far, and the first is the finished one.
-        turns.saw(&prompt, &u);
+        turns.saw(None, &prompt, &u);
         reply(&mut u, &mut turns, 30, 70);
         let second = TurnUsage {
             requests: 1,
             tokens: t(30),
             context_from: Some(60),
             context_to: Some(70),
+            secs: 0,
+            cost: Some(0.3),
         };
-        assert_eq!((u.turn, u.previous_turn), (Some(second), Some(first)));
+        let turn = u.turn.unwrap();
+        assert!((turn.cost.unwrap() - 0.3).abs() < 1e-9);
+        assert_eq!(
+            (
+                u.turns,
+                TurnUsage {
+                    cost: second.cost,
+                    ..turn
+                },
+                u.previous_turn
+            ),
+            (2, second, Some(first))
+        );
     }
 }

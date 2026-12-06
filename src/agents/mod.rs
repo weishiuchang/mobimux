@@ -6,7 +6,7 @@ mod events;
 pub mod kit;
 mod pi;
 
-pub use events::{Diff, Ev, INTERRUPTED, Tokens, TurnClock, TurnTokens, Usage, utc_millis};
+pub use events::{Diff, Ev, INTERRUPTED, Tokens, Turns, Usage, utc_millis};
 
 use std::future::Future;
 use std::path::{Path, PathBuf};

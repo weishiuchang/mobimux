@@ -311,6 +311,12 @@ export interface Usage {
   total: Tokens;
   /** US dollars, when the agent records it. */
   cost: number | null;
+  /** The provider of `model`, where the agent names one. */
+  provider: string | null;
+  /** Compactions so far, which replaced the conversation with a summary. */
+  compactions: number;
+  /** Prompts so far: the turns, the one under way included. */
+  turns: number;
   /** How long the agent has spent on its turns in this conversation, from its transcript. */
   working_secs: number;
   /** The latest turn, the one under way included, and the turn before it. */
@@ -318,7 +324,7 @@ export interface Usage {
   previous_turn: TurnUsage | null;
 }
 
-/** One turn's part of the requests, from its prompt to the next prompt. */
+/** One turn: from its prompt to the next prompt. */
 export interface TurnUsage {
   /** One per step, each sending the whole conversation again. */
   requests: number;
@@ -327,6 +333,10 @@ export interface TurnUsage {
    * (before the first reply, and just after a compaction). */
   context_from: number | null;
   context_to: number | null;
+  /** How long the agent spent on it: from its prompt to the last thing it recorded. */
+  secs: number;
+  /** US dollars, when the agent records it. */
+  cost: number | null;
 }
 
 export type ServerMsg =

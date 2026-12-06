@@ -11,91 +11,134 @@ export function fullness(u: Usage): number | null {
   return u.context !== null && u.window ? Math.min(1, u.context / u.window) : null;
 }
 
-/** A short token count: 950 → "950", 351696 → "352k", 1200000 → "1.2M". */
+/** A short token count: 950 → "950", 5432 → "5.4k", 351696 → "352k", 1214000 → "1.21M". */
 export function compact(n: number): string {
+  const trim = (x: string) => x.replace(/\.?0+$/, "");
   if (n < 1000) return `${n}`;
-  if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
-  return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (n < 10_000) return `${trim((n / 1000).toFixed(1))}k`;
+  if (n < 999_500) return `${Math.round(n / 1000)}k`;
+  if (n < 9_995_000) return `${trim((n / 1_000_000).toFixed(2))}M`;
+  return `${trim((n / 1_000_000).toFixed(1))}M`;
 }
 
 /** Tokens a request sends: fresh, read from the cache, and written to it. */
 const sent = (t: Tokens) => t.input + t.cache_read + t.cache_write;
 
-/** A turn as the sheet shows it: its requests, how it grew the context (or, with nothing measured
- * before it, the size it reached), what the model wrote, and under that what it sent (mostly from
- * the cache). */
-function turnText(t: TurnUsage): HTMLElement {
-  const s = sent(t.tokens);
-  const { context_from: from, context_to: to } = t;
-  const context =
-    to === null ? null : from === null ? `context ${compact(to)}` : `context ${to < from ? "−" : "+"}${compact(Math.abs(to - from))}`;
-  const parts = [
-    `${t.requests} request${t.requests === 1 ? "" : "s"}`,
-    context,
-    `${compact(t.tokens.output)} written`,
-  ].filter((p) => p !== null);
-  const cached = s ? Math.round((t.tokens.cache_read / s) * 1000) / 10 : 0;
+/** `part` as a share of `whole`, to a tenth of a percent: "99.5%", "under 0.1%". */
+function percent(part: number, whole: number): string {
+  if (!whole || !part) return "0%";
+  const p = (part / whole) * 100;
+  return p < 0.1 ? "under 0.1%" : `${p.toFixed(1).replace(/\.0$/, "")}%`;
+}
+
+const dollars = (c: number) => (c > 0 && c < 0.01 ? "under $0.01" : `$${c.toFixed(2)}`);
+
+/** A sheet row: a label, and its value with, under it, smaller, what explains it. */
+function row(label: string, value: Node | string, sub?: string | null): HTMLElement {
   return h(
-    "span",
-    { class: "usage-turn" },
-    h("span", null, parts.join(" · ")),
-    h("span", { class: "usage-turn-sent" }, `${compact(s)} sent, ${cached}% from the cache`),
+    "div",
+    { class: "usage-row" },
+    h("span", { class: "usage-label" }, label),
+    h("span", { class: "usage-value" }, h("span", null, value), sub ? h("span", { class: "usage-sub" }, sub) : null),
   );
 }
 
-/** The Context and tokens sheet: how full the context is, how long the session has been up and
- * the agent working, and the tokens this conversation has used. `m` is the chat's meta. */
+/** What sent tokens were: read from the cache, written to it, and read fresh (each left out
+ * when it is under a tenth of a percent). */
+function sentSub(t: Tokens): string {
+  const s = sent(t);
+  const parts = [`${percent(t.cache_read, s)} from the cache`];
+  if (t.cache_write * 1000 >= s) parts.push(`${percent(t.cache_write, s)} into it`);
+  if (t.input * 1000 >= s) parts.push(`${percent(t.input, s)} fresh`);
+  return parts.join(", ");
+}
+
+/** A turn's rows: its time, requests, how it changed the context, and its tokens and cost. */
+function turnRows(t: TurnUsage, live: boolean): HTMLElement[] {
+  const { context_from: from, context_to: to } = t;
+  const context =
+    to === null
+      ? null
+      : from === null
+        ? row("Context", `${compact(to)}`, "none measured before it")
+        : row("Context", `${to < from ? "−" : "+"}${compact(Math.abs(to - from))}`, `${compact(from)} → ${compact(to)}`);
+  return [
+    row(live ? "Time so far" : "Time", duration(t.secs)),
+    row("Requests", `${t.requests}`),
+    ...(context ? [context] : []),
+    row("Written", compact(t.tokens.output)),
+    row("Sent", compact(sent(t.tokens)), sentSub(t.tokens)),
+    ...(t.cost !== null ? [row("Cost", dollars(t.cost))] : []),
+  ];
+}
+
+/** How many more turns like `t` the context has room for, as a sentence; null when `t` did not
+ * grow it measurably or the model's limit is not known. */
+function room(u: Usage, t: TurnUsage | null): string | null {
+  if (!t || t.context_from === null || t.context_to === null || u.context === null || !u.window) return null;
+  const grew = t.context_to - t.context_from;
+  if (grew <= 0) return null;
+  const n = Math.floor(Math.max(0, u.window - u.context) / grew);
+  if (n === 0) return "Less room left than the last turn took.";
+  return n >= 100 ? "Room for 100+ more turns like the last." : `Room for about ${n} more turn${n === 1 ? "" : "s"} like the last.`;
+}
+
+/** The Context and tokens sheet: how full the context is, the turn under way and the latest
+ * finished one, and the whole session's time, requests, tokens and cost. `m` is the chat's meta. */
 export function showUsage(u: Usage, m: ChatMeta | null) {
-  const n = (x: number) => x.toLocaleString("en");
   const share = fullness(u);
   const t = u.total;
+  const working = m?.state !== "idle";
   // The latest finished turn: the one before while the agent is still on its latest.
-  const turn = m?.state === "idle" ? u.turn : u.previous_turn;
-  const row = (label: string, value: Node | string) => h("div", { class: "usage-row" }, h("span", null, label), h("span", { class: "usage-value" }, value));
+  const finished = working ? u.previous_turn : u.turn;
   const level = share === null ? "" : share >= 0.8 ? " bad" : share >= 0.5 ? " warn" : "";
-  const contextNote =
+  const of =
     u.context === null
-      ? "The conversation was just compacted: known again after the next reply."
+      ? "known again after the next reply"
       : u.window
-        ? `${n(u.context)} of ${n(u.window)} tokens, from the latest reply. The agent's own compact command frees it.`
-        : `${n(u.context)} tokens, from the latest reply. The model's limit is not known.`;
-  const source = m?.usage_note ?? "Counted from what the agent recorded for each reply.";
+        ? `${compact(u.context)} of ${compact(u.window)} tokens`
+        : "tokens; the model's limit is not known";
+  const compacted = u.compactions === 0 ? null : u.compactions === 1 ? "Compacted once." : `Compacted ${u.compactions} times.`;
+  const contextNote = [u.context === null ? "Just compacted." : room(u, finished), u.context === null ? null : compacted].filter(Boolean).join(" ");
   const created = m?.created ?? null;
   const upFor = (from: number) => duration(Math.max(0, conn.serverNow() - from));
   const up = created === null ? null : h("span", null, upFor(created));
+  const each = (x: string) => (u.turns > 1 ? `about ${x} a turn` : null);
   const close = openSheet(
     h("h2", null, "Context and tokens"),
-    h("h3", { class: "sheet-sub" }, "How full the context is"),
     h(
       "div",
       { class: `usage-context${level}` },
-      h("span", { class: "usage-big" }, share !== null ? `${Math.round(share * 100)}%` : u.context !== null ? compact(u.context) : "–"),
+      h(
+        "div",
+        { class: "usage-head" },
+        h("span", { class: "usage-big" }, share !== null ? `${Math.round(share * 100)}%` : u.context !== null ? compact(u.context) : "–"),
+        h("span", { class: "usage-of" }, of),
+      ),
       h("span", { class: "ctx-bar" }, h("span", { class: "ctx-fill", style: `width: ${Math.round((share ?? 0) * 100)}%` })),
+      contextNote ? h("span", { class: "usage-of" }, contextNote) : null,
     ),
-    h("p", { class: "usage-note" }, contextNote),
-    h("h3", { class: "sheet-sub" }, "Time"),
+    working && u.turn ? h("h3", { class: "sheet-sub" }, "This turn, so far") : null,
+    ...(working && u.turn ? turnRows(u.turn, true) : []),
+    h("h3", { class: "sheet-sub" }, working ? "The turn before" : "Latest turn"),
+    ...(finished ? turnRows(finished, false) : [h("p", { class: "usage-none" }, "None finished yet.")]),
+    h("h3", { class: "sheet-sub" }, "Whole session"),
+    row("Turns", `${u.turns}`),
+    row("Working", duration(u.working_secs), each(duration(Math.round(u.working_secs / Math.max(1, u.turns))))),
     up ? row("Up", up) : null,
-    row("Working", duration(u.working_secs)),
+    row("Requests", `${u.requests}`, each(`${Math.round(u.requests / Math.max(1, u.turns))}`)),
+    row("Written", compact(t.output)),
+    row("Sent", compact(sent(t)), sentSub(t)),
+    u.cost !== null ? row("Cost", dollars(u.cost), each(dollars(u.cost / Math.max(1, u.turns)))) : row("Cost", "Not recorded"),
+    row("Model", u.model ?? "Not known", u.provider),
     h(
-      "p",
-      { class: "usage-note" },
-      `${up ? "Up is how long the tmux session has existed. " : ""}Working is the time the agent spent on its turns in this conversation, from each prompt to the last thing it recorded before the next; waiting on your answer within a turn counts, time between turns does not.`,
-    ),
-    h("h3", { class: "sheet-sub" }, "Used in this session (an estimate)"),
-    row("Requests to the model", n(u.requests)),
-    row("Read fresh", n(t.input)),
-    row("Read from the cache", n(t.cache_read)),
-    row("Written to the cache", n(t.cache_write)),
-    row("Written by the model", n(t.output)),
-    row("All tokens", n(t.input + t.cache_read + t.cache_write + t.output)),
-    // The latest finished turn's: always shown, so it is not missed before one has finished.
-    row("Tokens per turn", turn ? turnText(turn) : "None finished yet"),
-    row("Cost", u.cost !== null ? `$${u.cost.toFixed(2)}` : "Not recorded"),
-    row("Model", u.model ?? "Not known"),
-    h(
-      "p",
-      { class: "usage-note" },
-      `${source} Every request sends the whole conversation, so its tokens count each time. Tokens per turn is the latest finished turn: its requests (one per step), how much it grew the context, and what the model wrote (replies, thinking and tool calls); what it sent is mostly read from the cache, at about a tenth of the price. Requests the agent makes on its own, and subagents' work, may be missing.`,
+      "details",
+      { class: "usage-help" },
+      h("summary", null, "What these mean"),
+      h("p", null, `The context is how much of the model's window the conversation fills, from the latest reply; the agent's own compact command frees it. The room left is at the latest finished turn's pace.`),
+      h("p", null, `A turn runs from one prompt to the next. Its time is from the prompt to the last thing the agent recorded: waiting on your answer within a turn counts, time between turns does not.${up ? " Up is how long the tmux session has existed." : ""}`),
+      h("p", null, `A request is one step of the agent's, and each one sends the whole conversation again, so Sent counts it each time. Most of it is read from the cache, for a fraction of the price (a tenth, for Claude); what goes into the cache costs a little more than fresh. Written is what the model wrote: replies, thinking and tool calls.`),
+      h("p", null, `${m?.usage_note ?? "Counted from what the agent recorded for each reply."} An estimate: requests the agent makes on its own, and subagents' work, may be missing.`),
     ),
     h("div", { class: "sheet-actions" }, h("button", { type: "button", class: "primary", onclick: () => close() }, "Close")),
   );

@@ -249,19 +249,20 @@ trait Transcript: Send {
 ```
 
 `Usage` is `{model, context, window, requests, total: {input, cache_read, cache_write, output},
-cost, working_secs, turn, previous_turn}`. `context` is the latest reply's input, cache and
-output tokens summed (what the next request starts from), None after a compaction until a reply
-says. `working_secs` comes
-from `TurnClock` (`agents/events.rs`), which each plugin feeds a record's time (its top-level
-`timestamp`, read by `utc_millis`, a dependency-free RFC 3339 UTC parser) with the events that
-record added: a new `User` event closes the turn under way and starts one; any other event moves
-the turn's end; records that add nothing do not. pi feeds each entry once, whatever branch it is
-on, as it counts tokens. `turn` and `previous_turn` (`TurnUsage {requests, tokens, context_from,
-context_to}`, null before a prompt) come from `TurnTokens`, fed the same records' events with the
-usage after each (after the record's reply has set the context): a new `User` event makes the turn
-under way `previous_turn` and starts `turn` from the total, request count and context then, so a
-turn is what its requests added (pi's on every branch), and its context runs from the one it
-began with (null before the first reply or just after a compaction) to the latest reply's. The view sends it as
+cost, provider, compactions, turns, working_secs, turn, previous_turn}`. `context` is the latest
+reply's input, cache and output tokens summed (what the next request starts from), None after a
+compaction until a reply says; each plugin counts `compactions` as it reads one (pi once per entry,
+on any branch). `turns`, `working_secs`, `turn` and `previous_turn` come from `Turns`
+(`agents/events.rs`), which each plugin feeds every record's time (its top-level `timestamp`, read
+by `utc_millis`, a dependency-free RFC 3339 UTC parser, or None) and the events it added, with the
+usage after it (after the record's reply has set the context); pi feeds each entry once, whatever
+branch it is on. A new `User` event finishes the turn under way, adding its time to the finished
+turns' and keeping it as `previous_turn`, and starts one from the time, token total, request count,
+context and cost then; any other event moves the turn's end (or, with no time on its prompt, its
+start); records that add nothing do not. So `TurnUsage {requests, tokens, context_from, context_to,
+secs, cost}` (null before a prompt) is what a turn's requests added (pi's on every branch), its
+context from the one it began with (null before the first reply or just after a compaction) to the
+latest reply's, and its time from its prompt to its last event. The view sends it as
 `chat.usage` whenever it changes.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
@@ -810,11 +811,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
 - **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter.
   Up is `chat.meta.created` by `conn.serverNow`, re-texted every second until the sheet leaves the
-  DOM; Working is `Usage.working_secs`; Tokens per turn (`turnText`) is from `Usage.turn` when the
-  chat is idle, else `previous_turn` (the turn under way is not finished): its requests, its
-  context change (`context_to - context_from`, or `context_to` alone when there was none before),
-  `output` written, and under that sent (`input + cache_read + cache_write`) with the cache read's
-  share.
+  DOM. `row(label, value, sub)` puts the sub-line under the value. The finished turn is
+  `Usage.turn` when the chat is idle, else `previous_turn`, and while the agent works `turn` shows
+  as This turn, so far; `turnRows` gives a turn's time, requests, context change (`context_to -
+  context_from`, or `context_to` alone when there was none before), `output` written, sent (`input
+  + cache_read + cache_write`, `sentSub` giving each part's share) and cost. `room` divides the
+  window left by the finished turn's context growth. Averages a turn divide by `Usage.turns`.
+  `compact` keeps three significant figures up to 10M; `duration` leaves out minutes under one.
+  The explanations are a `<details>`.
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
