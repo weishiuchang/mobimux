@@ -343,7 +343,7 @@ export async function toolFiles(text: string, pane: string): Promise<HTMLElement
   return chips.length ? h("div", { class: "sent-files tool-files" }, ...chips) : null;
 }
 
-/** Asks for a path (with completion from the pane's folder) and opens that file. */
+/** View file: asks for a path (with completion from the pane's folder) and opens that file. */
 export function askFile(pane: string) {
   const input = h("input", { type: "text", autocapitalize: "off", autocorrect: "off", spellcheck: "false", autofocus: true, placeholder: "src/main.rs or ~/notes.md" });
   const completion = pathCompletion(input, pane, () => {});
@@ -366,7 +366,7 @@ export function askFile(pane: string) {
           openFile(pane, path, info);
         },
       },
-      h("h2", null, "Open a file"),
+      h("h2", null, "View a file"),
       completion.box,
       h("label", null, "Path, from the agent's folder", input),
       h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => (completion.stop(), close()) }, "Cancel"), h("button", { type: "submit", class: "primary" }, "Open")),

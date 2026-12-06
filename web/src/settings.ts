@@ -1,11 +1,10 @@
-// The settings page (theme, text size, notifications, passkey lock, adding the app to the home
-// screen, labels) and the addresses sheet shown when the app's name is tapped.
+// The settings page (theme, text size, suggestions, saved prompts, notifications, passkey lock,
+// and about mobimux) and the servers sheet shown when the app's name is tapped.
 
 import { conn } from "./conn";
 import { shortKey } from "./devices";
 import { copyText, h, switchRow, toast } from "./dom";
 import { blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
-import { manageLabels } from "./labels";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
@@ -16,6 +15,7 @@ import { gearIcon } from "./icons";
 import type { LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
 
 const PROJECT_URL = "https://github.com/weishiuchang/mobimux";
+const AUTHOR = "Dave Chang";
 const THEMES: { id: Theme; name: string; note: string }[] = [
   { id: "system", name: "System", note: "Follows the phone's dark or light mode" },
   { id: "dark", name: "Dark", note: "" },
@@ -43,22 +43,25 @@ function showCode(code: string) {
   );
 }
 
-/** The sheet behind the app's name: switching between mobimux servers, and the addresses of this
- * server and of the project, each ready to copy. */
-export function showAbout() {
-  const field = (label: string, value: string, open: boolean) =>
+/** An address to read, with a button to copy it and, when `open`, one to open it. */
+function copyField(label: string, value: string, open: boolean): HTMLElement {
+  return h(
+    "div",
+    { class: "copy-field" },
+    h("div", { class: "copy-label" }, label),
+    h("input", { type: "text", readonly: true, value, onfocus: (e: Event) => (e.target as HTMLInputElement).select() }),
     h(
       "div",
-      { class: "copy-field" },
-      h("div", { class: "copy-label" }, label),
-      h("input", { type: "text", readonly: true, value, onfocus: (e: Event) => (e.target as HTMLInputElement).select() }),
-      h(
-        "div",
-        { class: "copy-actions" },
-        h("button", { class: "primary", onclick: () => copyText(value, `${label} copied`) }, "Copy"),
-        open ? h("a", { class: "button", href: value, target: "_blank", rel: "noopener noreferrer" }, "Open") : null,
-      ),
-    );
+      { class: "copy-actions" },
+      h("button", { class: "primary", onclick: () => copyText(value, `${label} copied`) }, "Copy"),
+      open ? h("a", { class: "button", href: value, target: "_blank", rel: "noopener noreferrer" }, "Open") : null,
+    ),
+  );
+}
+
+/** The sheet behind the app's name: switching between mobimux servers, and this server's
+ * address, ready to copy. */
+export function showAbout() {
   const list = h("div", { class: "server-list" });
   const renderServers = () =>
     list.replaceChildren(
@@ -107,8 +110,7 @@ export function showAbout() {
       "Add a server",
     ),
     h("p", { class: "hint" }, "Kept on this phone only; no server learns of the others."),
-    field("This server", here(), false),
-    field("Project", PROJECT_URL, true),
+    copyField("This server", here(), false),
     h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Close")),
   );
 }
@@ -126,6 +128,7 @@ export function settingsView(root: HTMLElement): () => void {
   const lockCard = h("section", { class: "card" });
   const promptsCard = h("section", { class: "card" });
   const suggestCard = h("section", { class: "card" });
+  const versionText = h("span", { class: "v" }, conn.version ?? "—");
 
   const page = h(
     "div",
@@ -153,16 +156,10 @@ export function settingsView(root: HTMLElement): () => void {
     h(
       "section",
       { class: "card" },
-      h("h3", null, "Labels"),
-      h("p", { class: "hint" }, "Sort sessions with labels: on the home page, drag a session onto a label, swipe it left, or hold it to select several and tap Label."),
-      h("button", { class: "wide", onclick: () => manageLabels() }, "Edit labels"),
-    ),
-    h(
-      "section",
-      { class: "card" },
       h("h3", null, "About"),
-      h("button", { class: "wide", onclick: () => showAbout() }, "Server and project addresses"),
-      h("a", { class: "button wide", href: "#/status" }, "Connection status"),
+      h("div", { class: "kv" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, AUTHOR)),
+      h("div", { class: "kv" }, h("span", { class: "k" }, "Version"), versionText),
+      copyField("Project", PROJECT_URL, true),
     ),
   );
   root.append(header, page);
@@ -444,6 +441,7 @@ export function settingsView(root: HTMLElement): () => void {
       renderSuggest();
     }
     if (m.t === "hello") {
+      versionText.textContent = m.version;
       void load();
       conn.send({ t: "auth_keys" });
     }

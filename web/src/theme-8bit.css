@@ -127,7 +127,7 @@
 /* A swiped row's actions keep their own colours: sky, butter, lilac, and End in the danger pink. */
 :root[data-theme="8bit"] .swipe-act { color: var(--text) !important; }
 :root[data-theme="8bit"] .swipe-act.label { background-color: var(--sky) !important; }
-:root[data-theme="8bit"] .swipe-act.archive { background-color: var(--butter) !important; }
+:root[data-theme="8bit"] .swipe-act.pin { background-color: var(--butter) !important; }
 :root[data-theme="8bit"] .swipe-act.rename { background-color: var(--lilac) !important; }
 :root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }
 :root[data-theme="8bit"] .jump { background: var(--lilac); color: var(--text); border: var(--px) solid var(--line); box-shadow: var(--bevel), 3px 3px 0 var(--line); }

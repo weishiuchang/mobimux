@@ -139,7 +139,23 @@ async function showMessage(m: Pushed) {
     timestamp: typeof m.at === "number" ? m.at : Date.now(),
     data: { url: pane ? `/#/chat/${pane}` : "/", pane, sig: typeof m.sig === "string" ? m.sig : "" },
   } as NotificationOptions);
+  await syncBadge();
 }
+
+/** Puts the number of mobimux notifications on screen on the installed app's icon, where the
+ * system shows such numbers (not Android, whose launcher shows a dot of its own). */
+async function syncBadge() {
+  if (!("setAppBadge" in self.navigator)) return;
+  try {
+    const n = (await self.registration.getNotifications()).length;
+    await (n ? self.navigator.setAppBadge(n) : self.navigator.clearAppBadge());
+  } catch {
+    // A badge is a nicety: one that cannot be set is left as it was.
+  }
+}
+
+// Swiping a notification away takes it off the badge.
+self.addEventListener("notificationclose", (e) => e.waitUntil(syncBadge()));
 
 /** Whether a visible mobimux window shows the pane's chat (or one of its subagents') or its
  * terminal. */
@@ -202,6 +218,7 @@ self.addEventListener("notificationclick", (e) => {
   const n = e.action.startsWith("answer:") ? Number(e.action.slice(7)) : NaN;
   e.waitUntil(
     (async () => {
+      await syncBadge();
       if (Number.isInteger(n) && (await answer(data.pane ?? "", n, data.sig ?? ""))) return;
       await openChat(url);
     })(),

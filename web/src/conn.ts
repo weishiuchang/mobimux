@@ -69,6 +69,8 @@ class Conn {
   /** The key to subscribe to the server's notifications with: unknown until connected, null
    * when the server has none. */
   pushKey: string | null | undefined = undefined;
+  /** The server's release, once it has said hello. */
+  version: string | null = null;
   /** The server build this page first talked to. */
   private build: string | null = null;
   /** Whether the server now runs a different build than this page came from. */
@@ -144,6 +146,7 @@ class Conn {
     }
     if (m.t === "hello") {
       this.pushKey = m.push_key;
+      this.version = m.version;
       this.skew = m.now - Date.now() / 1000;
       this.checkBuild(m.build, m.script);
     }

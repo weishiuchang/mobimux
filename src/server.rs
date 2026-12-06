@@ -673,20 +673,19 @@ enum In {
         pane: String,
         labels: Vec<String>,
     },
-    LabelCreate {
+    /// Creates a label (no `from`) or changes one: its name, what it tells the agents started
+    /// with it (empty for nothing), and the sessions of the panes it is given to or taken from.
+    LabelSave {
+        from: Option<String>,
         name: String,
-    },
-    LabelRename {
-        from: String,
-        to: String,
+        instructions: String,
+        #[serde(default)]
+        add: Vec<String>,
+        #[serde(default)]
+        remove: Vec<String>,
     },
     LabelDelete {
         name: String,
-    },
-    /// Sets what a label tells the agents started with it; empty takes it away.
-    LabelBrief {
-        name: String,
-        brief: String,
     },
     /// Saves a start template, replacing the one of the same name.
     TemplateSave {
@@ -830,6 +829,8 @@ pub async fn page(
         "t": "hello",
         "build": build_id(),
         "script": main_script(),
+        // The release, for the settings page's About.
+        "version": env!("CARGO_PKG_VERSION"),
         // The key browsers subscribe to notifications with; none when they are unavailable.
         "push_key": app.push.as_ref().map(|p| p.public_key()),
         // The server's clock, so the page counts how long agents have been at something by it.
@@ -1433,12 +1434,19 @@ async fn handle(
                 reply(failed(e)).await;
             }
         }
-        In::LabelCreate { name } => stored(app, out, app.store.create_label(&name)).await,
-        In::LabelRename { from, to } => stored(app, out, app.store.rename_label(&from, &to)).await,
-        In::LabelDelete { name } => stored(app, out, app.store.delete_label(&name)).await,
-        In::LabelBrief { name, brief } => {
-            stored(app, out, app.store.set_brief(&name, &brief)).await
+        In::LabelSave {
+            from,
+            name,
+            instructions,
+            add,
+            remove,
+        } => {
+            let r = actions::save_label(app, from.as_deref(), &name, &instructions, &add, &remove);
+            if let Err(e) = r {
+                reply(failed(e)).await;
+            }
         }
+        In::LabelDelete { name } => stored(app, out, app.store.delete_label(&name)).await,
         In::TemplateSave { template } => {
             let known = template.agent == "shell" || app.plugin(&template.agent).is_some();
             let r = if known {

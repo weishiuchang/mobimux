@@ -85,16 +85,16 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - **Reply**: one of the agent's answer bubbles; a turn can hold several, between tool calls.
 - **Aside**: a copy of an agent's conversation, started to ask about one reply without the original
   agent seeing the question.
-- **Label**: a name the user gives sessions to sort them, like a mail label. A label may carry a
-  **brief**: instructions for the agents started with it.
+- **Label**: a name the user gives sessions to sort them, like a mail label. A label may carry
+  **instructions** for the agents started with it.
 - **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
   first prompt, started with one tap.
 
 ## Main page: the agents
 
 The home page lists every agent running in the user's tmux, sorted by name, or (the user's
-choice) by recent change or grouped by what it needs from the user, pinned sessions first.
-Archived sessions fold at the end. Grouped:
+choice) by recent change or creation, or grouped by what it needs from the user or by label,
+pinned sessions first. Archived sessions fold at the end. Grouped by what needs you:
 
 ```
 [ All 5 ] [ api 2 ] [ work 1 ] [ No label 2 ] [ ✎ ]
@@ -126,11 +126,15 @@ Archived sessions fold at the end. Grouped:
   how many need the user. Archiving stops nothing and changes nothing else (notifications
   included); it lasts until the user unarchives the session or the session ends, and every device
   sees it.
-- **Sort**: a small **Sort: …** button above the list picks one of three, kept on that device:
+- **Sort**: a small **Sort: …** button above the list picks one of five, kept on that device:
   - **Name** (the default): one list, A to Z (numbers in order: "s2" before "s10"), so rows stay
     where they are as agents change state.
   - **Recent change**: one list, the agent that changed state most recently first.
+  - **Created**: one list, the newest tmux session first.
   - **What needs you**: the groups below.
+  - **Label**: a group per label, in the labels' order, each with its count and its sessions by
+    name, then **No label** for sessions without one. A session with several labels shows under
+    each.
   Agents waiting on a question show their question and answers under their row in every sort.
   Other panes and agents outside tmux stay folded at the end whichever is chosen.
 - **Groups** (sorting by what needs you), in this order, each with its count, hidden when empty:
@@ -177,9 +181,9 @@ Archived sessions fold at the end. Grouped:
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: shows **Label**, **Archive** (**Unarchive** for an archived session),
-    **Rename** and **End** behind the row; a tap on one does it (End after a confirmation), a tap
-    anywhere else closes them. The row stays open when the page updates.
+  - **Swipe left**: shows **Label**, **Pin** (**Unpin** for a pinned session), **Rename** and
+    **End** behind the row; a tap on one does it (End after a confirmation), a tap anywhere else
+    closes them. The row stays open when the page updates.
   - **Swipe right** (agents only): opens its chat with the keyboard up, to reply.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
@@ -219,7 +223,7 @@ Archived sessions fold at the end. Grouped:
     The user can add a server by its address and forget one. The list is the phone's alone: no
     server keeps it or ever receives it, and it follows the user from one server to the next.
     Each server is its own site, so the app installed from one opens the others in the browser.
-  - The server's address and the project's address, each with a copy button.
+  - This server's address, with a copy button.
   Tapping the dot opens the connection status page.
 - **Asides** nest under the agent whose conversation they were forked from, like subagents: each
   row shows the aside icon, its question, and whether it is thinking, has a reply the user has not
@@ -234,22 +238,38 @@ Archived sessions fold at the end. Grouped:
   existing ones, or names a new one), or by dragging its row onto a label chip; several sessions
   at once from selection mode.
 - **Label chips**, under the header whenever there are labels: **All**, every label, and **No
-  label**, each with how many sessions it has, then ✎ (Edit labels). They scroll sideways and stay
-  in place while the list scrolls. A tap shows only those sessions (a tap on the chosen one shows
-  all again); a hold on a label's chip offers to rename or delete it, or edit its brief.
-- The drawer (☰) lists the same, the way a mail app lists its labels. The choice made in either
-  stays on that device. Labels are one level deep: no label inside another. A label's name is at
-  most 40 characters.
-- **Edit labels** (the ✎ chip, the drawer and settings) creates, renames, and deletes labels, and
-  edits their briefs (**Brief** on each; the start of a brief shows under its label). Renaming a
-  label onto an existing one merges them (the label kept keeps its brief, else takes the other's);
-  deleting one takes it off every session and template and stops nothing.
-- **Briefs**: a label's brief (at most 2,000 characters) is added to the instructions of every
-  agent mobimux starts with that label, each brief once when it starts with several, without
+  label**, each with how many sessions it has, then ✎ (Create/edit labels). They scroll sideways
+  and stay in place while the list scrolls. A tap shows only those sessions (a tap on the chosen
+  one shows all again); a hold on a label's chip offers **Edit label** (its editor),
+  **Delete label** (after a confirmation) and **Create/edit labels**.
+- The drawer (☰) lists every label with its count, the way a mail app lists its labels; a tap
+  shows only its sessions (on the chosen one, all again). Under them, **Create/edit labels**. The
+  choice made in the chips or the drawer stays on that device. Labels are one level deep: no label
+  inside another. A label's name is at most 40 characters.
+- **Create/edit labels** (the drawer, the ✎ chip, a chip's hold menu) is a page of every label,
+  each with how many sessions have it and the start of its instructions ("No instructions"
+  without), and **+ New label**. A tap on a label, or + New label, opens the **label editor**, a
+  page of its own (also opened by **Edit label** on a chip's hold menu and on a chat's session
+  page), which sets everything about a label at once:
+  - **Name**. Renaming onto an existing label merges the two, after a confirmation that says so
+    (the merged label has the instructions in the editor); a new label cannot take an existing
+    label's name.
+  - **Instructions**, with a count of characters left and a placeholder that shows what they are
+    for (the project, its tools, rules such as "never push to main", what to ask about first).
+  - **Sessions with this label**: every session in tmux (not asides), archived ones last and
+    marked, each with its agent's icon (or its program), name, folder and other labels, ticked
+    when it has the label; ticking or unticking gives or takes the label. With more than six, a
+    find box narrows the list by name or folder. Sessions that come and go while the editor is
+    open join or leave the list; what the user ticked stays.
+  - **Create label** or **Save** sends it all as one change, **Cancel** leaves it, and **Delete
+    label** (for an existing label, after a confirmation) takes it off every session and template
+    and stops nothing. Each returns to the page the editor was opened from.
+- **Instructions**: a label's instructions (at most 2,000 characters) are added to those of every
+  agent mobimux starts with that label, each label's once when it starts with several, without
   showing in its conversation. The start sheet says so as labels are picked. Agents already
-  running, or started outside mobimux, get it only when the user sends it (Put the brief in the
-  message box, on the chat's session page). A hold on a label's chip also offers **Add a
-  brief** or **Edit brief**. Kept on the server, for every device.
+  running, or started outside mobimux, get them only when the user sends them (Put the
+  instructions in the message box, on the chat's session page). Kept on the server, for every
+  device.
 - Labels are kept on the server, so every device sees the same ones. They stay with a session's
   name: a session renamed from mobimux keeps them, and a session started again under the same name
   (after a reboot) gets them back. A session renamed outside mobimux loses them.
@@ -266,10 +286,12 @@ Archived sessions fold at the end. Grouped:
 
 - From the main page the user starts a new agent, or a plain shell: picks the program, the folder
   (the folders of running agents and the home folder are offered), and optionally a session name,
-  **labels** (ticked from the existing ones, starting with the label the home page shows, or a
-  new one named there), and a **first prompt** the agent is sent as it starts (agents only). The
-  labels' briefs go to the agent (see Labels). mobimux creates a tmux session for it on the user's
-  normal tmux server, so `tmux attach` from any terminal reaches it too.
+  **labels** (ticked from the existing ones, starting with the label the home page shows, or a new
+  one named there), and a **first prompt** the agent is sent as it starts (agents only). The labels'
+  instructions go to the agent (see Labels). The program picked first is the one (agent or shell)
+  this device started last, else the first agent; a template picks its own. mobimux creates a tmux
+  session for it on the user's normal tmux server, so `tmux attach` from any terminal reaches it
+  too.
 - **Start templates**: **Save as template** in the start sheet saves what it holds under a name
   (saving under an existing name replaces it). The templates are listed at the top of the start
   sheet and on the empty home page, each with its folder and labels; a tap starts it at once. A
@@ -392,6 +414,8 @@ agents in tmux).
     screen is in, shown while that start is above the screen, for reading a long one from the
     beginning.
   - **↓** (bottom right, while scrolled up): the latest message.
+  The buttons are half see-through while the conversation scrolls, and fade to faint (a tenth
+  seen) 2 s after it stops, still working when pressed; they come back as it scrolls again.
   A message jumped to is placed at the top of the screen, just under ⇈ and ↑ when they show, so
   they do not cover its start. Each jump glides there quickly (about a quarter to under half a
   second, longer for further, slowing as it arrives), so the eye follows which way it went; at
@@ -414,12 +438,20 @@ agents in tmux).
   full and red from four fifths), from what the agent recorded for its latest reply. Just after a
   compaction it shows "–" until the next reply; when the model's window is not known it shows the
   tokens instead ("352k"). It shows only for conversations read from a transcript, once there is a
-  reply. Tapping it opens **Context and tokens**: how full the context is, in tokens of the
-  window; and an estimate of what the session has used: requests to the model, tokens read fresh,
-  read from the cache, written to the cache and written by the model, their sum, the cost when
-  the agent records one (pi does, Claude Code does not), and the model. pi's count includes every
-  branch of the conversation. Requests the agent makes on its own, and subagents' work, may be
-  missing.
+  reply. Tapping it opens **Context and tokens**:
+  - How full the context is, in tokens of the window.
+  - **Time**: **Up**, how long the tmux session has existed (counting while open; not for agents
+    outside tmux), and **Working**, the time the agent spent on its turns in this conversation,
+    from each prompt to the last thing it recorded before the next prompt. Time between turns does
+    not count; time waiting on the user's answer to a question within a turn does. Working is read
+    from the conversation's file, so it survives mobimux restarts, and spans every session that
+    continued the conversation.
+  - An estimate of what the session has used: requests to the model, tokens read fresh, read from
+    the cache, written to the cache and written by the model, their sum, the **latest finished
+    turn**'s tokens sent and written (from one prompt to the next; while the agent is on a turn,
+    the one before it; once there is one), the cost when the agent records one (pi does, Claude
+    Code does not), and the model. pi's count includes every branch of the conversation. Requests
+    the agent makes on its own, and subagents' work, may be missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
@@ -478,55 +510,50 @@ unreadable size by default.
 
 ### Find
 
-**Find in the conversation**, on the session page, closes it and opens a bar under the header
-searches what is loaded of the conversation and shown (not hidden thinking or tool calls, nor folded
-ones), highlighting every match and the current one more strongly, newest first; ↑ and ↓ (or Enter)
-move between them. When earlier messages are not loaded, **Search earlier** loads them.
+**Find in the conversation**, first of the session page's actions, closes it and opens a bar under
+the header that searches what is loaded of the conversation and shown (not hidden thinking or tool
+calls, nor folded ones), highlighting every match and the current one more strongly, newest first; ↑
+and ↓ (or Enter) move between them. When earlier messages are not loaded, **Search earlier** loads
+them.
 
 ### Session page
 
 A swipe left on a chat, or its ⚙, slides in the session page from the right, over the chat, which
 stays as it was underneath. A swipe right on the page, its ‹, or the back gesture returns to the
-chat. It keeps itself up to date while open, its times counting by the second. Its cards, in this
-order, each shown where it applies:
+chat. It keeps itself up to date while open. Its cards, in this order, each shown where it
+applies:
 
-- **Chat** (how this chat shows on this device): **Find in the conversation** (see Find); **Open a
-  file…** (see Files from the server); **Text size**: A−, A+, Reset; switches for **Show
+- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset; switches for **Show
   thinking** and **Show tool calls** (on by default, remembered on that device for every chat; turn
   status lines still count the tool calls), **Show the terminal's footer**, and **Hands-free**
   (where the browser can both speak and listen; see Talking to the agent).
-- **Session** (**Aside** for an aside), each action with an icon: **Share the conversation**
-  (conversations read from a transcript): as a reply's Share, the whole conversation, as a Markdown
-  file when it is long; **Rename**; **Archive** / **Unarchive** (not for asides); **Continue on the
-  computer** (agents in tmux): copies the tmux command that attaches a terminal to the session at
-  this pane (`tmux attach -t api`; with `-L <server>` for a tmux server other than the default, and
-  `:window.pane` when the session has several panes), and says so; **Clear session** (in red):
-  after a confirmation, types the agent's command for starting over (`/clear` for Claude Code,
-  `/new` for pi), the old conversation staying on disk, waiting while the agent works, for agents
-  that have one; **End session** (**End aside**; in red, for sessions mobimux started), after a
-  confirmation. Then the session's own notifications (see Notifications). Pinning is on the home
-  page's menus.
-
-- **Stats**:
-  - **Up**: how long the tmux session has existed (not for agents outside tmux).
-  - **Working**: the time the agent spent on its turns in this conversation, from each prompt to
-    the last thing it recorded before the next prompt. Time between turns does not count; time
-    waiting on the user's answer to a question within a turn does. Read from the conversation's
-    file, so it survives mobimux restarts, and spans every session that continued the
-    conversation.
-  - **Tokens sent** (fresh, cache read and cache written) and **Tokens received** (written by the
-    model), both estimates, as in Context and tokens; **Tokens per turn**, sent and received by the
-    latest finished turn (from one prompt to the next; while the agent is on a turn, the one
-    before it), shown once there is one; then how full the context is, the cost where recorded,
-    and the model. **Token details** opens the Context and tokens sheet.
-  - Conversations read from the screen show neither time working nor tokens, and say why.
+- **Actions**, each an icon and its name, set to the left, in this order: **Find in the
+  conversation** (see Find); **View file…** (not for agents outside tmux; see Files from the
+  server); **Share the conversation** (conversations read from a transcript): as a reply's Share,
+  the whole conversation, as a Markdown file when it is long; **Rename**; **Archive** /
+  **Unarchive** (not for asides); **Continue on the computer** (agents in tmux): copies the tmux
+  command that attaches a terminal to the session at this pane (`tmux attach -t api`; with `-L
+  <server>` for a tmux server other than the default, and `:window.pane` when the session has
+  several panes), and says so; **Reload harness**: after a confirmation, queues the agent's command
+  for reloading its own program (`/restart` for Claude Code, `/reload` for pi), which keeps the
+  conversation and picks up changes to its settings, extensions and skills; it goes as any queued
+  prompt does (see Queue the next prompt), after the agent's turn and anything queued before it
+  (prompts queued after it wait, held, when the reload starts a new agent process);
+  **Clear session** (in red): after a confirmation, types the agent's command for starting over
+  (`/clear` for Claude Code, `/new` for pi), the old conversation staying on disk, waiting while
+  the agent works, for agents that have one; **End session** (**End aside**; in red, for sessions
+  mobimux started), after a confirmation. Reload and Clear are for agents in tmux that have such a
+  command, not for chats that are view only. Then the session's own notifications (see
+  Notifications). Pinning is on the home page's menus; time and tokens are in Context and tokens
+  (the chat header's meter).
 - **Asides** (main conversations read from a transcript): each aside, newest first, with its
   question and whether it needs the user, is thinking, has a new reply, or was read; a tap opens
   it. **+ New** starts an aside about the latest reply. With none, a line says what an aside is.
-- **Labels and brief** (sessions in tmux, not asides): the session's labels, each with its brief or
-  "No brief" and **Edit brief** / **Add brief**; **Edit labels** picks them. With briefs, **Put
-  the brief in the message box** returns to the chat with the briefs before anything already
-  typed, for an agent that was running before they were written, to review and send.
+- **Labels and instructions** (sessions in tmux, not asides): the session's labels, each with the
+  start of its instructions or "No instructions" and **Edit label** (the label editor); **Pick
+  labels** picks them. With instructions, **Put the instructions in the message box** returns to
+  the chat with them before anything already typed, for an agent that was running before they
+  were written, to review and send.
 
 ### Files from the server
 
@@ -541,7 +568,8 @@ Any file on the server that mobimux can read can be opened from the phone.
   a code block show as chips under the reply.
 - **Tool calls** show chips for the files they name when opened, and **files sent with a prompt**
   are chips that open them.
-- **Open a file…** on the session page asks for a path, completing names as the composer does.
+- **View file…**, in the session page's actions, asks for a path from the agent's folder (or
+  from home, or absolute), completing names as the composer does, and opens it.
 - **A tap opens a file by what it is**, judged by its content first and by its name only when
   the content does not tell (so a TypeScript `.ts` file is text, and an image
   without an extension is an image):
@@ -741,7 +769,8 @@ An aside asks about one reply without steering the main conversation.
   "Computer"), when each was added and last used, and which is this device's, each with a
   remove button that asks first (none when there is only one, with a note to add another device
   first), **Add another device** (shows a one-time code), and **Lock now**.
-- **Edit labels**, and links to the mobimux sheet and the status page.
+- **About**: the author (Dave Chang), the version of mobimux the server runs, and the project's
+  address (https://github.com/weishiuchang/mobimux) with **Copy** and **Open**.
 
 ## Notifications
 
@@ -765,6 +794,10 @@ An aside asks about one reply without steering the main conversation.
   session's chat (or one of its subagents'), or its terminal, open on screen; other devices still
   get it.
 - What mobimux finds when it starts is not news: only changes after that notify.
+- **Badge**: the installed app's icon shows how many mobimux notifications are on the device's
+  screen, where the system shows such numbers (Windows, macOS, ChromeOS, iOS); it goes down as
+  they are opened, swiped away or cleared by opening their chat. Android's launchers show their
+  own dot for an app with notifications instead of a number.
 - Each mobimux server notifies on its own; the phone turns them on for each server. A server
   notifies at most 20 phones, and at most 200 sessions can have their own settings.
 - A notification that cannot be delivered within 12 hours (the phone off all that time) is
@@ -776,17 +809,16 @@ An aside asks about one reply without steering the main conversation.
 
 - Whether the phone is connected, and the round trip to the server.
 - **This phone**: its address as the server sees it, and its tailnet login when the connection came
-  through Tailscale Serve.
+  through Tailscale Serve (no line without one).
 - **Server**: the address in the browser, the address mobimux listens on, its version and uptime.
 - **Mobimux service**: its CPU use (share of one core), memory, threads and open files, and what it
   takes on disk (the program, and the labels and settings file).
 - **Machine**: CPU and memory in use (with bars), load averages and the number of cores, and uptime.
 - Figures refresh every few seconds while the page is open.
-- **Open Tailscale** opens the installed Tailscale app on Android at its main screen, or its Play
-  Store page when it is not installed, where the user turns the VPN on; a web page cannot turn it
-  on itself. When the server
-  cannot be reached, the page still opens from the app's cache, says so, and offers this button and
-  **Try again now**.
+- When the server cannot be reached, the page still opens from the app's cache, says so, and
+  offers **Open Tailscale** and **Try again now**. Open Tailscale opens the installed Tailscale
+  app on Android at its main screen, or its Play Store page when it is not installed, where the
+  user turns the VPN on; a web page cannot turn it on itself. While connected, neither shows.
 
 ## Connected devices
 

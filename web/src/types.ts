@@ -76,6 +76,8 @@ export interface Session {
   pinned: boolean;
   /** Archived: off the home page's list, under Archived, until unarchived. */
   archived: boolean;
+  /** When its tmux session was created, in seconds since the epoch by the server's clock. */
+  created: number;
   windows: Win[];
 }
 
@@ -94,8 +96,8 @@ export interface Tree {
   /** Each agent's default command line for suggesting next prompts. */
   suggest_defaults: Record<string, string>;
   labels: string[];
-  /** What each label tells the agents started with it, for labels that have a brief. */
-  briefs: Record<string, string>;
+  /** What each label tells the agents started with it, for labels that have instructions. */
+  instructions: Record<string, string>;
   settings: Settings;
   /** Agents outside tmux, which another application runs: mobimux only reads them. */
   outside: OutsideAgent[];
@@ -237,8 +239,9 @@ export interface ChatMeta {
   aside: { main: string | null; at: number; question: string } | null;
   /** Where the agent's token figures come from, for the context and tokens sheet. */
   usage_note: string | null;
-  /** The agent's own commands the session page can type: starting over. */
-  commands: { clear: string | null };
+  /** The agent's own commands the session page can type: starting over, and reloading the
+   * agent program. */
+  commands: { clear: string | null; reload: string | null };
   /** Prompts waiting for the agent to finish its turn, and why they are held, if they are. */
   queue: { items: Queued[]; held: string | null } | null;
   /** What the agent's terminal shows below its input box: its mode, notices, model and tokens. */
@@ -341,7 +344,7 @@ export type ServerMsg =
   | { t: "error"; text: string }
   | { t: "pong" }
   /** mobimux's answer to the handshake: its build, and whether this page's login is locked. */
-  | { t: "hello"; build: string; script: string | null; push_key: string | null; now: number; locked: boolean }
+  | { t: "hello"; build: string; script: string | null; version: string; push_key: string | null; now: number; locked: boolean }
   /** This phone's notification settings: its defaults, and the sessions with their own (by
    * session key); both null when notifications are off on it. */
   | { t: "push_state"; endpoint: string; prefs: PushPrefs | null; sessions: Record<string, PushPrefs> | null }

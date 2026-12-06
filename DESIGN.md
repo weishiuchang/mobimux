@@ -19,7 +19,7 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
                                                   ├── views: one task per open chat or terminal
                                                   ├── actions: prompt, answer, keys, create, kill,
                                                   │            rename, labels, pin, archive, asides
-                                                  └── store: labels, briefs, pins and settings
+                                                  └── store: labels, instructions, pins, settings
                                                              (one JSON file)
 ```
 
@@ -116,7 +116,7 @@ fields.
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
 | `views.rs` | chat and terminal view tasks, one per open view |
-| `actions.rs` | prompts with the submit check, dialog answers, keys, fit, create (with labels, brief and first prompt), archive, pin, kill, rename, labels, asides, seen |
+| `actions.rs` | prompts with the submit check, dialog answers, keys, fit, create (with labels, their instructions and first prompt), archive, pin, kill, rename, labels, label save, asides, seen |
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
 | `notify.rs` | which agent changes make a notification |
@@ -138,14 +138,15 @@ fields.
   option, window, pane id and pid, current command and path, size, whether the pane is dead, the
   four aside options, `window_activity` (when the window last had output, in seconds), the
   `@mobimux-archived` option (set by `archive`, taken away with `set-option -u`), and
-  `session_created` (seconds; `chat.meta.created`, for the session page's uptime). Option values are
+  `session_created` (seconds; `chat.meta.created`, for Context and tokens' Up, and the tree
+  session's `created`, for the home page's Created sort). Option values are
   written with control characters replaced by spaces, so they read back on one line.
 - **New sessions** (`new-session -d … -- <argv>`): the program and its arguments as separate argv
   entries, which tmux runs without a shell when there is more than one; session options are set
-  right after. An agent's arguments come from its plugin's `start_args(brief, prompt)` (both
-  plugins: `--append-system-prompt <brief>`, then the prompt, after `--` when it starts with a
-  dash); the brief is the store's `brief_for` of the labels asked for, which go on the new
-  session's key once it exists.
+  right after. An agent's arguments come from its plugin's `start_args(instructions, prompt)`
+  (both plugins: `--append-system-prompt <instructions>`, then the prompt, after `--` when it
+  starts with a dash); the instructions are the store's `instructions_for` the labels asked for,
+  which go on the new session's key once it exists.
 - **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
   `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
@@ -216,7 +217,7 @@ trait AgentPlugin: Send + Sync {
     fn id(&self) -> &'static str;                  // "claude", "pi"
     fn matches(&self, p: &Proc) -> bool;
     fn command(&self) -> &'static str;             // what to run in a new session
-    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String>; // labels' brief, first prompt
+    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>; // labels' instructions, first prompt
     fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents, tasks
     fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
@@ -224,7 +225,8 @@ trait AgentPlugin: Send + Sync {
     fn suggest_command(&self) -> &'static str;     // the default command line for suggestions
     fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>); // {model}, {small_model}
     fn suggest_env(&self, pid: u32) -> Vec<(String, String)>;   // default: none
-    fn clear_command(&self) -> Option<&'static str>;
+    fn clear_command(&self) -> Option<&'static str>;  // starts the conversation over
+    fn reload_command(&self) -> Option<&'static str>; // reloads the agent program, keeping it
     // How the agent's screen reads; each defaults to "draws none".
     fn dialog(&self, screen: &str) -> Option<Dialog>;     // a question to answer
     fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key>; // default: Pick's number
@@ -327,7 +329,8 @@ from the screen; `mobimux.showFooter` = "0" in localStorage hides it.
 through a temporary file and a rename on every change, and rolled back in memory if writing fails.
 It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
 after the session ends, so a session started again under the same name gets them back), each label's
-brief (`briefs`; empty ones, and those of labels gone, are dropped on every change), the pinned
+instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
+the pinned
 session keys (`pinned`, moved by a rename like labels), the settings: the theme, the saved prompts,
 suggested prompts (on or off, and each agent's command when changed), and the start templates
 (`{name, agent, dir, session, labels, prompt}`, at most 20, replaced by name; their labels follow
@@ -340,7 +343,7 @@ every page sees it.
 ```json
 { "labels": ["later", "work"],
   "sessions": { "default/api": ["work"] },
-  "briefs": { "work": "use pnpm, never push to main" },
+  "instructions": { "work": "use pnpm, never push to main" },
   "pinned": ["default/api"],
   "settings": { "theme": "contrast", "prompts": ["continue", "run the tests"],
                 "suggest": { "on": true, "commands": {} },
@@ -384,6 +387,12 @@ every page sees it.
   Chrome keeps a client's `url` at the page's first URL through hash changes; no answer in 500 ms
   falls back to that url. `notificationclick` focuses an open window and posts it `{t: "open",
   url}`, or opens one. Opening a chat closes its notifications.
+- **Badge**: `syncBadge` (in `sw.ts`, and the page's in `notifications.ts`) sets the app badge
+  (`navigator.setAppBadge`, `clearAppBadge` at 0) to `registration.getNotifications().length`,
+  where the API exists (not Chrome on Android). The worker runs it after showing a notification,
+  on `notificationclick` (after closing it) and `notificationclose`; the page after closing a
+  chat's notifications (closing from script fires no `notificationclose`), at start, and on
+  becoming visible.
 - **Page** (`notifications.ts`): `PushManager.subscribe({userVisibleOnly, applicationServerKey})`
   after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for
   this browser's endpoint to show its switches.
@@ -574,8 +583,10 @@ is unread.
   `answer {pane, n, sig, text?}` (with `text`, the option that takes typed text), `dialog_move
   {pane, sig, back}` (a form's next or previous question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for
   none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
-  {pane, labels}`, `label_create {name}`, `label_rename {from, to}`, `label_delete {name}`,
-  `label_brief {name, brief}`, `template_save {template}`, `template_delete {name}`, `theme
+  {pane, labels}`, `label_save {from | null, name, instructions, add, remove}` (one store change:
+  creates the label, or renames `from` (merging onto an existing one), sets its instructions, and
+  gives it to the sessions of the panes in `add` and takes it from those in `remove`; a new label
+  may not take an existing name), `label_delete {name}`, `template_save {template}`, `template_delete {name}`, `theme
   {theme}`, `suggest {on}`, `suggest_command {agent, command | null}`, `status`, `aside {pane, at,
   prompt, reply, question}`, `seen {pane}` (the open chat showed the agent's latest reply: an
   aside's mark goes in its session
@@ -584,7 +595,8 @@ option, any other's in the store by transcript), `export`, `ping`, `push_subscri
   defaults), `push_unsubscribe {endpoint}`, `push_get {endpoint}`,
   `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane, text}`, `look {pane, paths}` (at
   most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`,
-  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, push_key, now, locked}` (the handshake's answer),
+  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key, now, locked}` (the handshake's
+  answer; `version` is the crate's, for Settings' About),
   `unlocked`, `auth_options {id, options}`, `auth_error {text, wait}`,
   `tree` (with labels, settings including the saved prompts, and each agent's `dialog`),
   `chat.meta`, `chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown),
@@ -689,24 +701,27 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
   on Android either cancels a held press.
-- **Home page** (`tree.ts`): rows go into groups by `state` and `unread`, each sorted by `since`,
-  newest first, when sorting by what needs you (`mobimux.sort` in localStorage = `status`);
-  otherwise one list, by name (`Intl.Collator`, numeric, the default, stored as no key) or by
-  `since` (`recent`); pinned sessions (`session.pinned`) first in either. `listed` gives the
-  agents in that order, leaving out archived sessions (`session.archived`), whose rows go under
-  the `archived` fold (kept open in `mobimux.openGroups`, like the others).
-  Agents in state `asking` show their `dialog` under their row (asides asking get a row of their
-  own too); a tap sends `answer`. Signatures answered are kept until that
-  prompt leaves the tree, so a repaint does not offer it again. Times are elements with
-  `data-kind` and `data-since`, re-texted every second from `conn.serverNow()`. A tree that
-  arrives while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since
-  redrawing would take the row from under the gesture. The label chips (`.label-bar`) sit between
-  the header and the scrolling list. The welcome's recent starts are `mobimux.recentStarts` in
-  localStorage, the rows tip's dismissal `mobimux.tipRows`. The start sheet (`openNew`) sends
-  `create` with the ticked labels and the prompt, shows `briefOf` the labels (`labels.ts`, from
-  the tree's `briefs`), and saves templates with `template_save`. `attachCommand` builds the
-  `tmux attach` line from the tree (`-L` for a server other than `default`, the pane label as
-  target, quoted for the shell when needed); `continueOnComputer` copies it.
+- **Home page** (`tree.ts`): `mobimux.sort` in localStorage picks the order (no key: `name`).
+  `status`: rows go into groups by `state` and `unread`, each sorted by `since`, newest first.
+  `label`: a section per label of `tree.labels` holding the agents with it (a row per label, so a
+  session with several shows under each; the copies share a `data-key`, so selection marks them
+  all), then "No label", each by name. Otherwise one list: by name (`Intl.Collator`, numeric), by
+  `since` (`recent`), or by the tree session's `created`, newest first (`created`). Pinned sessions
+  (`session.pinned`) come first in a list or group. `listed` gives the agents in that order, leaving
+  out archived sessions (`session.archived`), whose rows go under the `archived` fold (kept open in
+  `mobimux.openGroups`, like the others). Agents in state `asking` show their `dialog` under their
+  row (asides asking get a row of their own too); a tap sends `answer`. Signatures answered are kept
+  until that prompt leaves the tree, so a repaint does not offer it again. Times are elements with
+  `data-kind` and `data-since`, re-texted every second from `conn.serverNow()`. A tree that arrives
+  while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since redrawing would
+  take the row from under the gesture. The label chips (`.label-bar`) sit between the header and the
+  scrolling list. The welcome's recent starts are `mobimux.recentStarts` in localStorage, the rows
+  tip's dismissal `mobimux.tipRows`, the program started last (picked first in the start sheet)
+  `mobimux.startAgent`. The start sheet (`openNew`) sends `create` with the ticked labels and the
+  prompt, shows `instructionsOf` the labels (`labels.ts`, from the tree's `instructions`), and saves
+  templates with `template_save`. `attachCommand` builds the `tmux attach` line from the tree (`-L`
+  for a server other than `default`, the pane label as target, quoted for the shell when needed);
+  `continueOnComputer` copies it.
 - **Row gestures** (`rowgestures.ts`): pointer events, with window listeners for the rest of a
   press. A press past 10 px sideways (1.2 × more than down, not within 24 px of the screen's side)
   is a swipe, otherwise past 10 px a scroll left to the browser (rows are `touch-action: pan-y`);
@@ -740,25 +755,31 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   fading; released 80 px or more right, `location.hash = "#/"`, left, the session page opens;
   either way the wrap's transition springs it back.
 - **Session page** (`sessionpage.ts`): built once per chat from what the chat hands it (its meta,
-  usage, a new-aside starter for the latest reply, fill, `typeCommand`, `endSession`,
-  `shareConversation`, `chatControls`, and the chat's notification box), and appended to `body` as a
+  a new-aside starter for the latest reply, fill, `typeCommand`, `endSession`,
+  `shareConversation`, `openFind`, `viewFile`, `chatControls`, and the chat's notification box),
+  and appended to `body` as a
   fixed overlay (`.session-page`, `z-index` under sheets), so the chat underneath keeps its scroll
   and connection. Opening pushes a history entry (`{sessionPage: true}`); a `popstate` to an entry
   without it, or a `hashchange`, closes it, so sheets opened over it close first. While open it
-  re-renders on chat meta, usage and tree messages when what it shows changed (one key of meta,
-  usage, the session and briefs), and a 1 s timer rewrites only the `data-from` time (Up, from
-  `chat.meta.created`, by `conn.serverNow`). Cards, in order: Chat, Session (actions with icons),
-  Stats, Asides, Labels and brief. Its own swipe
-  right (same rules, no `.zbox` exception) goes back. Working time is `Usage.working_secs`; tokens
-  sent are `input + cache_read + cache_write`, received `output`; per turn uses `Usage.turn` when
-  the chat is idle, else `previous_turn` (the turn under way is not finished).
+  re-renders on chat meta and tree messages when what it shows changed (one key of meta, the
+  session and the labels' instructions). Cards, in order: Chat, Actions (`.menu-item.with-icon`,
+  `justify-content: flex-start`), Asides, Labels and instructions. Its own swipe right (same rules,
+  no `.zbox` exception) goes back. **Reload harness** sends `queue_add {pane, text}` with
+  `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
+- **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter.
+  Up is `chat.meta.created` by `conn.serverNow`, re-texted every second until the sheet leaves the
+  DOM; Working is `Usage.working_secs`; a turn's tokens sent are `input + cache_read +
+  cache_write`, written `output`, from `Usage.turn` when the chat is idle, else `previous_turn`
+  (the turn under way is not finished).
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
   and • while `bubbleAtTop` finds a bubble starting above the view (two `elementFromPoint` probes at
   the view's top edge: left, for replies, and right of centre, clear of the up jumps, for prompts).
   ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
-  scroller's content (`z-index` above zoom boxes' buttons). `land` puts a message just under the up
+  scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5; every
+  scroll removes `.idle` and restarts a `JUMPS_IDLE_MS` (2 s) timer that adds it (opacity .1), the
+  opacity easing between them. `land` puts a message just under the up
   stack (or the top, when it is empty): ↑ lands the last `.msg.user` above the view, • the bubble
   found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out (cubic) over 220 ms plus 1
   ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a touch or wheel on the
@@ -801,7 +822,11 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   connected. Chrome's benign "ResizeObserver loop" report is ignored.
 - **Views** by URL hash: `#/` tree, `#/chat/<pane>[/<sub>]`, `#/term/<pane>`, `#/aside/<pane>/<at>`
   (a new aside: the reply and its prompt are handed over in session storage; `created` replaces the
-  page with the aside's chat), `#/status`, `#/devices`, `#/settings`, `#/share`.
+  page with the aside's chat), `#/status`, `#/devices`, `#/settings`, `#/share`, `#/labels`,
+  `#/label[/<name>]` (the label editor; `editLabel` keeps the page it was opened from in session
+  storage, `mobimux.labelReturn`, and leaving returns there). The editor keeps the user's ticks by
+  `<server>/<session>` across trees, redraws its session list only when the sessions in it change,
+  and sends `label_save` with the panes whose ticks differ from the session's labels.
 - **Drafts** (`drafts.ts`): the composer's text, saved per pane in local storage on every input and
   cleared on sending; each tree drops the drafts of panes no longer in it. Text sent back from an
   aside is appended to the main pane's draft, with a session-storage flag that asks for a review.
@@ -811,9 +836,9 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   removes the fragment before routing. Fragments are never sent in requests, so no server stores or
   sees the list. The server has no part in it.
 - **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the
-  Chat card's find, file, text size and switches, once per opening of the page. `chat.meta.commands
-  {clear}` comes from the plugin; the session page types them with the ordinary prompt
-  path. Not showing thinking or tool calls is a class on
+  Chat card's text size and switches, once per opening of the page. `chat.meta.commands {clear,
+  reload}` comes from the plugin (`clear_command`, `reload_command`); the session page types clear
+  with the ordinary prompt path and queues reload. Not showing thinking or tool calls is a class on
   the chat (`hide-thinking`, `hide-tools`), kept in local storage (`mobimux.showThinking`,
   `mobimux.showTools` = `"0"`). **Find** walks the loaded list's text
   nodes whose element is rendered (`checkVisibility`), and marks matches with the CSS Custom
@@ -981,7 +1006,8 @@ web/                 frontend (Vite)
                      WebCrypto; noise.test.ts and noise.vector.json hold it to snow's bytes),
                      channel.ts (a channel over /ws, sealedFetch), keys.ts (device key, pin),
                      sw.ts (service worker), tree.ts, rowgestures.ts
-                     (swipe, hold to select, drag on home page rows), labels.ts, chat.ts,
+                     (swipe, hold to select, drag on home page rows), labels.ts (drawer,
+                     picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      textsize.ts, install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to

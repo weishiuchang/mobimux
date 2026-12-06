@@ -36,7 +36,8 @@ screen; the plugin contract is in [../README.md](../README.md).
   --no-prompt-templates --no-context-files --no-themes --thinking off --model {small_model}`, with
   `{model}` the conversation's `provider/model` and `{small_model}` the provider's cheapest model
   that takes text, by input price, in pi's catalog ([models.rs](models.rs)).
-- **Commands**: `/new` starts over.
+- **Commands**: `/new` starts over; `/reload` reloads pi's settings, extensions and skills, keeping
+  the conversation (Reload harness).
 - **The extension** ([extension/](extension/)) is TypeScript that pi loads itself; nothing builds
   it. Its receipt folder must match `receipt_dir` in [mod.rs](mod.rs). Release archives carry it
   as `pi-extension/`.

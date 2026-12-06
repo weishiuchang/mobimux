@@ -29,19 +29,30 @@ agents, so no test costs money or touches the user's agents.
   Recent change is one list; the choice is kept after a reload.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
-- Labels: add, filter by in the chips and the drawer, rename and delete a label, rename a session
-  and keep its labels. Rename from the menu, a swipe action and from a chat's title.
-- Pin and archive: pinning from the row menu puts the session first with its pin, and the store
-  keeps it; Archive in the swipe actions moves it under Archived · 1, sets the tmux option, and
-  the fold opens to show it; an archived asking agent makes the fold say "1 needs you";
-  Unarchive brings it back and takes the option away. The store's tests cover pins following a
-  rename.
-- Label briefs: a brief saved from Edit labels reaches the store; the start sheet, with that label
-  ticked, says the brief goes along; the stand-in pi started from it gets
-  `--append-system-prompt <brief>` and the first prompt as its arguments (the stand-in logs them),
-  and the new session has the label; in a running labelled agent's chat, the session page puts the
-  brief in the message box. The plugins' tests cover the arguments, the store's merging and
-  dropping briefs.
+- Labels: filter by them in the chips and the drawer (which has no All sessions or No label
+  entries, and ends with Create/edit labels); rename a session and keep its labels. Rename from the
+  menu, a swipe action and from a chat's title.
+- Label pages: Create/edit labels (drawer and ✎ chip) lists each label with its count and
+  instructions; + New label with a name, instructions and two ticked sessions creates it on both in
+  one change; a new label with an existing name is refused, saying so; renaming one onto another
+  asks to merge, and both labels' sessions end with the merged one; unticking a session takes the
+  label off it; Delete label asks first. Leaving the editor returns to the page it came from (a
+  chat's session page, the labels page). Settings has no Labels card. The store's tests cover one
+  save renaming, setting instructions and giving and taking sessions, and refusing a taken name.
+- Pin and archive: pinning from the row menu, or Pin in the swipe actions, puts the session first
+  with its pin, and the store keeps it (Unpin in the swipe actions of a pinned row); Archive in the
+  row menu moves it under Archived · 1, sets the tmux option, and the fold opens to show it; an
+  archived asking agent makes the fold say "1 needs you"; Unarchive brings it back and takes the
+  option away. The store's tests cover pins following a rename.
+- Label instructions: instructions saved from the label editor reach the store; the start sheet,
+  with that label ticked, says they go along; the stand-in pi started from it gets
+  `--append-system-prompt <instructions>` and the first prompt as its arguments (the stand-in logs
+  them), and the new session has the label; in a running labelled agent's chat, the session page
+  puts the instructions in the message box. The plugins' tests cover the arguments, the store's
+  merging and dropping instructions.
+- Sorts: Created lists the newest session first; Label shows a section per label (a session with
+  two labels under both) and No label last. The start sheet picks the program this device started
+  last.
 - Start templates: Save as template keeps agent, folder, labels and prompt; the start sheet lists
   it; a tap starts it with its prompt; a hold deletes it after a confirmation. The store's tests
   cover replacing by name, the limit, and labels following renames and deletions.
@@ -65,7 +76,9 @@ agents, so no test costs money or touches the user's agents.
   first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
   table's ⤢ under it) puts the next earlier prompt just under them; ⇈ reaches scroll position 0 and
   hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's start 8 px under the up jumps, then hides.
+  puts that message's start 8 px under the up jumps, then hides. The jumps sit at opacity .5 while
+  scrolling, are at .1 about 2 s after scrolling stops, still take a tap there, and are back at .5
+  on the next scroll.
 - Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
   hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
   shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
@@ -106,19 +119,24 @@ agents, so no test costs money or touches the user's agents.
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
   says it stopped by an error.
 - The session page's Chat card: text size (A+ grows the chat's text); show thinking and tool calls
-  (on by default, kept after a reload); Find closes the page and opens the bar; find with several
+  (on by default, kept after a reload). Find, first of the actions, closes the page and opens the
+  bar; View file… opens the path sheet and a file; find with several
   matches, moving between them, and none. ⚙ is the header's one way to the page. Clear from the
   session page on a stand-in (Clear asks first, and Cancel types nothing); renaming from the title
   changes the chat's title and the tree's.
 - Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
-  and ⚙ does too; its cards come in order (Chat, Session, Stats, Asides, Labels and brief), with no
-  card of the last response; every session action has an icon, and neither Pin nor Compact is among
-  them; Up counts by the second; Working is the stand-in's turns (about a second and a half each,
-  not the time between them); tokens sent and received show as estimates, and Tokens per turn shows the latest finished turn's
-  (the one before while the stand-in works); Asides says none yet, and
-  **+ New** opens a new aside about the latest reply; Labels and brief shows the label with its
-  brief, and its button fills the message box; Share the conversation is there, and the chat's
-  header has no share button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+  and ⚙ does too; its cards come in order (Chat, Actions, Asides, Labels and instructions), with no
+  Stats card; every action has an icon, left-aligned with its name, Find first and Reload harness
+  just before Clear session, and neither Pin nor Compact is among them; Reload harness asks first,
+  then queues `/reload` (a dashed queued bubble while the stand-in works, typed once it stops);
+  Asides says none yet, and **+ New** opens a new aside about the latest reply; Labels and
+  instructions shows the label with its instructions, Edit label opens the editor, and its button
+  fills the message box; Share the conversation is there, and the chat's header has no share
+  button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+- Context and tokens, from the chat header's meter on the stand-in pi: Up counts by the second;
+  Working is the stand-in's turns (about a second and a half each, not the time between them);
+  the token rows show as estimates, and Latest finished turn shows the latest finished turn's (the
+  one before while the stand-in works).
   The `TurnTokens` tests (in `events.rs` and each transcript) cover splitting tokens by turn.
   The `TurnClock` and `utc_millis` tests cover counting turns and not the time between, and reading
   transcript times; the tmux parser test covers `session_created`.
@@ -240,8 +258,12 @@ agents, so no test costs money or touches the user's agents.
 
 ## Settings, status and updates
 
-- Settings: each theme, text size reset, the install button. Status page figures, and the page
-  opening with the server unreachable.
+- Settings: each theme, text size reset, the install button; About shows the author, the server's
+  version (as its hello names it) and the project address with Copy and Open, and no status or
+  addresses buttons; the mobimux sheet keeps the servers and this server's address, without the
+  project's. Status page figures; connected, no Open Tailscale button and, without a tailnet login
+  (a direct connection), no Tailnet login line; and the page opening with the server unreachable,
+  with Open Tailscale and Try again now.
 - Edit and send again, on a stand-in pi: holding the user's prompt and choosing it puts the text
   back with a bar quoting the message it replaces; the draft and the bar survive leaving the chat;
   the prompt the agent receives starts with the note and quote, then the new text; the chat shows
@@ -269,6 +291,9 @@ agents, so no test costs money or touches the user's agents.
 - Notifications, end to end through the real push service (headless Chrome, with its background
   networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
   arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
+- Badge, in desktop headless Chrome (which has the Badging API), with `navigator.setAppBadge`
+  wrapped to record its calls in the page and the worker: a test notification sets 1, a second
+  session's sets 2, opening the first's chat sets 1, closing the last clears it.
 - A session's own notifications, through the real push service: with the defaults on for stops,
   the stand-in pi's chat menu shows them as followed with Reset off; turning off its stops gives
   it its own settings (Reset on) and its next stop is not sent; Settings lists it with "needs

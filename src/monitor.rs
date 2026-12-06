@@ -649,8 +649,8 @@ pub struct Tree {
     suggest_defaults: std::collections::BTreeMap<&'static str, &'static str>,
     /// Every label, sorted.
     labels: Vec<String>,
-    /// What each label tells the agents started with it, for labels that have a brief.
-    briefs: std::collections::BTreeMap<String, String>,
+    /// What each label tells the agents started with it, for labels that have instructions.
+    instructions: std::collections::BTreeMap<String, String>,
     settings: Settings,
     /// Agents outside tmux, to read only, oldest first.
     outside: Vec<TreeOutside>,
@@ -674,6 +674,8 @@ struct TreeSession {
     pinned: bool,
     /// Archived: off the home page's list until unarchived.
     archived: bool,
+    /// When the tmux session was created, in seconds since the epoch.
+    created: u64,
     windows: Vec<TreeWindow>,
 }
 
@@ -809,7 +811,7 @@ impl Tree {
                 .map(|p| (p.id(), p.suggest_command()))
                 .collect(),
             labels: store.labels(),
-            briefs: store.briefs(),
+            instructions: store.instructions(),
             settings: store.settings(),
             outside: Vec::new(),
         }
@@ -867,6 +869,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                     .store
                     .pinned(&session_key(&name, &rec.info.session_name)),
                 archived: rec.info.archived,
+                created: rec.info.created,
                 windows: Vec::new(),
             });
         }
@@ -923,7 +926,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
             .map(|p| (p.id(), p.suggest_command()))
             .collect(),
         labels: app.store.labels(),
-        briefs: app.store.briefs(),
+        instructions: app.store.instructions(),
         settings: app.store.settings(),
         outside: {
             let mut list: Vec<(&String, &AgentRec)> = outside.iter().collect();
