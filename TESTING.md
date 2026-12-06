@@ -176,6 +176,9 @@ agents, so no test costs money or touches the user's agents.
 ## Talking to the agent
 
 - A draft survives leaving the chat and reloading, and clears on sending.
+- The last prompt sent: no ↺ chip before anything is sent; after a typed prompt, a ↺ chip with it
+  first, before the suggested and saved prompts; in another chat a tap fills the composer and sends nothing; a typed
+  "continue" (a saved prompt) is not offered twice; the chip stays after a reload.
 - Long replies (appended to stand-in conversation files at 412 × 860): idle, a 30-paragraph reply
   lands with its start at the top; a short reply after it goes to the bottom; the next long one is
   held too, and opening the chat lands at it; a short last reply leaves the bottom; while the

@@ -789,6 +789,10 @@ An aside asks about one reply without steering the main conversation.
   at most 500 characters. Until the user changes it: "continue", "run the tests", "commit this",
   and the agents' commands "/model", "/thinking", "/mcp", "/restart" and "/reload" (a command
   the agent does not have is typed all the same, and the agent says so).
+- **The last prompt sent** from this device, in any chat, is offered among those chips, marked ↺,
+  first, before the suggested ones (not when a chip offers the same text). A tap puts it in the
+  composer, to send as is or change: it may have been meant for another session. It is what the user
+  typed (sent or queued), without files; tapped chips do not count. It is kept on the device only.
 - mobimux confirms each prompt reached the agent, and retries the submit if the agent did not take
   it. A prompt typed while offline is held and sent once, when the connection returns.
 

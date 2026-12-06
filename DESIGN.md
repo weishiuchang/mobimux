@@ -783,6 +783,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   drops empties and repeats, and holds at most 12 of at most 500 characters, defaulting to
   "continue", "run the tests", "commit this", "/model", "/thinking", "/mcp", "/restart",
   "/reload" until set.
+- **The last prompt sent** (`chat.ts`): `send` keeps the composer's trimmed text (before files and
+  an edit's wrapping are added) in `localStorage` as `mobimux.lastPrompt`; `renderQuick` adds it as
+  a `.quick-prompt.last-sent` chip (↺) first, before the suggestions and the saved prompts, unless
+  one of those is the same text, and a tap fills the composer as a suggestion does.
 - **Read aloud** (`speak.ts`): `speechSynthesis` with the reply's rendered text (code blocks,
   tables and images named instead), in pieces of about 220 characters at sentence ends, since
   Chrome on Android cuts long utterances. One reader at a time; leaving the chat cancels it.
