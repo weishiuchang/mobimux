@@ -719,10 +719,12 @@ An aside asks about one reply without steering the main conversation.
   turn is asked about once, whoever has it open; reopening the chat asks nothing new. **On by
   default**, with a warning that it costs extra tokens on every turn; off in Settings. The request
   goes through the agent's own program, login and provider, with a small, cheap model (Claude Code:
-  Haiku; pi: the cheapest model of the conversation's provider), and cannot act or leak: no tools,
-  nothing saved as a conversation, and none of the project's settings, MCP servers, extensions,
-  skills or context files. The turn's text is never visible to other users of the machine (for
-  example in its list of running programs).
+  Haiku; pi: the cheapest model of the conversation's provider that pi has a login for, models
+  without a known price last, or without mobimux's pi extension the conversation's own model), and
+  cannot act or leak: no tools, nothing saved as a conversation, and none of the project's
+  settings, MCP servers, extensions, skills or context files, apart from the one extension that
+  adds the provider when pi does not have it built in. The turn's text is never visible to other
+  users of the machine (for example in its list of running programs).
 - **Saved prompts**: a row of chips above the composer (while it is empty), scrolling sideways
   when they do not fit. A tap sends one at once; a long press puts it in the composer to change
   first. The list is edited in Settings and kept on the server, for every device; at most 12, each
@@ -746,8 +748,9 @@ An aside asks about one reply without steering the main conversation.
   hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
   commands**: each agent's command line, to change (Save) or put back (**Reset to default**),
   marked "default" or "changed". Quoted as in a shell, but no shell runs it; `{model}` is the
-  conversation's model and `{small_model}` the agent's cheapest. Kept on the server, for every
-  device.
+  conversation's model, `{small_model}` the agent's cheapest, and `{provider_args}`, an argument
+  of its own, whatever the run needs to reach their provider (pi: the extension that adds it, or
+  nothing). Kept on the server, for every device.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
 - **Notifications**, on this phone: **Enable notifications?**, and under it three switches, the
@@ -868,7 +871,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   from the screen otherwise. A pi that has not been sent its first prompt yet has no transcript, and
   chat shows its screen until it does.
 - Matching is certain for every pi once the user installs mobimux's small pi extension, which tells
-  mobimux which conversation each pi has open, and when it works and stops. Without it, matching is
+  mobimux which conversation each pi has open, when it works and stops, and its provider's
+  cheapest model for suggested prompts. Without it, matching is
   certain only for a pi that is the only one running in its folder and uses pi's usual session
   folder, and whether pi is working is judged by its screen changing.
 - Branches shown as the active branch.

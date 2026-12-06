@@ -207,17 +207,24 @@ agents, so no test costs money or touches the user's agents.
 - Suggested prompts, on a test server with a stand-in pi that logs each suggestion run (its
   command line, folder and stdin) and answers with four lines, one a saved prompt: Settings shows
   the switch on with its warning, and the ⚙ both default commands; the idle agent's chat shows
-  3 suggestions first in the row, the saved one left out; the run had pi's default flags and the
-  provider's cheapest model, ran in the state folder's `suggest`, and got the turn and the saved
+  3 suggestions first in the row, the saved one left out; the run had pi's default flags, the
+  receipt's `smallModel`, and `-e` with the stand-in's extension folder for `{provider_args}` (the
+  stand-in names that folder in `pi list` and lists the conversation's provider for
+  `--list-models` only with that `-e`; with the provider listed without it, nothing), ran in the
+  state folder's `suggest`, and got the turn and the saved
   prompts on stdin, not in its arguments; a tap fills the composer, hides the chips and sends
   nothing; emptying the composer brings them back; reopening the chat runs nothing; a changed
   command (with a quoted argument and `{model}`) runs as written for the next turn, with no
   chips while the agent works; Reset to default restores it; switched off, no chips and the
   saved prompts stay. Checked once for real with tiny prompts: both default command lines answer
   in about 2 s and save no session (Claude Code makes an empty `memory` folder for the suggestion
-  folder, once). Unit tests: command lines split like a shell's, quotes and escapes, errors; the
-  defaults hold their flags; suggestions read from an answer (list marks, quotes, repeats, saved
-  prompts, at most 3); the last turn counts only when it ended in a reply.
+  folder, once); with a pi provider that an installed package adds, the receipt's `smallModel` is
+  a priced model of it, and the lookup finds that package (well under 1 s, then remembered).
+  Unit tests: command lines split like a shell's, quotes and escapes, errors; the defaults hold
+  their flags, `{provider_args}` an argument of its own; placeholders filled, `{provider_args}`
+  expanded to none or several arguments and refused inside one; `pi list` package folders and
+  `--list-models` providers read; suggestions read from an answer (list marks, quotes, repeats,
+  saved prompts, at most 3); the last turn counts only when it ended in a reply.
 - Restart mobimux mid-turn and drop the network mid-turn: nothing lost, nothing sent twice, agents
   unaffected.
 

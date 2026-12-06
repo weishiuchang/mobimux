@@ -47,7 +47,11 @@ impl AgentPlugin for Claude {
          --setting-sources project --output-format text --model {small_model}"
     }
 
-    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>) {
+    fn suggest_models(
+        &self,
+        usage: &Usage,
+        _process: (u32, u64),
+    ) -> (Option<String>, Option<String>) {
         (usage.model.clone(), Some("haiku".to_string()))
     }
 

@@ -227,7 +227,7 @@ export function settingsView(root: HTMLElement): () => void {
       h(
         "p",
         { class: "hint" },
-        "What runs for each agent's suggestions, quoted as in a shell (no shell runs it). It gets the turn on stdin and writes one suggestion per line. {model} is the conversation's model, {small_model} the agent's cheapest. It runs in an empty folder of mobimux's.",
+        "What runs for each agent's suggestions, quoted as in a shell (no shell runs it). It gets the turn on stdin and writes one suggestion per line. {model} is the conversation's model, {small_model} the agent's cheapest, and {provider_args}, an argument of its own, whatever the run needs to reach their provider (such as the extension that adds it). It runs in an empty folder of mobimux's.",
       ),
       ...t.agents.map((agent) => {
         const def = t.suggest_defaults[agent] ?? "";

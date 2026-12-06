@@ -61,8 +61,8 @@ struct Turn {
 /// What one suggestion command needs.
 pub struct Job {
     pub plugin: Arc<dyn AgentPlugin>,
-    /// The agent's process, for its environment.
-    pub pid: u32,
+    /// The agent's process, as `(pid, start time)`, for its environment and its models.
+    pub process: (u32, u64),
     pub usage: Usage,
     pub prompt: String,
     pub reply: String,
@@ -149,26 +149,13 @@ pub fn turn_key(prompt: &str, reply: &str) -> u64 {
 }
 
 async fn run(job: &Job, dir: &Path) -> Result<Vec<String>> {
-    let (model, small) = job.plugin.suggest_models(&job.usage);
-    let fill = |arg: &str, name: &str, value: &Option<String>| -> Result<String> {
-        if !arg.contains(name) {
-            return Ok(arg.to_string());
-        }
-        let v = value
-            .as_deref()
-            .with_context(|| format!("{name} is not known for this conversation yet"))?;
-        Ok(arg.replace(name, v))
-    };
-    let args = split_command(&job.command)?
-        .iter()
-        .map(|a| fill(&fill(a, "{model}", &model)?, "{small_model}", &small))
-        .collect::<Result<Vec<_>>>()?;
-    let (program, rest) = args.split_first().context("the command is empty")?;
     crate::store::private_dir(dir)?;
+    let args = command_args(job, dir).await?;
+    let (program, rest) = args.split_first().context("the command is empty")?;
     let mut child = tokio::process::Command::new(program)
         .args(rest)
         .current_dir(dir)
-        .envs(job.plugin.suggest_env(job.pid))
+        .envs(job.plugin.suggest_env(job.process.0))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -201,6 +188,56 @@ async fn run(job: &Job, dir: &Path) -> Result<Vec<String>> {
         bail!("{program} failed ({}): {why}", out.status);
     }
     Ok(parse(&String::from_utf8_lossy(&out.stdout), &job.saved))
+}
+
+/// The command line, split, with `{model}` and `{small_model}` filled in, and `{provider_args}`,
+/// an argument of its own, replaced by none or several.
+async fn command_args(job: &Job, dir: &Path) -> Result<Vec<String>> {
+    let words = split_command(&job.command)?;
+    let models = job.plugin.suggest_models(&job.usage, job.process);
+    let named = [("{model}", &models.0), ("{small_model}", &models.1)];
+    let provider_args = if words.iter().any(|w| w.contains(PROVIDER_ARGS)) {
+        let used: Vec<&str> = named
+            .iter()
+            .filter(|(name, _)| words.iter().any(|w| w.contains(name)))
+            .filter_map(|(_, value)| value.as_deref())
+            .collect();
+        job.plugin.suggest_provider_args(&used, dir).await
+    } else {
+        Vec::new()
+    };
+    fill(&words, &named, &provider_args)
+}
+
+/// Stands for the arguments a run needs to reach its models' provider.
+const PROVIDER_ARGS: &str = "{provider_args}";
+
+fn fill(
+    words: &[String],
+    named: &[(&str, &Option<String>)],
+    provider_args: &[String],
+) -> Result<Vec<String>> {
+    let mut args = Vec::new();
+    for word in words {
+        if word == PROVIDER_ARGS {
+            args.extend_from_slice(provider_args);
+            continue;
+        }
+        if word.contains(PROVIDER_ARGS) {
+            bail!("{PROVIDER_ARGS} must be an argument of its own");
+        }
+        let mut arg = word.clone();
+        for (name, value) in named {
+            if arg.contains(name) {
+                let v = value
+                    .as_deref()
+                    .with_context(|| format!("{name} is not known for this conversation yet"))?;
+                arg = arg.replace(name, v);
+            }
+        }
+        args.push(arg);
+    }
+    Ok(args)
 }
 
 /// What the command is asked: the instructions, the saved prompts, and the turn.
@@ -337,7 +374,50 @@ mod tests {
             let args = split_command(plugin.suggest_command()).unwrap();
             assert_eq!(args[0], plugin.command());
             assert!(args.iter().any(|a| a == "{small_model}"), "{args:?}");
+            assert!(
+                args.iter()
+                    .all(|a| !a.contains(PROVIDER_ARGS) || a == PROVIDER_ARGS),
+                "{args:?}"
+            );
         }
+    }
+
+    #[test]
+    fn fills_in_the_models_and_provider_args() {
+        let words = |s: &str| split_command(s).unwrap();
+        let model = Some("gw/big".to_string());
+        let small = Some("gw/small".to_string());
+        let named = [("{model}", &model), ("{small_model}", &small)];
+        let extension = ["-e".to_string(), "/ext/gw".to_string()];
+        assert_eq!(
+            fill(
+                &words("pi -ne {provider_args} --model {small_model} --x={model}"),
+                &named,
+                &extension
+            )
+            .unwrap(),
+            [
+                "pi",
+                "-ne",
+                "-e",
+                "/ext/gw",
+                "--model",
+                "gw/small",
+                "--x=gw/big"
+            ]
+        );
+        assert_eq!(
+            fill(
+                &words("pi {provider_args} --model {small_model}"),
+                &named,
+                &[]
+            )
+            .unwrap(),
+            ["pi", "--model", "gw/small"]
+        );
+        assert!(fill(&words("pi --e={provider_args}"), &named, &extension).is_err());
+        let none = None;
+        assert!(fill(&words("pi --model {model}"), &[("{model}", &none)], &[]).is_err());
     }
 
     #[test]

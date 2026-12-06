@@ -223,7 +223,9 @@ trait AgentPlugin: Send + Sync {
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
     fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>; // fork, read-only
     fn suggest_command(&self) -> &'static str;     // the default command line for suggestions
-    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>); // {model}, {small_model}
+    fn suggest_models(&self, usage: &Usage, process: (u32, u64)) -> (Option<String>, Option<String>); // {model}, {small_model}
+    fn suggest_provider_args<'a>(&'a self, models: &'a [&'a str], dir: &'a Path)
+        -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>; // {provider_args}; default: none
     fn suggest_env(&self, pid: u32) -> Vec<(String, String)>;   // default: none
     fn clear_command(&self) -> Option<&'static str>;  // starts the conversation over
     fn reload_command(&self) -> Option<&'static str>; // reloads the agent program, keeping it
@@ -407,15 +409,17 @@ transcript, at most 64, finished ones dropped first) holds each conversation's l
 most 2 jobs run at once. A job splits the command line (`settings.suggest.commands[agent]`, else
 `AgentPlugin::suggest_command`) with `split_command` (shell quoting, no shell), fills `{model}`
 and `{small_model}` from `suggest_models` (Claude Code: the reply's model, `haiku`; pi:
-`provider/model`, and the provider's cheapest text model by input price in
-`~/.pi/agent/models-store.json`), runs it in `<state folder>/suggest` (0700, made so if it is
-not) with `suggest_env` (Claude Code's `CLAUDE_CONFIG_DIR`), writes the instructions, saved prompts, the prompt (first
+`provider/model`, and the receipt's `smallModel`, else the same model), replaces a
+`{provider_args}` argument with `suggest_provider_args` for the models the line names (none for
+Claude Code; pi: `-e` and the extension that adds a provider not built into pi, see
+[its README](src/agents/pi/README.md)), runs it in `<state folder>/suggest` (0700, made so if it
+is not) with `suggest_env` (Claude Code's `CLAUDE_CONFIG_DIR`), writes the instructions, saved prompts, the prompt (first
 2,000 characters) and the reply (last 6,000) on stdin, and waits up to 60 s. `parse` keeps 3
 lines without list marks or quotes, none repeated or saved. Failures are logged and give none.
 `chat.suggest {items}` goes to the page when they change (empty while working). Claude Code's
 default uses `--setting-sources project` so user hooks, plugins and settings do not load in the
 empty folder (a login through an `apiKeyHelper` in user settings needs the command changed);
-pi's turns everything off by flag. The command line is the user's to set, from the logged-in
+pi's turns everything off by flag, then loads back only the extension a provider needs. The command line is the user's to set, from the logged-in
 page: no more than the terminal view already allows.
 
 ### Queue
@@ -995,7 +999,7 @@ docs/screenshots/    the README's pictures, and make.sh, which renders them from
 src/                 backend (see Modules)
   agents/            plugin contract, events and kit; claude/ and pi/, each with mod.rs,
                      transcript.rs, icon.svg and README.md (see src/agents/README.md)
-    pi/extension/    companion pi extension (pid → session file and working/idle receipts)
+    pi/extension/    companion pi extension (pid → session file, working/idle and small-model receipts)
 relay/               the relay: src/index.ts (Worker and Durable Object), wrangler.jsonc with no
                      account or domain in it, see RELAY.md
 web/                 frontend (Vite)
