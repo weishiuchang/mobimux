@@ -435,10 +435,22 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
   }
   wakeJumps();
+  /** Whether the view was at the bottom as of its latest scroll (a glide's counts once it ends). */
+  let pinned = true;
   scroller.addEventListener("scroll", () => {
+    if (!glide) pinned = atBottom();
     showJumps();
     wakeJumps();
   });
+  // Things that change size after they are drawn (suggestions above the composer, reply footers,
+  // file links, pictures loading, the keyboard) keep the view where it was following: at the
+  // bottom, or at the start of a held reply. Read further up, it stays put.
+  const sizes = new ResizeObserver(() => {
+    if (glide || seek) return;
+    if (parked?.isConnected) scroller.scrollTop += below(parked) - LAND_GAP;
+    else if (pinned) scroller.scrollTop = scroller.scrollHeight;
+  });
+  for (const el of [scroller, ...scroller.children]) sizes.observe(el);
 
   // ---- jumps glide: quick, but the eye sees which way and how far they went ----
   /** The jump under way: where it started and ends, and when it began. */
@@ -1922,6 +1934,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     offOutbox();
     offStatus();
     olderObserver.disconnect();
+    sizes.disconnect();
     listening?.stop();
     completion?.stop();
     hands.close();

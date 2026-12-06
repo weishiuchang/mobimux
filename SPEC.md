@@ -433,7 +433,8 @@ agents in tmux).
   request would exceed your account's rate limit…"), the same on the home page's preview line and
   in the "When an agent stops" notification. A turn the user interrupted in pi shows "Interrupted".
 - **Live**: new turns appear as the agent writes them. The view stays at the bottom unless the user
-  scrolled up. The header shows the agent's state.
+  scrolled up, also as things change size after they appear (suggestions above the composer,
+  reply footers, pictures loading, the keyboard opening); scrolled up, it stays where it is. The header shows the agent's state.
   - **A long last reply shows from its start**: when the agent is done (no typing dots) and its
     last reply is too long to fit on the screen, the view puts the reply's start at the top
     instead of its end at the bottom, so it reads from the beginning: as the reply arrives, as the

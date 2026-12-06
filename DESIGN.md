@@ -828,19 +828,22 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5, with no
   transition; every scroll removes `.idle`, reads the computed opacity (so the style applies .5) and
   adds it back: opacity .1 with a 2 s transition, so the fade starts at once. `land` puts a message
-  `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` above the
-  view, • the bubble found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out (cubic)
-  over 220 ms plus 1 ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a touch
-  or wheel on the scroller cancels it, a new jump first finishes it (`finishGlide`), and `prepend`
-  shifts its ends by the height added. Following new messages stays instant (`scrollToBottom`),
-  except a long last reply: `showEnd` (from `reset`, from `append` while `following()`, and as the
-  typing dots hide while following) lands `lastReply` (set when a batch ends on an assistant event)
-  at the top as `land` does, gliding (at once from `reset`), when the typing dots are hidden and that top
-  is above the bottom-most scroll; it then holds it as `parked`, which `following()` counts as at
-  the bottom, so the next append or the dots showing again go to the bottom. A touch or wheel on the
-  scroller, or any scroll to the bottom, lets it go. With no prompt above, it sets `seek` and asks
-  for the page before, and `prepend` carries on the jump once it arrives; ⇈ asks for pages until the
-  first, then scrolls to 0. A new `reset` drops the jump.
+  `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` above
+  the view, • the bubble found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
+  (cubic) over 220 ms plus 1 ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a
+  touch or wheel on the scroller cancels it, a new jump first finishes it (`finishGlide`), and
+  `prepend` shifts its ends by the height added. Following new messages stays instant
+  (`scrollToBottom`), except a long last reply: `showEnd` (from `reset`, from `append` while
+  `following()`, and as the typing dots hide while following) lands `lastReply` (set when a batch
+  ends on an assistant event) at the top as `land` does, gliding (at once from `reset`), when the
+  typing dots are hidden and that top is above the bottom-most scroll; it then holds it as `parked`,
+  which `following()` counts as at the bottom, so the next append or the dots showing again go to
+  the bottom. A touch or wheel on the scroller, or any scroll to the bottom, lets it go. Each scroll
+  outside a glide records `pinned` (`atBottom()`); a `ResizeObserver` on the scroller and its
+  children (`sizes`) then puts a `pinned` view back at the bottom, or a `parked` reply back at the
+  top, whenever something changes size, unless a glide or a `seek` is under way. With no prompt
+  above, it sets `seek` and asks for the page before, and `prepend` carries on the jump once it
+  arrives; ⇈ asks for pages until the first, then scrolls to 0. A new `reset` drops the jump.
 - **Hands-free** (`handsfree.ts`): a controller the chat feeds its state, latest reply, a send
   and an answer; `changed(state)` is called from the chat's state changes. It reads with
   `speak.ts` (a counter tells its own reading's end from one stopped part way), listens once
