@@ -650,13 +650,18 @@ option, any other's in the store by transcript), `export`, `ping`, `push_subscri
   session page and full-screen boxes down; a tap asks the service worker to update and reloads.
 - **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to
   visible, `online`, and a `pageshow` from the back-forward cache, the page sends `ping` and starts
-  a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox.
-  A prompt the server confirms leaves the outbox for `mobimux.delivered` (`conn.delivered()`, at
-  most 30 minutes old), drawn at the end of its chat as an opaque `.msg.user.delivered` bubble
-  until a user message in `chat.append` (or the last two in `chat.reset`) contains its text,
-  whitespace collapsed (an agent may join prompts that came in together), or the chat's meta says
-  screen mode, or idle 15 s (`DELIVERED_IDLE_MS`) after it was confirmed.
-  Types are written by hand on both sides (`agents/mod.rs`, `web/src/types.ts`).
+  a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox. A
+  prompt the server confirms leaves the outbox for `mobimux.delivered` (`conn.delivered()`, at most
+  30 minutes old), drawn at the end of its chat as an opaque `.msg.user.delivered` bubble until a
+  user message contains its text, whitespace collapsed (an agent may join prompts that came in
+  together), or the chat's meta says screen mode, or idle 15 s (`DELIVERED_IDLE_MS`) after it was
+  confirmed. A prompt sent from a chat carries `after`, the conversation's next event index then;
+  the chat keeps its user messages by index (`said`) and checks them whenever the conversation or
+  the delivered prompts change, so a message that came before the confirmation counts too (a socket
+  that died after the server typed the prompt: on reconnect the view, sent first, answers before the
+  outbox's resend), as does one with others after it. One sent from elsewhere (the home page) is
+  looked for in the latest user message. Types are written by hand on both sides (`agents/mod.rs`,
+  `web/src/types.ts`).
 
 ```json
 → {"t":"chat","pane":"default:3","sub":null}

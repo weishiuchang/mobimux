@@ -202,10 +202,14 @@ agents, so no test costs money or touches the user's agents.
   held too, and opening the chat lands at it; a short last reply leaves the bottom; while the
   stand-in works, a long reply follows the bottom with the dots in view, and when its receipt says
   idle the dots go and the view moves to the reply's start.
-- Sending to a working stand-in pi (which never records typed prompts): the bubble shows at once,
-  at 0.6 opacity, "Sending…"; once confirmed it is opaque, without buttons, while the stand-in
-  works and after a reload; when the prompt is appended to the stand-in's conversation file, it
-  shows once, as part of the conversation.
+- Sending to a working stand-in pi (which never records typed prompts): the bubble shows at once, at
+  0.6 opacity, "Sending…"; once confirmed it is opaque, without buttons, while the stand-in works
+  and after a reload; when the prompt is appended to the stand-in's conversation file, it shows
+  once, as part of the conversation. With a stand-in pi that records each typed line: a prompt sent,
+  the chat left at once, and two prompts typed at the terminal; reopened, the prompt is in the
+  conversation and nothing is left below it (before the fix it stayed below as delivered). Sent and
+  the page reloaded 80 ms later (the confirmation lost, answered on reconnect): shown once, nothing
+  left below.
 - Sending on a bad network (the test holds or drops WebSocket messages): the bubble shows at once;
   Edit while the prompt is held takes it back and it is not typed when it arrives; Edit after it
   was typed says so; a lost prompt shows "Not sent" with Retry after 15 seconds, and Retry types it

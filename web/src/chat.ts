@@ -974,7 +974,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** Types one of the agent's own commands, as a prompt. */
   function typeCommand(command: string) {
-    conn.prompt(pane, command);
+    conn.prompt(pane, command, sentAfter());
     requestAnimationFrame(scrollToBottom);
   }
 
@@ -1053,6 +1053,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** The index the next appended event will have. */
   let next = 0;
+  /** The conversation's user messages by index, to tell a delivered prompt when it is there. */
+  const said = new Map<number, string>();
+  const hear = (ev: Ev, index: number) => {
+    if (ev.k === "user") said.set(index, ev.text);
+  };
+  /** Where a prompt sent now will show up: at the conversation's next index or later. Unknown
+   * before the conversation has loaded, and in a subagent's (whose indices are its own). */
+  const sentAfter = () => (loaded && !sub ? next : undefined);
 
   function reset(start: number, events: Ev[], lead: { index: number; text: string } | null) {
     list.replaceChildren();
@@ -1062,13 +1070,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     replies.clear();
     tail.turn = null;
     asideBegun = false;
+    said.clear();
     first = start;
     next = start;
     if (lead && events[0]?.k !== "user") tail.continueTurn(lead);
-    for (const ev of events) tail.add(ev, next++);
+    for (const ev of events) {
+      hear(ev, next);
+      tail.add(ev, next++);
+    }
     lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
-    // Reopened: a delivered prompt the agent has taken in is among its latest messages.
-    settleDelivered(events.filter((ev) => ev.k === "user").slice(-2));
+    settleDelivered();
     // Footers were drawn as their turns began: the last one now knows how its turn went.
     if (!readOnly) for (const t of turns.values()) renderFoot(t);
     earlier.hidden = first === 0;
@@ -1081,9 +1092,12 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   function append(events: Ev[]) {
     const stick = following();
-    for (const ev of events) tail.add(ev, next++);
+    for (const ev of events) {
+      hear(ev, next);
+      tail.add(ev, next++);
+    }
     if (events.length) lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
-    settleDelivered(events);
+    settleDelivered();
     showEmpty();
     if (tail.turn && !readOnly) renderFoot(tail.turn);
     if (stick) showEnd(true);
@@ -1093,7 +1107,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function prepend(start: number, events: Ev[]) {
     const holder = h("div");
     const r = new Renderer(holder, true);
-    events.forEach((ev, i) => r.add(ev, start + i));
+    events.forEach((ev, i) => {
+      hear(ev, start + i);
+      r.add(ev, start + i);
+    });
     // The page ends inside the turn the list starts with: join them.
     const head = list.firstElementChild ? turnOf.get(list.firstElementChild) : undefined;
     if (r.turn && head && !head.own) {
@@ -1266,7 +1283,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       {
         label: "Ask for a summary first",
         run: () => {
-          conn.prompt(pane, SUMMARY_PROMPT);
+          conn.prompt(pane, SUMMARY_PROMPT, sentAfter());
           toast("Asked for a summary: send its answer when it arrives");
         },
       },
@@ -1561,7 +1578,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
             class: "quick-prompt",
             title: `Send "${p}"`,
             onclick: () => {
-              conn.prompt(pane, p);
+              conn.prompt(pane, p, sentAfter());
               requestAnimationFrame(scrollToBottom);
             },
           },
@@ -1609,7 +1626,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const typed = editing ? asEdit(editing, input.value) : input.value;
     const text = withAttachments(typed, files.filter((f) => f.path) as Attachment[]);
     if (later) conn.send({ t: "queue_add", pane, text });
-    else conn.prompt(pane, text);
+    else conn.prompt(pane, text, sentAfter());
     // Offered again above the composer: what was typed, without files or an edit's wrapping.
     if (input.value.trim()) localStorage.setItem(LAST_PROMPT_KEY, input.value.trim());
     input.value = "";
@@ -1699,19 +1716,20 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** A prompt as the conversation shows it, to tell a delivered one when it arrives there. */
   const sameText = (t: string) => t.replace(/\s+/g, " ").trim();
 
-  /** Stops showing delivered prompts that the conversation's user messages `events` hold. */
-  function settleDelivered(events: Ev[]) {
+  /** Stops showing delivered prompts the conversation has: a user message where the prompt shows
+   * up, whether it came before or after the server confirmed typing it. One sent from elsewhere
+   * (where it shows up is not known) is looked for in the latest user message. */
+  function settleDelivered() {
+    if (sub || !said.size) return;
     const waiting = conn.delivered().filter((d) => d.pane === pane);
     if (!waiting.length) return;
-    const done: number[] = [];
-    for (const ev of events) {
-      if (ev.k !== "user") continue;
-      const said = sameText(ev.text);
-      // An agent may put prompts that came in together into one message.
-      for (const d of waiting) {
-        if (!done.includes(d.seq) && said.includes(sameText(d.text))) done.push(d.seq);
-      }
-    }
+    const latest = Math.max(...said.keys());
+    const done = waiting
+      .filter((d) =>
+        // An agent may put prompts that came in together into one message.
+        [...said].some(([i, text]) => (d.after === undefined ? i === latest : i >= d.after) && sameText(text).includes(sameText(d.text))),
+      )
+      .map((d) => d.seq);
     conn.dropDelivered(done);
   }
 
@@ -1725,6 +1743,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function renderPending(items: Pending[]) {
+    // Just confirmed: the conversation may have shown it already.
+    settleDelivered();
     // Typed into the agent and waiting for it to take them in: as sent, opaque, with no actions.
     const delivered = sub
       ? []

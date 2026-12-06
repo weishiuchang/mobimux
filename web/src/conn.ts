@@ -17,6 +17,9 @@ export interface Pending {
   error?: string;
   /** Taken back by the user, waiting for the server to agree. */
   withdrawn?: boolean;
+  /** The index the conversation's next event had when it was sent from the chat: the agent's
+   * message with the prompt is at or after it. */
+  after?: number;
 }
 
 type Listener = (m: ServerMsg) => void;
@@ -37,6 +40,8 @@ export interface Delivered {
   text: string;
   /** When the server confirmed it, in milliseconds since the epoch. */
   at: number;
+  /** As the prompt's own `after`. */
+  after?: number;
 }
 
 function clientId(): string {
@@ -411,10 +416,10 @@ class Conn {
   }
 
   /** Queues a prompt and sends it now if connected. */
-  prompt(pane: string, text: string) {
+  prompt(pane: string, text: string, after?: number) {
     const seq = Number(localStorage.getItem(SEQ_KEY) ?? "0") + 1;
     localStorage.setItem(SEQ_KEY, String(seq));
-    const p: Pending = { pane, seq, text };
+    const p: Pending = { pane, seq, text, after };
     this.saveOutbox([...this.outbox(), p]);
     this.sendPrompt(p);
   }
@@ -460,7 +465,7 @@ class Conn {
     // Typed into the agent: shown on, as delivered, until its conversation has it.
     const p = items.find((x) => x.seq === seq);
     if (ok && p && !p.withdrawn) {
-      this.saveDelivered([...this.delivered().filter((d) => d.seq !== seq), { pane: p.pane, seq, text: p.text, at: Date.now() }]);
+      this.saveDelivered([...this.delivered().filter((d) => d.seq !== seq), { pane: p.pane, seq, text: p.text, at: Date.now(), after: p.after }]);
     }
     this.saveOutbox(
       ok
