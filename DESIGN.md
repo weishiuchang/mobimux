@@ -93,8 +93,11 @@ macOS the last part of its first argument, where Node's and Bun's `process.title
 kernel's names keep the program file's), else `pbi_name`. Its start (`Proc::start`), with the pid
 its identity, is clock ticks since boot on Linux and microseconds since the epoch on macOS;
 `start_label` writes it as the agents record it: the ticks, or `ps -o lstart` in the C locale in
-UTC (`Thu Dec  4 23:47:02 2026`). tmux is driven by running `tmux -S <socket>`
-commands; it is the terminal emulator, and mobimux never re-implements one.
+UTC (`Thu Dec  4 23:47:02 2026`). tmux is driven by running `tmux -u -S <socket>`
+commands; it is the terminal emulator, and mobimux never re-implements one. `-u` makes tmux answer
+in UTF-8 whatever mobimux's locale: a service manager (launchd, cron) sets no `LANG`, and tmux then
+writes every character outside printable ASCII as `_`, including the `\x1f` between `list-panes`
+fields.
 
 ### Modules
 
@@ -915,8 +918,9 @@ and run `systemctl --user enable --now mobimux` (and `loginctl enable-linger $US
 runs while you are logged out).
 
 On a Mac, save this as `~/Library/LaunchAgents/mobimux.plist`, with `you` replaced by your user
-name (launchd does not understand `~`), and with the folder that holds tmux in `PATH`
-(`/opt/homebrew/bin` for Homebrew on Apple silicon):
+name (launchd does not understand `~`), and with the folders that hold tmux and your agents in
+`PATH` (`/opt/homebrew/bin` for Homebrew on Apple silicon; pi's installer uses
+`~/.pi/agent/bin`), so the start buttons find them:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>

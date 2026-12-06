@@ -958,6 +958,8 @@ From the drawer: the devices connected to mobimux, now and lately.
 - What it keeps (labels, settings, passkeys, which replies were read, files sent from the phone,
   its own keys) stays in the user's own state folder, readable only by them.
 - Runs as the user, not as root. Only the user's own tmux servers and agents are visible.
+- Started by a service manager (launchd, systemd, cron) it finds the same agents, names and folders
+  as from a terminal, whatever locale it is given.
 - mobimux's logo is a powder-blue chat bubble with a violet outline, holding an "=". The page can
   be installed to a phone's home screen as an app, with the logo on white for its icon.
 - Linux (x86-64, arm64) and macOS (Apple silicon, Intel).

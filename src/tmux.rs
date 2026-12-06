@@ -1,7 +1,8 @@
 //! Talking to tmux servers: finding them, reading their panes, and sending input.
 //!
 //! Every call names its server by socket path (`tmux -S`), so mobimux never depends on `$TMUX`
-//! or on which server is the default. Arguments are passed as separate argv entries, never
+//! or on which server is the default, and reads tmux's output as UTF-8 (`tmux -u`), so it never
+//! depends on the locale it was started with. Arguments are passed as separate argv entries, never
 //! through a shell.
 
 use std::path::{Path, PathBuf};
@@ -142,12 +143,20 @@ impl Server {
         self.run_with_input(args, None).await
     }
 
+    /// A tmux command line for this server. `-u` says the client reads UTF-8 whatever the locale:
+    /// without it, a mobimux started with none (launchd and cron set no `LANG`) gets every
+    /// character outside printable ASCII back as `_`, the field separator included, and reads no
+    /// panes at all.
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(program());
+        cmd.arg("-u").arg("-S").arg(&self.socket);
+        cmd
+    }
+
     /// Runs one tmux command with `input` on its standard input.
     pub async fn run_with_input(&self, args: &[&str], input: Option<&[u8]>) -> Result<String> {
-        let mut cmd = Command::new(program());
-        cmd.arg("-S")
-            .arg(&self.socket)
-            .args(args)
+        let mut cmd = self.command();
+        cmd.args(args)
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -423,6 +432,16 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_call_reads_tmux_as_utf8() {
+        let server = Server {
+            socket: PathBuf::from("/tmp/tmux-1/default"),
+        };
+        let cmd = server.command();
+        let args: Vec<_> = cmd.as_std().get_args().collect();
+        assert_eq!(args, ["-u", "-S", "/tmp/tmux-1/default"]);
+    }
 
     #[test]
     fn parses_a_pane_line() {
