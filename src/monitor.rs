@@ -742,6 +742,8 @@ pub struct TreeAgent {
     pub active_since: u64,
     /// Idle with a reply the user has not seen.
     pub unread: bool,
+    /// The agent's command that reloads its program, for Reload harness on several sessions.
+    pub reload: Option<&'static str>,
 }
 
 /// Says "stopped" for the tasks mobimux stopped that ended after: their agents record a failure.
@@ -793,6 +795,7 @@ impl TreeAgent {
             since: a.since,
             active_since: a.active_since,
             unread: a.unread,
+            reload: a.plugin.reload_command(),
         }
     }
 }

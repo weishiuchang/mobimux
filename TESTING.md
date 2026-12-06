@@ -63,8 +63,12 @@ agents, so no test costs money or touches the user's agents.
 - Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
   the back gesture leaves it, staying on the home page; a tap selects another without opening it;
   Label for two half-ticks a label one of them has and gives it to both; dragging a selected row
-  onto a chip labels every selected session; End names both and ends both (on a test server
-  only); no selection entry is left in the history.
+  onto a chip labels every selected session; Pin and Archive on the bar pin and archive both (and
+  read Unpin and Unarchive once they are); ⋯ Send a prompt… with a saved prompt's chip, edited in
+  the box, queued for two stand-ins (one working, one idle) reaches the idle one within 5 s and
+  the working one once it stops, and Send now reaches both at once; ⋯ Reload harness… asks once,
+  naming both, and queues each one's reload command; End names both and ends both (on a test
+  server only); no selection entry is left in the history; the bar fits a 412 px wide screen.
 - From the home page's menus: delete an aside, end a session (on a test server only).
 - Add a second (test) mobimux server in the mobimux sheet, switch to it and back; both know both,
   and no request carries the list.

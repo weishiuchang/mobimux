@@ -213,13 +213,18 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .drag-ghost .ico { width: 18px; height: 18px; }
 
 /* Selection mode: the bar in the header's place, and the selected rows highlighted. */
-.select-bar { gap: 4px; }
-.select-count { flex: 1; font-weight: 600; font-size: 18px; padding-left: 4px; }
+.select-bar { gap: 2px; }
+.select-count { flex: 1; min-width: 0; font-weight: 600; font-size: 20px; padding-left: 4px; }
+/* Each action is its icon over its name, so five fit beside the count on a phone. */
 .select-act {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px; border-radius: 22px;
-  border: 1px solid var(--line); background: var(--panel2); color: var(--text); font-size: 16px; cursor: pointer;
+  display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+  min-width: 56px; min-height: 48px; padding: 2px 4px; border-radius: 12px; border: 0; background: none;
+  color: var(--text); font-size: 12px; cursor: pointer;
 }
-.select-act .ico { width: 18px; height: 18px; }
+.select-act:active { background: var(--panel2); }
+.select-act .ico { width: 22px; height: 22px; }
+.prompt-picks { display: flex; flex-wrap: wrap; gap: 8px; }
+.prompt-picks .label-chip { white-space: normal; height: auto; min-height: 40px; padding: 6px 14px; text-align: left; }
 .select-act.end { color: var(--bad); }
 .selecting .swipe.selected > .row { box-shadow: 0 0 0 2px var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
 

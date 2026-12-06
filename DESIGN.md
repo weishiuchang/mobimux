@@ -602,7 +602,8 @@ option, any other's in the store by transcript), `export`, `ping`, `push_subscri
   `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key, now, locked}` (the handshake's
   answer; `version` is the crate's, for Settings' About),
   `unlocked`, `auth_options {id, options}`, `auth_error {text, wait}`,
-  `tree` (with labels, settings including the saved prompts, and each agent's `dialog`),
+  `tree` (with labels, settings including the saved prompts, and each agent's `dialog` and
+  `reload` command),
   `chat.meta`, `chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown),
   `chat.usage {usage}`, `chat.suggest {items}`,
   `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`, `status`, `pong`, `push_state
@@ -741,8 +742,12 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   wrapper carries its key (`data-key`), so selecting re-styles the rows in place, without a
   redraw (one in the middle of a gesture would wait). Entering pushes a history entry
   (`{select: true}`), so the back gesture leaves; leaving otherwise takes it back, and resolves on
-  its `popstate`, so a sheet opened next is not closed by it. Actions resolve the keys against the
-  latest tree to sessions, each once; keys whose panes are gone drop out at each redraw.
+  its `popstate`, so a sheet opened next is not closed by it. Session actions (label, pin,
+  archive, end) resolve the keys against the latest tree to sessions, each once; agent actions
+  (`selectedAgents`) to the selected panes that run an agent. Send a prompt sends `queue_add` or
+  `conn.prompt` per agent; Reload harness sends `queue_add` with each tree agent's `reload` (its
+  plugin's `reload_command`). The home page toasts `queue.failed`, naming the pane's session. Keys
+  whose panes are gone drop out at each redraw.
 - **Saved prompts** (`chat.ts`, `settings.ts`): `settings.prompts` from the tree, as chips above
   the composer while it is empty; a tap is `conn.prompt` (the outbox, as for typed prompts), a long
   press fills the composer. Settings sends the whole list as `prompts {prompts}`; the store trims,

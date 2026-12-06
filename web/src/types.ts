@@ -48,6 +48,8 @@ export interface Agent {
   active_since: number;
   /** Idle with a reply the user has not seen. */
   unread: boolean;
+  /** The agent's command that reloads its program; null when it has none. */
+  reload: string | null;
 }
 
 export interface Pane {

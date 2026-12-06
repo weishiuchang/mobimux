@@ -7,7 +7,7 @@ import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
-import { asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
@@ -294,13 +294,22 @@ export function treeView(root: HTMLElement): () => void {
   /** The pane keys of the rows selected; null when not selecting. */
   let selected: Set<string> | null = null;
   const selCount = h("span", { class: "select-count", "aria-live": "polite" });
+  /** A selection bar button: its icon over its name. */
+  const selAct = (icon: SVGSVGElement, name: string, run: () => void, cls = "") => {
+    const text = h("span", null, name);
+    return { el: h("button", { class: `select-act${cls ? ` ${cls}` : ""}`, onclick: run }, icon, text), text };
+  };
+  const pinAct = selAct(pinIcon(), "Pin", () => toggleSelected("pin"));
+  const archiveAct = selAct(archiveIcon(), "Archive", () => toggleSelected("archive"));
   const selBar = h(
     "header",
     { class: "select-bar", hidden: true },
     h("button", { class: "icon", title: "Leave selection", "aria-label": "Leave selection", onclick: () => void endSelect() }, crossIcon()),
     selCount,
-    h("button", { class: "select-act", onclick: () => labelSelected() }, tagIcon(), "Label"),
-    h("button", { class: "select-act end", onclick: () => endSelected() }, crossIcon(), "End"),
+    selAct(tagIcon(), "Label", () => labelSelected()).el,
+    pinAct.el,
+    archiveAct.el,
+    selAct(crossIcon(), "End", () => endSelected(), "end").el,
     h("button", { class: "icon", title: "More", "aria-label": "More", onclick: () => selectMenu() }, "⋯"),
   );
   root.append(header, selBar, bar, body, fab);
@@ -481,8 +490,11 @@ export function treeView(root: HTMLElement): () => void {
       w.querySelector(".row")?.setAttribute("aria-selected", `${sel}`);
     }
     if (on) {
-      const n = chosen().length;
-      selCount.textContent = `${n} selected`;
+      const c = chosen();
+      selCount.textContent = String(c.length);
+      selCount.setAttribute("aria-label", `${c.length} selected`);
+      pinAct.text.textContent = c.every((x) => x.session.pinned) ? "Unpin" : "Pin";
+      archiveAct.text.textContent = c.every((x) => x.session.archived) ? "Unarchive" : "Archive";
     }
   }
 
@@ -508,17 +520,118 @@ export function treeView(root: HTMLElement): () => void {
     endSessions(chosen(), () => void endSelect());
   }
 
-  /** The selection bar's other actions: select every row shown, pin or archive the sessions, and
-   * for one session, what its menu offers besides labels and ending. */
+  /** Pins or archives the selected sessions, or, when all already are, takes it away. */
+  function toggleSelected(t: "pin" | "archive") {
+    const c = chosen();
+    const on = !c.every((x) => (t === "pin" ? x.session.pinned : x.session.archived));
+    for (const x of c) conn.send({ t, pane: x.pane.key, on });
+    void endSelect();
+  }
+
+  /** The agents of the rows selected, each with its session: what agent-wide actions act on. */
+  function selectedAgents(): { pane: Pane & { agent: Agent }; session: Session }[] {
+    const out: { pane: Pane & { agent: Agent }; session: Session }[] = [];
+    for (const server of latest?.servers ?? []) {
+      for (const session of server.sessions) {
+        for (const pane of session.windows.flatMap((w) => w.panes)) {
+          if (selected?.has(pane.key) && pane.agent) out.push({ pane: { ...pane, agent: pane.agent }, session });
+        }
+      }
+    }
+    return out;
+  }
+
+  /** "a", "a and b", "a, b and c". */
+  const names = (l: string[]) => (l.length === 1 ? l[0] : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`);
+
+  /** Reload harness for every selected agent that has a reload command, after one confirmation:
+   * queued, as from a chat's session page. */
+  function reloadSelected() {
+    const all = selectedAgents();
+    const can = all.filter((a) => a.pane.agent.reload);
+    const skipped = all.filter((a) => !a.pane.agent.reload).map((a) => a.session.name);
+    if (!can.length) return toast("None of the selected sessions runs an agent that can reload", "error");
+    const commands = [...new Set(can.map((a) => a.pane.agent.reload!))].join(" or ");
+    confirmSheet(
+      can.length === 1 ? `Reload the harness of ${can[0].session.name}?` : `Reload the harness of ${can.length} agents?`,
+      `${names(can.map((a) => a.session.name))}: each agent program reloads itself (${commands}), picking up changes to its settings, extensions and skills, and keeps its conversation. Each is queued: it goes once that agent finishes its turn and anything queued before it.` +
+        (skipped.length ? ` ${names(skipped)} ${skipped.length === 1 ? "runs" : "run"} no agent that can reload, and ${skipped.length === 1 ? "is" : "are"} left as ${skipped.length === 1 ? "it is" : "they are"}.` : ""),
+      "Reload harness",
+      () => {
+        if (!conn.online) return toast("Not connected: nothing was queued", "error");
+        for (const a of can) conn.send({ t: "queue_add", pane: a.pane.key, text: a.pane.agent.reload! });
+        toast(can.length === 1 ? `Reload queued for ${can[0].session.name}` : `Reload queued for ${can.length} agents`);
+        void endSelect();
+      },
+    );
+  }
+
+  /** Sends one prompt or command, typed or taken from the saved prompts, to every selected agent:
+   * queued for when each finishes its turn (at once for those idle), or now. */
+  function promptSelected() {
+    const targets = selectedAgents();
+    if (!targets.length) return toast("None of the selected sessions runs an agent", "error");
+    const text = h("textarea", { rows: 3, maxlength: 4000, placeholder: "A prompt or a command, like /compact", autocapitalize: "off" });
+    const saved = latest?.settings.prompts ?? [];
+    const go = (later: boolean) => {
+      const t = text.value.trim();
+      if (!t) return toast("Type a prompt or pick a saved one first", "error");
+      if (later && !conn.online) return toast("Not connected: nothing was queued", "error");
+      void close().then(() => {
+        for (const a of targets) {
+          if (later) conn.send({ t: "queue_add", pane: a.pane.key, text: t });
+          else conn.prompt(a.pane.key, t);
+        }
+        toast(`${later ? "Queued for" : "Sent to"} ${targets.length === 1 ? targets[0].session.name : `${targets.length} agents`}`);
+        void endSelect();
+      });
+    };
+    const close = openSheet(
+      h("h2", null, targets.length === 1 ? `Send to ${targets[0].session.name}` : `Send to ${targets.length} agents`),
+      h("p", { class: "hint" }, names(targets.map((a) => a.session.name))),
+      h("label", null, "Prompt or command", text),
+      saved.length ? h("h3", { class: "sheet-sub" }, "Saved prompts") : null,
+      saved.length
+        ? h(
+            "div",
+            { class: "prompt-picks" },
+            ...saved.map((p) =>
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "label-chip",
+                  onclick: (e: Event) => {
+                    text.value = p;
+                    for (const b of (e.currentTarget as HTMLElement).parentElement!.children) b.classList.toggle("on", b === e.currentTarget);
+                  },
+                },
+                p,
+              ),
+            ),
+          )
+        : null,
+      h(
+        "p",
+        { class: "hint" },
+        "When each finishes waits for each agent's turn to end (at once for one that is idle), after anything already queued. Send now reaches a working agent at its next step, which steers it.",
+      ),
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("button", { type: "button", onclick: () => void close() }, "Cancel"),
+        h("button", { type: "button", onclick: () => go(false) }, "Send now"),
+        h("button", { type: "button", class: "primary", onclick: () => go(true) }, "When each finishes"),
+      ),
+    );
+  }
+
+  /** The selection bar's other actions: select every row shown, act on the selected agents, and
+   * for one session, what its menu offers besides labels, pins, archiving and ending. */
   function selectMenu() {
     const c = chosen();
     const one = c.length === 1 ? c[0] : null;
-    const allPinned = c.every((x) => x.session.pinned);
-    const allArchived = c.every((x) => x.session.archived);
-    const each = (t: string, on: boolean) => () => {
-      for (const x of c) conn.send({ t, pane: x.pane.key, on });
-      void endSelect();
-    };
+    const agents = selectedAgents();
     menuSheet(one ? one.session.name : `${c.length} sessions`, [
       {
         label: "Select all shown",
@@ -527,8 +640,12 @@ export function treeView(root: HTMLElement): () => void {
           showSelection();
         },
       },
-      { label: allPinned ? "Unpin" : "Pin to the top", run: each("pin", !allPinned) },
-      { label: allArchived ? "Unarchive" : "Archive", run: each("archive", !allArchived) },
+      ...(agents.length
+        ? [
+            { label: "Send a prompt…", run: () => promptSelected() },
+            ...(agents.some((a) => a.pane.agent.reload) ? [{ label: "Reload harness…", run: () => reloadSelected() }] : []),
+          ]
+        : []),
       ...(one
         ? [
             { label: "Rename session", run: () => void endSelect().then(() => renameSession(one.pane.key, one.session.name)) },
@@ -721,7 +838,6 @@ export function treeView(root: HTMLElement): () => void {
       );
       return;
     }
-    const names = (l: string[]) => (l.length === 1 ? l[0] : `${l.slice(0, -1).join(", ")} and ${l[l.length - 1]}`);
     const foreign = targets.filter((t) => !t.session.owned).map((t) => t.session.name);
     confirmSheet(
       `End ${targets.length} sessions?`,
@@ -1105,6 +1221,8 @@ export function treeView(root: HTMLElement): () => void {
 
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") render();
+    // A prompt sent to several agents' queues that one of them refused.
+    if (m.t === "queue.failed") toast(`${sessionOf(m.pane)?.name ?? "A session"}: ${m.error}`, "error");
   });
   const offSettled = onRowSettled(() => {
     if (waiting) render();
