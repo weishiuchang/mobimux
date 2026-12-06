@@ -91,5 +91,20 @@ export function clearNotifications(pane: string) {
   navigator.serviceWorker.ready
     .then((reg) => reg.getNotifications({ tag: pane }))
     .then((list) => list.forEach((n) => n.close()))
+    .then(syncBadge)
     .catch(() => {});
+}
+
+/** Puts the number of mobimux notifications on screen on the installed app's icon, where the
+ * system shows such numbers (not Android, whose launcher shows a dot of its own). The service
+ * worker does the same as they come and go; the page does it for those it closes, and when it
+ * comes into view, for those the system cleared. */
+export async function syncBadge() {
+  if (!("setAppBadge" in navigator) || !("serviceWorker" in navigator)) return;
+  try {
+    const n = (await (await navigator.serviceWorker.ready).getNotifications()).length;
+    await (n ? navigator.setAppBadge(n) : navigator.clearAppBadge());
+  } catch {
+    // A badge is a nicety: one that cannot be set is left as it was.
+  }
 }

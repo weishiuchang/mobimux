@@ -1,14 +1,14 @@
-// The main page: every agent in the user's tmux, sorted or grouped by what it needs from the user
-// (an answer, a reply read, nothing yet), pinned sessions first, with their subagents and asides,
-// filtered by the label chosen in the chips under the header or the drawer; archived sessions fold
-// at the end. Its + button starts agents, from a form or a saved template.
+// The main page: every agent in the user's tmux, sorted (by name, latest change, or creation) or
+// grouped (by what it needs from the user, or by label), pinned sessions first, with their
+// subagents and asides, filtered by the label chosen in the chips under the header or the drawer;
+// archived sessions fold at the end. Its + button starts agents, from a form or a saved template.
 
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
-import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
-import { briefOf, chooseLabel, chosenLabel, editBrief, manageLabels, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { asideIcon, crossIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
@@ -22,6 +22,8 @@ const TIP_KEY = "mobimux.tipRows";
 const RECENT_KEY = "mobimux.recentStarts";
 /** How this device sorts the agents. */
 const SORT_KEY = "mobimux.sort";
+/** The agent program this device started last, picked first in the start sheet. */
+const START_AGENT_KEY = "mobimux.startAgent";
 /** The group of agents outside tmux, collapsed until opened. */
 const OUTSIDE_GROUP = "outside";
 /** The group of panes that run no agent, collapsed until opened. */
@@ -41,16 +43,18 @@ const GROUPS: { id: Group; name: string }[] = [
   { id: "idle", name: "Idle" },
 ];
 
-type Sort = "name" | "recent" | "status";
+type Sort = "name" | "recent" | "created" | "status" | "label";
 const SORTS: { id: Sort; name: string }[] = [
   { id: "name", name: "Name" },
   { id: "recent", name: "Recent change" },
+  { id: "created", name: "Created" },
   { id: "status", name: "What needs you" },
+  { id: "label", name: "Label" },
 ];
 /** By name, the default: rows stay where they are as agents change state. */
 function sortChoice(): Sort {
   const s = localStorage.getItem(SORT_KEY);
-  return s === "recent" || s === "status" ? s : "name";
+  return SORTS.find((x) => x.id === s)?.id ?? "name";
 }
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }).compare;
 
@@ -130,6 +134,7 @@ type StartReq = Omit<Template, "name">;
 
 /** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. */
 function start(s: StartReq) {
+  localStorage.setItem(START_AGENT_KEY, s.agent);
   if (s.agent !== "shell") {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
@@ -208,13 +213,15 @@ function listed(t: Tree, label: string | null, sort: Sort): Listed[] {
   const recent = (a: Listed, b: Listed) => b.pane.agent.since - a.pane.agent.since;
   // Pinned sessions first: in the list, or within their group.
   const pin = (a: Listed, b: Listed) => Number(b.session.pinned) - Number(a.session.pinned);
-  return out.sort(
-    sort === "name"
-      ? (a, b) => pin(a, b) || byName(a.name, b.name)
-      : sort === "recent"
-        ? (a, b) => pin(a, b) || recent(a, b)
-        : (a, b) => rank(a.group) - rank(b.group) || pin(a, b) || recent(a, b),
-  );
+  const order: Record<Sort, (a: Listed, b: Listed) => number> = {
+    name: (a, b) => pin(a, b) || byName(a.name, b.name),
+    // Grouped by label, each label's sessions by name.
+    label: (a, b) => pin(a, b) || byName(a.name, b.name),
+    recent: (a, b) => pin(a, b) || recent(a, b),
+    created: (a, b) => pin(a, b) || b.session.created - a.session.created || byName(a.name, b.name),
+    status: (a, b) => rank(a.group) - rank(b.group) || pin(a, b) || recent(a, b),
+  };
+  return out.sort(order[sort]);
 }
 
 function groupOf(a: Agent): Group {
@@ -351,20 +358,29 @@ export function treeView(root: HTMLElement): () => void {
     if (empty) body.append(welcome(t));
     if ((agents.length || others.length) && !empty && !localStorage.getItem(TIP_KEY)) body.append(rowTip(t.labels.length > 0));
     if (agents.length) body.append(sortLine(sort));
-    // One list, by name or the latest to change first; or a section per group.
-    if (sort !== "status" && agents.length) body.append(h("section", { class: "group all", "aria-label": "Agents" }, ...agents.map(row)));
-    for (const g of sort === "status" ? GROUPS : []) {
-      const rows = agents.filter((l) => l.group === g.id);
-      if (!rows.length) continue;
-      body.append(
-        h(
-          "section",
-          { class: `group ${g.id}`, "aria-label": g.name },
-          h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), `${g.name} · ${rows.length}`),
-          ...rows.map(row),
-        ),
+    // One list (by name, latest change or creation); or a section per group, by what needs the
+    // user or by label.
+    const section = (cls: string, name: string, rows: Listed[]) =>
+      h(
+        "section",
+        { class: `group ${cls}`, "aria-label": name },
+        h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), `${name} · ${rows.length}`),
+        ...rows.map(row),
       );
-    }
+    if (sort === "status") {
+      for (const g of GROUPS) {
+        const rows = agents.filter((l) => l.group === g.id);
+        if (rows.length) body.append(section(g.id, g.name, rows));
+      }
+    } else if (sort === "label") {
+      // A session with several labels shows under each; a question also under its own label.
+      for (const l of t.labels) {
+        const rows = agents.filter((a) => a.session.labels.includes(l));
+        if (rows.length) body.append(section("by-label", l, rows));
+      }
+      const none = agents.filter((a) => !a.session.labels.length);
+      if (none.length) body.append(section("by-label none", "No label", none));
+    } else if (agents.length) body.append(h("section", { class: "group all", "aria-label": "Agents" }, ...agents.map(row)));
     if (archived.length) {
       const archivedOpen = open.has(ARCHIVED_GROUP);
       body.append(
@@ -573,7 +589,7 @@ export function treeView(root: HTMLElement): () => void {
       chip(null, "All", sessions.length, false),
       ...t.labels.map((l) => chip(l, l, sessions.filter((s) => s.labels.includes(l)).length, true)),
       chip(UNLABELLED, "No label", sessions.filter((s) => !s.labels.length).length, false),
-      h("button", { class: "label-chip edit", title: "Edit labels", "aria-label": "Edit labels", onclick: () => manageLabels() }, pencilIcon()),
+      h("a", { class: "label-chip edit", href: "#/labels", title: "Create/edit labels", "aria-label": "Create/edit labels" }, pencilIcon()),
     );
     bar.scrollLeft = scroll;
   }
@@ -581,8 +597,7 @@ export function treeView(root: HTMLElement): () => void {
   /** A label chip's menu. */
   function labelMenu(label: string) {
     menuSheet(`Label: ${label}`, [
-      { label: "Rename label", run: () => askText("Rename label", "Label", label, (to) => to !== label && conn.send({ t: "label_rename", from: label, to })) },
-      { label: latest?.briefs[label] ? "Edit brief" : "Add a brief", run: () => editBrief(label) },
+      { label: "Edit label", run: () => editLabel(label) },
       {
         label: "Delete label",
         danger: true,
@@ -591,7 +606,7 @@ export function treeView(root: HTMLElement): () => void {
             conn.send({ t: "label_delete", name: label }),
           ),
       },
-      { label: "Edit labels…", run: () => manageLabels() },
+      { label: "Create/edit labels", run: () => (location.hash = "#/labels") },
     ]);
   }
 
@@ -629,7 +644,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe an agent to label, rename or end it, or to reply. Hold one to select several."),
+        h("p", null, "Swipe an agent to label, pin, rename or end it, or to reply. Hold one to select several."),
       ),
     );
   }
@@ -642,7 +657,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe a session left to label, rename or end it, or right to reply. Hold one to select several",
+        "Swipe a session left to label, pin, rename or end it, or right to reply. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -739,10 +754,10 @@ export function treeView(root: HTMLElement): () => void {
       actions: [
         { label: "Label", icon: tagIcon(), kind: "label", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) },
         {
-          label: session.archived ? "Unarchive" : "Archive",
-          icon: archiveIcon(),
-          kind: "archive",
-          run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }),
+          label: session.pinned ? "Unpin" : "Pin",
+          icon: pinIcon(),
+          kind: "pin",
+          run: () => conn.send({ t: "pin", pane: pane.key, on: !session.pinned }),
         },
         { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
         { label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) },
@@ -993,24 +1008,27 @@ export function treeView(root: HTMLElement): () => void {
     const t = latest;
     if (!t) return;
     const agentSel = h("select", null, ...t.agents.map((a) => h("option", { value: a }, a)), h("option", { value: "shell" }, "shell"));
-    if (from) agentSel.value = from.agent;
+    // A template's agent, else the one this device started last.
+    const last = localStorage.getItem(START_AGENT_KEY);
+    const pick = from?.agent ?? last;
+    if (pick && [...agentSel.options].some((o) => o.value === pick)) agentSel.value = pick;
     const listId = "folders";
     const dir = h("input", { type: "text", list: listId, placeholder: "/path/to/project", value: from?.dir ?? t.folders.at(-1) ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
     const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
     // Labels: a template's, else the label the home page shows.
     const shownLabel = chosenLabel(t.labels);
     const picked = new Set(from ? from.labels : shownLabel !== null && shownLabel !== UNLABELLED ? [shownLabel] : []);
-    const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showBrief() });
+    const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showInstructions() });
     const labelChips = h("div", { class: "start-labels" });
-    const briefNote = h("p", { class: "hint" });
+    const instructionsNote = h("p", { class: "hint" });
     const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
     const promptRow = h("label", null, "First prompt", prompt);
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
-    function showBrief() {
-      const brief = isShell() ? "" : briefOf(labels());
-      briefNote.hidden = !brief;
-      briefNote.textContent = brief ? `The agent is also told its labels' brief: ${brief}` : "";
+    function showInstructions() {
+      const told = isShell() ? "" : instructionsOf(labels());
+      instructionsNote.hidden = !told;
+      instructionsNote.textContent = told ? `The agent is also given its labels' instructions: ${told}` : "";
       promptRow.hidden = isShell();
     }
     function drawLabels() {
@@ -1031,9 +1049,9 @@ export function treeView(root: HTMLElement): () => void {
           ),
         ),
       );
-      showBrief();
+      showInstructions();
     }
-    agentSel.addEventListener("change", showBrief);
+    agentSel.addEventListener("change", showInstructions);
     drawLabels();
     const req = (): StartReq => ({ agent: agentSel.value, dir: dir.value.trim(), session: name.value.trim(), labels: labels(), prompt: isShell() ? "" : prompt.value.trim() });
     const saveTemplate = () => {
@@ -1072,7 +1090,7 @@ export function treeView(root: HTMLElement): () => void {
         h("label", null, "Folder", dir, h("datalist", { id: listId }, ...t.folders.map((f) => h("option", { value: f })))),
         h("label", null, "Session name", name),
         h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, newLabel),
-        briefNote,
+        instructionsNote,
         promptRow,
         h(
           "div",

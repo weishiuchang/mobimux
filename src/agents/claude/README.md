@@ -71,4 +71,5 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   and settings from loading in mobimux's empty folder (a login through an `apiKeyHelper` in user
   settings needs the command changed). The agent's `CLAUDE_CONFIG_DIR` is passed on, so the run
   uses the same login.
-- **Commands**: `/clear` starts over.
+- **Commands**: `/clear` starts over; `/restart` restarts Claude Code in place, keeping the
+  conversation (Reload harness).

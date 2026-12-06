@@ -107,9 +107,9 @@ pub trait AgentPlugin: Send + Sync {
     fn matches(&self, p: &Proc) -> bool;
     /// The program to run when the user starts this agent.
     fn command(&self) -> &'static str;
-    /// The arguments that start this agent with `brief` added to its instructions and `prompt`
+    /// The arguments that start this agent with `instructions` added to its own and `prompt`
     /// sent first, each when given.
-    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String>;
+    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>;
     /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
     fn locate(&self, ctx: &LocateCtx) -> Located;
     /// A fresh reader for this agent's transcript format.
@@ -168,6 +168,9 @@ pub trait AgentPlugin: Send + Sync {
     }
     /// The command, typed as a prompt, that starts the conversation over.
     fn clear_command(&self) -> Option<&'static str>;
+    /// The command, typed as a prompt, that reloads the agent program itself (its settings,
+    /// extensions and skills), keeping the conversation.
+    fn reload_command(&self) -> Option<&'static str>;
 }
 
 /// Every supported agent.

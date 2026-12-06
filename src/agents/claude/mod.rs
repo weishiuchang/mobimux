@@ -61,6 +61,10 @@ impl AgentPlugin for Claude {
         Some("/clear")
     }
 
+    fn reload_command(&self) -> Option<&'static str> {
+        Some("/restart")
+    }
+
     /// `--fork-session` copies the conversation into a new session; plan mode keeps the copy from
     /// editing files or running commands.
     fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>> {
@@ -87,10 +91,10 @@ impl AgentPlugin for Claude {
         "claude"
     }
 
-    fn start_args(&self, brief: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String> {
         let mut args = Vec::new();
-        if let Some(b) = brief {
-            args.extend(["--append-system-prompt".to_string(), b.to_string()]);
+        if let Some(i) = instructions {
+            args.extend(["--append-system-prompt".to_string(), i.to_string()]);
         }
         if let Some(p) = prompt {
             // After `--`, a prompt that starts with a dash is still the prompt.
@@ -337,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_a_brief_and_a_first_prompt() {
+    fn starts_with_instructions_and_a_first_prompt() {
         let c = Claude::default();
         assert!(c.start_args(None, None).is_empty());
         assert_eq!(

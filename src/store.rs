@@ -1,4 +1,4 @@
-//! What the user set up that tmux cannot hold: labels on sessions and their briefs, pins, and
+//! What the user set up that tmux cannot hold: labels on sessions and their instructions, pins, and
 //! settings. Kept in one JSON file under the user's state folder, written whole on every change.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// The longest label name.
 const LABEL_MAX: usize = 40;
-/// The longest brief a label gives the agents it starts.
-const BRIEF_MAX: usize = 2000;
+/// The longest instructions a label gives the agents it starts.
+const INSTRUCTIONS_MAX: usize = 2000;
 /// The most start templates, the longest name, and the longest first prompt.
 const TEMPLATES_MAX: usize = 20;
 const TEMPLATE_NAME_MAX: usize = 40;
@@ -109,7 +109,7 @@ struct Data {
     sessions: BTreeMap<String, Vec<String>>,
     /// What each label tells the agents started with it, by label.
     #[serde(default)]
-    briefs: BTreeMap<String, String>,
+    instructions: BTreeMap<String, String>,
     /// Sessions pinned to the top of the home page, keyed like `sessions`.
     #[serde(default)]
     pinned: BTreeSet<String>,
@@ -177,6 +177,34 @@ fn clean_label(name: &str) -> Result<String> {
     Ok(name)
 }
 
+/// Renames a label everywhere: on sessions, templates, and the list. Renaming onto an existing
+/// label merges the two.
+fn rename_in(d: &mut Data, from: &str, to: &str) {
+    let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
+    for list in d.sessions.values_mut().chain(templates) {
+        for l in list.iter_mut().filter(|l| *l == from) {
+            *l = to.to_string();
+        }
+        list.sort_by_key(|x| x.to_lowercase());
+        list.dedup();
+    }
+    for l in d.labels.iter_mut().filter(|l| *l == from) {
+        *l = to.to_string();
+    }
+    d.instructions.remove(from);
+}
+
+/// A label to create or change: see `Store::save_label`.
+pub struct LabelEdit<'a> {
+    /// The label's current name; None for a new label.
+    pub from: Option<&'a str>,
+    pub name: &'a str,
+    pub instructions: &'a str,
+    /// Sessions to give the label, and sessions to take it from.
+    pub add: &'a [String],
+    pub remove: &'a [String],
+}
+
 impl Store {
     /// Opens the store at its usual place: `$XDG_STATE_HOME/mobimux/state.json`, or
     /// `~/.local/state/mobimux/state.json`.
@@ -217,8 +245,12 @@ impl Store {
         data.labels.sort_by_key(|l| l.to_lowercase());
         data.labels.dedup();
         data.sessions.retain(|_, l| !l.is_empty());
-        let Data { labels, briefs, .. } = &mut *data;
-        briefs.retain(|l, b| !b.is_empty() && labels.contains(l));
+        let Data {
+            labels,
+            instructions,
+            ..
+        } = &mut *data;
+        instructions.retain(|l, i| !i.is_empty() && labels.contains(l));
         if serde_json::to_string(&*data)? == before {
             return Ok(());
         }
@@ -242,36 +274,21 @@ impl Store {
         self.lock().sessions.get(key).cloned().unwrap_or_default()
     }
 
-    /// Every label's brief, by label; labels without one are left out.
-    pub fn briefs(&self) -> BTreeMap<String, String> {
-        self.lock().briefs.clone()
+    /// Every label's instructions, by label; labels without any are left out.
+    pub fn instructions(&self) -> BTreeMap<String, String> {
+        self.lock().instructions.clone()
     }
 
-    /// The briefs of these labels, in their order, each once; None when none has one.
-    pub fn brief_for(&self, labels: &[String]) -> Option<String> {
+    /// The instructions of these labels, in their order, each once; None when none has any.
+    pub fn instructions_for(&self, labels: &[String]) -> Option<String> {
         let data = self.lock();
         let mut seen = BTreeSet::new();
         let parts: Vec<&str> = labels
             .iter()
             .filter(|l| seen.insert(l.as_str()))
-            .filter_map(|l| data.briefs.get(l).map(String::as_str))
+            .filter_map(|l| data.instructions.get(l).map(String::as_str))
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
-
-    /// Sets what a label tells the agents started with it; empty takes it away.
-    pub fn set_brief(&self, label: &str, brief: &str) -> Result<()> {
-        let brief = brief.trim();
-        if brief.chars().count() > BRIEF_MAX {
-            bail!("A brief can be at most {BRIEF_MAX} characters");
-        }
-        self.change(|d| {
-            if !d.labels.iter().any(|l| l == label) {
-                bail!("No label named {label}");
-            }
-            d.briefs.insert(label.to_string(), brief.to_string());
-            Ok(())
-        })
     }
 
     pub fn pinned(&self, key: &str) -> bool {
@@ -396,35 +413,36 @@ impl Store {
         })
     }
 
-    pub fn create_label(&self, name: &str) -> Result<()> {
-        let name = clean_label(name)?;
+    /// Creates a label (`from` None) or changes one, all at once: its name, its instructions
+    /// (empty for none), and the sessions it is given to or taken from, keyed like
+    /// `session_labels`. A new label may not take an existing label's name; renaming onto one
+    /// merges the two, keeping these instructions.
+    pub fn save_label(&self, edit: &LabelEdit<'_>) -> Result<()> {
+        let name = clean_label(edit.name)?;
+        let instructions = edit.instructions.trim();
+        if instructions.chars().count() > INSTRUCTIONS_MAX {
+            bail!("Instructions can be at most {INSTRUCTIONS_MAX} characters");
+        }
         self.change(|d| {
-            d.labels.push(name);
-            Ok(())
-        })
-    }
-
-    /// Renames a label everywhere. Renaming onto an existing label merges the two.
-    pub fn rename_label(&self, from: &str, to: &str) -> Result<()> {
-        let to = clean_label(to)?;
-        self.change(|d| {
-            if !d.labels.iter().any(|l| l == from) {
-                bail!("No label named {from}");
+            let exists = |d: &Data, l: &str| d.labels.iter().any(|x| x == l);
+            match edit.from {
+                Some(from) if !exists(d, from) => bail!("No label named {from}"),
+                Some(from) => rename_in(d, from, &name),
+                None if exists(d, &name) => bail!("A label named {name} already exists"),
+                None => d.labels.push(name.clone()),
             }
-            let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
-            for list in d.sessions.values_mut().chain(templates) {
-                for l in list.iter_mut().filter(|l| *l == from) {
-                    *l = to.clone();
-                }
+            d.instructions
+                .insert(name.clone(), instructions.to_string());
+            for key in edit.add {
+                let list = d.sessions.entry(key.clone()).or_default();
+                list.push(name.clone());
                 list.sort_by_key(|x| x.to_lowercase());
                 list.dedup();
             }
-            for l in d.labels.iter_mut().filter(|l| *l == from) {
-                *l = to.clone();
-            }
-            // Merged onto a label with a brief, that brief stays.
-            if let Some(b) = d.briefs.remove(from) {
-                d.briefs.entry(to.clone()).or_insert(b);
+            for key in edit.remove {
+                if let Some(list) = d.sessions.get_mut(key) {
+                    list.retain(|x| *x != name);
+                }
             }
             Ok(())
         })
@@ -546,6 +564,22 @@ mod tests {
         (Store::open(&path), dir)
     }
 
+    fn edit<'a>(
+        from: Option<&'a str>,
+        name: &'a str,
+        instructions: &'a str,
+        add: &'a [String],
+        remove: &'a [String],
+    ) -> LabelEdit<'a> {
+        LabelEdit {
+            from,
+            name,
+            instructions,
+            add,
+            remove,
+        }
+    }
+
     #[test]
     fn labels_follow_renames_and_survive_a_reload() {
         let (s, dir) = store();
@@ -553,10 +587,12 @@ mod tests {
             .unwrap();
         s.set_session_labels("default/notes", &["work".into()])
             .unwrap();
-        s.create_label("later").unwrap();
+        s.save_label(&edit(None, "later", "", &[], &[])).unwrap();
+        assert!(s.save_label(&edit(None, "later", "", &[], &[])).is_err());
         assert_eq!(s.labels(), ["later", "urgent", "work"]);
 
-        s.rename_label("work", "urgent").unwrap();
+        s.save_label(&edit(Some("work"), "urgent", "", &[], &[]))
+            .unwrap();
         assert_eq!(s.session_labels("default/api"), ["urgent"]);
         assert_eq!(s.labels(), ["later", "urgent"]);
 
@@ -574,28 +610,50 @@ mod tests {
     }
 
     #[test]
-    fn briefs_and_pins_follow_their_label_and_session() {
+    fn instructions_sessions_and_pins_follow_their_label_and_session() {
         let (s, dir) = store();
         s.set_session_labels("default/api", &["work".into(), "rust".into()])
             .unwrap();
-        assert!(s.set_brief("nope", "x").is_err());
-        assert!(s.set_brief("work", &"x".repeat(2001)).is_err());
-        s.set_brief("work", " use pnpm ").unwrap();
-        s.set_brief("rust", "no unsafe").unwrap();
+        assert!(
+            s.save_label(&edit(Some("nope"), "x", "", &[], &[]))
+                .is_err()
+        );
+        let long = "x".repeat(2001);
+        assert!(
+            s.save_label(&edit(Some("work"), "work", &long, &[], &[]))
+                .is_err()
+        );
+        s.save_label(&edit(Some("work"), "work", " use pnpm ", &[], &[]))
+            .unwrap();
+        s.save_label(&edit(Some("rust"), "rust", "no unsafe", &[], &[]))
+            .unwrap();
         assert_eq!(
-            s.brief_for(&["work".into(), "rust".into(), "work".into()])
+            s.instructions_for(&["work".into(), "rust".into(), "work".into()])
                 .as_deref(),
             Some("use pnpm\n\nno unsafe")
         );
-        assert_eq!(s.brief_for(&["other".into()]), None);
-        // Merged onto a label with a brief, that brief stays; deleted, its brief goes.
-        s.rename_label("rust", "work").unwrap();
-        assert_eq!(s.briefs().get("work").map(String::as_str), Some("use pnpm"));
-        s.set_brief("work", "").unwrap();
-        assert!(s.briefs().is_empty());
-        s.set_brief("work", "again").unwrap();
+        assert_eq!(s.instructions_for(&["other".into()]), None);
+        // Merged onto a label, the instructions saved with the merge stay.
+        s.save_label(&edit(Some("rust"), "work", "merged", &[], &[]))
+            .unwrap();
+        assert_eq!(s.labels(), ["work"]);
+        assert_eq!(s.session_labels("default/api"), ["work"]);
+        assert_eq!(
+            s.instructions().get("work").map(String::as_str),
+            Some("merged")
+        );
+        s.save_label(&edit(Some("work"), "work", "", &[], &[]))
+            .unwrap();
+        assert!(s.instructions().is_empty());
+        // Given to one session and taken from another in the same save.
+        let add = ["default/notes".to_string()];
+        let remove = ["default/api".to_string()];
+        s.save_label(&edit(Some("work"), "work", "again", &add, &remove))
+            .unwrap();
+        assert!(s.session_labels("default/api").is_empty());
+        assert_eq!(s.session_labels("default/notes"), ["work"]);
         s.delete_label("work").unwrap();
-        assert!(s.briefs().is_empty());
+        assert!(s.instructions().is_empty());
 
         s.set_pinned("default/api", true).unwrap();
         s.rename_session("default/api", "default/backend").unwrap();
@@ -627,7 +685,8 @@ mod tests {
         assert_eq!(saved.prompt, "review the diff");
         s.save_template(&t("API review", &["rust"])).unwrap();
         assert_eq!(s.settings().templates.len(), 1);
-        s.rename_label("rust", "systems").unwrap();
+        s.save_label(&edit(Some("rust"), "systems", "", &[], &[]))
+            .unwrap();
         assert_eq!(s.settings().templates[0].labels, ["systems"]);
         s.delete_label("systems").unwrap();
         assert!(s.settings().templates[0].labels.is_empty());
@@ -714,7 +773,7 @@ mod tests {
     #[test]
     fn refuses_empty_labels_and_unknown_themes() {
         let (s, dir) = store();
-        assert!(s.create_label("  ").is_err());
+        assert!(s.save_label(&edit(None, "  ", "", &[], &[])).is_err());
         assert!(s.set_theme("neon").is_err());
         assert_eq!(s.settings().theme, "system");
         let _ = std::fs::remove_dir_all(dir);

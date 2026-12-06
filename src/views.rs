@@ -184,6 +184,7 @@ pub async fn chat(
             // What the session page can type for the agent.
             "commands": {
                 "clear": agent.filter(|_| rec.is_some()).and_then(|a| a.plugin.clear_command()),
+                "reload": agent.filter(|_| rec.is_some()).and_then(|a| a.plugin.reload_command()),
             },
         })
         .to_string();

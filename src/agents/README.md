@@ -23,7 +23,7 @@ agents/
 
 | File | Holds |
 |---|---|
-| `mod.rs` | the `AgentPlugin`: recognising the process, how it starts (with a brief and a first prompt), finding its conversation, its commands, how its screen reads, its suggestion command |
+| `mod.rs` | the `AgentPlugin`: recognising the process, how it starts (with its labels' instructions and a first prompt), finding its conversation, its commands, how its screen reads, its suggestion command |
 | `transcript.rs` | the `Transcript`: the agent's conversation file, fed one line at a time, turned into `Ev`s and `Usage` |
 | `icon.svg` | its icon, served at `/agent-icon/<id>.svg` |
 | `README.md` | what the plugin relies on in the agent's files and screens, and the agent version it was checked against |
@@ -47,8 +47,10 @@ a shared helper to behave differently writes its own instead of changing the sha
    - Every event is one of `Ev`'s kinds, so the page never needs to know the agent.
    - `dialog`, `input_text` and `footer` read the agent's screen, usually with `crate::screen`'s
      tools; leave them out if the agent draws no such thing.
-   - `start_args` adds a label brief to the agent's instructions and sends it a first prompt, as
+   - `start_args` adds its labels' instructions to the agent's own and sends it a first prompt, as
      its command line allows.
+   - `clear_command` and `reload_command` name the agent's own commands for starting the
+     conversation over and for reloading its program (settings, extensions, skills), or None.
    - `aside_args` starts a read-only copy of a conversation, or None.
    - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
      its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).

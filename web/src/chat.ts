@@ -28,6 +28,8 @@ import { zoomBox } from "./zoom";
 /** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
  * stop. */
 const STOP_REST_MS = 10000;
+/** How long after the conversation last scrolled the jump buttons fade to faint. */
+const JUMPS_IDLE_MS = 2000;
 
 /** A swipe from this close to the screen's side is the phone's back gesture, not the chat's. */
 const SWIPE_EDGE = 24;
@@ -256,14 +258,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   let usage: Usage | null = null;
   const ctxText = h("span", { class: "ctx-text" });
   const ctxFill = h("span", { class: "ctx-fill" });
-  const ctxBtn = h("button", { class: "ctx-btn", hidden: true, onclick: () => usage && showUsage(usage, meta?.usage_note ?? null) }, ctxText, h("span", { class: "ctx-bar" }, ctxFill));
+  const ctxBtn = h("button", { class: "ctx-btn", hidden: true, onclick: () => usage && showUsage(usage, meta) }, ctxText, h("span", { class: "ctx-bar" }, ctxFill));
   const header = h(
     "header",
     null,
     h("button", { class: "icon", title: "Back", onclick: () => goBack() }, "‹"),
     titles,
     ctxBtn,
-    h("button", { class: "icon", title: "Session: stats, settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
+    h("button", { class: "icon", title: "Session: settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
     outside ? null : h("a", { class: "icon", title: "Terminal", href: `#/term/${pane}` }, "⌨"),
   );
   const asideBar = h("div", { class: "aside-bar", hidden: true });
@@ -383,7 +385,22 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     seek = null;
     glideTo(scroller.scrollHeight);
   };
-  scroller.addEventListener("scroll", () => showJumps());
+  // The jumps are half seen while the conversation scrolls, and faint once it has stood still.
+  let jumpsTimer = 0;
+  function wakeJumps() {
+    upJumps.classList.remove("idle");
+    downJumps.classList.remove("idle");
+    clearTimeout(jumpsTimer);
+    jumpsTimer = window.setTimeout(() => {
+      upJumps.classList.add("idle");
+      downJumps.classList.add("idle");
+    }, JUMPS_IDLE_MS);
+  }
+  wakeJumps();
+  scroller.addEventListener("scroll", () => {
+    showJumps();
+    wakeJumps();
+  });
 
   // ---- jumps glide: quick, but the eye sees which way and how far they went ----
   /** The jump under way: where it started and ends, and when it began. */
@@ -775,7 +792,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
 
-  // ---- the session page's Chat card: text size, what to show, find ----
+  // ---- the session page's Chat card: text size, what to show ----
   function shows(key: string) {
     return localStorage.getItem(key) !== "0";
   }
@@ -796,21 +813,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     applyView();
   };
 
-  /** How this chat shows on this phone, find and files: the session page's Chat card. `leave`
-   * closes the page, for what happens in the chat. */
-  function chatControls(leave: () => void): Node[] {
+  /** How this chat shows on this phone: the session page's Chat card. */
+  function chatControls(): Node[] {
     const size = h("span", { class: "font-size" }, `${chatFont()}px`);
     const setSize = (px: number) => {
       size.textContent = `${setChatFont(px)}px`;
       grow();
     };
     return [
-      h(
-        "div",
-        { class: "menu" },
-        h("button", { class: "menu-item", onclick: () => (leave(), openFind()) }, "Find in the conversation"),
-        h("button", { class: "menu-item", onclick: () => askFile(pane) }, "Open a file…"),
-      ),
       h("h3", { class: "sheet-sub" }, "Text size"),
       h(
         "div",
@@ -887,14 +897,15 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     readOnly,
     outside,
     meta: () => meta,
-    usage: () => usage,
     newAside: () => {
       const latest = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
       return latest ? () => startAside(latest) : null;
     },
-    fillBrief,
+    fillInstructions,
     typeCommand,
     shareConversation: () => conn.send({ t: "export" }),
+    openFind,
+    viewFile: () => askFile(pane),
     chatControls,
     endSession,
     notifyBox,
@@ -1223,10 +1234,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** When the question last went from view. */
   let questionGone = 0;
 
-  /** Puts the label brief in the message box, before what is typed there, to send. */
-  function fillBrief(brief: string) {
+  /** Puts the labels' instructions in the message box, before what is typed there, to send. */
+  function fillInstructions(text: string) {
     const typed = input.value.trim();
-    input.value = typed ? `${brief}\n\n${typed}` : brief;
+    input.value = typed ? `${text}\n\n${typed}` : text;
     setDraft(pane, input.value);
     grow();
     input.focus();
@@ -1799,6 +1810,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   return () => {
     clearTimeout(flashTimer);
+    clearTimeout(jumpsTimer);
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();

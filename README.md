@@ -36,8 +36,7 @@ view of agents running outside of tmuxes.
 - **Asides**: ask about any reply in a read-only copy of the conversation, without steering the
   agent.
 - **Hands-free**: replies are read aloud, and you answer by voice.
-- **Labels with briefs**: a label's brief goes into the instructions of every agent started with
-  it.
+- **Labels with instructions**: a label's instructions go to every agent started with it.
 - **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
   which a suspect passkey can be revoked.
 - **Encrypted end to end**, phone to server, whatever carries it.

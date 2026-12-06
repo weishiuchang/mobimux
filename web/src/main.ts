@@ -6,6 +6,8 @@
 //   #/status               connection status
 //   #/devices              connected devices, now and lately
 //   #/settings             settings
+//   #/labels               every label, to create or edit one
+//   #/label[/<name>]       the label editor: a new label, or the one named
 //   #/share                what another app shared, to send to an agent (see share.ts)
 //   #/servers=<list>       another mobimux handing over the phone's server list (see servers.ts)
 
@@ -16,7 +18,9 @@ import { pruneDrafts } from "./drafts";
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import "./install";
+import { labelEditView, labelsView } from "./labelpage";
 import "./passkey";
+import { syncBadge } from "./notifications";
 import { nameHere, takeHandoff } from "./servers";
 import { settingsView } from "./settings";
 import { shareView } from "./share";
@@ -68,6 +72,12 @@ function route() {
   } else if (mode === "settings") {
     app.className = "view-page";
     cleanup = settingsView(app);
+  } else if (mode === "labels") {
+    app.className = "view-page";
+    cleanup = labelsView(app);
+  } else if (mode === "label") {
+    app.className = "view-page";
+    cleanup = labelEditView(app, pane ? decodeURIComponent(pane) : null);
   } else {
     app.className = "view-tree";
     cleanup = treeView(app);
@@ -123,6 +133,12 @@ conn.onAway((since) => {
 window.addEventListener("hashchange", route);
 conn.start();
 watchForUpdate();
+// The app icon's badge counts the notifications on screen: those the system cleared while
+// mobimux was away come off it when it is back in view.
+void syncBadge();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void syncBadge();
+});
 conn.watchWake();
 route();
 

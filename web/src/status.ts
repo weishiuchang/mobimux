@@ -1,6 +1,6 @@
 // The connection status page: whether the phone reaches the server, who it is to the server,
 // and how the server's machine is doing. It opens from the app's cache even when the server
-// cannot be reached, which is when the Tailscale button matters.
+// cannot be reached, which is when it offers the Tailscale button.
 
 import { conn } from "./conn";
 import { duration, h } from "./dom";
@@ -47,8 +47,9 @@ export function statusView(root: HTMLElement): () => void {
       online
         ? row("Round trip", rtt === null ? "—" : `${Math.round(rtt)} ms`)
         : h("p", { class: "hint" }, "The server cannot be reached. If Tailscale is off on this phone, turn it on in the Tailscale app, then come back."),
-      h("a", { class: `button wide${online ? "" : " primary"}`, href: TAILSCALE_APP }, "Open Tailscale"),
-      ...(online ? [] : [h("button", { class: "wide", onclick: () => conn.reconnect() }, "Try again now")]),
+      ...(online
+        ? []
+        : [h("a", { class: "button wide primary", href: TAILSCALE_APP }, "Open Tailscale"), h("button", { class: "wide", onclick: () => conn.reconnect() }, "Try again now")]),
     );
   }
 
@@ -60,7 +61,7 @@ export function statusView(root: HTMLElement): () => void {
       phoneCard.append(h("p", { class: "hint" }, conn.online ? "Asking the server…" : "Details appear once connected."));
       return;
     }
-    phoneCard.replaceChildren(h("h3", null, "This phone"), row("Address", s.client), row("Tailnet login", s.user ?? "—"));
+    phoneCard.replaceChildren(h("h3", null, "This phone"), row("Address", s.client), s.user ? row("Tailnet login", s.user) : "");
     serverCard.replaceChildren(
       h("h3", null, "Server"),
       row("Address", location.host),

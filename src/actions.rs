@@ -350,7 +350,7 @@ pub struct Start<'a> {
     pub dir: &'a str,
     /// The session's name; empty for one made up from the agent and folder.
     pub name: &'a str,
-    /// The session's labels: an agent started with labels that have briefs is given them.
+    /// The session's labels: an agent started with labels that have instructions is given them.
     pub labels: &'a [String],
     /// What an agent is asked first; empty for nothing.
     pub prompt: &'a str,
@@ -369,10 +369,10 @@ pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
         let plugin = app.plugin(s.agent).context("Unknown agent")?;
         let program = crate::procs::find_program(plugin.command())
             .with_context(|| format!("`{}` is not installed", plugin.command()))?;
-        let brief = app.store.brief_for(s.labels);
+        let instructions = app.store.instructions_for(s.labels);
         let prompt = Some(s.prompt.trim()).filter(|p| !p.is_empty());
         let mut argv = vec![program.to_string_lossy().into_owned()];
-        argv.extend(plugin.start_args(brief.as_deref(), prompt));
+        argv.extend(plugin.start_args(instructions.as_deref(), prompt));
         argv
     };
     let name = session_name(s.name, s.agent, &dir);
@@ -459,6 +459,33 @@ pub fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<()> {
         &session_key(&rec.server.name(), &rec.info.session_name),
         labels,
     )?;
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Creates or changes a label, giving it to the sessions of the panes in `add` and taking it
+/// from those in `remove`.
+pub fn save_label(
+    app: &Arc<App>,
+    from: Option<&str>,
+    name: &str,
+    instructions: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<()> {
+    let keys = |panes: &[String]| -> Result<Vec<String>> {
+        panes
+            .iter()
+            .map(|k| pane(app, k).map(|r| session_key(&r.server.name(), &r.info.session_name)))
+            .collect()
+    };
+    app.store.save_label(&crate::store::LabelEdit {
+        from,
+        name,
+        instructions,
+        add: &keys(add)?,
+        remove: &keys(remove)?,
+    })?;
     app.refresh.notify_one();
     Ok(())
 }

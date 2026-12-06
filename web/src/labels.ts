@@ -1,16 +1,19 @@
-// Labels: names the user gives sessions to sort them, one level deep, like mail labels. The
-// drawer picks which label the tree shows; each session's labels are picked from its menu. A
-// label's brief is added to the instructions of agents started with it.
+// Labels: names the user gives sessions to sort them, one level deep, like mail labels. The chips
+// under the home page's header and the drawer pick which label the tree shows; each session's
+// labels are picked from its menu. A label's instructions are added to those of agents started
+// with it. The label pages (labelpage.ts) create and edit labels whole.
 
 import { conn } from "./conn";
 import { h } from "./dom";
 import { installItem } from "./install";
-import { askText, openSheet } from "./sheet";
+import { openSheet } from "./sheet";
 import { currentTree } from "./tree";
 import type { Session } from "./types";
 
 const CHOSEN_KEY = "mobimux.label";
-/** The drawer entry for sessions without a label. */
+/** Where the label editor returns to: the page it was opened from. */
+const RETURN_KEY = "mobimux.labelReturn";
+/** The chip for sessions without a label. */
 export const UNLABELLED = "\u0000none";
 
 /** The label the tree is filtered by, or null for every session. A label that no longer exists
@@ -31,38 +34,27 @@ function sessions(): Session[] {
   return (currentTree()?.servers ?? []).flatMap((s) => s.sessions).filter((s) => !s.aside && !s.archived);
 }
 
-/** What `labels` tell the agents started with them: each brief once, in order; "" for none. */
-export function briefOf(labels: string[]): string {
-  const briefs = currentTree()?.briefs ?? {};
+/** What `labels` tell the agents started with them: each label's instructions once, in order;
+ * "" for none. */
+export function instructionsOf(labels: string[]): string {
+  const all = currentTree()?.instructions ?? {};
   return [...new Set(labels)]
-    .map((l) => briefs[l])
+    .map((l) => all[l])
     .filter(Boolean)
     .join("\n\n");
 }
 
-/** Edits what a label tells the agents started with it. */
-export function editBrief(label: string) {
-  const text = h("textarea", { rows: 6, maxlength: 2000, placeholder: "For example: use pnpm, never push to main, tickets start ACME-" }, currentTree()?.briefs[label] ?? "");
-  const close = openSheet(
-    h(
-      "form",
-      {
-        class: "sheet-form",
-        onsubmit: (e: Event) => {
-          e.preventDefault();
-          close().then(() => conn.send({ t: "label_brief", name: label, brief: text.value.trim() }));
-        },
-      },
-      h("h2", null, `Brief for ${label}`),
-      h(
-        "p",
-        { class: "hint" },
-        "Added to the instructions of every agent started with this label. An agent already running gets it only when you send it: Put the label brief in the message box, in its ⚙ menu.",
-      ),
-      h("label", null, "Brief", text),
-      h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => close() }, "Cancel"), h("button", { type: "submit", class: "primary" }, "Save")),
-    ),
-  );
+/** Opens the label editor for `label`, or for a new label, returning to this page after. */
+export function editLabel(label: string | null) {
+  sessionStorage.setItem(RETURN_KEY, location.hash || "#/");
+  location.hash = label === null ? "#/label" : `#/label/${encodeURIComponent(label)}`;
+}
+
+/** Leaves the label editor for the page it was opened from. */
+export function leaveLabelEditor() {
+  const to = sessionStorage.getItem(RETURN_KEY);
+  sessionStorage.removeItem(RETURN_KEY);
+  location.hash = to && !to.startsWith("#/label/") && to !== "#/label" ? to : "#/labels";
 }
 
 /** The label drawer: every label with how many sessions have it. `changed` re-draws the tree. */
@@ -71,29 +63,27 @@ export function openDrawer(changed: () => void) {
   const labels = t?.labels ?? [];
   const all = sessions();
   const chosen = chosenLabel(labels);
-  const item = (label: string | null, name: string, count: number, icon: string) =>
+  const item = (label: string, count: number) =>
     h(
       "button",
       {
         class: `drawer-item${chosen === label ? " on" : ""}`,
         onclick: () => {
-          chooseLabel(label);
+          chooseLabel(chosen === label ? null : label);
           close().then(changed);
         },
       },
-      h("span", { class: "drawer-icon" }, icon),
-      h("span", { class: "drawer-name" }, name),
+      h("span", { class: "drawer-icon" }, "🏷"),
+      h("span", { class: "drawer-name" }, label),
       h("span", { class: "drawer-count" }, String(count)),
     );
   const drawer = h(
     "nav",
     { class: "drawer" },
     h("div", { class: "drawer-head" }, h("img", { class: "brand-icon", src: "/mobimux.svg", alt: "" }), "mobimux"),
-    item(null, "All sessions", all.length, "▤"),
-    h("div", { class: "drawer-section" }, "Labels"),
-    ...labels.map((l) => item(l, l, all.filter((s) => s.labels.includes(l)).length, "🏷")),
-    item(UNLABELLED, "No label", all.filter((s) => s.labels.length === 0).length, "○"),
-    h("button", { class: "drawer-item", onclick: () => close().then(manageLabels) }, h("span", { class: "drawer-icon" }, "✎"), h("span", { class: "drawer-name" }, "Edit labels")),
+    labels.length ? h("div", { class: "drawer-section" }, "Labels") : null,
+    ...labels.map((l) => item(l, all.filter((s) => s.labels.includes(l)).length)),
+    h("a", { class: "drawer-item", href: "#/labels" }, h("span", { class: "drawer-icon" }, "✎"), h("span", { class: "drawer-name" }, "Create/edit labels")),
     h("div", { class: "drawer-rule" }),
     h("a", { class: "drawer-item", href: "#/status" }, h("span", { class: "drawer-icon" }, "◉"), h("span", { class: "drawer-name" }, "Connection status")),
     h("a", { class: "drawer-item", href: "#/devices" }, h("span", { class: "drawer-icon" }, "⇄"), h("span", { class: "drawer-name" }, "Connected devices")),
@@ -102,66 +92,6 @@ export function openDrawer(changed: () => void) {
   );
   const close = openSheet(drawer);
   drawer.closest(".sheet-backdrop")?.classList.add("drawer-backdrop");
-}
-
-/** Creates, renames, and deletes labels, and edits their briefs. */
-export function manageLabels() {
-  const labels = currentTree()?.labels ?? [];
-  const briefs = currentTree()?.briefs ?? {};
-  const input = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false" });
-  const close = openSheet(
-    h("h2", null, "Labels"),
-    labels.length ? null : h("p", { class: "hint" }, "No labels yet."),
-    h(
-      "div",
-      { class: "label-list" },
-      ...labels.map((l) =>
-        h(
-          "div",
-          { class: "label-row" },
-          h("span", { class: "label-name" }, "🏷 ", l, briefs[l] ? h("span", { class: "label-brief" }, briefs[l]) : null),
-          h("button", { class: "small", onclick: () => close().then(() => editBrief(l)) }, "Brief"),
-          h(
-            "button",
-            {
-              class: "small",
-              onclick: () =>
-                close().then(() => askText("Rename label", "Label", l, (to) => to !== l && conn.send({ t: "label_rename", from: l, to }))),
-            },
-            "Rename",
-          ),
-          h(
-            "button",
-            {
-              class: "small danger",
-              onclick: () => {
-                if (confirm(`Delete the label "${l}"? Sessions keep running; they just lose the label.`)) {
-                  conn.send({ t: "label_delete", name: l });
-                  close();
-                }
-              },
-            },
-            "Delete",
-          ),
-        ),
-      ),
-    ),
-    h(
-      "form",
-      {
-        class: "inline-form",
-        onsubmit: (e: Event) => {
-          e.preventDefault();
-          const name = input.value.trim();
-          if (!name) return;
-          conn.send({ t: "label_create", name });
-          close();
-        },
-      },
-      input,
-      h("button", { type: "submit", class: "primary" }, "Add"),
-    ),
-  );
 }
 
 /** A session to label, by one of its panes. */
