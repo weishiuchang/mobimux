@@ -23,6 +23,8 @@ agents, so no test costs money or touches the user's agents.
   its activity line and running time counting by the second, one that answered while its chat was
   closed in Finished, unread until its chat is opened, an agent found idle in Idle. A transcript
   whose usage nears the window shows a red "nearly full" bar.
+- Started with no locale, as launchd starts it (`env -i HOME=$HOME PATH=$PATH mobimux`): the main
+  page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
   Recent change is one list; the choice is kept after a reload.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
