@@ -5,7 +5,7 @@
 
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
-import { actionToast, copyText, h, onLongPress, shortPath, toast } from "./dom";
+import { copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
 import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
@@ -23,11 +23,8 @@ const TIP_KEY = "mobimux.tipRows";
 const RECENT_KEY = "mobimux.recentStarts";
 /** How this device sorts the agents. */
 const SORT_KEY = "mobimux.sort";
-/** The program, folder and labels this device started last: what + starts again, and what the
- * start sheet fills in first. */
+/** The program and folder this device started last, filled in first in the start sheet. */
 const LAST_START_KEY = "mobimux.lastStart";
-/** How long a finger rests on + before the start sheet opens instead (as a row's hold). */
-const FAB_HOLD_MS = 450;
 /** The group of agents outside tmux, collapsed until opened. */
 const OUTSIDE_GROUP = "outside";
 /** The group of panes that run no agent, collapsed until opened. */
@@ -125,13 +122,11 @@ interface Start {
   dir: string;
 }
 
-/** What this device started last (an agent or a shell, where, and with which labels), or null. */
-function lastStart(): (Start & { labels: string[] }) | null {
+/** What this device started last (an agent or a shell, and where), or null. */
+function lastStart(): Start | null {
   try {
-    const s = JSON.parse(localStorage.getItem(LAST_START_KEY) ?? "null") as (Start & { labels?: unknown }) | null;
-    if (!s || typeof s.agent !== "string" || typeof s.dir !== "string") return null;
-    const labels = Array.isArray(s.labels) ? s.labels.filter((l): l is string => typeof l === "string") : [];
-    return { agent: s.agent, dir: s.dir, labels };
+    const s = JSON.parse(localStorage.getItem(LAST_START_KEY) ?? "null") as Start | null;
+    return s && typeof s.agent === "string" && typeof s.dir === "string" ? { agent: s.agent, dir: s.dir } : null;
   } catch {
     return null;
   }
@@ -150,7 +145,7 @@ type StartReq = Omit<Template, "name">;
 
 /** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. */
 function start(s: StartReq) {
-  localStorage.setItem(LAST_START_KEY, JSON.stringify({ agent: s.agent, dir: s.dir, labels: s.labels }));
+  localStorage.setItem(LAST_START_KEY, JSON.stringify({ agent: s.agent, dir: s.dir }));
   if (s.agent !== "shell") {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
@@ -160,54 +155,6 @@ function start(s: StartReq) {
 
 /** Starts an agent in a folder, with nothing else. */
 const startIn = (agent: string, dir: string) => start({ agent, dir, session: "", labels: [], prompt: "" });
-
-/** The home page's start sheet, filled in with `fill`, while the home page is shown. */
-let openStartSheet: ((fill: StartReq) => void) | null = null;
-/** A start sheet asked for while another page was shown: the home page opens it when it is. */
-let pendingSheet: StartReq | null = null;
-
-/** Starts at once, without the sheet: what was started last (the + button) or one like a row's
- * session (its New action). Once it has started (its chat or terminal opens), a message offers
- * Undo, which ends it, and Change, which ends it and opens the start sheet filled in with it. */
-function startNow(r: StartReq) {
-  if (!conn.online) return toast("Not connected: nothing was started", "error");
-  start(r);
-  const stop = () => {
-    off();
-    clearTimeout(timer);
-  };
-  const off = conn.on((m: ServerMsg) => {
-    // A refusal shows as an error already (main.ts).
-    if (m.t === "error") return stop();
-    if (m.t !== "created" || m.agent !== r.agent) return;
-    stop();
-    const end = () => conn.send({ t: "kill", pane: m.pane });
-    actionToast(`Started ${r.agent} in ${shortPath(r.dir, latest?.home ?? "")}`, [
-      {
-        label: "Change",
-        run: () => {
-          end();
-          changeStart(r);
-        },
-      },
-      {
-        label: "Undo",
-        run: () => {
-          end();
-          location.hash = "#/";
-        },
-      },
-    ]);
-  });
-  const timer = window.setTimeout(stop, 30000);
-}
-
-/** Opens the start sheet on the home page, filled in with `r`. */
-function changeStart(r: StartReq) {
-  if (openStartSheet && (location.hash === "" || location.hash === "#/")) return openStartSheet(r);
-  pendingSheet = r;
-  location.hash = "#/";
-}
 
 /** The command that attaches a terminal on the computer to the pane's session, at the pane; null
  * when the pane is gone. Names are quoted for the shell when they need it. */
@@ -351,33 +298,8 @@ export function treeView(root: HTMLElement): () => void {
   );
   const bar = h("nav", { class: "label-bar", "aria-label": "Labels", hidden: true });
   const body = h("div", { class: "tree" });
-  const fab = h("button", { class: "fab", title: "Start again (hold for options)", "aria-label": "Start again; hold for options" }, "+");
-  // A tap starts what this device started last; a hold (as on a row), or a right click, opens the
-  // start sheet.
-  let fabHold = 0;
-  let fabHeld = false;
-  const fabSheet = () => {
-    clearTimeout(fabHold);
-    fabHeld = true;
-    openNew();
-  };
-  fab.addEventListener("pointerdown", (e) => {
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    fabHeld = false;
-    fabHold = window.setTimeout(() => {
-      navigator.vibrate?.(15);
-      fabSheet();
-    }, FAB_HOLD_MS);
-  });
-  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) fab.addEventListener(ev, () => clearTimeout(fabHold));
-  fab.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    if (!fabHeld) fabSheet();
-  });
-  fab.addEventListener("click", () => {
-    if (fabHeld) fabHeld = false;
-    else startAgain();
-  });
+  // The start sheet, filled in with what this device started last.
+  const fab = h("button", { class: "fab", title: "Start an agent", "aria-label": "Start an agent", onclick: () => openNew() }, "+");
 
   // Selection mode: a hold on a row selects it, then taps select more, for the selection bar's
   // actions. The phone's back gesture leaves it.
@@ -856,7 +778,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Tap + to start what you started last, or hold it to choose. Swipe an agent to start another like it, pin, rename or end it, or to reply. Hold one to select several."),
+        h("p", null, "Swipe an agent to start another like it, pin, rename or end it, or to reply. Hold one to select several."),
       ),
     );
   }
@@ -957,22 +879,12 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
-  /** Starts what this device started last, at once; the start sheet when there is nothing to
-   * start again (nothing started yet, or its agent is gone). */
-  function startAgain() {
-    const t = latest;
-    if (!t) return;
-    const last = lastStart();
-    if (!last || (last.agent !== "shell" && !t.agents.includes(last.agent))) return openNew();
-    startNow({ ...last, session: "", prompt: "" });
-  }
-
-  /** Starts another session like a row's, at once: its agent (or a shell), in its folder, with its
-   * labels. */
+  /** Opens the start sheet filled in like a row's session: its agent (or a shell), in its folder,
+   * with its labels. */
   function startLike(pane: Pane, session: Session) {
     const agent = pane.agent?.kind ?? "shell";
     if (agent !== "shell" && !latest?.agents.includes(agent)) return toast(`mobimux cannot start ${agent}`, "error");
-    startNow({ agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "" });
+    openNew(undefined, { agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "" });
   }
 
   /** A session's row with its gestures: swipe for its actions or a reply, hold to select it,
@@ -1231,10 +1143,9 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   /** The start sheet: the templates to start with one tap, then a form for the agent, folder,
-   * session name, labels and first prompt, which can be saved as a template. `from` fills the
-   * form with a template, to change it. */
-  /** The start sheet: filled in from `template` (to edit it), else from `fill`, else with what
-   * this device started last. */
+   * session name, labels and first prompt, which can be saved as a template. The form is filled in
+   * from `template` (to change it), else from `fill` (a row's New), else with what this device
+   * started last. */
   function openNew(template?: Template, fill?: StartReq) {
     const t = latest;
     if (!t) return;
@@ -1355,19 +1266,8 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
-  /** Opens a start sheet asked for from another page (Change), once there is a tree to fill it. */
-  const openPending = () => {
-    if (!pendingSheet || !latest) return;
-    const fill = pendingSheet;
-    pendingSheet = null;
-    openNew(undefined, fill);
-  };
-  openStartSheet = (fill) => openNew(undefined, fill);
   const off = conn.on((m: ServerMsg) => {
-    if (m.t === "tree") {
-      render();
-      openPending();
-    }
+    if (m.t === "tree") render();
     // A prompt sent to several agents' queues that one of them refused.
     if (m.t === "queue.failed") toast(`${sessionOf(m.pane)?.name ?? "A session"}: ${m.error}`, "error");
   });
@@ -1382,9 +1282,7 @@ export function treeView(root: HTMLElement): () => void {
     }
   }, 1000);
   render();
-  openPending();
   return () => {
-    openStartSheet = null;
     off();
     offSettled();
     offStatus();

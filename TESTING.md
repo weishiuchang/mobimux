@@ -27,12 +27,10 @@ agents, so no test costs money or touches the user's agents.
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
   Recent change is one list; the choice is kept after a reload.
-- One-tap start (the claude stand-in, which stays up): on a device that has started nothing, +
-  opens the sheet; started from the sheet with a label, no Undo shows; then a tap on + starts the
-  same agent in the same folder with the same labels, opens its chat, and shows Change and Undo;
-  Undo ends it and returns home; Change ends it and opens the sheet filled in; holding + opens
-  the sheet and starts nothing; a row's swipe shows New, Pin, Rename, End, and New starts one like
-  it, in its folder with its labels.
+- Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
+  label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
+  until Start; a row's swipe shows New, Pin, Rename, End, and New opens the sheet filled in with its
+  agent, folder and labels, starting nothing until Start.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
 - Labels: filter by them in the chips and the drawer (which has no All sessions or No label
