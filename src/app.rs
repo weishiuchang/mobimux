@@ -83,8 +83,7 @@ impl App {
             relay,
             identity,
         } = net;
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = rustix::process::getuid().as_raw();
         let hostname = hostname().unwrap_or_else(|| "localhost".into());
         let plugins = agents::registry();
         let (tree, _) = watch::channel(Arc::new(Tree::empty(&hostname, &plugins, &store)));
@@ -152,12 +151,10 @@ impl App {
 
 /// The machine's name.
 fn hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer holds its length in bytes; gethostname NUL-ends what fits.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .trim()
+        .to_string();
     (!name.is_empty()).then_some(name)
 }

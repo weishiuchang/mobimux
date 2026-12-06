@@ -57,7 +57,8 @@ security relevant; nothing for what a few lines do.
 | a file's kind from its first bytes | `infer` (no default features: no `std`, no `cfb`), then `mime_guess` |
 | the QR code `mobimux enroll` prints | `qrcode` (no default features: no image crates), drawn with Unicode half blocks |
 | command line | `clap` |
-| user id, clock ticks for process start times | `libc` |
+| user id, host name, process groups and signals, clock ticks, mobimux's own CPU time | `rustix` (`process`, `system`, `param`, `time`) |
+| macOS: the process table, a process's arguments, environment, folder and owner, the status page's figures | `sysinfo` (`system` only; macOS builds only) |
 | errors, logging | `anyhow`, `tracing`, `tracing-subscriber` |
 | Web Push message encryption (RFC 8291) | `web-push-native` (no default features), pure Rust |
 | the server's push key, VAPID signatures (RFC 8292) | `p256` (`ecdsa`, `pkcs8`, `pem`) |
@@ -76,28 +77,31 @@ names `musl-gcc` (Debian/Ubuntu `musl-tools`) unless the environment names a com
 body itself is end-to-end encrypted for the browser with P-256 (RFC 8291), which the standard
 fixes, as it does VAPID's ES256.
 
+mobimux has no unsafe code of its own (`unsafe_code = "forbid"` in `Cargo.toml`'s `[lints.rust]`):
+the operating system is reached through `rustix` and, on macOS, `sysinfo`, whose own unsafe calls
+are theirs to answer for.
+
 System figures for the status page: CPU from two samples 250 ms apart (Linux `/proc/stat`; macOS
-`host_statistics(HOST_CPU_LOAD_INFO)`), memory (`/proc/meminfo` MemTotal and MemAvailable; macOS
-`hw.memsize`, and free, inactive and speculative pages from `host_statistics64`), uptime
-(`/proc/uptime`; `kern.boottime`), `getloadavg`; mobimux's own CPU from `getrusage` over the same
-250 ms, memory and threads (`/proc/self/status`; `proc_pidinfo(PROC_PIDTASKINFO)`), `/dev/fd`, and
-the sizes of its program file and the store. `mach_host_self` is declared in `system.rs`: the
-libc crate deprecates its copy for the `mach2` crate.
+sysinfo's global CPU use between two refreshes, `platform::cpu_start` and `cpu_busy`), memory
+(`/proc/meminfo` MemTotal and MemAvailable; sysinfo's total and available), uptime
+(`/proc/uptime`; sysinfo), load (`/proc/loadavg`; sysinfo); mobimux's own CPU from the process
+CPU-time clock (`rustix::time::clock_gettime(ProcessCPUTime)`) over the same 250 ms, memory and
+threads (`/proc/self/status`; on macOS sysinfo's memory, and no thread count), `/dev/fd`, and the
+sizes of its program file and the store.
 
 **Platforms**: Linux and macOS. What differs is kept to `procs/linux.rs`, `procs/macos.rs` and the
-`platform` modules of `system.rs`; everything else is shared. Processes are read directly: on
-Linux one read of `/proc/<pid>/stat` per process per scan, on macOS `proc_listallpids`,
-`proc_pidinfo(PROC_PIDTBSDINFO)` and `sysctl(KERN_PROCARGS2)` (one buffer of `kern.argmax`,
-reused). A process's name (`Proc::comm`) is the one it can set as its title: Linux `comm`; on
-macOS the last part of its first argument, where Node's and Bun's `process.title` land (the
-kernel's names keep the program file's), else `pbi_name`. Its start (`Proc::start`), with the pid
-its identity, is clock ticks since boot on Linux and microseconds since the epoch on macOS;
-`start_label` writes it as the agents record it: the ticks, or `ps -o lstart` in the C locale in
-UTC (`Thu Dec  4 23:47:02 2026`). tmux is driven by running `tmux -u -S <socket>`
-commands; it is the terminal emulator, and mobimux never re-implements one. `-u` makes tmux answer
-in UTF-8 whatever mobimux's locale: a service manager (launchd, cron) sets no `LANG`, and tmux then
-writes every character outside printable ASCII as `_`, including the `\x1f` between `list-panes`
-fields.
+`platform` modules of `system.rs`; everything else is shared. Processes are read: on Linux directly,
+one read of `/proc/<pid>/stat` per process per scan; on macOS through sysinfo, every process with
+its arguments per scan, and one process's owner, folder, arguments or environment when asked for. A
+process's name (`Proc::comm`) is the one it can set as its title: Linux `comm`; on macOS the last
+part of its first argument, where Node's and Bun's `process.title` land (the kernel's names keep the
+program file's), else sysinfo's name. Its start (`Proc::start`), with the pid its identity, is clock
+ticks since boot on Linux and seconds since the epoch on macOS; `start_label` writes it as the
+agents record it: the ticks, or `ps -o lstart` in the C locale in UTC (`Thu Dec  4 23:47:02 2026`).
+tmux is driven by running `tmux -u -S <socket>` commands; it is the terminal emulator, and mobimux
+never re-implements one. `-u` makes tmux answer in UTF-8 whatever mobimux's locale: a service
+manager (launchd, cron) sets no `LANG`, and tmux then writes every character outside printable ASCII
+as `_`, including the `\x1f` between `list-panes` fields.
 
 ### Modules
 
@@ -111,7 +115,7 @@ fields.
 | `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address and relay, identity key, start time, devices |
 | `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
 | `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, the tree |
-| `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (libproc, `sysctl`) |
+| `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (sysinfo); `terminate` sends SIGTERM through rustix |
 | `tmux.rs` | socket discovery and every tmux command mobimux runs |
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |

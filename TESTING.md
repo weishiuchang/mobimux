@@ -434,5 +434,11 @@ agents, so no test costs money or touches the user's agents.
   present and in range; release builds for both architectures that link only macOS's own libraries,
   the arm64 one signed and answering `--version`. Compile, clippy and doc checks for both
   architectures also pass on Linux in a container with `zig cc` for the C of the TLS library. Unit
-  tests (macOS; also run on their own on Linux): a `KERN_PROCARGS2` block split into arguments and
-  environment, an empty argument kept in place; dates written as `ps` writes them.
+  tests (macOS): a process named by the last part of its first argument; dates written as `ps`
+  writes them. The macOS modules (`procs/macos.rs` and `system.rs`'s) also pass `cargo clippy
+  --all-targets --target aarch64-apple-darwin` on Linux in a scratch crate with the same rustix
+  and sysinfo, since the whole project needs a C compiler for macOS there.
+- No unsafe code: `unsafe_code = "forbid"` in `Cargo.toml`'s lints makes any a compile error, in
+  tests too. Unit tests (Linux): `terminate` ends a process that leads its group with a SIGTERM to
+  the group, one in the tests' own group by itself, and a process gone already is no error;
+  `/proc/loadavg` read into three averages.

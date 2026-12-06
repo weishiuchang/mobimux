@@ -1,5 +1,5 @@
 //! A snapshot of the process table, and what mobimux reads about one process. The readings are
-//! the platform's: `/proc` on Linux, libproc and `sysctl` on macOS.
+//! the platform's: `/proc` on Linux, sysinfo on macOS.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -31,7 +31,7 @@ pub struct Proc {
     /// name (`/proc/<pid>/comm`), on macOS the last part of its first argument.
     pub comm: String,
     /// When it started, which with the pid names one process for good: on Linux clock ticks since
-    /// boot (field 22 of `/proc/<pid>/stat`), on macOS microseconds since the Unix epoch.
+    /// boot (field 22 of `/proc/<pid>/stat`), on macOS seconds since the Unix epoch.
     pub start: u64,
 }
 
@@ -129,28 +129,26 @@ pub fn args(pid: u32) -> Option<Vec<String>> {
 /// else it and its descendants one by one (never a group it only belongs to, which may hold its
 /// parent).
 pub fn terminate(table: &ProcTable, pid: u32) -> std::io::Result<()> {
-    let id = libc::pid_t::try_from(pid).map_err(|_| std::io::ErrorKind::InvalidInput)?;
-    // SAFETY: getpgid and kill take a pid and touch no memory of ours.
-    let leads = unsafe { libc::getpgid(id) } == id;
-    let targets: Vec<libc::pid_t> = if leads {
-        vec![-id]
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+    let as_pid = |pid: u32| i32::try_from(pid).ok().and_then(Pid::from_raw);
+    let id = as_pid(pid).ok_or(std::io::ErrorKind::InvalidInput)?;
+    let sent = if getpgid(Some(id)) == Ok(id) {
+        kill_process_group(id, Signal::TERM)
     } else {
         table
             .subtree(pid)
             .iter()
-            .filter_map(|p| libc::pid_t::try_from(p.pid).ok())
-            .collect()
+            .filter_map(|p| as_pid(p.pid))
+            .map(|p| kill_process(p, Signal::TERM))
+            // One that has exited meanwhile is ended already.
+            .find(|r| r.is_err_and(|e| e != Errno::SRCH))
+            .unwrap_or(Ok(()))
     };
-    for t in targets {
-        // SAFETY: as above.
-        if unsafe { libc::kill(t, libc::SIGTERM) } != 0 {
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::ESRCH) {
-                return Err(e);
-            }
-        }
+    match sent {
+        Err(e) if e != Errno::SRCH => Err(e.into()),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// When a process started, in seconds since the Unix epoch.
@@ -177,10 +175,10 @@ mod tests {
             .find(|p| p.pid == me)
             .expect("this process is in the table");
         // SAFETY: getppid has no preconditions and cannot fail.
-        assert_eq!(p.ppid, unsafe { libc::getppid() } as u32);
+        assert_eq!(p.ppid, std::os::unix::process::parent_id());
         assert!(!p.comm.is_empty());
         // SAFETY: getuid has no preconditions and cannot fail.
-        assert_eq!(owner(me), Some(unsafe { libc::getuid() }));
+        assert_eq!(owner(me), Some(rustix::process::getuid().as_raw()));
         assert_eq!(cwd(me), std::env::current_dir().ok());
         assert_eq!(env_var(me, "PATH"), std::env::var("PATH").ok());
         let started = start_unix_secs(p.start);
@@ -232,5 +230,34 @@ mod tests {
         assert!(!t.has_ancestor(21, tmux));
         assert!(t.has_ancestor(21, |p| p.pid == 21));
         assert!(!t.has_ancestor(99, tmux));
+    }
+
+    #[test]
+    fn terminates_a_group_leader_with_its_group_and_else_one_by_one() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::Command;
+        let ended = |child: &mut std::process::Child| {
+            for _ in 0..50 {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.signal() == Some(15);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        };
+        // Leads its own group: the group gets SIGTERM.
+        let mut leader = Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        terminate(&ProcTable::scan(), leader.id()).unwrap();
+        assert!(ended(&mut leader));
+        // In the tests' group: only it (and what it started) gets SIGTERM, not the group.
+        let mut member = Command::new("sleep").arg("30").spawn().unwrap();
+        terminate(&ProcTable::scan(), member.id()).unwrap();
+        assert!(ended(&mut member));
+        // Gone already: nothing to do, not an error.
+        terminate(&ProcTable::scan(), leader.id()).unwrap();
     }
 }

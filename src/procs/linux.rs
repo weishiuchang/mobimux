@@ -98,9 +98,7 @@ fn boot_time() -> u64 {
 }
 
 fn clock_ticks_per_sec() -> u64 {
-    // SAFETY: sysconf has no preconditions.
-    let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    if t > 0 { t as u64 } else { 100 }
+    rustix::param::clock_ticks_per_second()
 }
 
 #[cfg(test)]

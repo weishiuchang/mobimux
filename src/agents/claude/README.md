@@ -9,13 +9,13 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   last `ai-title` (`aiTitle`). Claude Code writes both again as the conversation goes on, so the
   end the monitor reads usually holds them; a title once found stays until another is read.
 - **Locate**: `~/.claude/sessions/<pid>.json` gives `sessionId`, `cwd`, `status`, `name`, and
-  `procStart`, which must equal the process's `start_label` (Linux: field 22 of
-  `/proc/<pid>/stat`; macOS: `ps -o lstart=` with `LC_ALL=C TZ=UTC`, as Claude Code's own code
-  does), so a reused pid never maps to an old session. The transcript is
-  `~/.claude/projects/<cwd with every non-alphanumeric → ->/<sessionId>.jsonl`, or found by name
-  under `projects/` if not there; before the first prompt writes it, the path it will have in the
-  folder's project, so chat opens empty rather than on the screen. `CLAUDE_CONFIG_DIR` in the process's environment (`/proc/<pid>/environ`; `KERN_PROCARGS2`) moves
-  `~/.claude`.
+  `procStart`, which must equal the process's `start_label` (Linux: field 22 of `/proc/<pid>/stat`;
+  macOS: `ps -o lstart=` with `LC_ALL=C TZ=UTC`, as Claude Code's own code does), so a reused pid
+  never maps to an old session. The transcript is `~/.claude/projects/<cwd with every
+  non-alphanumeric → ->/<sessionId>.jsonl`, or found by name under `projects/` if not there; before
+  the first prompt writes it, the path it will have in the folder's project, so chat opens empty
+  rather than on the screen. `CLAUDE_CONFIG_DIR` in the process's environment
+  (`/proc/<pid>/environ`; sysinfo on macOS) moves `~/.claude`.
 - **State**: `status` in the session file (`busy` and similar are working; `needs_user` and
   similar are asking; `idle` and `shell`, idle with a background shell or task running, are
   idle), plus the screen for dialogs.

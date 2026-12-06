@@ -1,5 +1,5 @@
 //! How the machine and mobimux itself are doing, for the status page. Read each time it is asked
-//! for: from `/proc` on Linux, from the Mach host statistics, `sysctl` and libproc on macOS.
+//! for: from `/proc` on Linux, from sysinfo on macOS.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,23 +42,9 @@ pub struct Sample {
 }
 
 /// CPU time mobimux has used (user plus system), in seconds.
-fn self_cpu_secs() -> Option<f64> {
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
-    // SAFETY: the buffer is a rusage.
-    if unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    // SAFETY: filled in, as getrusage succeeded.
-    let ru = unsafe { ru.assume_init() };
-    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    Some(secs(ru.ru_utime) + secs(ru.ru_stime))
-}
-
-/// Load averages over 1, 5, and 15 minutes.
-fn load() -> Option<[f64; 3]> {
-    let mut load = [0f64; 3];
-    // SAFETY: the buffer holds three doubles.
-    (unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3).then_some(load)
+fn self_cpu_secs() -> f64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
 }
 
 fn file_size(path: &Path) -> Option<u64> {
@@ -67,20 +53,12 @@ fn file_size(path: &Path) -> Option<u64> {
 
 /// Measures the machine and mobimux over a moment. `state` is the store's file.
 pub async fn sample(state: &Path) -> Sample {
-    let before = platform::cpu_times();
+    let machine = platform::cpu_start();
     let (self_before, started) = (self_cpu_secs(), Instant::now());
     tokio::time::sleep(CPU_SAMPLE).await;
-    let after = platform::cpu_times();
-    let self_cpu = match (self_before, self_cpu_secs()) {
-        (Some(b), Some(a)) => Some((a - b).max(0.0) * 100.0 / started.elapsed().as_secs_f64()),
-        _ => None,
-    };
-    let cpu = match (before, after) {
-        (Some((b0, t0)), Some((b1, t1))) if t1 > t0 => {
-            Some(b1.saturating_sub(b0) as f64 * 100.0 / (t1 - t0) as f64)
-        }
-        _ => None,
-    };
+    let cpu = platform::cpu_busy(machine);
+    let self_cpu =
+        (self_cpu_secs() - self_before).max(0.0) * 100.0 / started.elapsed().as_secs_f64();
     let (total, available) = platform::memory_kb().unzip();
     let memory = match (total, available) {
         (Some(t), Some(a)) if t > 0 => Some((t - a.min(t)) as f64 * 100.0 / t as f64),
@@ -92,11 +70,11 @@ pub async fn sample(state: &Path) -> Sample {
         cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
         memory,
         memory_total_mb: total.map(|t| t / 1024),
-        load: load(),
+        load: platform::load(),
         uptime_s: platform::uptime_s(),
     };
     let process = Process {
-        cpu: self_cpu,
+        cpu: Some(self_cpu),
         rss_mb: rss_kb.map(|k| k as f64 / 1024.0),
         threads,
         open_files: std::fs::read_dir("/dev/fd").ok().map(|d| d.count()),
@@ -112,6 +90,29 @@ pub async fn sample(state: &Path) -> Sample {
 /// Linux: `/proc`.
 #[cfg(target_os = "linux")]
 mod platform {
+    /// Where the machine's CPU stood as a measurement began: busy and total jiffies.
+    pub type CpuStart = Option<(u64, u64)>;
+
+    pub fn cpu_start() -> CpuStart {
+        cpu_times()
+    }
+
+    /// Share of all CPU time spent busy since `start`, 0 to 100.
+    pub fn cpu_busy(start: CpuStart) -> Option<f64> {
+        let ((b0, t0), (b1, t1)) = (start?, cpu_times()?);
+        (t1 > t0).then(|| b1.saturating_sub(b0) as f64 * 100.0 / (t1 - t0) as f64)
+    }
+
+    /// Load averages over 1, 5, and 15 minutes, from /proc/loadavg.
+    pub fn load() -> Option<[f64; 3]> {
+        load_of(&std::fs::read_to_string("/proc/loadavg").ok()?)
+    }
+
+    pub fn load_of(text: &str) -> Option<[f64; 3]> {
+        let mut n = text.split_whitespace().map(|v| v.parse::<f64>().ok());
+        Some([n.next()??, n.next()??, n.next()??])
+    }
+
     /// Busy and total jiffies from the first line of /proc/stat.
     pub fn cpu_times() -> Option<(u64, u64)> {
         let stat = std::fs::read_to_string("/proc/stat").ok()?;
@@ -169,135 +170,62 @@ mod platform {
     }
 }
 
-/// macOS: the Mach host statistics, `sysctl` and libproc.
+/// macOS: sysinfo (which reads the Mach host statistics, `sysctl` and libproc).
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::mem::{MaybeUninit, size_of};
+    use sysinfo::{
+        CpuRefreshKind, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+        System,
+    };
 
-    // libSystem's, declared here: the libc crate deprecates its copy in favour of the mach2
-    // crate, a dependency for this one call.
-    unsafe extern "C" {
-        fn mach_host_self() -> libc::mach_port_t;
+    /// The machine's CPU as a measurement began.
+    pub type CpuStart = Option<System>;
+
+    pub fn cpu_start() -> CpuStart {
+        System::new_with_specifics(
+            RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
+        )
+        .ok()
     }
 
-    /// Busy and total CPU ticks since boot, over all cores.
-    pub fn cpu_times() -> Option<(u64, u64)> {
-        let mut info = MaybeUninit::<libc::host_cpu_load_info>::zeroed();
-        let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
-        // SAFETY: the buffer is a host_cpu_load_info, `count` integers long.
-        let r = unsafe {
-            libc::host_statistics(
-                mach_host_self(),
-                libc::HOST_CPU_LOAD_INFO,
-                info.as_mut_ptr().cast(),
-                &mut count,
-            )
-        };
-        if r != libc::KERN_SUCCESS {
-            return None;
-        }
-        // SAFETY: filled in, as the call succeeded.
-        let t = unsafe { info.assume_init() }.cpu_ticks.map(u64::from);
-        let idle = t[libc::CPU_STATE_IDLE as usize];
-        let total: u64 = t.iter().sum();
-        Some((total - idle, total))
+    /// Share of all CPU time spent busy since `start`, 0 to 100.
+    pub fn cpu_busy(start: CpuStart) -> Option<f64> {
+        let mut s = start?;
+        s.refresh_cpu_usage();
+        Some(f64::from(s.global_cpu_usage()))
     }
 
-    /// Total memory, and what is free, inactive or speculative (what can be had without
-    /// swapping, roughly as Linux's MemAvailable).
+    /// Load averages over 1, 5, and 15 minutes.
+    pub fn load() -> Option<[f64; 3]> {
+        System::load_average()
+            .ok()
+            .map(|l| [l.one, l.five, l.fifteen])
+    }
+
+    /// Total memory, and what can be had without swapping.
     pub fn memory_kb() -> Option<(u64, u64)> {
-        let total = sysctl_u64(c"hw.memsize")?;
-        let mut vm = MaybeUninit::<libc::vm_statistics64>::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        // SAFETY: the buffer is a vm_statistics64, `count` integers long.
-        let r = unsafe {
-            libc::host_statistics64(
-                mach_host_self(),
-                libc::HOST_VM_INFO64,
-                vm.as_mut_ptr().cast(),
-                &mut count,
-            )
-        };
-        if r != libc::KERN_SUCCESS {
-            return None;
-        }
-        // SAFETY: filled in, as the call succeeded.
-        let vm = unsafe { vm.assume_init() };
-        // SAFETY: sysconf has no preconditions.
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = u64::try_from(page).ok()?;
-        let pages = u64::from(vm.free_count)
-            + u64::from(vm.inactive_count)
-            + u64::from(vm.speculative_count);
-        Some((total / 1024, pages * page / 1024))
+        let mut s = System::new().ok()?;
+        s.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        let total = s.total_memory();
+        (total > 0).then(|| (total / 1024, s.available_memory() / 1024))
     }
 
     pub fn uptime_s() -> Option<u64> {
-        let mut boot = MaybeUninit::<libc::timeval>::zeroed();
-        let mut len = size_of::<libc::timeval>();
-        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-        // SAFETY: the buffer is a timeval of the size given.
-        let r = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                2,
-                boot.as_mut_ptr().cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if r != 0 {
-            return None;
-        }
-        // SAFETY: filled in, as sysctl succeeded.
-        let boot = u64::try_from(unsafe { boot.assume_init() }.tv_sec).ok()?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        now.checked_sub(boot)
+        System::uptime().ok()
     }
 
-    /// mobimux's resident memory and its threads.
+    /// mobimux's resident memory; sysinfo does not count a macOS process's threads.
     pub fn own_memory_kb_and_threads() -> (Option<u64>, Option<u64>) {
-        let mut info = MaybeUninit::<libc::proc_taskinfo>::zeroed();
-        let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
-        // SAFETY: the buffer is a proc_taskinfo of the size given; getpid cannot fail.
-        let n = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDTASKINFO,
-                0,
-                info.as_mut_ptr().cast(),
-                size,
-            )
-        };
-        if n != size {
+        let me = Pid::from_u32(std::process::id());
+        let Ok(mut s) = System::new() else {
             return (None, None);
-        }
-        // SAFETY: filled in whole, as the size came back.
-        let info = unsafe { info.assume_init() };
-        (
-            Some(info.pti_resident_size / 1024),
-            u64::try_from(info.pti_threadnum).ok(),
-        )
-    }
-
-    fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
-        let mut v: u64 = 0;
-        let mut len = size_of::<u64>();
-        // SAFETY: `v` is a u64 of the size given; the name is NUL-ended.
-        let r = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr(),
-                (&raw mut v).cast(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
         };
-        (r == 0).then_some(v)
+        s.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[me]),
+            false,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        (s.process(me).map(|p| p.memory() / 1024), None)
     }
 }
 
@@ -319,6 +247,7 @@ mod tests {
         assert!(s.system.uptime_s.is_some_and(|u| u > 0));
         assert!(s.process.cpu.is_some());
         assert!(s.process.rss_mb.is_some_and(|r| r > 0.0));
+        #[cfg(target_os = "linux")]
         assert!(s.process.threads.is_some_and(|t| t > 0));
         assert!(s.process.open_files.is_some_and(|f| f > 0));
         assert!(s.process.binary_mb.is_some_and(|b| b > 0.0));
@@ -337,5 +266,10 @@ mod tests {
         assert_eq!(kb_field(meminfo, "MemTotal"), Some(16_000_000));
         assert_eq!(kb_field(meminfo, "MemAvailable"), Some(4_000_000));
         assert_eq!(kb_field(meminfo, "SwapTotal"), None);
+        assert_eq!(
+            platform::load_of("0.52 0.58 0.59 2/913 12345\n"),
+            Some([0.52, 0.58, 0.59])
+        );
+        assert_eq!(platform::load_of("0.52"), None);
     }
 }

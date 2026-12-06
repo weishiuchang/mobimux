@@ -165,8 +165,7 @@ impl AgentPlugin for Pi {
 /// Where the companion extension writes `<pid>.json` receipts. Kept in step with
 /// `extension/index.ts`.
 fn receipt_dir() -> PathBuf {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = rustix::process::getuid().as_raw();
     let run = PathBuf::from(format!("/run/user/{uid}"));
     if run.is_dir() {
         run.join("mobimux-pi")
