@@ -258,7 +258,7 @@ pub async fn chat(
                     let key = suggest::turn_key(prompt, &reply);
                     suggest::for_turn(&app, &f.path, key, || suggest::Job {
                         plugin: a.plugin.clone(),
-                        pid: a.process.0,
+                        process: a.process,
                         usage: f.parser.usage().clone(),
                         prompt: prompt.to_string(),
                         reply,

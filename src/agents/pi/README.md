@@ -13,11 +13,11 @@ screen; the plugin contract is in [../README.md](../README.md).
   `stopReason: "error"` and `errorMessage` (such as `429 {"type":"error","error":{…}}`): an `error`
   event. `stopReason: "aborted"` adds an "Interrupted" note (`agents::INTERRUPTED`).
 - **Locate**, in order:
-  1. A receipt `<pid>.json` (`procStart`, `sessionFile`, `status`) in `/run/user/<uid>/mobimux-pi/`
+  1. A receipt `<pid>.json` (`procStart`, `sessionFile`, `status`, `smallModel`) in `/run/user/<uid>/mobimux-pi/`
      (or `/tmp/mobimux-<uid>-pi/` without a runtime directory, as on macOS), written by the companion extension
-     in [extension/](extension/) on every `session_start`, `agent_start` (status `working`) and
+     in [extension/](extension/) on every `session_start`, `agent_start` (status `working`),
      `agent_settled` (`idle`: pi will not go on by itself, after its retries, compactions and
-     follow-ups), and removed when pi quits. `procStart` (a number on Linux, `ps -o lstart` text on
+     follow-ups) and `model_select`, and removed when pi quits. `procStart` (a number on Linux, `ps -o lstart` text on
      macOS) is checked like Claude Code's; `status` is
      the reported state (receipts without it leave the state to the screen).
   2. Without a receipt: the only pi in its folder, with no `PI_CODING_AGENT_SESSION_DIR`, and the
@@ -32,10 +32,20 @@ screen; the plugin contract is in [../README.md](../README.md).
   when the model changes.
 - **Screen**: pi draws no numbered dialogs. Its input box sits between the last two horizontal
   rules (`screen::ruled_input`); the folder, branch, tokens and cost below it are the footer.
-- **Suggestions**: `pi -p --no-session --no-tools --no-extensions --no-mcp --no-skills
-  --no-prompt-templates --no-context-files --no-themes --thinking off --model {small_model}`, with
-  `{model}` the conversation's `provider/model` and `{small_model}` the provider's cheapest model
-  that takes text, by input price, in pi's catalog ([models.rs](models.rs)).
+- **Suggestions**: `pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp
+  --no-skills --no-prompt-templates --no-context-files --no-themes --thinking off --model
+  {small_model}`, with `{model}` the conversation's `provider/model` and `{small_model}` the
+  receipt's `smallModel`: the cheapest model of the selected model's provider that takes text, by
+  `cost.input`, among `ctx.modelRegistry.getAvailable()` (pi's live list, models extensions add
+  included), priced ones first, since extensions leave unpriced models at 0; without a receipt, the
+  conversation's model. `{provider_args}` is `-e <extension>` for a provider pi has only through an
+  extension, and nothing otherwise. pi records no link from a provider to the extension that
+  registered it, so [providers.rs](providers.rs) runs `pi --no-extensions --list-models` (a table
+  whose first column is the provider), then the same with `-e` and each of the user's extensions
+  in turn: the package folders `pi list` prints (indented under each source), then the entries of
+  `~/.pi/agent/extensions/`. The first that lists the provider is kept for 10 minutes, as is
+  "none". Each run takes about 0.3 s. An extension that also registers MCP servers may warn on
+  stderr that nothing connects them: expected, since MCP stays off.
 - **Commands**: `/new` starts over; `/reload` reloads pi's settings, extensions and skills, keeping
   the conversation (Reload harness).
 - **The extension** ([extension/](extension/)) is TypeScript that pi loads itself; nothing builds

@@ -10,21 +10,31 @@
 //! arguments (such as `--session`) cannot be read from outside.
 
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use serde_json::Value;
 
 mod models;
+mod providers;
 mod transcript;
 
 use super::kit::str_field;
 use super::{AgentPlugin, LocateCtx, Located, Reported, Transcript, Usage};
 use crate::procs::{self, Proc};
 use crate::screen;
-use models::cheapest;
+use providers::Providers;
 use transcript::PiTranscript;
 
-pub struct Pi;
+#[derive(Default)]
+pub struct Pi {
+    providers: Providers,
+}
+
+impl Pi {
+    const PROGRAM: &str = "pi";
+}
 
 impl AgentPlugin for Pi {
     fn id(&self) -> &'static str {
@@ -36,19 +46,51 @@ impl AgentPlugin for Pi {
     }
 
     fn suggest_command(&self) -> &'static str {
-        "pi -p --no-session --no-tools --no-extensions --no-mcp --no-skills --no-prompt-templates \
-         --no-context-files --no-themes --thinking off --model {small_model}"
+        "pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp --no-skills \
+         --no-prompt-templates --no-context-files --no-themes --thinking off --model {small_model}"
     }
 
-    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>) {
-        let (Some(provider), Some(model)) = (&usage.provider, &usage.model) else {
-            return (None, None);
-        };
-        let small = cheapest(provider).unwrap_or_else(|| model.clone());
-        (
-            Some(format!("{provider}/{model}")),
-            Some(format!("{provider}/{small}")),
-        )
+    /// The cheapest model is the one the receipt names, from pi's own list; without a receipt,
+    /// the conversation's.
+    fn suggest_models(
+        &self,
+        usage: &Usage,
+        process: (u32, u64),
+    ) -> (Option<String>, Option<String>) {
+        let model = usage
+            .provider
+            .as_ref()
+            .zip(usage.model.as_ref())
+            .map(|(provider, model)| format!("{provider}/{model}"));
+        let small = from_receipt(process.0, process.1)
+            .and_then(|r| r.small_model)
+            .or_else(|| model.clone());
+        (model, small)
+    }
+
+    /// `-e` and the extension that adds each model's provider, for those pi does not have built in.
+    fn suggest_provider_args<'a>(
+        &'a self,
+        models: &'a [&'a str],
+        dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut extensions: Vec<String> = Vec::new();
+            for model in models {
+                let Some((provider, _)) = model.split_once('/') else {
+                    continue;
+                };
+                if let Some(e) = self.providers.extension(provider, dir).await
+                    && !extensions.contains(&e)
+                {
+                    extensions.push(e);
+                }
+            }
+            extensions
+                .into_iter()
+                .flat_map(|e| ["-e".to_string(), e])
+                .collect()
+        })
     }
 
     /// pi starts a new session file rather than emptying this one.
@@ -76,7 +118,7 @@ impl AgentPlugin for Pi {
     }
 
     fn command(&self) -> &'static str {
-        "pi"
+        Self::PROGRAM
     }
 
     fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String> {
@@ -95,7 +137,7 @@ impl AgentPlugin for Pi {
     }
 
     fn locate(&self, ctx: &LocateCtx) -> Located {
-        let receipt = from_receipt(ctx.proc);
+        let receipt = from_receipt(ctx.proc.pid, ctx.proc.start);
         Located {
             reported: receipt.as_ref().and_then(|r| r.status),
             transcript: receipt.map(|r| r.session_file).or_else(|| from_folder(ctx)),
@@ -139,10 +181,13 @@ struct Receipt {
     /// Whether pi is working, from its own lifecycle events; receipts from extensions older than
     /// this have none, and the screen tells instead.
     status: Option<Reported>,
+    /// The cheapest model of the selected model's provider that pi can use, as `provider/id`.
+    small_model: Option<String>,
 }
 
-fn from_receipt(p: &Proc) -> Option<Receipt> {
-    let path = receipt_dir().join(format!("{}.json", p.pid));
+/// The receipt of the process `pid` that started at `start`.
+fn from_receipt(pid: u32, start: u64) -> Option<Receipt> {
+    let path = receipt_dir().join(format!("{pid}.json"));
     let r: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
     // A receipt from an earlier process with the same pid names another conversation.
     // A number on Linux (clock ticks), text on macOS (`ps -o lstart`): compared as written.
@@ -151,7 +196,7 @@ fn from_receipt(p: &Proc) -> Option<Receipt> {
         Some(Value::String(s)) => s.clone(),
         _ => return None,
     };
-    if written != procs::start_label(p.start) {
+    if written != procs::start_label(start) {
         return None;
     }
     Some(Receipt {
@@ -161,6 +206,7 @@ fn from_receipt(p: &Proc) -> Option<Receipt> {
             Some("idle") => Some(Reported::Idle),
             _ => None,
         },
+        small_model: str_field(&r, "smallModel").map(String::from),
     })
 }
 
@@ -208,12 +254,13 @@ mod tests {
 
     #[test]
     fn starts_with_instructions_and_a_first_prompt() {
-        assert!(Pi.start_args(None, None).is_empty());
+        let pi = Pi::default();
+        assert!(pi.start_args(None, None).is_empty());
         assert_eq!(
-            Pi.start_args(Some("use pnpm"), Some("review")),
+            pi.start_args(Some("use pnpm"), Some("review")),
             ["--append-system-prompt", "use pnpm", "review"]
         );
-        assert_eq!(Pi.start_args(None, Some("-x")), ["--", "-x"]);
+        assert_eq!(pi.start_args(None, Some("-x")), ["--", "-x"]);
     }
 
     #[test]
@@ -223,12 +270,13 @@ mod tests {
         let screen = format!(
             "answer\n{rule}\n\n{rule}\n~ (main)\n↑68 ↓11k R635k $0.996 (sub) 5.2%/1.0M (auto)\n"
         );
+        let pi = Pi::default();
         assert_eq!(
-            Pi.footer(&screen),
+            pi.footer(&screen),
             ["~ (main)", "↑68 ↓11k R635k $0.996 (sub) 5.2%/1.0M (auto)"]
         );
-        assert_eq!(Pi.input_text(&screen).as_deref(), Some(""));
-        assert!(Pi.dialog("Pick one\n ❯ 1. a\n   2. b\n").is_none());
+        assert_eq!(pi.input_text(&screen).as_deref(), Some(""));
+        assert!(pi.dialog("Pick one\n ❯ 1. a\n   2. b\n").is_none());
     }
 
     #[test]

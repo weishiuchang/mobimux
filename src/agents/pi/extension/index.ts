@@ -6,11 +6,12 @@
 // so a receipt from an earlier process with the same pid is never trusted: clock ticks since boot
 // from /proc on Linux, `ps -o lstart` in UTC on macOS, as Claude Code records it), and `status`:
 // "working" from `agent_start` until `agent_settled`, when pi will not go on by itself (after its
-// retries, compactions and queued follow-ups), else "idle". <dir> is
+// retries, compactions and queued follow-ups), else "idle"; and `smallModel`, the cheapest model of
+// the selected model's provider that pi can use now, for mobimux's suggested prompts. <dir> is
 // /run/user/<uid>/mobimux-pi, or /tmp/mobimux-<uid>-pi without a runtime directory; it must match
 // receipt_dir() in ../mod.rs.
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -42,6 +43,26 @@ function procStart(): number | string | undefined {
   }
 }
 
+/** The provider's cheapest model that takes text, by input price, among the models pi has a login
+ * for, as `provider/id`. pi's own list, so models an extension adds count too. A price of 0 often
+ * means none is known (a model missing from an extension's price list), so priced models come
+ * first; with none priced, the first. Never throws: the rest of the receipt matters more. */
+function smallModel(ctx: ExtensionContext): string | undefined {
+  try {
+    const provider = ctx.model?.provider;
+    const models = ctx.modelRegistry
+      .getAvailable()
+      .filter((m) => m.provider === provider && m.input.includes("text"));
+    const priced = models.filter((m) => m.cost.input > 0);
+    const pool = priced.length > 0 ? priced : models;
+    if (pool.length === 0) return undefined;
+    const best = pool.reduce((a, b) => (b.cost.input < a.cost.input ? b : a));
+    return `${best.provider}/${best.id}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export default function mobimuxReceipt(pi: ExtensionAPI) {
   const dir = receiptDir();
   const file = join(dir, `${process.pid}.json`);
@@ -49,12 +70,13 @@ export default function mobimuxReceipt(pi: ExtensionAPI) {
 
   let sessionFile: string | undefined;
   let status: "working" | "idle" = "idle";
-  const write = () => {
+  const write = (ctx: ExtensionContext) => {
     if (!sessionFile || start === undefined) return;
     try {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const tmp = `${file}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ pid: process.pid, procStart: start, sessionFile, status }), { mode: 0o600 });
+      const receipt = { pid: process.pid, procStart: start, sessionFile, status, smallModel: smallModel(ctx) };
+      writeFileSync(tmp, JSON.stringify(receipt), { mode: 0o600 });
       renameSync(tmp, file);
     } catch {
       // mobimux falls back to reading the screen; pi must never fail because of this.
@@ -63,16 +85,17 @@ export default function mobimuxReceipt(pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     sessionFile = ctx.sessionManager.getSessionFile();
-    write();
+    write(ctx);
   });
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
     status = "working";
-    write();
+    write(ctx);
   });
-  pi.on("agent_settled", () => {
+  pi.on("agent_settled", (_event, ctx) => {
     status = "idle";
-    write();
+    write(ctx);
   });
+  pi.on("model_select", (_event, ctx) => write(ctx));
 
   pi.on("session_shutdown", (event) => {
     if (event.reason === "quit") rmSync(file, { force: true });

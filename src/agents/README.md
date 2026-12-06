@@ -55,7 +55,8 @@ a shared helper to behave differently writes its own instead of changing the sha
    - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
      its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).
    - `suggest_command` runs the agent's own program headless, with no tools and no saved session,
-     reading the turn on stdin.
+     reading the turn on stdin; `suggest_provider_args` adds what such a run needs to reach a
+     provider it would not otherwise load, if anything.
 3. Add it to `registry()` in `mod.rs`.
 4. Test it on its own: transcripts and screens written by hand (never a real conversation), in
    its own `tests` modules.

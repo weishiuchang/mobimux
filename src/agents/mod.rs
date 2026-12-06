@@ -8,7 +8,9 @@ mod pi;
 
 pub use events::{Diff, Ev, INTERRUPTED, Tokens, TurnClock, TurnTokens, Usage, utc_millis};
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -158,10 +160,25 @@ pub trait AgentPlugin: Send + Sync {
     /// when the agent cannot copy that conversation.
     fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>;
     /// The default command line that suggests next prompts: given the conversation on stdin, it
-    /// writes the suggestions. `{model}` and `{small_model}` stand for `suggest_models`.
+    /// writes the suggestions. `{model}` and `{small_model}` stand for `suggest_models`,
+    /// `{provider_args}` for `suggest_provider_args`.
     fn suggest_command(&self) -> &'static str;
     /// The conversation's model and the agent's cheapest one, as its command line names them.
-    fn suggest_models(&self, usage: &Usage) -> (Option<String>, Option<String>);
+    /// `process` is the agent's, as `(pid, start time)`.
+    fn suggest_models(
+        &self,
+        usage: &Usage,
+        process: (u32, u64),
+    ) -> (Option<String>, Option<String>);
+    /// The arguments a suggestion run needs to reach `models` beyond what its command line loads
+    /// (such as the extension that adds their provider), found from `dir`, where it runs.
+    fn suggest_provider_args<'a>(
+        &'a self,
+        _models: &'a [&'a str],
+        _dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
+        Box::pin(async { Vec::new() })
+    }
     /// What the suggestion command needs from the agent's environment (its login's folder).
     fn suggest_env(&self, _pid: u32) -> Vec<(String, String)> {
         Vec::new()
@@ -175,5 +192,8 @@ pub trait AgentPlugin: Send + Sync {
 
 /// Every supported agent.
 pub fn registry() -> Vec<Arc<dyn AgentPlugin>> {
-    vec![Arc::new(claude::Claude::default()), Arc::new(pi::Pi)]
+    vec![
+        Arc::new(claude::Claude::default()),
+        Arc::new(pi::Pi::default()),
+    ]
 }
