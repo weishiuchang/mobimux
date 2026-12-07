@@ -15,6 +15,7 @@ mod procs;
 mod push;
 mod queue;
 mod relay;
+mod render;
 mod screen;
 mod secure;
 mod server;

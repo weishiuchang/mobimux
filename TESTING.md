@@ -372,6 +372,18 @@ second card; `/settings` is a panel and adds
   and says when a file is missing. In a text file opened from View file…, ⋯ shows the file actions
   over the viewer; Copy path closes the menu and leaves the viewer open; back with the menu open
   closes only the menu, and back again the viewer.
+- Page previews, on a test server with a made-up site (an HTML page with a local script, a style
+  sheet, a `data.json` it fetches and an `assets/` folder with a script): `/render` answers 401
+  to a locked browser; a non-HTML path is refused; with Chrome or Chromium (`MOBIMUX_CHROME` can
+  name it), Open hands the HTML file to the browser as it is (no scripts), and Preview in the
+  file's menu or beside Open in View file… shows a picture of the page at the phone's size, its
+  scripts having run and root-relative assets loaded, with pinch and pan as for an image, and no
+  `mobimux-render-*` folder or PNG left in the temp folder after the response. The page's
+  folder is the site root; a path through `..` and a link out of the folder are 404 from the
+  loopback server, which stops when the render ends. Without Chrome, the viewer says so. The
+  ignored test `cargo test renders_a_page -- --ignored` renders a page and checks its PNG and the
+  temp folder. A page's scripts cannot reach mobimux's page or keys, and its requests come from
+  the server, not the phone.
 
 ## Terminal
 

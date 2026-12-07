@@ -38,6 +38,8 @@ pub struct App {
     queues: Mutex<Queues>,
     /// The panes whose agents are being interrupted: a press meanwhile does nothing.
     pub interrupting: Mutex<HashSet<String>>,
+    /// Web pages rendered to pictures on demand, one at a time.
+    pub render: crate::render::Renderer,
     /// How many pages show each window's terminal, fitting it to their screens.
     viewers: Mutex<HashMap<WindowKey, usize>>,
     /// Held while a window is fitted or given back, so no two of those interleave.
@@ -110,6 +112,7 @@ impl App {
             // Saved beside the state file, so queued prompts outlive a restart.
             queues: Mutex::new(Queues::open(&store.path().with_file_name("queues.json"))),
             interrupting: Mutex::default(),
+            render: crate::render::Renderer::default(),
             viewers: Mutex::default(),
             fitting: tokio::sync::Mutex::default(),
             printed: Mutex::default(),

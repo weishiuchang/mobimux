@@ -1,11 +1,12 @@
 // Files on the server, for the phone. Paths in agent replies, tool calls and sent prompts become
 // links once the server says they are files. A tap opens one by its kind (read by the server from
-// the file's content): images and text in mobimux itself, everything else in the browser, which
-// shows it or hands it to an app. A long press offers opening in the browser, sharing to an app,
-// downloading and copying the path.
+// the file's content): images and text in mobimux itself, and everything else in the browser,
+// which shows it or hands it to an app. A web page's Preview renders it on the server
+// (`GET /render`, sealed, nothing kept). A long press offers opening in the browser, sharing to
+// an app, downloading and copying the path.
 //
-// Adding a viewer for another kind is one more case in `openFile`; the server serves every kind
-// the same way (`GET /file`, sandboxed, in parts when asked).
+// Adding a viewer for another kind is one more case in `openFile`; the server serves files the
+// same way (`GET /file`, sandboxed, in parts when asked).
 
 import { sealedFetch } from "./channel";
 import { conn } from "./conn";
@@ -85,9 +86,16 @@ export function fileUrl(pane: string, path: string, download = false): string {
   return `/file?pane=${encodeURIComponent(pane)}&path=${encodeURIComponent(path)}${download ? "&download=true" : ""}`;
 }
 
+/** Where the server renders a web page to a picture, at this screen's size. */
+function renderUrl(pane: string, path: string): string {
+  const size = `w=${Math.round(window.innerWidth)}&h=${Math.round(window.innerHeight)}`;
+  return `/render?pane=${encodeURIComponent(pane)}&path=${encodeURIComponent(path)}&${size}`;
+}
+
 const nameOf = (path: string) => path.replace(/\/+$/, "").split("/").pop() || path;
 const isImage = (f: FileInfo) => f.mime.startsWith("image/");
 const isText = (f: FileInfo) => (f.mime.startsWith("text/") && !f.mime.startsWith("text/html")) || TEXT_KINDS.includes(f.mime.split(";")[0]);
+const isHtml = (f: FileInfo) => f.mime.split(";")[0] === "text/html";
 
 /** Characters that end a path in running text. */
 const BREAKS = /[^\s`'"()<>[\]{},;|*]+/g;
@@ -113,7 +121,7 @@ function pathsIn(text: string): string[] {
   return [...found];
 }
 
-/** Opens a file by its kind: images and text here, anything else in the browser. */
+/** Opens a file as it is: images and text here, anything else in the browser. */
 export function openFile(pane: string, path: string, info: FileInfo) {
   if (isImage(info)) viewImage(pane, path);
   else if (isText(info)) void viewText(pane, path, info);
@@ -122,6 +130,39 @@ export function openFile(pane: string, path: string, info: FileInfo) {
 
 function openInBrowser(pane: string, path: string) {
   window.open(fileUrl(pane, path), "_blank", "noopener");
+}
+
+/** A web page as a picture, rendered when it is opened: no picture is kept on the server. */
+let rendering: Promise<void> | null = null;
+function viewRendered(pane: string, path: string, info: FileInfo) {
+  if (rendering) {
+    toast("A page is already being rendered", "info");
+    return;
+  }
+  const run = (async () => {
+    toast("Rendering the page…");
+    try {
+      const res = await sealedFetch(new Request(renderUrl(pane, path)));
+      if (!res.ok) throw new Error(await res.text());
+      const url = URL.createObjectURL(await res.blob());
+      try {
+        const img = new Image();
+        img.className = "viewer-image";
+        img.alt = nameOf(path);
+        img.src = url;
+        await img.decode();
+        showFullscreen(img, { zoom: true, readableScale: 0, bar: viewerBar(pane, path, info) });
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    } catch (e) {
+      toast(`Could not render it: ${(e as Error).message}`, "error");
+    }
+  })();
+  rendering = run;
+  void run.finally(() => {
+    if (rendering === run) rendering = null;
+  });
 }
 
 function download(pane: string, path: string) {
@@ -155,7 +196,11 @@ async function share(pane: string, path: string, info: FileInfo) {
 export function fileMenu(pane: string, path: string, info: FileInfo, opened = false) {
   menuSheet(nameOf(path), [
     ...(opened ? [] : [{ label: "Open", run: () => openFile(pane, path, info) }]),
-    ...(isImage(info) || isText(info) ? [{ label: "Open in the browser", run: () => openInBrowser(pane, path) }] : []),
+    ...(isHtml(info)
+      ? [{ label: "Preview", run: () => viewRendered(pane, path, info) }]
+      : isImage(info) || isText(info)
+        ? [{ label: "Open in the browser", run: () => openInBrowser(pane, path) }]
+        : []),
     ...("canShare" in navigator ? [{ label: "Share to an app…", run: () => void share(pane, path, info) }] : []),
     { label: "Download", run: () => download(pane, path) },
     { label: "Copy path", run: () => void copyText(path, "Path copied") },
@@ -347,29 +392,43 @@ export async function toolFiles(text: string, pane: string): Promise<HTMLElement
 export function askFile(pane: string) {
   const input = h("input", { type: "text", autocapitalize: "off", autocorrect: "off", spellcheck: "false", autofocus: true, placeholder: "src/main.rs or ~/notes.md" });
   const completion = pathCompletion(input, { pane }, () => {});
+  const choose = async (preview: boolean) => {
+    const path = input.value.trim();
+    if (!path) return;
+    const info = await look(pane, path);
+    if (!info) {
+      toast("No such file (a folder cannot be opened)", "error");
+      return;
+    }
+    if (preview && !isHtml(info)) {
+      toast("Preview is for web pages", "error");
+      return;
+    }
+    completion.stop();
+    await close();
+    if (preview) viewRendered(pane, path, info);
+    else openFile(pane, path, info);
+  };
   const close = openSheet(
     h(
       "form",
       {
         class: "sheet-form",
-        onsubmit: async (e: Event) => {
+        onsubmit: (e: Event) => {
           e.preventDefault();
-          const path = input.value.trim();
-          if (!path) return;
-          const info = await look(pane, path);
-          if (!info) {
-            toast("No such file (a folder cannot be opened)", "error");
-            return;
-          }
-          completion.stop();
-          await close();
-          openFile(pane, path, info);
+          void choose(false);
         },
       },
       h("h2", null, "View a file"),
       completion.box,
       h("label", null, "Path, from the agent's folder", input),
-      h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => (completion.stop(), close()) }, "Cancel"), h("button", { type: "submit", class: "primary" }, "Open")),
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("button", { type: "button", onclick: () => (completion.stop(), close()) }, "Cancel"),
+        h("button", { type: "submit", class: "primary" }, "Open"),
+        h("button", { type: "button", onclick: () => void choose(true) }, "Preview"),
+      ),
     ),
   );
 }

@@ -1,5 +1,5 @@
 //! The web server: the app's files, `/ws` for each page's secure channel (`channel.rs`), and the
-//! requests a page seals into a channel of their own (`/file`, `/upload`, `/answer`). The same
+//! requests a page seals into a channel of their own (`/file`, `/render`, `/upload`, `/answer`). The same
 //! router serves what comes through the relay (`relay.rs`).
 
 use std::net::SocketAddr;
@@ -48,6 +48,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/ws", get(ws))
         .route("/agent-icon/{file}", get(agent_icon))
         .route("/file", get(file))
+        .route("/render", get(render_page))
         .route("/answer", post(answer_prompt))
         .route("/key", get(identity_key))
         .route("/upload", post(upload))
@@ -342,6 +343,70 @@ async fn file(
         );
     }
     res
+}
+
+#[derive(Deserialize)]
+struct RenderQuery {
+    /// The pane whose folder a relative path is read from.
+    pane: Option<String>,
+    path: String,
+    /// The picture's size in CSS pixels; clamped to what a screen can be.
+    #[serde(default)]
+    w: Option<u32>,
+    #[serde(default)]
+    h: Option<u32>,
+}
+
+/// `GET /render?pane=&path=&w=&h=`, sealed: a picture of a web page, rendered on this machine
+/// when asked for, at the phone's size. Nothing is kept.
+async fn render_page(
+    State(app): State<Arc<App>>,
+    Query(q): Query<RenderQuery>,
+    device: Option<Extension<Device>>,
+) -> Response {
+    if let Some(refusal) = locked(&app, device.as_ref()) {
+        return refusal;
+    }
+    let (cwd, home) = folders(&app, q.pane.as_deref());
+    let Some(path) = crate::files::resolve(&cwd, home.as_deref(), &q.path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let looked = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || crate::files::look(&path)).await
+    };
+    let Ok(Some(found)) = looked else {
+        return (StatusCode::NOT_FOUND, "No such file").into_response();
+    };
+    if !found.mime.starts_with("text/html") {
+        return (StatusCode::BAD_REQUEST, "Not a web page").into_response();
+    }
+    let width = q.w.unwrap_or(412).clamp(240, 2000);
+    let height = q.h.unwrap_or(900).clamp(320, 4000);
+    match app.render.render(&path, width, height).await {
+        Ok(png) => {
+            let mut res = png.into_response();
+            let headers = res.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            headers.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox; default-src 'none'"),
+            );
+            res
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), "rendering a page: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Could not render the page: {e:#}"),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// A file read as a stream of chunks, for a response body; it ends at the first error.

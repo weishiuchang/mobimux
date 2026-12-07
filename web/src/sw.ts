@@ -23,7 +23,7 @@ self.addEventListener("activate", (e) => {
 });
 
 /** What only a device that is in may ask for: sealed. */
-const SEALED = ["/file", "/upload", "/answer"];
+const SEALED = ["/file", "/render", "/upload", "/answer"];
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);

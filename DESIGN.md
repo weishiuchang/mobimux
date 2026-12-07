@@ -129,9 +129,10 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
+| `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
-| `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
+| `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
 ### tmux
 
@@ -640,6 +641,19 @@ is unread.
   'unsafe-inline'`, replaces the page's: the file is a document of an opaque origin with no
   script, so HTML or SVG an agent wrote cannot run as mobimux's page (and reach its device key).
   Another site's link or image reaches no file: it carries no seal.
+- **`GET /render?pane=&path=&w=&h=`** ([src/render.rs](src/render.rs)): a picture of a web page,
+  for a sealed request from an unlocked device only (401 otherwise). The path resolves like
+  `/file`'s and must be HTML. `Renderer` (one at a time) starts a loopback static server for the
+  page's folder on an ephemeral port (the page's root, so `/assets/…` works), then headless
+  Chrome or Chromium in a temporary profile, with `TMPDIR` and `--user-data-dir` in a fresh 0700
+  folder, a 30 s limit and the requested window size. Chrome is `MOBIMUX_CHROME`, the usual macOS
+  application, or `google-chrome`/`chromium` on `PATH`. It writes the PNG into that folder; the
+  bytes are read into memory, the folder is removed, and the server and browser are stopped before
+  the response (`image/png`, `private, no-store`, a `sandbox; default-src 'none'` policy), so no
+  picture is left. The loopback server serves only regular files whose canonical path stays
+  inside the page's folder (folders get their `index.html`, a folder without its trailing slash
+  redirects), at most 64 MB each. The page's scripts run in that browser, not in mobimux's page,
+  and its network requests come from the server. The service worker seals `/render` like `/file`.
 - Assets come from the embedded set only; paths without an extension get `index.html`. Hashed
   assets are cached as immutable, everything else `no-cache`. The build writes a Brotli (`.br`)
   and a gzip (`.gz`) copy of each script and style sheet (`precompress` in `vite.config.ts`, with
@@ -1142,6 +1156,7 @@ Cargo.toml, rust-toolchain.toml, .cargo/config.toml (musl-gcc for aws-lc on musl
 docs/screenshots/    the README's pictures, and make.sh, which renders them from an invented scene
                      (stand-in agents, sessions.py) on a private tmux server and a throwaway mobimux
 src/                 backend (see Modules)
+  render.rs          a web page rendered to a PNG on demand, in memory
   agents/            plugin contract, events and kit; claude/ and pi/, each with mod.rs,
                      transcript.rs, icon.svg and README.md (see src/agents/README.md)
     pi/extension/    companion pi extension (pid → session file, working/idle and small-model receipts)

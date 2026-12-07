@@ -33,6 +33,8 @@ view of agents running outside of tmuxes.
 - **Answer without opening a chat.** An agent's question shows on the home page with its answers
   as buttons, and a permission prompt's notification has Yes and No.
 - **Queue the next prompt** to send when the agent finishes its turn.
+- **See a page your agent is building**: Preview its HTML file for a picture rendered on the server
+  at your phone's size, scripts and all; nothing is kept. Needs Chrome or Chromium on the server.
 - **Asides**: ask about any reply in a read-only copy of the conversation, without steering the
   agent.
 - **Hands-free**: replies are read aloud, and you answer by voice.

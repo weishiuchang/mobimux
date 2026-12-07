@@ -676,20 +676,38 @@ Any file on the server that mobimux can read can be opened from the phone.
 - **Tool calls** show chips for the files they name when opened, and **files sent with a prompt**
   are chips that open them.
 - **View file…**, in the session page's actions, asks for a path from the agent's folder (or
-  from home, or absolute), completing names as the composer does, and opens it.
+  from home, or absolute), completing names as the composer does, and opens it. For a web page,
+  **Preview** beside **Open** shows the picture below.
 - **A tap opens a file by what it is**, judged by its content first and by its name only when
   the content does not tell (so a TypeScript `.ts` file is text, and an image
   without an extension is an image):
   - Images: full screen, pinch to zoom, opening at the screen's width.
   - Text (code, Markdown, logs, JSON, and other text): full screen at the chat's text size, lines
     wrapped; Markdown is formatted. Past 1 MB only the start is shown, with a note saying so.
-  - Anything else (PDF, video, audio, archives, HTML…): the browser, which shows it or offers it to
-    an app on the phone.
-- **A long press** on a file, or **⋯** in the viewer, offers **Open in the browser**, **Share to an
-  app…** (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**. From the
-  viewer, the menu opens over it, and closing the menu (by a choice, a tap outside, or back)
-  leaves the viewer open.
+  - A web page (HTML): the browser, which shows it without its scripts; **Preview** (in the
+    file's menu, or in View file…) shows a picture of it (see Page previews).
+  - Anything else (PDF, video, audio, archives…): the browser, which shows it or offers it to an
+    app on the phone.
+- **A long press** on a file, or **⋯** in the viewer, offers **Open** (the file as it is), and
+  **Preview** for a web page, **Open in the browser** for images and text, **Share to an app…**
+  (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**. From the viewer, the
+  menu opens over it, and closing the menu (by a choice, a tap outside, or back) leaves the
+  viewer open.
 - Video and audio can be skipped through without loading the whole file.
+
+### Page previews
+
+- **Preview** renders a web page (an HTML file) with a browser on the server and shows the
+  picture full screen at the phone's size, where pinch and pan work as for an image. The page's
+  folder is the site's root, so its styles, scripts, images, data and root-relative paths load, and
+  it may load from the internet. Its scripts run in that browser, not in mobimux's page, with no
+  access to mobimux's pages, conversations or keys; they can read their folder and send what they
+  read to the internet.
+- The picture is made when the page is opened, at the size of the screen then. It is read into
+  memory and its temporary file is deleted at once; nothing is kept, so opening it again renders
+  the page as it is then. A page taller than the screen is cut at the bottom.
+- Rendering needs Chrome or Chromium on the server, found in the usual place or as `MOBIMUX_CHROME`;
+  without one, mobimux says so. One page renders at a time.
 
 ### Asides
 
@@ -1097,14 +1115,17 @@ From the drawer: the devices connected to mobimux, now and lately.
 - Pages and connections from other websites are refused, so a web page the user visits cannot
   drive their agents through mobimux.
 - Everything an agent writes is shown as text, never run: no scripts or active content from agent
-  output run in the page.
+  output run in the page. The one exception is a page preview: its scripts run in a browser on the
+  server, with no access to mobimux's pages or keys (see Page previews).
 - Notifications are the only thing mobimux sends off the machine, and only when a phone turned
   them on: to the browser's push service, encrypted for that phone. mobimux sends them to known
   push services only, whatever a browser asks.
 - mobimux serves the machine's files (see Files from the server) only to a device that is
-  unlocked, and only to its own pages, through the end-to-end encryption. A served file can never run script as mobimux: an HTML or
-  SVG file an agent wrote shows without any of its scripts. It writes uploads only into its own
-  state folder, under names it makes, and takes them only from its own pages.
+  unlocked, and only to its own pages, through the end-to-end encryption. A served file can never
+  run script as mobimux: an HTML or SVG file an agent wrote shows without any of its scripts. A
+  page preview is rendered by a browser on the server, and its picture travels through the same
+  encryption; the temporary picture is deleted at once. It writes uploads only into its own state
+  folder, under names it makes, and takes them only from its own pages.
 
 ## Installing and running
 
