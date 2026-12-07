@@ -27,7 +27,7 @@ cp "$here/stand-in/pi" "$here/stand-in/claude" "$tmp/bin/"
 echo '{"anthropic":{"models":[{"id":"claude-opus-5-5","contextWindow":1000000}]}}' > "$home/.pi/agent/models-store.json"
 python3 -I "$here/sessions.py" "$tmp/sessions" "$home/projects"
 cat > "$tmp/state/mobimux/state.json" <<J
-{"labels":["work","home"],"sessions":{"screenshots/config-parser":["work"],"screenshots/api-docs":["work"],"screenshots/release":["work"],"screenshots/garden":["home"]},"settings":{"theme":"light","prompts":["continue","run the tests"],"suggest":{"on":false,"commands":{}}}}
+{"labels":["work","home"],"sessions":{"screenshots/config-parser":["work"],"screenshots/api-docs":["work"],"screenshots/release":["work"],"screenshots/garden":["home"]},"settings":{"prompts":["continue","run the tests"],"suggest":{"on":false,"commands":{}}}}
 J
 pi="HOME=$home $tmp/bin/pi"
 t -f /dev/null new-session -d -s config-parser -x 100 -y 40 -c "$home/projects/mobimux" "SESSION=$tmp/sessions/parser.jsonl $pi"

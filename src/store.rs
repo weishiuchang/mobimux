@@ -33,11 +33,9 @@ const DEFAULT_PROMPTS: &[&str] = &[
 /// The most conversations whose seen reply is remembered.
 const SEEN_MAX: usize = 200;
 /// The themes a browser knows how to draw.
-pub const THEMES: &[&str] = &["system", "dark", "light", "contrast", "8bit"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    pub theme: String,
     /// Prompts sent with one tap from above the composer.
     #[serde(default = "default_prompts")]
     pub prompts: Vec<String>,
@@ -52,7 +50,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            theme: THEMES[0].to_string(),
             prompts: default_prompts(),
             suggest: Suggest::default(),
             templates: Vec::new(),
@@ -391,11 +388,7 @@ impl Store {
     }
 
     pub fn settings(&self) -> Settings {
-        let mut s = self.lock().settings.clone();
-        if !THEMES.contains(&s.theme.as_str()) {
-            s.theme = THEMES[0].to_string();
-        }
-        s
+        self.lock().settings.clone()
     }
 
     /// Gives a session exactly these labels, creating any that are new.
@@ -524,16 +517,6 @@ impl Store {
             Ok(())
         })
     }
-
-    pub fn set_theme(&self, theme: &str) -> Result<()> {
-        if !THEMES.contains(&theme) {
-            bail!("Unknown theme {theme}");
-        }
-        self.change(|d| {
-            d.settings.theme = theme.to_string();
-            Ok(())
-        })
-    }
 }
 
 #[cfg(test)]
@@ -601,11 +584,9 @@ mod tests {
         assert_eq!(s.session_labels("default/backend"), ["urgent"]);
 
         s.delete_label("urgent").unwrap();
-        s.set_theme("light").unwrap();
         let again = Store::open(&dir.join("state.json"));
         assert_eq!(again.labels(), ["later"]);
         assert!(again.session_labels("default/notes").is_empty());
-        assert_eq!(again.settings().theme, "light");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -771,11 +752,9 @@ mod tests {
     }
 
     #[test]
-    fn refuses_empty_labels_and_unknown_themes() {
+    fn refuses_empty_labels() {
         let (s, dir) = store();
         assert!(s.save_label(&edit(None, "  ", "", &[], &[])).is_err());
-        assert!(s.set_theme("neon").is_err());
-        assert_eq!(s.settings().theme, "system");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -9,7 +9,7 @@ import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./s
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
 import { chatFont, DEFAULT_FONT, setChatFont } from "./textsize";
-import { currentTheme } from "./theme";
+import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { gearIcon } from "./icons";
 import type { LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
@@ -133,7 +133,7 @@ export function settingsView(root: HTMLElement): () => void {
   const page = h(
     "div",
     { class: "page" },
-    h("section", { class: "card" }, h("h3", null, "Theme"), h("p", { class: "hint" }, "Saved on the server, for all your devices."), themeBox),
+    h("section", { class: "card" }, h("h3", null, "Theme"), h("p", { class: "hint" }, "For this device only."), themeBox),
     h(
       "section",
       { class: "card" },
@@ -271,7 +271,11 @@ export function settingsView(root: HTMLElement): () => void {
       ...THEMES.map((t) =>
         h(
           "button",
-          { class: `choice${t.id === now ? " on" : ""}`, onclick: () => conn.send({ t: "theme", theme: t.id }) },
+          { class: `choice${t.id === now ? " on" : ""}`, onclick: () => {
+            setTheme(t.id);
+            renderThemes();
+          },
+        },
           h("span", { class: "choice-mark" }, t.id === now ? "●" : "○"),
           h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
         ),
@@ -283,6 +287,8 @@ export function settingsView(root: HTMLElement): () => void {
   /** What the server says this phone gets: null when notifications are off here, undefined
    * while unknown. */
   let prefs: PushPrefs | null | undefined;
+  /** Paused from the home page's bell: subscribed, nothing sent. */
+  let paused = false;
   /** Sessions with notification settings of their own, by session key. */
   let sessions: Record<string, PushPrefs> = {};
   let endpoint: string | null = null;
@@ -291,7 +297,7 @@ export function settingsView(root: HTMLElement): () => void {
 
   function renderNotify() {
     const why = unsupported();
-    const on = !!prefs;
+    const on = !!prefs && !paused;
     const p = prefs ?? DEFAULT_PREFS;
     const setPref = (k: keyof PushPrefs) => (v: boolean) => {
       if (endpoint && prefs) conn.send({ t: "push_prefs", endpoint, prefs: { ...prefs, [k]: v } });
@@ -303,7 +309,15 @@ export function settingsView(root: HTMLElement): () => void {
         : h(
             "div",
             { class: "switch-list" },
-            switchRow("Enable notifications?", "On this phone. Each one looks like a text message from the session, with the start of its message.", on, busy || prefs === undefined, (v) => void turn(v)),
+            switchRow(
+              "Enable notifications?",
+              paused
+                ? "Paused on this phone from the home page's bell. Turn on to have them again, with the settings below."
+                : "On this phone. Each one looks like a text message from the session, with the start of its message.",
+              on,
+              busy || prefs === undefined,
+              (v) => void turn(v),
+            ),
             h(
               "div",
               { class: "switch-sub" },
@@ -348,7 +362,8 @@ export function settingsView(root: HTMLElement): () => void {
     note = "";
     renderNotify();
     try {
-      if (v) await enable(prefs ?? DEFAULT_PREFS);
+      if (v && paused && endpoint) conn.send({ t: "push_pause", endpoint, paused: false });
+      else if (v) await enable(prefs ?? DEFAULT_PREFS);
       else {
         await disable();
         prefs = null;
@@ -436,7 +451,6 @@ export function settingsView(root: HTMLElement): () => void {
   void load();
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
-      renderThemes();
       renderPrompts();
       renderSuggest();
     }
@@ -453,6 +467,7 @@ export function settingsView(root: HTMLElement): () => void {
     if (m.t === "auth_code") showCode(m.code);
     if (m.t === "push_state" && m.endpoint === endpoint) {
       prefs = m.prefs;
+      paused = m.paused;
       sessions = m.sessions ?? {};
       renderNotify();
     }

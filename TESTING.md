@@ -46,11 +46,15 @@ agents, so no test costs money or touches the user's agents.
   label off it; Delete label asks first. Leaving the editor returns to the page it came from (a
   chat's session page, the labels page). Settings has no Labels card. The store's tests cover one
   save renaming, setting instructions and giving and taking sessions, and refusing a taken name.
+- Created: every session row (agent or other program) shows when its session was created and how
+  long ago, in the light and 8 bit themes; a long name keeps its room and the date is cut first.
 - Pin and archive: pinning from the row menu, or Pin in the swipe actions, puts the session first
-  with its pin, and the store keeps it (Unpin in the swipe actions of a pinned row); Archive in the
-  row menu moves it under Archived · 1, sets the tmux option, and the fold opens to show it; an
-  archived asking agent makes the fold say "1 needs you"; Unarchive brings it back and takes the
-  option away. The store's tests cover pins following a rename.
+  with its pin left of its icon and an accent stripe on its left edge (in the light and 8 bit
+  themes, where it sits beside the state's stripe), and the store keeps it (Unpin in the swipe
+  actions of a pinned row); Archive in the row menu moves it under Archived · 1, sets the tmux
+  option, and the fold opens to show it; an archived asking agent makes the fold say "1 needs you";
+  Unarchive brings it back and takes the option away. The store's tests cover pins following a
+  rename.
 - Label instructions: instructions saved from the label editor reach the store; the start sheet,
   with that label ticked, says they go along; the stand-in pi started from it gets
   `--append-system-prompt <instructions>` and the first prompt as its arguments (the stand-in logs
@@ -133,12 +137,14 @@ agents, so no test costs money or touches the user's agents.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
   says it stopped by an error.
-- The session page's Chat card: text size (A+ grows the chat's text); show thinking and tool calls
-  (on by default, kept after a reload). Find, first of the actions, closes the page and opens the
-  bar; View file… opens the path sheet and a file; find with several
-  matches, moving between them, and none. ⚙ is the header's one way to the page. Clear from the
-  session page on a stand-in (Clear asks first, and Cancel types nothing); renaming from the title
-  changes the chat's title and the tree's.
+- The session page's Chat card: text size (A+ grows the chat's text); show thinking, tool calls and
+  notes from extensions (on by default, kept after a reload; with notes off, a pi extension's note
+  leaves the chat and Find does not match it). Unit test: a pi `custom_message` shown is a note
+  under its `customType`; one not shown is left out. Find, first of the actions, closes the page and
+  opens the bar; View file… opens the path sheet and a file; find with several matches, moving
+  between them, and none. ⚙ is the header's one way to the page. Clear from the session page on a
+  stand-in (Clear asks first, and Cancel types nothing); renaming from the title changes the chat's
+  title and the tree's.
 - Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
   and ⚙ does too; its cards come in order (Chat, Actions, Asides, Labels and instructions), with no
   Stats card; every action has an icon, left-aligned with its name, Find first and Reload harness
@@ -240,21 +246,25 @@ agents, so no test costs money or touches the user's agents.
   (the stand-in sees 1) and disables the buttons; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
   answers (the stand-in sees 3).
-- Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`,
-  a few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three
-  questions, a long question (70 words) on a 50-column window, a checkbox question, and one
-  question alone. The card shows the whole question, each option's description, the titles with
-  ticks as answered; a digit's option advances, **‹ Back** returns with the earlier answer ticked,
-  **Type something** sends typed text (and replaces text given before), checkboxes turn on and off
-  (also with the cursor left in the text box), **Next ›** moves on, and the review's **Submit
-  answers** ends with the answers Claude Code records (`toolUseResult.answers`). No notification
-  buttons for a form. The plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap sends one to the agent, they
-  hide while typing, a long press fills the composer; removing and adding one in Settings changes
-  the chips. Read aloud speaks a reply with its table named and stops on a second tap. On a chat, a
-  swipe left stays, a short swipe right springs back, one from the screen's edge stays, one on a
-  wide table stays, and a full one goes to the home page. `mobimux enroll --url` prints a QR code;
-  its link opens a fresh browser's lock screen with the code filled in and the address cleaned, and
-  Create passkey gets it in; the link in a browser already in says so.
+- Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`, a
+  few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three questions,
+  a long question (70 words) on a 50-column window, a checkbox question, and one question alone. The
+  card shows the whole question, each option's description, the titles with ticks as answered; a
+  digit's option advances, **‹ Back** returns with the earlier answer ticked, **Type something**
+  sends typed text (and replaces text given before), checkboxes turn on and off (also with the
+  cursor left in the text box), **Next ›** moves on, and the review's **Submit answers** ends with
+  the answers Claude Code records (`toolUseResult.answers`). No notification buttons for a form. The
+  plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap sends one to the
+  agent, they hide while typing, a long press fills the composer; removing and adding one in
+  Settings changes the chips. Read aloud speaks a reply with its table named and stops on a second
+  tap. With a stand-in speech engine (an init script): one that drops what is queued within 100 ms
+  of a cancel still reads a reply read again straight after stopping; one that never starts is tried
+  twice, then "did not start" is shown; one that refuses says to tap the page, and the button is
+  back to Read aloud. On a chat, a swipe left stays, a short swipe right springs back, one from the
+  screen's edge stays, one on a wide table stays, and a full one goes to the home page. `mobimux
+  enroll --url` prints a QR code; its link opens a fresh browser's lock screen with the code filled
+  in and the address cleaned, and Create passkey gets it in; the link in a browser already in says
+  so.
 - Queue, on a test server with a stand-in pi that reports working and idle as the extension does,
   takes a while on "slow" and fails on "fail", using touch holds: holding ➤ while idle offers Send
   now and Add to saved prompts; adding puts in the chip and keeps the text, and adding it again says
@@ -321,6 +331,12 @@ agents, so no test costs money or touches the user's agents.
   the right edge.
 - Terminal mode: opens readable at the cursor; owned session resizing with rotation; attached
   session fitted by scaling; pinch and pan; scrollback by dragging; key bar.
+- Sizing, on the test's own tmux servers: a shell started from mobimux opens fitted to a 412 px
+  phone (44×41, fewer columns than tmux's 80, `window-size` manual) with the screen inside the box;
+  pinching in makes the text 9 px, remembered, and fits 74×74; leaving the page unsets
+  `window-size`, and a terminal attached at 120×35 then gets 120×34; opened again it fits 74×74 at
+  the remembered size, and on leaving the attached terminal's size is back. A session mobimux did
+  not start keeps its 100×40 and its text size through a pinch, which zooms.
 
 ## Agents outside tmux
 
@@ -334,12 +350,12 @@ agents, so no test costs money or touches the user's agents.
 
 ## Settings, status and updates
 
-- Settings: each theme, text size reset, the install button; About shows the author, the server's
-  version (as its hello names it) and the project address with Copy and Open, and no status or
-  addresses buttons; the mobimux sheet keeps the servers and this server's address, without the
-  project's. Status page figures; connected, no Open Tailscale button and, without a tailnet login
-  (a direct connection), no Tailnet login line; and the page opening with the server unreachable,
-  with Open Tailscale and Try again now.
+- Settings: each theme, chosen on one device and not changing another's, text size reset, the
+  install button; About shows the author, the server's version (as its hello names it) and the
+  project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
+  the servers and this server's address, without the project's. Status page figures; connected, no
+  Open Tailscale button and, without a tailnet login (a direct connection), no Tailnet login line;
+  and the page opening with the server unreachable, with Open Tailscale and Try again now.
 - Edit and send again, on a stand-in pi: holding the user's prompt and choosing it puts the text
   back with a bar quoting the message it replaces; the draft and the bar survive leaving the chat;
   the prompt the agent receives starts with the note and quote, then the new text; the chat shows
@@ -367,6 +383,12 @@ agents, so no test costs money or touches the user's agents.
 - Notifications, end to end through the real push service (headless Chrome, with its background
   networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
   arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
+- The home page's bell, through the real push service (an on-disk profile: Chrome refuses push in
+  incognito-like contexts): off and dimmed at first; a tap subscribes ("Notifications on for this
+  device"); a tap pauses (dimmed, struck through), and Settings shows the switch off with the
+  pause explained and the defaults kept; paused on another page and after a reload; a tap
+  resumes. Unit test: a paused subscriber gets nothing whatever its settings, and as before once
+  resumed.
 - Badge, in desktop headless Chrome (which has the Badging API), with `navigator.setAppBadge`
   wrapped to record its calls in the page and the worker: a test notification sets 1, a second
   session's sets 2, opening the first's chat sets 1, closing the last clears it.

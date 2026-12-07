@@ -106,7 +106,10 @@ button.titles:active { background: var(--panel2); }
 }
 .icon:active { background: var(--panel2); }
 .icon.danger { color: var(--bad); font-size: 18px; }
-.hide-thinking details.thinking, .hide-tools .run { display: none; }
+/* This device's notifications: a bell, dimmed and struck through while paused or off. */
+.icon.bell.muted { color: var(--dim); }
+.hide-thinking details.thinking, .hide-tools .run, .hide-notes .note { display: none; }
+.note-from { font-weight: 600; }
 .findbar { display: flex; align-items: center; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .findbar input { flex: 1; min-width: 0; font-size: 17px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
 .find-count { font-size: 14px; color: var(--dim); min-width: 3em; text-align: center; }
@@ -329,7 +332,17 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 }
 .others-toggle .state { margin-left: 8px; }
 /* A pinned session's pin, beside its name. */
-.pin-mark { flex: none; display: inline-flex; color: var(--dim); }
+/* A pinned session: its pin left of its icon, and a stripe down the row's left edge. */
+.pin-mark { flex: none; display: inline-flex; color: var(--accent); margin-right: -4px; }
+.row.pinned { box-shadow: inset 3px 0 0 var(--accent); }
+.row.agent.asking.pinned { box-shadow: inset 3px 0 0 var(--accent), 0 0 0 1px var(--warn) inset; }
+/* A session's name, then when it was created: short of room, the date gives way first. */
+.row-name { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; }
+.row-name .row-title { flex: 0 1 auto; }
+.row-created {
+  flex: 0 1000 auto; min-width: 0; font-size: 13px; color: var(--dim); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis;
+}
 .pin-mark .ico { width: 16px; height: 16px; }
 .sub-toggle { margin-left: 22px; }
 /* A background task: its description over what it said last, a stop button at the end. */
@@ -784,6 +797,8 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .term-box { flex: 1; min-height: 0; overflow: hidden; background: #0d0f14; touch-action: none; position: relative; }
 .term-inner { display: inline-block; width: max-content; }
 .term-inner .xterm { padding: 4px; }
+/* A run of the terminal's characters, measured for the width of a cell; never seen. */
+.term-probe { position: absolute; left: 0; top: 0; visibility: hidden; white-space: pre; pointer-events: none; }
 .keybar {
   flex: none; display: flex; gap: 4px; padding: 6px; overflow-x: auto; background: var(--panel); border-top: 1px solid var(--line);
 }

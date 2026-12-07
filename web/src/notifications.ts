@@ -3,6 +3,8 @@
 // nothing but the browser's own.
 
 import { conn } from "./conn";
+import { h, toast } from "./dom";
+import { bellIcon, bellOffIcon } from "./icons";
 import type { PushPrefs } from "./types";
 
 export const DEFAULT_PREFS: PushPrefs = { asking: true, replies: false, stopped: false };
@@ -83,6 +85,71 @@ export async function disable(): Promise<void> {
   if (!sub) return;
   conn.send({ t: "push_unsubscribe", endpoint: sub.endpoint });
   await sub.unsubscribe();
+}
+
+/** The home page's bell: this device's notifications at a tap, without a question. On, a tap
+ * pauses them (its settings are kept); paused, a tap resumes them; off, a tap turns them on with
+ * the usual settings (the browser asks its permission the first time). Hidden where notifications
+ * cannot work. */
+export function notifyBell(): { el: HTMLElement; stop: () => void } {
+  const el = h("button", { class: "icon bell", hidden: true }) as HTMLButtonElement;
+  let endpoint: string | null = null;
+  let state: "off" | "on" | "paused" = "off";
+  let busy = false;
+  const LABELS = {
+    on: "Notifications on: tap to pause them on this device",
+    paused: "Notifications paused on this device: tap to resume",
+    off: "Notifications off on this device: tap to turn them on",
+  };
+  function draw() {
+    el.hidden = conn.pushKey === undefined || unsupported() !== null;
+    el.replaceChildren(state === "on" ? bellIcon() : bellOffIcon());
+    el.title = LABELS[state];
+    el.setAttribute("aria-label", LABELS[state]);
+    el.classList.toggle("muted", state !== "on");
+    el.disabled = busy;
+  }
+  /** Finds this browser's subscription and asks the server what it gets. */
+  async function look() {
+    endpoint = (await subscription().catch(() => null))?.endpoint ?? null;
+    if (endpoint) conn.send({ t: "push_get", endpoint });
+    else state = "off";
+    draw();
+  }
+  el.onclick = async () => {
+    if (busy) return;
+    if (state === "off" || !endpoint) {
+      busy = true;
+      draw();
+      try {
+        await enable(DEFAULT_PREFS);
+        toast("Notifications on for this device");
+      } catch (e) {
+        toast(e instanceof Error ? e.message : String(e), "error");
+      }
+      busy = false;
+      await look();
+      return;
+    }
+    const pause = state === "on";
+    conn.send({ t: "push_pause", endpoint, paused: pause });
+    toast(pause ? "Notifications paused on this device" : "Notifications on again");
+  };
+  const off = conn.on((m) => {
+    if (m.t === "push_state" && m.endpoint === endpoint) {
+      state = !m.prefs ? "off" : m.paused ? "paused" : "on";
+      draw();
+    }
+  });
+  const offStatus = conn.onStatus(() => void look());
+  void look();
+  return {
+    el,
+    stop: () => {
+      off();
+      offStatus();
+    },
+  };
 }
 
 /** Closes the notifications from a pane, as reading a conversation clears its messages. */

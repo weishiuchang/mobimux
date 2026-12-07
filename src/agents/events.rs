@@ -38,6 +38,11 @@ pub enum Ev {
     Status {
         text: String,
     },
+    /// What one of the agent's extensions showed in the conversation, under its name `from`.
+    Note {
+        from: String,
+        text: String,
+    },
     /// The agent's request failed (a rate limit, an overloaded or unreachable API): the turn
     /// stopped there.
     Error {

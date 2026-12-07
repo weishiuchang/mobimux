@@ -11,7 +11,9 @@ screen; the plugin contract is in [../README.md](../README.md).
   Message roles: `user`, `assistant` (`text`, `thinking`, `toolCall`), `toolResult`,
   `bashExecution`. A failed request is an `assistant` message, usually with no content, with
   `stopReason: "error"` and `errorMessage` (such as `429 {"type":"error","error":{…}}`): an `error`
-  event. `stopReason: "aborted"` adds an "Interrupted" note (`agents::INTERRUPTED`).
+  event. `stopReason: "aborted"` adds an "Interrupted" note (`agents::INTERRUPTED`). An extension's
+  `custom_message` with `display: true` is a `note` from its `customType`, as pi labels it; one
+  without is for the model only.
 - **Locate**, in order:
   1. A receipt `<pid>.json` (`procStart`, `sessionFile`, `status`, `smallModel`) in `/run/user/<uid>/mobimux-pi/`
      (or `/tmp/mobimux-<uid>-pi/` without a runtime directory, as on macOS), written by the companion extension

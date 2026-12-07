@@ -116,10 +116,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 ▸ 2 other panes
 ```
 
-- **Pinned** sessions come first: at the top of the list, or of their group when grouped, with a
-  pin beside their name. Pins are kept on the server for every device and stay with the
-  session's name like labels (a rename from mobimux keeps it; a session started again under the
-  same name is pinned again).
+- **Pinned** sessions come first: at the top of the list, or of their group when grouped, marked by
+  a pin left of their icon and a stripe of the accent colour down the row's left edge (beside the
+  state's, in themes that mark the state there). Pins are kept on the server for every device and
+  stay with the session's name like labels (a rename from mobimux keeps it; a session started again
+  under the same name is pinned again).
 - **Archived** sessions leave the list, the Needs you group and the label chips' counts, and fold
   under **Archived · N** at the end (above other panes), closed until opened, under the chosen
   label. Inside, their rows work as usual. While one of them waits on a question, the fold says
@@ -149,9 +150,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   first time mobimux runs) counts as read up to its latest reply. Subagents, asides (which have
   their own "new reply"), agents read from the screen and agents outside tmux are never unread.
 - Each agent row shows the agent program's icon (its name for screen readers), its session's name
-  (so a rename shows at once), its state and for how long, its folder, the agent's own name for the
-  conversation when it has a different one, the tmux server's name when the user runs more than
-  one, and its session's labels.
+  (so a rename shows at once) followed by when the session was created and how long ago ("14:05 (3h
+  ago)" today, "Dec 4 (2d ago)" earlier, with the year when not this one; short of room, this gives
+  way before the name), its state and for how long, its folder, the agent's own name for the
+  conversation when it has a different one, the tmux server's name when the user runs more than one,
+  and its session's labels.
   - **How long**: "working · 6 min", "finished 4 min ago", "idle · 2 h", counted from when mobimux
     saw the agent change state. A pause in working of a few seconds (between tool calls) does not
     restart it. An agent found idle (when mobimux starts) counts from its conversation's last
@@ -173,8 +176,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   restarts; the agent itself records it as failed). Tapping one opens the agent's chat. Agents
   outside tmux show their running tasks, without a stop button. An agent idle with only
   background tasks running counts as idle.
-- Panes running something other than a supported agent (a shell, an editor) are folded under
-  "other panes"; they open in terminal mode only.
+- Panes running something other than a supported agent (a shell, an editor) are folded under "other
+  panes", each with its program, its session's name and when it was created, like an agent's; they
+  open in terminal mode only.
 - The page updates live as agents start, change state, and exit, and as subagents come and go,
   except while a finger is on a row: it catches up when the finger lifts. Times count on between
   updates.
@@ -232,11 +236,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   start templates, then the agents and folders this device started last (up to 3), or else each
   agent in the home folder, then **Start something else…** (the + sheet), and two tips: questions
   show under their agent with their answers, and rows swipe, and hold to select.
-- The header holds the drawer (☰), the app's name, the connection dot, and settings (⚙). Below the
-  labels (see Labels), the drawer links to the connection status page, the connected devices page
-  and settings, and, while mobimux is open in the browser rather than as an installed app, **Install
-  as app**: Chrome's install prompt when Chrome offers one, otherwise a note on where Chrome's own
-  menu item is. Tapping the name opens the **mobimux sheet**:
+- The header holds the drawer (☰), the app's name, a bell for this device's notifications, the
+  connection dot, and settings (⚙). The bell, where the browser can have notifications, turns them
+  on, pauses them and resumes them with one tap each, without asking (the browser asks its
+  permission the first time): on, it pauses them on this device only, keeping every setting; paused
+  or off, it is dimmed and struck through. Below the labels (see Labels), the drawer links to the
+  connection status page, the connected devices page and settings, and, while mobimux is open in the
+  browser rather than as an installed app, **Install as app**: Chrome's install prompt when Chrome
+  offers one, otherwise a note on where Chrome's own menu item is. Tapping the name opens the
+  **mobimux sheet**:
   - **Servers**: the mobimux servers the user has added, this one marked; tapping another opens it.
     The user can add a server by its address and forget one. The list is the phone's alone: no
     server keeps it or ever receives it, and it follows the user from one server to the next.
@@ -370,15 +378,21 @@ The real terminal of the pane, in the browser.
 
 ### Fitting the terminal to the screen
 
-- **Owned sessions** follow the viewer's screen: the tmux window is resized to fill the browser at a
-  readable text size when the terminal opens and when the screen rotates or resizes, and on demand
-  from a button. With several viewers, the last one to open or resize sets the size.
+- **Owned sessions** start at tmux's own size and follow the viewer's screen while a mobimux page
+  shows their terminal: the tmux window is resized to fill the browser at the device's text size
+  when the terminal opens and when the screen rotates or resizes, and on demand from a button. With
+  several viewers, the last one to open or resize sets the size. When no mobimux page shows the
+  terminal any more, tmux sizes the window again, so a computer's terminal attached to the session
+  gets its whole size back.
+- **Pinch to resize** (owned sessions): pinching changes the text size, and the window is resized
+  to fill the screen at the new size. The text size is remembered on that device for every session
+  it fits.
 - **Attached sessions** keep their size; mobimux scales the text instead.
 - **Readable by default**: the terminal opens at a text size readable on a phone, at the cursor
   (where the agent's prompt is), rather than shrunk to show the whole width.
-- **Pinch to zoom and pan**: two fingers zoom the terminal in and out and move around it; one finger
-  moves sideways across it. A double tap switches between the readable size and the whole width.
-  The zoom the user picks is remembered on that device.
+- **Pinch to zoom and pan** (attached sessions): two fingers zoom the terminal in and out and move
+  around it; one finger moves sideways across it. A double tap switches between the readable size
+  and the whole width. The zoom the user picks is remembered on that device.
 
 ## Chat mode
 
@@ -539,7 +553,8 @@ unreadable size by default.
   **Aside** (two speech bubbles), **Read aloud** (a speaker), and **Share** (the usual share mark).
 - **Read aloud** reads the reply with the phone's own voice (nothing leaves the phone), naming code
   blocks, tables and pictures rather than reading them out; tapping it again (a stop square while
-  reading) stops. One reply at a time; leaving the chat stops it.
+  reading) stops. One reply at a time; leaving the chat stops it. If the browser cannot read it
+  aloud, a message says why (such as a page not yet tapped, or no voice).
 - Under each turn, a line shows the turn's **status**: working, needs you, done, or stopped by an
   error, with how many tool calls it made.
 - When the loaded part of a conversation starts inside a turn, that turn still has its status line,
@@ -570,9 +585,11 @@ chat. It keeps itself up to date while open. Its cards, in this order, each show
 applies:
 
 - **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset; switches for **Show
-  thinking** and **Show tool calls** (on by default, remembered on that device for every chat; turn
-  status lines still count the tool calls), **Show the terminal's footer**, and **Hands-free**
-  (where the browser can both speak and listen; see Talking to the agent).
+  thinking**, **Show tool calls** and **Show notes from extensions** (what the agent's extensions
+  show in the conversation, each under its name in brackets, like pi's "[ethos]") (on by default,
+  remembered on that device for every chat; turn status lines still count the tool calls), **Show
+  the terminal's footer**, and **Hands-free** (where the browser can both speak and listen; see
+  Talking to the agent).
 - **Actions**, each an icon and its name, set to the left, in this order: **Find in the
   conversation** (see Find); **View file…** (not for agents outside tmux; see Files from the
   server); **Share the conversation** (conversations read from a transcript): as a reply's Share,
@@ -692,10 +709,11 @@ An aside asks about one reply without steering the main conversation.
   its own completes: `~/…`, or a path from the root once it has a second "/" (so a command such as
   `/compact` lists nothing).
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
-  text) turns what the user says into text in the composer, after anything already typed, live
-  while they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If
-  the microphone is blocked, it says where to allow it. Chrome's speech to text may send the audio
-  to Google to transcribe.
+  text) turns what the user says into text in the composer, after anything already typed, live while
+  they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If the
+  microphone is blocked, it says where to allow it: in Chrome's settings for the site, on a phone or
+  a computer, and on a Mac in macOS's own microphone settings as well. Chrome's speech to text may
+  send the audio to Google to transcribe.
 - **Hands-free**, switched on on the session page, for using the phone without looking or tapping:
   - Each new reply is read aloud when the agent stops (as Read aloud reads it), then the
     microphone listens; a pause ends what the user says, which is sent as a prompt.
@@ -806,8 +824,8 @@ An aside asks about one reply without steering the main conversation.
   with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle
   header over a pastel rainbow, butter-yellow buttons, mint, peach and lilac labels, square corners
   and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
-  for "working"; text stays large, dark navy and plain). Kept on the server, so every device follows
-  it; each device remembers the last one so the page opens in it at once.
+  for "working"; text stays large, dark navy and plain). Chosen for this device only: each phone or
+  computer keeps its own.
 - **Default chat text size** for this device, with Reset and a sample line in that size.
 - **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
   hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
@@ -819,10 +837,11 @@ An aside asks about one reply without steering the main conversation.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
 - **Notifications**, on this phone: **Enable notifications?**, and under it three switches, the
-  default for every session: **When an agent needs you** (on by default), **Every reply** (off),
-  and **When an agent stops** (off), plus **Send a test notification**. Under them, **Sessions
-  with their own settings**: each with what it gets and **Reset to default**. Turning
-  notifications on asks the phone's permission. If notifications are blocked for the site, the
+  default for every session: **When an agent needs you** (on by default), **Every reply** (off), and
+  **When an agent stops** (off), plus **Send a test notification**. Under them, **Sessions with
+  their own settings**: each with what it gets and **Reset to default**. Turning notifications on
+  asks the phone's permission. Paused from the home page's bell, the switch is off and says so, and
+  turning it on resumes them with the same settings. If notifications are blocked for the site, the
   card says where to allow them.
 - **A session's own notifications**, on its session page (not for subagents or agents outside
   tmux): the same three switches, showing the defaults while it follows them ("This session

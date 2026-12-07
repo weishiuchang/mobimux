@@ -29,6 +29,9 @@ interface ZoomOptions {
   onVerticalShift?: (dy: number) => void;
   /** Called when the user finishes changing the zoom. */
   onZoomEnd?: (scale: number) => void;
+  /** How far a pinch can zoom out when that is past the whole width: content that is laid out
+   * again at the scale the pinch ends on (a terminal fitted to the screen). */
+  minScale?: number;
 }
 
 interface Point {
@@ -141,7 +144,7 @@ export class Zoomer {
     const cx = (at.x - from.x) / from.scale;
     const cy = (at.y - from.y) / from.scale;
     const oldScale = this.scale;
-    this.scale = Math.min(MAX_SCALE, Math.max(this.fit, scale));
+    this.scale = Math.min(MAX_SCALE, Math.max(Math.min(this.fit, this.opts.minScale ?? this.fit), scale));
     this.x = to.x - cx * this.scale;
     this.y = to.y - cy * this.scale;
     if (this.opts.autoHeight && this.opts.onVerticalShift) {

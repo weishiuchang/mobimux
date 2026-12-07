@@ -460,7 +460,7 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
             Ev::Status { text } if text == INTERRUPTED => {
                 Some(Some("the last turn was interrupted".to_string()))
             }
-            Ev::Thinking { .. } | Ev::Status { .. } => None,
+            Ev::Thinking { .. } | Ev::Status { .. } | Ev::Note { .. } => None,
             _ => Some(None),
         })
         .flatten();

@@ -108,8 +108,11 @@ export function handsFree(chat: HandsFreeChat) {
   function say(text: string, then: () => void) {
     const mine = ++said;
     show("Reading aloud…");
-    speak(text, () => {
-      if (on && mine === said && !chat.reading()) then();
+    speak(text, (problem) => {
+      if (!on || mine !== said || chat.reading()) return;
+      // Not read aloud: say why, and leave Talk to go on.
+      if (problem) show(problem, true);
+      else then();
     });
   }
 

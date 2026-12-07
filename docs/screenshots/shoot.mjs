@@ -3,7 +3,7 @@ const [url, code, out] = process.argv.slice(2);
 const { chromium } = await import(process.env.PLAYWRIGHT ?? "playwright-core");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const browser = await chromium.launch({ executablePath: process.env.CHROME ?? "/usr/bin/google-chrome", headless: true });
-const ctx = await browser.newContext({ viewport: { width: 412, height: 860 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+const ctx = await browser.newContext({ viewport: { width: 412, height: 860 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme: "light" });
 // The machine's real name stays out of the pictures: replaced on the page just before each one
 // (what mobimux sends is sealed, so it cannot be changed on the way).
 const { execSync } = await import("node:child_process");

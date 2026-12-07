@@ -82,6 +82,11 @@
 :root[data-theme="8bit"] .row.agent.asking { box-shadow: var(--drop), inset 6px 0 0 var(--warn); }
 :root[data-theme="8bit"] .row.agent.working { box-shadow: var(--drop), inset 6px 0 0 var(--sky); }
 :root[data-theme="8bit"] .row.agent.idle { box-shadow: var(--drop), inset 6px 0 0 var(--mint); }
+/* Pinned: a blue stripe beside the state's. */
+:root[data-theme="8bit"] .row.pinned { box-shadow: var(--drop), inset 4px 0 0 var(--accent); }
+:root[data-theme="8bit"] .row.agent.asking.pinned { box-shadow: var(--drop), inset 6px 0 0 var(--warn), inset 10px 0 0 var(--accent); }
+:root[data-theme="8bit"] .row.agent.working.pinned { box-shadow: var(--drop), inset 6px 0 0 var(--sky), inset 10px 0 0 var(--accent); }
+:root[data-theme="8bit"] .row.agent.idle.pinned { box-shadow: var(--drop), inset 6px 0 0 var(--mint), inset 10px 0 0 var(--accent); }
 :root[data-theme="8bit"] .group-name { color: var(--text); letter-spacing: .08em; }
 :root[data-theme="8bit"] .swipe { margin-bottom: 8px; }
 :root[data-theme="8bit"] .swipe > .row { margin-bottom: 0; }

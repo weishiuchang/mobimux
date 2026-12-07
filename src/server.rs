@@ -694,9 +694,6 @@ enum In {
     TemplateDelete {
         name: String,
     },
-    Theme {
-        theme: String,
-    },
     /// Suggested next prompts on or off.
     Suggest {
         on: bool,
@@ -740,6 +737,11 @@ enum In {
     },
     PushUnsubscribe {
         endpoint: String,
+    },
+    /// Mutes this browser's notifications for now, or lets them come again.
+    PushPause {
+        endpoint: String,
+        paused: bool,
     },
     /// Gives one session its own notification settings on this browser; with no `prefs`, it
     /// follows the defaults again.
@@ -1197,6 +1199,7 @@ async fn handle(
                     auth,
                     prefs,
                     sessions: Default::default(),
+                    paused: false,
                 })
             });
             push_reply(app, &reply, &endpoint, r).await;
@@ -1211,6 +1214,10 @@ async fn handle(
             prefs,
         } => {
             let r = with_push(app).and_then(|p| p.set_session_prefs(&endpoint, &session, prefs));
+            push_reply(app, &reply, &endpoint, r).await;
+        }
+        In::PushPause { endpoint, paused } => {
+            let r = with_push(app).and_then(|p| p.set_paused(&endpoint, paused));
             push_reply(app, &reply, &endpoint, r).await;
         }
         In::PushUnsubscribe { endpoint } => {
@@ -1465,7 +1472,6 @@ async fn handle(
             stored(app, out, r).await
         }
         In::TemplateDelete { name } => stored(app, out, app.store.delete_template(&name)).await,
-        In::Theme { theme } => stored(app, out, app.store.set_theme(&theme)).await,
         In::Suggest { on } => stored(app, out, app.store.set_suggest(on)).await,
         In::SuggestCommand { agent, command } => {
             let r = if app.plugins.iter().any(|p| p.id() == agent) {
@@ -1533,9 +1539,14 @@ where
         reply(json!({"t": "error", "text": e.to_string()})).await;
     }
     let state = app.push.as_ref().and_then(|p| p.state(endpoint));
-    let (prefs, sessions) = state.map_or((None, None), |s| (Some(s.prefs), Some(s.sessions)));
-    reply(json!({"t": "push_state", "endpoint": endpoint, "prefs": prefs, "sessions": sessions}))
-        .await;
+    let (prefs, sessions, paused) = state.map_or((None, None, false), |s| {
+        (Some(s.prefs), Some(s.sessions), s.paused)
+    });
+    reply(
+        json!({"t": "push_state", "endpoint": endpoint, "prefs": prefs, "sessions": sessions,
+        "paused": paused}),
+    )
+    .await;
 }
 
 async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {

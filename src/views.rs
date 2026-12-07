@@ -345,6 +345,7 @@ fn markdown(events: &[Ev], agent: &str) -> String {
             Ev::Assistant { text } => out.push_str(&format!("**{agent}:**\n\n{}\n\n", text.trim())),
             Ev::Tool { name, summary, .. } => out.push_str(&format!("- `{name}` {summary}\n\n")),
             Ev::Status { text } => out.push_str(&format!("_{}_\n\n", text.trim())),
+            Ev::Note { from, text } => out.push_str(&format!("_[{from}] {}_\n\n", text.trim())),
             Ev::Error { text } => out.push_str(&format!("**Error:** {}\n\n", text.trim())),
             Ev::Thinking { .. } | Ev::Result { .. } => {}
         }
@@ -373,6 +374,8 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
         "agent": rec.agent.as_ref().map(TreeAgent::of),
         "history": history,
     });
+    // A session mobimux started is fitted to the page's screen while the page shows it.
+    let _viewing = rec.info.owned.then(|| app.viewing(&rec));
     if out.send(meta.to_string()).await.is_err() {
         return;
     }

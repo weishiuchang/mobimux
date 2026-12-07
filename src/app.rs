@@ -14,6 +14,7 @@ use crate::monitor::{AgentRec, Outside, PaneRec, Tree};
 use crate::push::Push;
 use crate::queue::Queues;
 use crate::store::Store;
+use crate::tmux::Server;
 
 pub struct App {
     pub uid: u32,
@@ -35,6 +36,8 @@ pub struct App {
     queues: Mutex<Queues>,
     /// The panes whose agents are being interrupted: a press meanwhile does nothing.
     pub interrupting: Mutex<HashSet<String>>,
+    /// How many pages show each owned window's terminal, fitting it to their screens.
+    viewers: Mutex<HashMap<WindowKey, usize>>,
     /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
     /// process was ended), so mobimux says what happened. Forgotten on restart.
     pub stopped_tasks: Mutex<HashSet<String>>,
@@ -100,6 +103,7 @@ impl App {
             // Saved beside the state file, so queued prompts outlive a restart.
             queues: Mutex::new(Queues::open(&store.path().with_file_name("queues.json"))),
             interrupting: Mutex::default(),
+            viewers: Mutex::default(),
             stopped_tasks: Mutex::default(),
             allowed_hosts,
             allow_funnel,
@@ -146,6 +150,67 @@ impl App {
 
     pub fn plugin(&self, id: &str) -> Option<Arc<dyn AgentPlugin>> {
         self.plugins.iter().find(|p| p.id() == id).cloned()
+    }
+
+    fn viewers(&self) -> MutexGuard<'_, HashMap<WindowKey, usize>> {
+        self.viewers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Notes that a page shows the terminal of `rec`, a pane of a session mobimux started, which
+    /// the page fits to its screen. When the last page showing its window lets go of its
+    /// `Viewing`, the window's size goes back to tmux.
+    pub fn viewing(self: &Arc<Self>, rec: &PaneRec) -> Viewing {
+        let key = (
+            rec.server.clone(),
+            rec.info.session_id.clone(),
+            rec.info.window_index,
+        );
+        *self.viewers().entry(key.clone()).or_default() += 1;
+        Viewing {
+            app: self.clone(),
+            key,
+            pane: rec.info.pane_id.clone(),
+        }
+    }
+}
+
+/// A window, by its tmux server, session id and index.
+type WindowKey = (Server, String, u32);
+
+/// A page showing an owned window's terminal; see `App::viewing`.
+pub struct Viewing {
+    app: Arc<App>,
+    key: WindowKey,
+    pane: String,
+}
+
+impl Drop for Viewing {
+    fn drop(&mut self) {
+        {
+            let mut viewers = self.app.viewers();
+            match viewers.get_mut(&self.key) {
+                Some(n) if *n > 1 => {
+                    *n -= 1;
+                    return;
+                }
+                Some(_) => drop(viewers.remove(&self.key)),
+                None => return,
+            }
+        }
+        // Dropped as the page's view ends, often by its task being aborted: release from a task
+        // of its own, unless another page has come to show the window meanwhile.
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (app, key, pane) = (self.app.clone(), self.key.clone(), self.pane.clone());
+        rt.spawn(async move {
+            if app.viewers().contains_key(&key) {
+                return;
+            }
+            if let Err(e) = key.0.release_window(&pane).await {
+                tracing::debug!(%pane, "could not give the window's size back to tmux: {e:#}");
+            }
+        });
     }
 }
 

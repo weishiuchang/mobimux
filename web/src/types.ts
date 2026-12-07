@@ -116,7 +116,6 @@ export interface OutsideAgent {
 export type Theme = "system" | "dark" | "light" | "contrast" | "8bit";
 
 export interface Settings {
-  theme: Theme;
   /** Prompts sent with one tap from above the composer. */
   prompts: string[];
   /** Suggested next prompts: on or off, and the command lines the user changed, by agent. */
@@ -190,6 +189,8 @@ export type Ev =
   | { k: "tool"; id: string; name: string; summary: string; input?: string; diff?: Diff }
   | { k: "result"; id: string; text: string; error: boolean }
   | { k: "status"; text: string }
+  /** What one of the agent's extensions showed, under its name. */
+  | { k: "note"; from: string; text: string }
   /** The agent's request failed; the turn stopped there. */
   | { k: "error"; text: string };
 
@@ -370,7 +371,7 @@ export type ServerMsg =
   | { t: "hello"; build: string; script: string | null; version: string; push_key: string | null; now: number; locked: boolean }
   /** This phone's notification settings: its defaults, and the sessions with their own (by
    * session key); both null when notifications are off on it. */
-  | { t: "push_state"; endpoint: string; prefs: PushPrefs | null; sessions: Record<string, PushPrefs> | null }
+  | { t: "push_state"; endpoint: string; prefs: PushPrefs | null; sessions: Record<string, PushPrefs> | null; paused: boolean }
   | { t: "push_tested" }
   /** This page's login is locked: unlock with a passkey. */
   | { t: "locked" }

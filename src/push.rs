@@ -76,6 +76,9 @@ pub struct Subscriber {
     /// Sessions with settings of their own, by session key (`store::session_key`).
     #[serde(default)]
     pub sessions: BTreeMap<String, Prefs>,
+    /// Muted for now from the home page: nothing is sent, and its settings are kept.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 impl Subscriber {
@@ -85,6 +88,11 @@ impl Subscriber {
             .and_then(|s| self.sessions.get(s))
             .unwrap_or(&self.prefs)
     }
+
+    /// Whether it gets this note from this session: not while paused, else as its settings say.
+    fn wants(&self, note: &Note, session: Option<&str>) -> bool {
+        !self.paused && note.wanted_by(self.prefs_for(session))
+    }
 }
 
 /// What a browser gets: its defaults, and the sessions with settings of their own.
@@ -92,6 +100,7 @@ impl Subscriber {
 pub struct State {
     pub prefs: Prefs,
     pub sessions: BTreeMap<String, Prefs>,
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -345,6 +354,17 @@ impl Push {
         self.save(&subs)
     }
 
+    /// Mutes this browser for now, or lets it be notified again.
+    pub fn set_paused(&self, endpoint: &str, paused: bool) -> Result<()> {
+        let mut subs = self.lock();
+        let sub = subs
+            .iter_mut()
+            .find(|s| s.endpoint == endpoint)
+            .context("This browser does not get notifications")?;
+        sub.paused = paused;
+        self.save(&subs)
+    }
+
     /// Gives one session its own settings for this browser, or with `None`, has it follow the
     /// defaults again.
     pub fn set_session_prefs(
@@ -404,6 +424,7 @@ impl Push {
             .map(|s| State {
                 prefs: s.prefs,
                 sessions: s.sessions.clone(),
+                paused: s.paused,
             })
     }
 
@@ -413,7 +434,7 @@ impl Push {
         let targets: Vec<Subscriber> = self
             .lock()
             .iter()
-            .filter(|s| note.wanted_by(s.prefs_for(session)))
+            .filter(|s| s.wants(&note, session))
             .cloned()
             .collect();
         if targets.is_empty() {
@@ -586,6 +607,7 @@ mod tests {
             auth: URL_SAFE_NO_PAD.encode(auth),
             prefs: Prefs::default(),
             sessions: BTreeMap::new(),
+            paused: false,
         };
         (secret, auth, sub)
     }
@@ -645,12 +667,17 @@ mod tests {
                 dialog: None,
             };
             let subs = push.lock();
-            note.wanted_by(subs[0].prefs_for(session))
+            subs[0].wants(&note, session)
         };
         // The session's own settings, the defaults elsewhere.
         assert!(!wants(&push, Some("default/work"), Kind::Asking));
         assert!(wants(&push, Some("default/other"), Kind::Asking));
         assert!(wants(&push, None, Kind::Asking));
+        // Paused: nothing, whatever the settings; resumed: as before.
+        push.set_paused(&end, true).unwrap();
+        assert!(!wants(&push, Some("default/other"), Kind::Asking));
+        push.set_paused(&end, false).unwrap();
+        assert!(wants(&push, Some("default/other"), Kind::Asking));
         // Defaults changed: a session with its own settings keeps them.
         push.set_prefs(&end, chatty).unwrap();
         assert!(wants(&push, Some("default/other"), Kind::Reply));

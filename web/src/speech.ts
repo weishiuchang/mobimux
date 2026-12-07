@@ -23,14 +23,24 @@ export function canListen(): boolean {
   return recognitionClass() !== null;
 }
 
+/** Where a Mac also has to let Chrome use the microphone, when this is a Mac. */
+function macNote(): string {
+  return /Macintosh|Mac OS X/.test(navigator.userAgent)
+    ? " On a Mac, also allow the browser in System Settings, Privacy & Security, Microphone, then restart it."
+    : "";
+}
+
 /** Why listening stopped, in words for the user, or null for no trouble. */
 function trouble(error: string): string | null {
+  const phone = matchMedia("(pointer: coarse)").matches;
   switch (error) {
     case "not-allowed":
     case "service-not-allowed":
-      return "The microphone is blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Microphone.";
+      return phone
+        ? "The microphone is blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Microphone."
+        : `The microphone is blocked for this site. In Chrome, click the icon left of the address, then Site settings, and allow Microphone.${macNote()}`;
     case "audio-capture":
-      return "No microphone is available.";
+      return `No microphone could be used.${macNote()}`;
     case "network":
       return "Speech to text needs the internet.";
     case "no-speech":
@@ -62,6 +72,12 @@ export function listen(text: (said: string) => void, done: (problem: string | nu
   };
   r.onerror = (e) => (problem = trouble(e.error));
   r.onend = () => done(problem);
-  r.start();
+  try {
+    r.start();
+  } catch (e) {
+    // Already listening elsewhere, or refused outright: say so rather than nothing.
+    done(`Speech to text could not start: ${e instanceof Error ? e.message : String(e)}`);
+    return { stop() {} };
+  }
   return { stop: () => r.stop() };
 }

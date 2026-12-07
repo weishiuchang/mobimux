@@ -295,9 +295,9 @@ impl Server {
         self.run(&args).await.map(drop)
     }
 
-    /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with a
-    /// window size that follows the viewer, and the session `options` given. Returns the new
-    /// pane's id.
+    /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with the
+    /// session `options` given. Its window is sized by tmux until a page fits it to its screen
+    /// (`resize_window`). Returns the new pane's id.
     pub async fn new_owned_session(
         &self,
         name: &str,
@@ -316,10 +316,6 @@ impl Server {
             name,
             "-c",
             &dir,
-            "-x",
-            "100",
-            "-y",
-            "40",
             "--",
         ];
         args.extend(argv.iter().map(String::as_str));
@@ -332,8 +328,6 @@ impl Server {
         for (option, value) in options {
             self.set_session_option(session, option, value).await?;
         }
-        self.run(&["set-option", "-w", "-t", pane, "window-size", "manual"])
-            .await?;
         Ok(pane.to_string())
     }
 
@@ -370,7 +364,8 @@ impl Server {
             .map(drop)
     }
 
-    /// Resizes the window holding `pane`.
+    /// Resizes the window holding `pane`, which keeps that size (tmux sets its `window-size` to
+    /// `manual`) until `release_window`.
     pub async fn resize_window(&self, pane: &str, cols: u32, rows: u32) -> Result<()> {
         self.run(&[
             "resize-window",
@@ -383,6 +378,14 @@ impl Server {
         ])
         .await
         .map(drop)
+    }
+
+    /// Gives the size of the window holding `pane` back to tmux: it follows the terminals attached
+    /// to it again (the server's `window-size`), and keeps its size while none is.
+    pub async fn release_window(&self, pane: &str) -> Result<()> {
+        self.run(&["set-option", "-w", "-u", "-t", pane, "window-size"])
+            .await
+            .map(drop)
     }
 }
 

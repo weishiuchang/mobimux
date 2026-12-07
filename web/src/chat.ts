@@ -51,9 +51,11 @@ const RUN_FOLD = 3;
  * aside_prompt). */
 const ASIDE_PREFIX = "Aside: ";
 const QUESTION_MARK = "\n\nQuestion: ";
-/** Where this device remembers not to show thinking, or tool calls, in chats ("0"). */
+/** Where this device remembers not to show thinking, tool calls, or extensions' notes, in chats
+ * ("0"). */
 const SHOW_THINKING = "mobimux.showThinking";
 const SHOW_TOOLS = "mobimux.showTools";
+const SHOW_NOTES = "mobimux.showNotes";
 const SHOW_FOOTER = "mobimux.showFooter";
 /** A question gone from view and back within this long is the agent redrawing its screen. */
 const REDRAW_MS = 3000;
@@ -698,6 +700,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         case "status":
           body.append(h("div", { class: "status" }, ev.text));
           return;
+        case "note":
+          body.append(h("div", { class: "status note" }, h("span", { class: "note-from" }, `[${ev.from}]`), " ", ev.text));
+          return;
         case "error":
           body.append(h("div", { class: "agent-error", role: "alert" }, h("span", { class: "agent-error-mark", "aria-hidden": "true" }, "⚠"), h("span", null, ev.text)));
           return;
@@ -790,9 +795,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           reading = r;
           if (before) refreshRead(before);
           refreshRead(r);
-          speak(speakable(md), () => {
+          speak(speakable(md), (problem) => {
             if (reading === r) reading = null;
             refreshRead(r);
+            if (problem) toast(problem, "error");
           });
         },
       },
@@ -859,6 +865,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function applyView() {
     scroller.classList.toggle("hide-thinking", !shows(SHOW_THINKING));
     scroller.classList.toggle("hide-tools", !shows(SHOW_TOOLS));
+    scroller.classList.toggle("hide-notes", !shows(SHOW_NOTES));
     renderFooter();
   }
 
@@ -895,6 +902,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         { class: "switch-list" },
         switchRow("Show thinking", "", shows(SHOW_THINKING), false, (v) => setView(SHOW_THINKING, v)),
         switchRow("Show tool calls", "", shows(SHOW_TOOLS), false, (v) => setView(SHOW_TOOLS, v)),
+        switchRow("Show notes from extensions", "What the agent's extensions show in the conversation, under their name in brackets", shows(SHOW_NOTES), false, (v) => setView(SHOW_NOTES, v)),
         readOnly ? null : switchRow("Show the terminal's footer", "What the agent shows below its input box", shows(SHOW_FOOTER), false, (v) => setView(SHOW_FOOTER, v)),
         readOnly
           ? null

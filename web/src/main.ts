@@ -28,7 +28,7 @@ import { statusView } from "./status";
 import "./style.css";
 import "./theme-8bit.css";
 import "./textsize";
-import { setTheme } from "./theme";
+import "./theme";
 import { treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
 import type { ServerMsg } from "./types";
@@ -116,7 +116,6 @@ conn.on((m: ServerMsg) => {
   }
 });
 watchTree((t) => {
-  setTheme(t.settings.theme);
   nameHere(t.host);
   pruneDrafts(new Set(t.servers.flatMap((s) => s.sessions.flatMap((se) => se.windows.flatMap((w) => w.panes.map((p) => p.key))))));
 });

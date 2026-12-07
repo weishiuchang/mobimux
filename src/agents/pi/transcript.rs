@@ -204,10 +204,15 @@ fn entry_events(v: &Value) -> Vec<Ev> {
             1500,
         )),
         Some("custom_message") if v.get("display").and_then(Value::as_bool) == Some(true) => {
-            status(truncate(
-                content_text(v.get("content").unwrap_or(&Value::Null)).trim(),
-                1500,
-            ))
+            vec![Ev::Note {
+                from: str_field(v, "customType")
+                    .unwrap_or("extension")
+                    .to_string(),
+                text: truncate(
+                    content_text(v.get("content").unwrap_or(&Value::Null)).trim(),
+                    1500,
+                ),
+            }]
         }
         _ => Vec::new(),
     }
@@ -432,6 +437,22 @@ mod tests {
                 text: "done".into(),
                 error: false
             }
+        );
+    }
+
+    #[test]
+    fn extension_messages_show_as_notes_under_their_name() {
+        let mut t = PiTranscript::default();
+        t.feed(r#"{"type":"message","id":"a","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#);
+        t.feed(r#"{"type":"custom_message","id":"b","parentId":"a","customType":"tidy","content":"Two rules kept.","display":true}"#);
+        // Meant for the model only: not shown.
+        t.feed(r#"{"type":"custom_message","id":"c","parentId":"b","customType":"tidy","content":"context","display":false}"#);
+        assert_eq!(
+            &t.events()[1..],
+            &[Ev::Note {
+                from: "tidy".into(),
+                text: "Two rules kept.".into()
+            }]
         );
     }
 

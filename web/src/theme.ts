@@ -1,5 +1,4 @@
-// The colour theme, chosen on the server's settings page and the same on every device. The last
-// one seen is kept locally so the page opens in it before the server answers.
+// The colour theme, chosen on the settings page for this device and kept in its local storage.
 
 import type { Theme } from "./types";
 

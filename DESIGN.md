@@ -39,7 +39,7 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
   subscribers, the last 10 connections (`devices.json`), queued prompts (`queues.json`), uploads,
   and the suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the
-  last theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
+  theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
 ## Backend
 
@@ -155,9 +155,14 @@ as `_`, including the `\x1f` between `list-panes` fields.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
   `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
   for history when a terminal opens.
-- **Sizing** (measured on tmux 3.6): owned sessions are created at 100×40 with
-  `window-size manual` and resized with `resize-window` to the viewer's screen. Attached sessions
-  are never resized; the browser scales them.
+- **Sizing** (measured on tmux 3.6): owned sessions are created at tmux's size (`default-size`, or
+  that of attached clients) and resized with `resize-window` (which sets the window's `window-size`
+  to `manual`) to the screen of the page showing their terminal. `App::viewing` counts the pages
+  showing each owned window (by server, session id and window index) for as long as their terminal
+  view runs; when the last one's `Viewing` drops, `release_window` unsets the window's
+  `window-size`, so it follows the server's setting again (an attached client's size at once; a
+  window no client shows keeps its size). Attached sessions are never resized; the browser scales
+  them.
 - **Edited prompts** (`edits.ts`): the page puts the note before the text, as the first two
   lines: `[Edited message] It replaces my earlier message, which began: <quote>` and `Answer this
   version, even if you answered that one.`, then a blank line. The quote is the earlier text on one
@@ -269,15 +274,16 @@ its context from the one it began with (null before the first reply or just afte
 the latest reply's, and its time from its prompt to its last event. The view sends it as
 `chat.usage` whenever it changes.
 
-`locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
-principle 4). A transcript it is certain of may not exist yet (a Claude Code before its first
-prompt): the view follows it all the same (a missing file reads as no events), sending an empty
-`chat.reset`, and chat shows `.chat-empty` until events arrive (`showEmpty`: after the first
-reset, outside screen mode, while there are none). Agents outside tmux are listed only once their
-file exists. Every plugin produces the same events, so the UI never branches on the agent:
-`user`, `assistant` (Markdown), `thinking`, `tool` (id, name, one-line summary, input, diff),
-`result` (call id, text, error), `status` (a note in the flow), and `error` (a failed request,
-shown in red). Long inputs, results, and diffs are truncated at a few thousand characters.
+`locate` returns no transcript rather than its best guess when it cannot be certain (SPEC principle
+4). A transcript it is certain of may not exist yet (a Claude Code before its first prompt): the
+view follows it all the same (a missing file reads as no events), sending an empty `chat.reset`, and
+chat shows `.chat-empty` until events arrive (`showEmpty`: after the first reset, outside screen
+mode, while there are none). Agents outside tmux are listed only once their file exists. Every
+plugin produces the same events, so the UI never branches on the agent: `user`, `assistant`
+(Markdown), `thinking`, `tool` (id, name, one-line summary, input, diff), `result` (call id, text,
+error), `status` (a note in the flow), `note` (what one of the agent's extensions showed, under its
+name `from`), and `error` (a failed request, shown in red). Long inputs, results, and diffs are
+truncated at a few thousand characters.
 
 Each agent's own details (where its files are, how they read, its screen, the version checked)
 are in its folder: [Claude Code](src/agents/claude/README.md), [pi](src/agents/pi/README.md).
@@ -343,8 +349,7 @@ through a temporary file and a rename on every change, and rolled back in memory
 It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
 after the session ends, so a session started again under the same name gets them back), each label's
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
-the pinned
-session keys (`pinned`, moved by a rename like labels), the settings: the theme, the saved prompts,
+the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
 suggested prompts (on or off, and each agent's command when changed), and the start templates
 (`{name, agent, dir, session, labels, prompt}`, at most 20, replaced by name; their labels follow
 label renames and deletions, and saving one creates its labels), and `seen`: the mark of the latest
@@ -358,7 +363,7 @@ every page sees it.
   "sessions": { "default/api": ["work"] },
   "instructions": { "work": "use pnpm, never push to main" },
   "pinned": ["default/api"],
-  "settings": { "theme": "contrast", "prompts": ["continue", "run the tests"],
+  "settings": { "prompts": ["continue", "run the tests"],
                 "suggest": { "on": true, "commands": {} },
                 "templates": [{ "name": "Reviewer", "agent": "claude", "dir": "/home/me/api",
                                 "session": "", "labels": ["work"], "prompt": "review the diff" }] },
@@ -374,14 +379,16 @@ every page sees it.
 - **Subscribers**: `<state folder>/push.json` (`0600`), each `{endpoint, p256dh, auth, prefs,
   sessions}` with `prefs {asking, replies, stopped}` the defaults and `sessions` the sessions with
   their own, by session key (`store::session_key`, `<server>/<session>`, as labels), at most 200
-  (keys up to 300 bytes); at most 20 subscribers. A note is sent to each subscriber whose settings
-  for its session (`notify::session_of`, from the pane: its own, else the defaults) want it.
-  Subscribing again keeps `sessions`; a rename moves them (`Push::rename_session`, beside the
-  labels). `chat.meta` carries the session's key as `notify_session` (null for subagents and agents
-  outside tmux), for its menu to find its settings in `push_state`. Endpoints must be `https` on a
-  known push service (`fcm.googleapis.com`, `push.services.mozilla.com`, `push.apple.com`,
-  `notify.windows.com`, and their subdomains), so a page cannot make mobimux send requests
-  elsewhere. A `404` or `410` from the push service drops the subscriber.
+  (keys up to 300 bytes); at most 20 subscribers. A note is sent to each subscriber that is not
+  `paused` (the home page's bell; settings kept) and whose settings for its session
+  (`notify::session_of`, from the pane: its own, else the defaults) want it (`Subscriber::wants`);
+  subscribing again clears `paused`. Subscribing again keeps `sessions`; a rename moves them
+  (`Push::rename_session`, beside the labels). `chat.meta` carries the session's key as
+  `notify_session` (null for subagents and agents outside tmux), for its menu to find its settings
+  in `push_state`. Endpoints must be `https` on a known push service (`fcm.googleapis.com`,
+  `push.services.mozilla.com`, `push.apple.com`, `notify.windows.com`, and their subdomains), so a
+  page cannot make mobimux send requests elsewhere. A `404` or `410` from the push service drops the
+  subscriber.
 - **Sending**: the payload is JSON `{kind, pane, title, body, agent, at}` (body cut to 300
   characters, Markdown marks dropped, table rows as cells joined by " · "), encrypted with
   `aes128gcm` for the browser, posted with `TTL` 12 h, `Urgency` high for asking, a `Topic` per
@@ -407,8 +414,9 @@ every page sees it.
   chat's notifications (closing from script fires no `notificationclose`), at start, and on
   becoming visible.
 - **Page** (`notifications.ts`): `PushManager.subscribe({userVisibleOnly, applicationServerKey})`
-  after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for
-  this browser's endpoint to show its switches.
+  after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for this
+  browser's endpoint to show its switches. The home page's bell (`notifyBell`) asks the same, and
+  sends `push_pause` or, with no subscription, subscribes with the default settings.
 
 ### Suggested prompts
 
@@ -601,32 +609,33 @@ is unread.
   Headers from any other peer are ignored.
 - One channel per page carries JSON, at most 1 MiB per message. A page has at most one open view.
   Client → server (`t`): `chat {pane, sub}`, `older {before}`, `term {pane}`, `unview`, `fit {pane,
-  cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane, client, seq, text}`, `withdraw {client, seq}`,
-  `answer {pane, n, sig, text?}` (with `text`, the option that takes typed text), `dialog_move
-  {pane, sig, back}` (a form's next or previous question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for
-  none), `pin {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels
-  {pane, labels}`, `label_save {from | null, name, instructions, add, remove}` (one store change:
-  creates the label, or renames `from` (merging onto an existing one), sets its instructions, and
-  gives it to the sessions of the panes in `add` and takes it from those in `remove`; a new label
-  may not take an existing name), `label_delete {name}`, `template_save {template}`, `template_delete {name}`, `theme
-  {theme}`, `suggest {on}`, `suggest_command {agent, command | null}`, `status`, `aside {pane, at,
-  prompt, reply, question}`, `seen {pane}` (the open chat showed the agent's latest reply: an
-  aside's mark goes in its session
-option, any other's in the store by transcript), `export`, `ping`, `push_subscribe {endpoint, p256dh, auth, prefs}`,
-  `push_prefs {endpoint, prefs}`, `push_session {endpoint, session, prefs | null}` (null: follow the
-  defaults), `push_unsubscribe {endpoint}`, `push_get {endpoint}`,
-  `push_test {endpoint}`, `page_error {text}`, `prompts {prompts}`, `complete {pane | null, text, folders}`, `look {pane, paths}` (at
-  most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`,
-  `auth_rule {rule}`, `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key, now, locked}` (the handshake's
-  answer; `version` is the crate's, for Settings' About),
-  `unlocked`, `auth_options {id, options}`, `auth_error {text, wait}`,
-  `tree` (with labels, settings including the saved prompts, and each agent's `dialog` and
-  `reload` command),
-  `chat.meta`, `chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown),
-  `chat.usage {usage}`, `chat.suggest {items}`,
-  `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`, `status`, `pong`, `push_state
-  {endpoint, prefs | null, sessions | null}`, `push_tested`, `locked`, `auth_state {keys, rule}`, `auth_code {code}`, `completions {pane, text, items}`,
-  `found {pane, files: {path: {mime, size} | null}}`, `devices {this, live, past, keys}` (connections: `{id, device, key, ip, user, user_agent, since, until}`).
+  cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane,
+  client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
+  option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
+  question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for none), `pin
+  {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
+  `label_save {from | null, name, instructions, add, remove}` (one store change: creates the label,
+  or renames `from` (merging onto an existing one), sets its instructions, and gives it to the
+  sessions of the panes in `add` and takes it from those in `remove`; a new label may not take an
+  existing name), `label_delete {name}`, `template_save {template}`, `template_delete {name}`,
+  `suggest {on}`, `suggest_command {agent, command | null}`, `status`, `aside {pane, at, prompt,
+  reply, question}`, `seen {pane}` (the open chat showed the agent's latest reply: an aside's mark
+  goes in its session option, any other's in the store by transcript), `export`, `ping`,
+  `push_subscribe {endpoint, p256dh, auth, prefs}`, `push_prefs {endpoint, prefs}`, `push_session
+  {endpoint, session, prefs | null}` (null: follow the defaults), `push_unsubscribe {endpoint}`,
+  `push_pause {endpoint, paused}`, `push_get {endpoint}`, `push_test {endpoint}`, `page_error
+  {text}`, `prompts {prompts}`, `complete {pane | null, text, folders}`, `look {pane, paths}` (at
+  most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`, `auth_rule {rule}`,
+  `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key,
+  now, locked}` (the handshake's answer; `version` is the crate's, for Settings' About), `unlocked`,
+  `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with labels, settings including
+  the saved prompts, and each agent's `dialog` and `reload` command), `chat.meta`, `chat.reset`,
+  `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
+  `chat.suggest {items}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`,
+  `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,
+  `locked`, `auth_state {keys, rule}`, `auth_code {code}`, `completions {pane, text, items}`, `found
+  {pane, files: {path: {mime, size} | null}}`, `devices {this, live, past, keys}` (connections:
+  `{id, device, key, ip, user, user_agent, since, until}`).
 - `status` samples CPU for 250 ms in its own task, so the connection keeps serving meanwhile.
 - **Devices** (`devices.rs`): every unlocked connection is registered when it opens (`opened`: the
   passkey's id and name for its login, `Auth::key_of`; the address and tailnet login as `Peer` reads
@@ -712,11 +721,11 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   window 826 px). The viewport's `interactive-widget=resizes-content` shrinks the window for the
   keyboard.
 - **Themes** (`theme.ts`): `data-theme` on the root element picks a set of colour variables on
-  `:root[data-theme=…]` (`store.rs` lists the allowed names); "system" resolves to dark or light
-  from `prefers-color-scheme` and follows its changes, and the browser's theme colour follows. 8 bit
-  also reshapes things (square corners, outlines, shadows, bevels, the periwinkle header and pastel
-  rainbow, blinking blocks) in its own `theme-8bit.css`, every rule scoped to its `data-theme`; it
-  adds no font or image, so nothing new is fetched.
+  `:root[data-theme=…]`, chosen per device and kept in local storage (`mobimux.theme`); "system"
+  resolves to dark or light from `prefers-color-scheme` and follows its changes, and the browser's
+  theme colour follows. 8 bit also reshapes things (square corners, outlines, shadows, bevels, the
+  periwinkle header and pastel rainbow, blinking blocks) in its own `theme-8bit.css`, every rule
+  scoped to its `data-theme`; it adds no font or image, so nothing new is fetched.
 - **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
   `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
   file), `{rooted}` (Send a prompt to several agents: no pane, and only words starting `~` or `/x/`)
@@ -797,9 +806,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   an edit's wrapping are added) in `localStorage` as `mobimux.lastPrompt`; `renderQuick` adds it as
   a `.quick-prompt.last-sent` chip (↺) first, before the suggestions and the saved prompts, unless
   one of those is the same text, and a tap fills the composer as a suggestion does.
-- **Read aloud** (`speak.ts`): `speechSynthesis` with the reply's rendered text (code blocks,
-  tables and images named instead), in pieces of about 220 characters at sentence ends, since
-  Chrome on Android cuts long utterances. One reader at a time; leaving the chat cancels it.
+- **Read aloud** (`speak.ts`): `speechSynthesis` with the reply's rendered text (code blocks, tables
+  and images named instead), in pieces of about 220 characters at sentence ends, since Chrome on
+  Android cuts long utterances. One reader at a time; leaving the chat cancels it. Desktop browsers
+  are reported to drop an utterance queued straight after `cancel()`, so `speak` cancels only when
+  something is being read and queues no sooner than 250 ms after the last cancel; it calls
+  `resume()` first (a desktop engine can be left paused). Speech with neither a `start` event nor
+  `speaking` within 3 s is cancelled and queued once more, then reported; an utterance's `error` is
+  reported in words (`not-allowed`: the page has not been tapped), except `interrupted` and
+  `canceled`. Read aloud shows a problem as a toast, hands-free in its bar with Talk.
 - **Swipes** (`chat.ts`): touch listeners on the scroller start a swipe for one finger not within
   24 px of the screen's side, not on a `.zbox` that overflows or is zoomed (its own pan handles
   it), and with no text selected. Past 12 px it is sideways when 1.5 × more across than down; then
@@ -882,7 +897,9 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `window.open`; Share fetches the file into a `File` for `navigator.share`. Adding a viewer is a
   case in `openFile`.
 - **Speech to text** (`speech.ts`): the browser's `SpeechRecognition` (continuous unless `once`,
-  interim results, the page's language); the composer shows the button only where it exists.
+  interim results, the page's language); the composer shows the button only where it exists. A
+  blocked microphone's message names the phone's or the computer's Chrome settings (by `pointer:
+  coarse`), and on a Mac macOS's own microphone permission too; a `start()` that throws is reported.
 - **Page errors** (`main.ts`): `error` and `unhandledrejection` show a toast and send
   `{t: "page_error", text}` (stack, hash, user agent) for the server to log, queued until
   connected. Chrome's benign "ResizeObserver loop" report is ignored.
@@ -901,15 +918,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   switching opens `<url>#/servers=<encoded list>`; the new page merges the list into its own and
   removes the fragment before routing. Fragments are never sent in requests, so no server stores or
   sees the list. The server has no part in it.
-- **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the
-  Chat card's text size and switches, once per opening of the page. `chat.meta.commands {clear,
-  reload}` comes from the plugin (`clear_command`, `reload_command`); the session page types clear
-  with the ordinary prompt path and queues reload. Not showing thinking or tool calls is a class on
-  the chat (`hide-thinking`, `hide-tools`), kept in local storage (`mobimux.showThinking`,
-  `mobimux.showTools` = `"0"`). **Find** walks the loaded list's text
-  nodes whose element is rendered (`checkVisibility`), and marks matches with the CSS Custom
-  Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older events
-  re-runs it, keeping the current match.
+- **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the Chat
+  card's text size and switches, once per opening of the page. `chat.meta.commands {clear, reload}`
+  comes from the plugin (`clear_command`, `reload_command`); the session page types clear with the
+  ordinary prompt path and queues reload. Not showing thinking, tool calls or extensions' notes is a
+  class on the chat (`hide-thinking`, `hide-tools`, `hide-notes`), kept in local storage
+  (`mobimux.showThinking`, `mobimux.showTools`, `mobimux.showNotes` = `"0"`). **Find** walks the
+  loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
+  CSS Custom Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older
+  events re-runs it, keeping the current match.
 - **Button icons** (`icons.ts`): inline SVG line drawings in the text colour, each button with a
   title and an `aria-label`.
 - **Sheets** (`sheet.ts`): bottom sheets for forms, menus, and the label drawer. Each pushes a
@@ -937,6 +954,12 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   blocks go into zoom boxes.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
 - **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
+  An owned session's fit is the box, less xterm's padding, over the cell: as wide as a run of the
+  font's characters (`.term-probe`, as xterm measures it; the screen's width is rounded to the
+  pixel), as tall as the screen over its rows. Its text size is `mobimux.termFont` (6–40 px,
+  default 15), which a pinch multiplies by its scale (the `Zoomer`'s `minScale` lets it go below
+  the whole width) before the zoom resets and the window is fitted once xterm has drawn at the new
+  size. An attached session's zoom is `mobimux.termScale`.
   `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
 - **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus

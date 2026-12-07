@@ -128,7 +128,7 @@ pub fn last_turn(events: &[Ev]) -> Option<(&str, String)> {
     let last = after
         .iter()
         .rev()
-        .find(|e| !matches!(e, Ev::Thinking { .. } | Ev::Status { .. }))?;
+        .find(|e| !matches!(e, Ev::Thinking { .. } | Ev::Status { .. } | Ev::Note { .. }))?;
     if !matches!(last, Ev::Assistant { .. }) {
         return None;
     }

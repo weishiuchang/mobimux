@@ -99,3 +99,7 @@ export const archiveIcon = () => icon(["M3 4h18v4H3z", "M5 8v12h14V8", "M10 12h4
 export const searchIcon = () => icon(["M16.5 10.5a6 6 0 1 1 -12 0a6 6 0 1 1 12 0", "M20 20l-5.2 -5.2"]);
 /** Two arrows chasing each other round: reload the agent program. */
 export const reloadIcon = () => icon(["M20 4v5h-5", "M4 20v-5h5", "M5.6 9a7 7 0 0 1 11.6 -2.6L20 9", "M4 15l2.8 2.6A7 7 0 0 0 18.4 15"]);
+/** A bell: notifications on this device. */
+export const bellIcon = () => icon(["M6 16V11a6 6 0 0 1 12 0v5l2 2H4z", "M10 20a2 2 0 0 0 4 0"]);
+/** A bell struck through: notifications paused or off on this device. */
+export const bellOffIcon = () => icon(["M6 16V11a6 6 0 0 1 12 0v5l2 2H4z", "M10 20a2 2 0 0 0 4 0", "M4 4l16 16"]);

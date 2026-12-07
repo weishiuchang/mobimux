@@ -1,5 +1,6 @@
-// Terminal mode: the pane's real screen in xterm.js, opened at a readable zoom at the cursor, with
-// pinch zoom, sideways panning, scrollback by dragging, and a key bar.
+// Terminal mode: the pane's real screen in xterm.js, with scrollback by dragging and a key bar. A
+// session mobimux started is fitted to the screen, and a pinch changes its text size and fits it
+// again; any other opens at a readable zoom at the cursor, with pinch zoom and sideways panning.
 
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -10,11 +11,23 @@ import type { ServerMsg, TermFrame, TermMeta } from "./types";
 import { Zoomer } from "./zoom";
 
 const FONT_SIZE = 15;
+const FONT_FAMILY = "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace";
 /** Pixels of finger travel per line of scrollback. */
 const DRAG_LINE = 18;
+/** Characters measured for the width of a cell. */
+const PROBE_CHARS = 64;
 /** The zoom a terminal opens at on a narrow screen, unless the user chose another. */
 const READABLE_SCALE = 1;
 const SCALE_KEY = "mobimux.termScale";
+/** The text size this device fits sessions mobimux started at, chosen by pinching. */
+const FONT_KEY = "mobimux.termFont";
+const MIN_FONT = 6;
+const MAX_FONT = 40;
+
+function fittedFont(): number {
+  const px = Number(localStorage.getItem(FONT_KEY));
+  return px >= MIN_FONT && px <= MAX_FONT ? px : FONT_SIZE;
+}
 
 export function termView(root: HTMLElement, pane: string): () => void {
   let meta: TermMeta | null = null;
@@ -58,13 +71,16 @@ export function termView(root: HTMLElement, pane: string): () => void {
 
   const term = new Terminal({
     fontSize: FONT_SIZE,
-    fontFamily: "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace",
+    fontFamily: FONT_FAMILY,
     scrollback: 5000,
     cursorBlink: false,
     allowProposedApi: false,
     theme: { background: "#0d0f14" },
   });
   term.open(inner);
+  const probe = h("span", { class: "term-probe", "aria-hidden": "true" }, "W".repeat(PROBE_CHARS));
+  probe.style.fontFamily = FONT_FAMILY;
+  inner.append(probe);
 
   function setCtrl(on: boolean) {
     ctrl = on;
@@ -86,6 +102,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     oneFingerPan: true,
     readableScale: READABLE_SCALE,
     onZoomEnd: (scale) => {
+      if (meta?.owned) return resizeText(scale);
       adjusted = true;
       localStorage.setItem(SCALE_KEY, String(scale));
     },
@@ -105,15 +122,38 @@ export function termView(root: HTMLElement, pane: string): () => void {
   function cellSize() {
     const screen = inner.querySelector<HTMLElement>(".xterm-screen");
     if (!screen || term.cols === 0) return null;
-    return { w: screen.offsetWidth / term.cols, h: screen.offsetHeight / term.rows };
+    // A cell is as wide as the font's characters, measured as xterm does, over a run of them: the
+    // screen's width is rounded to the pixel, so a width from it changes with the columns.
+    probe.style.fontSize = `${term.options.fontSize}px`;
+    return { w: probe.getBoundingClientRect().width / zoomer.scale / PROBE_CHARS, h: screen.offsetHeight / term.rows };
   }
 
-  /** Asks for the session's window to be resized to fill this screen at the normal font size. */
+  /** A pinch on a fitted session: its text size by the pinch's scale, then the window fitted to the
+   * screen at that size. */
+  function resizeText(scale: number) {
+    const px = Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(fittedFont() * scale)));
+    localStorage.setItem(FONT_KEY, String(px));
+    term.options.fontSize = px;
+    zoomer.opts.minScale = MIN_FONT / px;
+    zoomer.reset();
+    // Measured once xterm has drawn at the new size.
+    const drawn = term.onRender(() => {
+      drawn.dispose();
+      requestAnimationFrame(fitToScreen);
+    });
+  }
+
+  /** Asks for the session's window to be resized to fill this screen at its text size. */
   function fitToScreen() {
     const cell = cellSize();
     if (!cell || !meta?.owned) return;
-    const cols = Math.floor(box.clientWidth / cell.w);
-    const rows = Math.floor(box.clientHeight / cell.h);
+    // The room inside the terminal's own padding.
+    const xterm = inner.querySelector<HTMLElement>(".xterm");
+    const screen = inner.querySelector<HTMLElement>(".xterm-screen");
+    const padX = xterm && screen ? xterm.offsetWidth - screen.offsetWidth : 0;
+    const padY = xterm && screen ? xterm.offsetHeight - screen.offsetHeight : 0;
+    const cols = Math.floor((box.clientWidth - padX) / cell.w);
+    const rows = Math.floor((box.clientHeight - padY) / cell.h);
     if (cols > 0 && rows > 0) conn.send({ t: "fit", pane, cols, rows });
   }
 
@@ -131,6 +171,9 @@ export function termView(root: HTMLElement, pane: string): () => void {
     title.textContent = m.agent?.title || m.session;
     subtitle.textContent = `${m.session} · terminal`;
     fitBtn.hidden = !m.owned;
+    term.options.fontSize = m.owned ? fittedFont() : FONT_SIZE;
+    // Fitted again at the size a pinch ends on, so it can make the text smaller than fits now.
+    zoomer.opts.minScale = m.owned ? MIN_FONT / fittedFont() : undefined;
     header.querySelector<HTMLElement>(".chat-link")!.hidden = !m.agent;
     term.reset();
     if (m.history) {
@@ -147,7 +190,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
     zoomer.layout();
     const cell = cellSize();
     if (!cell) return;
-    const scale = Number(localStorage.getItem(SCALE_KEY)) || READABLE_SCALE;
+    // A fitted session fills the screen at its own text size; any other opens at the user's zoom.
+    const scale = meta?.owned ? 1 : Number(localStorage.getItem(SCALE_KEY)) || READABLE_SCALE;
     const last = rows.length ? rows.length - 1 : 0;
     zoomer.view(scale, (cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
   }

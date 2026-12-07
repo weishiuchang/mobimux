@@ -10,6 +10,7 @@ import { replyTo } from "./drafts";
 import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { pathCompletion } from "./pathcomplete";
+import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
@@ -258,10 +259,35 @@ function clock(secs: number): string {
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
+/** How long ago, shortly: "just now", "12m ago", "5h ago", "2d ago", "3mo ago", "1y ago". */
+function ago(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 30 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  if (s < 365 * 86400) return `${Math.floor(s / (30 * 86400))}mo ago`;
+  return `${Math.floor(s / (365 * 86400))}y ago`;
+}
+
+/** When a session was created: its time if today, else its date (with the year if another),
+ * and how long ago. */
+function createdText(since: number, now: number): string {
+  const at = new Date(since * 1000);
+  const today = new Date(now * 1000);
+  const when =
+    at.toDateString() === today.toDateString()
+      ? at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      : at.toLocaleDateString([], { month: "short", day: "numeric", ...(at.getFullYear() === today.getFullYear() ? {} : { year: "numeric" }) });
+  return `${when} (${ago(now - since)})`;
+}
+
 /** What a time on the page says, `since` seconds since the epoch by the server's clock. */
 function timeText(kind: string, since: number): string {
   const s = conn.serverNow() - since;
   switch (kind) {
+    case "created":
+      return createdText(since, conn.serverNow());
     case "working":
       return `working · ${span(s)}`;
     case "finished":
@@ -282,6 +308,7 @@ function timed(tag: "span", cls: string, kind: string, since: number): HTMLEleme
 
 export function treeView(root: HTMLElement): () => void {
   const dot = h("span", { class: "dot" });
+  const bell = notifyBell();
   const host = h("div", { class: "subtitle host" });
   const header = h(
     "header",
@@ -293,6 +320,7 @@ export function treeView(root: HTMLElement): () => void {
       h("div", { class: "title" }, h("img", { class: "brand-icon", src: "/mobimux.svg", alt: "" }), "mobimux"),
       host,
     ),
+    bell.el,
     h("a", { class: "icon status-link", href: "#/status", title: "Connection status" }, dot),
     h("a", { class: "icon", href: "#/settings", title: "Settings" }, "⚙"),
   );
@@ -832,6 +860,16 @@ export function treeView(root: HTMLElement): () => void {
     return session.pinned ? h("span", { class: "pin-mark", title: "Pinned", "aria-label": "Pinned" }, pinIcon()) : null;
   }
 
+  /** A session row's name, followed by when its session was created. */
+  function rowName(label: string, session: Session): HTMLElement {
+    return h(
+      "span",
+      { class: "row-name" },
+      h("span", { class: "row-title" }, label),
+      session.created ? timed("span", "row-created", "created", session.created) : null,
+    );
+  }
+
   function chips(session: Session): HTMLElement | null {
     return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l))) : null;
   }
@@ -971,8 +1009,8 @@ export function treeView(root: HTMLElement): () => void {
     const working = agent.state === "working";
     const main = h(
       "a",
-      { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}`, href: `#/chat/${pane.key}` },
-      h("div", { class: "row-top" }, agentIcon(agent.kind), h("span", { class: "row-title" }, label), pinMark(session), stateTag(agent)),
+      { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
+      h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), rowName(label, session), stateTag(agent)),
       h(
         "div",
         { class: "row-bottom" },
@@ -1103,8 +1141,8 @@ export function treeView(root: HTMLElement): () => void {
   function otherRow(pane: Pane, label: string, session: Session, server: string | null): HTMLElement {
     const row = h(
       "a",
-      { class: "row other", href: `#/term/${pane.key}` },
-      h("div", { class: "row-top" }, h("span", { class: "kind" }, pane.cmd), h("span", { class: "row-title" }, label), pinMark(session)),
+      { class: `row other${session.pinned ? " pinned" : ""}`, href: `#/term/${pane.key}` },
+      h("div", { class: "row-top" }, pinMark(session), h("span", { class: "kind" }, pane.cmd), rowName(label, session)),
       h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)), server ? h("span", { class: "row-label" }, `tmux: ${server}`) : null),
       chips(session),
     );
@@ -1286,6 +1324,7 @@ export function treeView(root: HTMLElement): () => void {
     off();
     offSettled();
     offStatus();
+    bell.stop();
     clearInterval(ticker);
     window.removeEventListener("popstate", onPop);
   };
