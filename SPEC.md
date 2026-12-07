@@ -418,6 +418,12 @@ agents in tmux).
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
   Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Web addresses are
   links, also when written as inline code; the browser opens them in a new tab.
+- **Answers to the agent's questions** (a question form, such as Claude Code's AskUserQuestion,
+  read from the transcript): the user's own bubble within the turn, each question small above the
+  answer given and any note the user added (in italics). It belongs to the turn the agent asked in:
+  no new turn, no footer of its own, never the previous prompt. Shared with the conversation as
+  the user's, each question quoted; on the home page it is the session's last line like a prompt.
+  A long press offers Copy.
 - **Thinking**: collapsed to one line that opens on a tap.
 - **Tool calls**: a compact card per call with the tool's name and a one-line summary (the command
   run, the file read or edited, the search made), its input and result inside, and a mark showing
@@ -478,7 +484,7 @@ agents in tmux).
   `/restart`), pi's folder, branch, tokens and cost. One line, every line once tapped. Updated
   within 1.5 s of changing. Not shown for subagents, for chats read from the screen
   (the screen is the chat), or when the agent draws no input box. **Show the terminal's footer**
-  on the session page hides it, on that device.
+  (see What chats show) hides it.
 - **How full the context is**: beside the title, a small meter shows how much of the model's
   context window the conversation fills (for example "20%", with a bar that turns amber from half
   full and red from four fifths), from what the agent recorded for its latest reply. Just after a
@@ -569,6 +575,25 @@ unreadable size by default.
   name the session was given, but not one Claude Code made up for itself to address its sessions
   by; else the conversation's title: the user's own (`/rename`) before the one Claude Code wrote.
 
+### What chats show
+
+Four switches choose what chats show on a device: **Show thinking** (on by default), **Show tool
+calls** (off; turn status lines still count the tool calls), **Show notes from extensions** (off;
+what the agent's extensions show in the conversation, each under its name in brackets, like pi's
+"[ethos]"), and **Show the terminal's footer** (on; only for chats that can be typed into). Hidden
+parts leave the chat at once and come back when shown.
+
+- **The defaults**, in Settings, are this device's for every session; each phone or computer keeps
+  its own.
+- **A session's own**, on its session page's Chat card: the same switches, showing the defaults
+  while the session follows them ("This session follows the default from Settings"). Changing one
+  gives the session its own settings (all four), which stay when the defaults change; each switch
+  that differs from the default is marked "≠ default", and **Reset to default** has the session
+  follow the defaults again. A subagent's chat follows its session's. Kept on that device only,
+  for at most 200 sessions (past that, the one changed longest ago follows the defaults again);
+  kept when the session is renamed from mobimux on that device. An agent outside tmux has no
+  session: its Chat card's switches change the defaults, and say so.
+
 ### Find
 
 **Find in the conversation**, first of the session page's actions, closes it and opens a bar under
@@ -584,12 +609,9 @@ stays as it was underneath. A swipe right on the page, its ‹, or the back gest
 chat. It keeps itself up to date while open. Its cards, in this order, each shown where it
 applies:
 
-- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset; switches for **Show
-  thinking**, **Show tool calls** and **Show notes from extensions** (what the agent's extensions
-  show in the conversation, each under its name in brackets, like pi's "[ethos]") (on by default,
-  remembered on that device for every chat; turn status lines still count the tool calls), **Show
-  the terminal's footer**, and **Hands-free** (where the browser can both speak and listen; see
-  Talking to the agent).
+- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset; **What to show**:
+  the session's own switches for what chats show (see What chats show), and **Hands-free** (where
+  the browser can both speak and listen; see Talking to the agent).
 - **Actions**, each an icon and its name, set to the left, in this order: **Find in the
   conversation** (see Find); **View file…** (not for agents outside tmux; see Files from the
   server); **Share the conversation** (conversations read from a transcript): as a reply's Share,
@@ -827,6 +849,9 @@ An aside asks about one reply without steering the main conversation.
   for "working"; text stays large, dark navy and plain). Chosen for this device only: each phone or
   computer keeps its own.
 - **Default chat text size** for this device, with Reset and a sample line in that size.
+- **What chats show** (see What chats show): the four switches, this device's default for every
+  session. Under them, **Sessions with their own settings**, newest change first: each with what
+  it shows and **Reset to default**.
 - **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
   hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
   commands**: each agent's command line, to change (Save) or put back (**Reset to default**),
@@ -846,7 +871,8 @@ An aside asks about one reply without steering the main conversation.
 - **A session's own notifications**, on its session page (not for subagents or agents outside
   tmux): the same three switches, showing the defaults while it follows them ("This session
   follows the default from Settings"). Changing one gives the session its own settings, which
-  stay when the defaults change; **Reset to default** has it follow the defaults again. Per
+  stay when the defaults change; each switch that differs from the default is marked "≠ default",
+  and **Reset to default** has it follow the defaults again. Per
   phone, like the defaults; kept when the session is renamed and when notifications are turned on
   again on the same phone. With notifications off on the phone, the section says so and links to
   Settings.

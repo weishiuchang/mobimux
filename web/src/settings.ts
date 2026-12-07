@@ -1,5 +1,5 @@
-// The settings page (theme, text size, suggestions, saved prompts, notifications, passkey lock,
-// and about mobimux) and the servers sheet shown when the app's name is tapped.
+// The settings page (theme, text size, what chats show, suggestions, saved prompts,
+// notifications, passkey lock, and about mobimux) and the servers sheet shown when the app's name is tapped.
 
 import { conn } from "./conn";
 import { shortKey } from "./devices";
@@ -9,6 +9,7 @@ import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./s
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
 import { chatFont, DEFAULT_FONT, setChatFont } from "./textsize";
+import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { gearIcon } from "./icons";
@@ -124,6 +125,7 @@ export function settingsView(root: HTMLElement): () => void {
   );
   const themeBox = h("div", { class: "choice-list" });
   const fontLabel = h("span", { class: "font-size" });
+  const viewCard = h("section", { class: "card" });
   const notifyCard = h("section", { class: "card" });
   const lockCard = h("section", { class: "card" });
   const promptsCard = h("section", { class: "card" });
@@ -149,6 +151,7 @@ export function settingsView(root: HTMLElement): () => void {
       ),
       h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "The quick brown fox jumps over the lazy dog."),
     ),
+    viewCard,
     notifyCard,
     suggestCard,
     promptsCard,
@@ -168,6 +171,43 @@ export function settingsView(root: HTMLElement): () => void {
     fontLabel.textContent = `${px}px`;
   }
   showFont(chatFont());
+
+  /** What chats show by default on this device, and the sessions with their own. */
+  function renderView() {
+    const defaults = viewDefaults();
+    const own = [...sessionViews()];
+    viewCard.replaceChildren(
+      h("h3", null, "What chats show"),
+      h("p", { class: "hint" }, "The default for every session, on this device. A session can have its own, in its ⚙ menu."),
+      h(
+        "div",
+        { class: "switch-list" },
+        ...VIEW_ROWS.map((r) =>
+          switchRow(r.label, r.hint, defaults[r.key], false, (v) => {
+            setViewDefaults({ ...viewDefaults(), [r.key]: v });
+            renderView();
+          }),
+        ),
+      ),
+      ...(own.length
+        ? [
+            h(
+              "div",
+              { class: "own-sessions" },
+              h("h4", null, "Sessions with their own settings"),
+              ...own.reverse().map(([key, view]) =>
+                h(
+                  "div",
+                  { class: "own-session" },
+                  h("span", { class: "own-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, viewSummary(view))),
+                  h("button", { class: "own-reset", onclick: () => (setSessionView(key, null), renderView()) }, "Reset to default"),
+                ),
+              ),
+            ),
+          ]
+        : []),
+    );
+  }
 
   /** Saved prompts: tap one to change it, ✕ to remove it. Kept on the server. */
   function renderPrompts() {
@@ -327,16 +367,16 @@ export function settingsView(root: HTMLElement): () => void {
             on && Object.keys(sessions).length
               ? h(
                   "div",
-                  { class: "notify-sessions" },
+                  { class: "own-sessions" },
                   h("h4", null, "Sessions with their own settings"),
                   ...Object.entries(sessions).map(([key, own]) =>
                     h(
                       "div",
-                      { class: "notify-session" },
-                      h("span", { class: "notify-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, prefsSummary(own))),
+                      { class: "own-session" },
+                      h("span", { class: "own-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, prefsSummary(own))),
                       h(
                         "button",
-                        { class: "notify-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
+                        { class: "own-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
                         "Reset to default",
                       ),
                     ),
@@ -444,6 +484,7 @@ export function settingsView(root: HTMLElement): () => void {
   }
 
   renderThemes();
+  renderView();
   renderLock();
   renderPrompts();
   renderSuggest();

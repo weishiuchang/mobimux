@@ -8,7 +8,7 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
+use crate::agents::{Answered, Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
 
 /// Reads Claude Code's JSONL transcript: a tree of records, each naming its parent
 /// (`parentUuid`; a compaction's boundary, `logicalParentUuid`). The conversation is the branch
@@ -316,7 +316,12 @@ fn record_events(v: &Value) -> Vec<Ev> {
     match str_field(v, "type") {
         // Claude Code's own text; a compaction shows as its boundary record.
         Some("user") if flag("isMeta") || flag("isCompactSummary") => {}
-        Some("user") => user(&mut out, content),
+        Some("user") => {
+            user(&mut out, content);
+            if let Some(answers) = answers(v) {
+                out.push(answers);
+            }
+        }
         Some("assistant") if flag("isApiErrorMessage") => {
             let text = content_text(content.unwrap_or(&Value::Null));
             if !text.trim().is_empty() {
@@ -361,6 +366,35 @@ fn user(out: &mut Vec<Ev>, content: Option<&Value>) {
             _ => {}
         }
     }
+}
+
+/// The user's answers to AskUserQuestion, from its result's record (`toolUseResult`): each
+/// question in the order asked, with its answer and any note the user added to it.
+fn answers(v: &Value) -> Option<Ev> {
+    let r = v.get("toolUseResult")?;
+    let given = r.get("answers")?.as_object()?;
+    let notes = r.get("annotations").and_then(Value::as_object);
+    let answers: Vec<Answered> = r
+        .get("questions")?
+        .as_array()?
+        .iter()
+        .filter_map(|q| {
+            let question = str_field(q, "question")?;
+            let answer = given.get(question)?.as_str()?.trim();
+            let note = notes
+                .and_then(|n| n.get(question))
+                .and_then(|n| str_field(n, "notes"))
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string);
+            Some(Answered {
+                question: question.to_string(),
+                answer: answer.to_string(),
+                note,
+            })
+        })
+        .collect();
+    (!answers.is_empty()).then_some(Ev::Answer { answers })
 }
 
 fn assistant(out: &mut Vec<Ev>, content: Option<&Value>) {
@@ -671,6 +705,47 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn answers_to_its_questions_are_the_users() {
+        let ev = feed(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"q","name":"AskUserQuestion","input":{"questions":[{"question":"Which colour?","header":"Colour","options":[],"multiSelect":false},{"question":"Which size?\nBe honest.","header":"Size","options":[],"multiSelect":true},{"question":"Unanswered?","header":"None","options":[],"multiSelect":false}]}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"q","content":"The user answered: ..."}]},"toolUseResult":{"questions":[{"question":"Which colour?"},{"question":"Which size?\nBe honest."},{"question":"Unanswered?"}],"answers":{"Which size?\nBe honest.":"Small, Large","Which colour?":"Blue"},"annotations":{"Which colour?":{"preview":"swatch","notes":" a dark one "}}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"n","name":"AskUserQuestion","input":{"questions":[]}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"n","content":"The user doesn't want to proceed","is_error":true}]},"toolUseResult":"Error: declined"}"#,
+        ]);
+        let answers: Vec<&Ev> = ev
+            .iter()
+            .filter(|e| matches!(e, Ev::Answer { .. }))
+            .collect();
+        assert_eq!(
+            answers,
+            vec![&Ev::Answer {
+                answers: vec![
+                    Answered {
+                        question: "Which colour?".into(),
+                        answer: "Blue".into(),
+                        note: Some("a dark one".into()),
+                    },
+                    Answered {
+                        question: "Which size?\nBe honest.".into(),
+                        answer: "Small, Large".into(),
+                        note: None,
+                    },
+                ]
+            }]
+        );
+        // After the call's result, so the call still shows as answered.
+        assert!(matches!(ev[1], Ev::Result { .. }) && matches!(ev[2], Ev::Answer { .. }));
+        let Ev::Answer { answers } = &ev[2] else {
+            unreachable!()
+        };
+        assert_eq!(
+            Answered::markdown(answers),
+            "> Which colour?\n\nBlue\n\n_a dark one_\n\n> Which size?\n> Be honest.\n\nSmall, Large"
+        );
+        assert_eq!(Answered::line(answers), "Blue · Small, Large");
     }
 
     #[test]

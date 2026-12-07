@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::agents::Ev;
 use crate::agents::Transcript;
+use crate::agents::{Answered, Ev};
 use crate::app::App;
 use crate::monitor::{self, State, TreeAgent};
 use crate::screen;
@@ -166,8 +166,8 @@ pub async fn chat(
                     .map(|c| c.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             },
-            // The key its own notification settings are kept under (not for subagents).
-            "notify_session": rec.filter(|_| sub.is_none()).map(|r| crate::store::session_key(&r.server.name(), &r.info.session_name)),
+            // The key its session's own settings are kept under (a subagent's is its session's).
+            "session_key": rec.map(|r| crate::store::session_key(&r.server.name(), &r.info.session_name)),
             // Run by another application, outside tmux: read only.
             "outside": rec.is_none(),
             "agent": agent.map(TreeAgent::of),
@@ -342,6 +342,9 @@ fn markdown(events: &[Ev], agent: &str) -> String {
     for ev in events {
         match ev {
             Ev::User { text } => out.push_str(&format!("**You:**\n\n{}\n\n", text.trim())),
+            Ev::Answer { answers } => {
+                out.push_str(&format!("**You:**\n\n{}\n\n", Answered::markdown(answers)))
+            }
             Ev::Assistant { text } => out.push_str(&format!("**{agent}:**\n\n{}\n\n", text.trim())),
             Ev::Tool { name, summary, .. } => out.push_str(&format!("- `{name}` {summary}\n\n")),
             Ev::Status { text } => out.push_str(&format!("_{}_\n\n", text.trim())),
@@ -468,13 +471,20 @@ mod tests {
                 text: "fn main".into(),
                 error: false,
             },
+            Ev::Answer {
+                answers: vec![Answered {
+                    question: "Which?".into(),
+                    answer: "That one".into(),
+                    note: None,
+                }],
+            },
             Ev::Assistant {
                 text: "Because.".into(),
             },
         ];
         assert_eq!(
             markdown(&events, "pi"),
-            "**You:**\n\nwhy?\n\n- `Read` src/main.rs\n\n**pi:**\n\nBecause.\n\n"
+            "**You:**\n\nwhy?\n\n- `Read` src/main.rs\n\n**You:**\n\n> Which?\n\nThat one\n\n**pi:**\n\nBecause.\n\n"
         );
     }
 

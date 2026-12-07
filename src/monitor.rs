@@ -11,7 +11,9 @@ use futures_util::future::join_all;
 use serde::Serialize;
 
 use crate::agents::kit::one_line;
-use crate::agents::{AgentPlugin, Ev, INTERRUPTED, LocateCtx, Located, Reported, Subagent, Task};
+use crate::agents::{
+    AgentPlugin, Answered, Ev, INTERRUPTED, LocateCtx, Located, Reported, Subagent, Task,
+};
 use crate::app::App;
 use crate::notify;
 use crate::procs::{self, ProcTable};
@@ -440,6 +442,7 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
         Ev::Error { text } => Some(format!("Error: {}", one_line(text))),
         Ev::Tool { name, summary, .. } => Some(format!("{name} {summary}")),
         Ev::User { text } => Some(format!("{PROMPT_MARK}{}", one_line(text))),
+        Ev::Answer { answers } => Some(format!("{PROMPT_MARK}{}", Answered::line(answers))),
         _ => None,
     });
     // What a notification says: the last reply, or why the turn failed after it.
@@ -666,6 +669,8 @@ struct TreeServer {
 #[derive(Serialize, PartialEq)]
 struct TreeSession {
     name: String,
+    /// The key its labels, pins and per-device settings are kept under (`store::session_key`).
+    key: String,
     owned: bool,
     /// An aside nested under the conversation it was forked from (which is open), rather than
     /// shown on its own.
@@ -858,6 +863,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
             .last()
             .is_none_or(|s| s.name != rec.info.session_name)
         {
+            let skey = session_key(&name, &rec.info.session_name);
             sessions.push(TreeSession {
                 name: rec.info.session_name.clone(),
                 owned: rec.info.owned,
@@ -866,12 +872,9 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                     .aside
                     .as_ref()
                     .is_some_and(|a| mains.contains(a.of.as_path())),
-                labels: app
-                    .store
-                    .session_labels(&session_key(&name, &rec.info.session_name)),
-                pinned: app
-                    .store
-                    .pinned(&session_key(&name, &rec.info.session_name)),
+                labels: app.store.session_labels(&skey),
+                pinned: app.store.pinned(&skey),
+                key: skey,
                 archived: rec.info.archived,
                 created: rec.info.created,
                 windows: Vec::new(),

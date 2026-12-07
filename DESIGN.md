@@ -265,7 +265,9 @@ on any branch). `turns`, `working_secs`, `turn` and `previous_turn` come from `T
 (`agents/events.rs`), which each plugin feeds every record's time (its top-level `timestamp`, read
 by `utc_millis`, a dependency-free RFC 3339 UTC parser, or None) and the events it added, with the
 usage after it (after the record's reply has set the context); pi and Claude Code feed each record
-once, whatever branch it is on. A new `User` event finishes the turn under way, adding its time to
+once, whatever branch it is on. A new `User` event (a prompt; not an `Answer`, the user's answers
+to the agent's questions, `[{question, answer, note?}]`, which stays within its turn on the page
+too) finishes the turn under way, adding its time to
 the finished turns' and keeping it as `previous_turn`, and starts one from the time, token total,
 request count, context and cost then; any other event moves the turn's end (or, with no time on its
 prompt, its start); records that add nothing do not. So `TurnUsage {requests, tokens, context_from,
@@ -340,7 +342,7 @@ replies count, and writes only when it added one. The page counts times by the s
 non-empty lines below the last of the two rules that frame the input box, at most 6 of 300
 characters), read from the screen the monitor already has and kept as `AgentRec.footer`; `chat.meta` carries it as
 `footer` (empty for subagents). The page shows it under the composer unless the chat is read
-from the screen; `mobimux.showFooter` = "0" in localStorage hides it.
+from the screen, or when the chat's view hides it (`chatview.ts`).
 
 ### Store
 
@@ -384,8 +386,8 @@ every page sees it.
   (`notify::session_of`, from the pane: its own, else the defaults) want it (`Subscriber::wants`);
   subscribing again clears `paused`. Subscribing again keeps `sessions`; a rename moves them
   (`Push::rename_session`, beside the labels). `chat.meta` carries the session's key as
-  `notify_session` (null for subagents and agents outside tmux), for its menu to find its settings
-  in `push_state`. Endpoints must be `https` on a known push service (`fcm.googleapis.com`,
+  `session_key` (a subagent's is its session's; null for agents outside tmux), for its menu to find
+  its settings in `push_state` (not for subagents). Endpoints must be `https` on a known push service (`fcm.googleapis.com`,
   `push.services.mozilla.com`, `push.apple.com`, `notify.windows.com`, and their subdomains), so a
   page cannot make mobimux send requests elsewhere. A `404` or `410` from the push service drops the
   subscriber.
@@ -628,8 +630,8 @@ is unread.
   most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`, `auth_rule {rule}`,
   `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key,
   now, locked}` (the handshake's answer; `version` is the crate's, for Settings' About), `unlocked`,
-  `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with labels, settings including
-  the saved prompts, and each agent's `dialog` and `reload` command), `chat.meta`, `chat.reset`,
+  `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with each session's key, labels,
+  settings including the saved prompts, and each agent's `dialog` and `reload` command), `chat.meta`, `chat.reset`,
   `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
   `chat.suggest {items}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`,
   `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,
@@ -918,12 +920,20 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   switching opens `<url>#/servers=<encoded list>`; the new page merges the list into its own and
   removes the fragment before routing. Fragments are never sent in requests, so no server stores or
   sees the list. The server has no part in it.
+- **What chats show** (`chatview.ts`): per device, in local storage: `mobimux.chatView`, the
+  defaults when changed (`{thinking, tools, notes, footer}`), and `mobimux.chatViewSessions`, the
+  sessions with their own by session key, in order of last change (at most 200, the oldest dropped
+  past that). Anything missing or malformed reads as the built-in default. A chat takes its key
+  from the tree's session for its pane until `chat.meta.session_key` arrives, and re-reads its view
+  whenever the key changes or the session page opens. Hiding thinking, tool calls or notes is a
+  class on the chat (`hide-thinking`, `hide-tools`, `hide-notes`). A rename asked for from this
+  page is remembered until a tree shows the pane's session under the new name; then its own view
+  moves to the new key (`tree.ts`).
 - **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the Chat
-  card's text size and switches, once per opening of the page. `chat.meta.commands {clear, reload}`
+  card's text size and switches once per opening of the page; the view switches redraw themselves
+  on each change, for their "≠ default" marks and Reset. `chat.meta.commands {clear, reload}`
   comes from the plugin (`clear_command`, `reload_command`); the session page types clear with the
-  ordinary prompt path and queues reload. Not showing thinking, tool calls or extensions' notes is a
-  class on the chat (`hide-thinking`, `hide-tools`, `hide-notes`), kept in local storage
-  (`mobimux.showThinking`, `mobimux.showTools`, `mobimux.showNotes` = `"0"`). **Find** walks the
+  ordinary prompt path and queues reload. **Find** walks the
   loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
   CSS Custom Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older
   events re-runs it, keeping the current match.
@@ -1098,7 +1108,7 @@ web/                 frontend (Vite)
                      (swipe, hold to select, drag on home page rows), labels.ts (drawer,
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
-                     textsize.ts, install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
+                     textsize.ts, chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
                      text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
                      sessionpage.ts, edits.ts (an edited prompt's note), usage.ts (context and tokens), zoom.ts

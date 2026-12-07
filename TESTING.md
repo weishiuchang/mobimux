@@ -137,9 +137,15 @@ agents, so no test costs money or touches the user's agents.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
   says it stopped by an error.
-- The session page's Chat card: text size (A+ grows the chat's text); show thinking, tool calls and
-  notes from extensions (on by default, kept after a reload; with notes off, a pi extension's note
-  leaves the chat and Find does not match it). Unit test: a pi `custom_message` shown is a note
+- The session page's Chat card: text size (A+ grows the chat's text); What to show follows the
+  defaults (thinking and footer shown, tool calls and notes hidden; with notes off, a pi
+  extension's note is not in the chat and Find does not match it). Turning tool calls on there
+  shows them at once, marks that switch "≠ default", turns Reset on, and says the session has its
+  own settings; after a reload it is still so, and another session's chat still hides them.
+  Changing the defaults in Settings leaves that session as it was; Settings lists it, newest
+  first, with what it shows; Reset (on either page) has it follow the defaults again. Renamed from
+  its menu, the session keeps its own. A subagent's chat follows its session's. A session's own
+  notifications mark each switch that differs from the default the same way. Unit test: a pi `custom_message` shown is a note
   under its `customType`; one not shown is left out. Find, first of the actions, closes the page and
   opens the bar; View file… opens the path sheet and a file; find with several matches, moving
   between them, and none. ⚙ is the header's one way to the page. Clear from the session page on a
@@ -246,6 +252,12 @@ agents, so no test costs money or touches the user's agents.
   (the stand-in sees 1) and disables the buttons; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
   answers (the stand-in sees 3).
+- Answers, on a test server with a stand-in Claude Code (receipt and transcript written by hand)
+  whose conversation asked two questions and got answers, one with a note: one answer bubble on
+  the user's side after the agent's text and before its reply, each question small over its
+  answer, the note in italics, all in one turn. Unit tests: the plugin gives the answers in the
+  questions' order, with notes, after the call's result, and nothing for a declined form; the
+  export quotes each question.
 - Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`, a
   few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three questions,
   a long question (70 words) on a 50-column window, a checkbox question, and one question alone. The
@@ -350,7 +362,9 @@ agents, so no test costs money or touches the user's agents.
 
 ## Settings, status and updates
 
-- Settings: each theme, chosen on one device and not changing another's, text size reset, the
+- Settings: each theme, chosen on one device and not changing another's, text size reset, What
+  chats show's defaults (changed and kept after a reload; in a chat that follows them, the change
+  shows), the
   install button; About shows the author, the server's version (as its hello names it) and the
   project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
   the servers and this server's address, without the project's. Status page figures; connected, no

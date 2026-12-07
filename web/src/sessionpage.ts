@@ -194,7 +194,7 @@ export function sessionPage(chat: SessionChat) {
       busy && commands?.clear ? h("p", { class: "hint" }, "Clear waits until the agent is idle.") : null,
       m?.owned && !chat.readOnly ? item(powerIcon(), m.aside ? "End aside" : "End session", () => chat.endSession(), "danger") : null,
     ].filter((x) => x !== null);
-    fill(actionsCard, h("h2", null, "Actions"), h("div", { class: "menu actions" }, ...items), m?.notify_session ? chat.notifyBox : null);
+    fill(actionsCard, h("h2", null, "Actions"), h("div", { class: "menu actions" }, ...items), m?.session_key && !m.sub ? chat.notifyBox : null);
   }
 
   // ---- open and close: a history entry of its own, so the back gesture returns to the chat ----
@@ -205,7 +205,8 @@ export function sessionPage(chat: SessionChat) {
     render();
     // Built once per opening: its switches and size keep their own state while it is open.
     fill(chatCard, h("h2", null, "Chat"), ...chat.chatControls());
-    if (chat.meta()?.notify_session) chat.loadNotify();
+    const m = chat.meta();
+    if (m?.session_key && !m.sub) chat.loadNotify();
     el.hidden = false;
     body.scrollTop = 0;
     requestAnimationFrame(() => el.classList.add("open"));

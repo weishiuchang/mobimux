@@ -14,6 +14,7 @@ import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
+import { renameSessionView } from "./chatview";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Agent, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
 
@@ -65,6 +66,9 @@ let home = "";
 /** Prompts answered from the home page, by their signature, so a repaint before the agent moves
  * on does not offer them again. */
 const answered = new Set<string>();
+/** A rename asked for here, until a tree shows it done: then this device's settings for the
+ * session move to its new key. */
+let renaming: { pane: string; from: string; name: string } | null = null;
 
 /** Remembers the tree for views that need it before their own data arrives. */
 export function watchTree(onTree: (t: Tree) => void) {
@@ -72,6 +76,11 @@ export function watchTree(onTree: (t: Tree) => void) {
     if (m.t === "tree") {
       latest = m;
       home = m.home;
+      const renamed = renaming && sessionOf(renaming.pane);
+      if (renaming && renamed?.name === renaming.name) {
+        renameSessionView(renaming.from, renamed.key);
+        renaming = null;
+      }
       onTree(m);
     }
   });
@@ -99,7 +108,10 @@ export function agentIcon(kind: string): HTMLElement {
 /** Asks for a session's new name. */
 export function renameSession(paneKey: string, current: string) {
   askText("Rename session", "tmux session name", current, (name) => {
-    if (name !== current) conn.send({ t: "rename", pane: paneKey, name });
+    if (name === current) return;
+    const from = sessionOf(paneKey)?.key;
+    if (from) renaming = { pane: paneKey, from, name: name.trim() };
+    conn.send({ t: "rename", pane: paneKey, name });
   });
 }
 

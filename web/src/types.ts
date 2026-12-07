@@ -70,6 +70,8 @@ interface Win {
 
 export interface Session {
   name: string;
+  /** The key its labels, pins and per-device settings are kept under (`server/session`). */
+  key: string;
   owned: boolean;
   /** An aside: shown with the conversation it was forked from, not in the tree. */
   aside: boolean;
@@ -182,8 +184,17 @@ interface Diff {
   new: string;
 }
 
+/** One question the agent asked, what the user answered, and any note they added to it. */
+export interface Answered {
+  question: string;
+  answer: string;
+  note?: string;
+}
+
 export type Ev =
   | { k: "user"; text: string }
+  /** The user's answers to the agent's questions, within the turn. */
+  | { k: "answer"; answers: Answered[] }
   | { k: "assistant"; text: string }
   | { k: "thinking"; text: string }
   | { k: "tool"; id: string; name: string; summary: string; input?: string; diff?: Diff }
@@ -230,9 +241,9 @@ export interface ChatMeta {
   cwd: string;
   /** An agent outside tmux: read only. */
   outside: boolean;
-  /** The key its session's own notification settings are kept under; null for subagents and
-   * agents outside tmux. */
-  notify_session: string | null;
+  /** The key its session's own settings are kept under (a subagent's is its session's); null
+   * for agents outside tmux. */
+  session_key: string | null;
   agent: Agent | null;
   state: State;
   dialog: Dialog | null;

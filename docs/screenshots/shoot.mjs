@@ -17,7 +17,11 @@ async function shot(path) {
   }, names.sort((a, b) => b.length - a.length));
   await page.screenshot({ path });
 }
-await ctx.addInitScript(() => localStorage.setItem("mobimux.sort", "status"));
+// Tool calls shown, so the chat shows how they fold.
+await ctx.addInitScript(() => {
+  localStorage.setItem("mobimux.sort", "status");
+  localStorage.setItem("mobimux.chatView", JSON.stringify({ thinking: true, tools: true, notes: false, footer: true }));
+});
 const page = await ctx.newPage();
 // A passkey from a virtual authenticator, with the setup code.
 const cdp = await ctx.newCDPSession(page);

@@ -23,7 +23,9 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   compaction's boundary has none and names `logicalParentUuid` instead). Shown: `user`, `assistant`
   and `system` records, and `attachment` records of type `queued_command` (a prompt sent while the
   agent works, `origin.kind` `human`, or a background task's notice, as given to the model);
-  `isMeta` and `isCompactSummary` records are hidden; `system-reminder` blocks are stripped; slash
+  `isMeta` and `isCompactSummary` records are hidden; an AskUserQuestion result's record also
+  gives the user's answers (`toolUseResult.answers`, by question text, in `questions` order, with
+  `annotations.<question>.notes`) as an `answer` event after the call's result; `system-reminder` blocks are stripped; slash
   commands and their output become notes; `isApiErrorMessage` assistant records become `error`
   events. Nothing is matched by its text, so a prompt sent again shows again. The conversation is
   the branch that ends at the newest record. Going back to edit a prompt writes the new one beside

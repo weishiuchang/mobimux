@@ -9,6 +9,7 @@ import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdi
 import { asEdit, quoteOf, splitEdit } from "./edits";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
 import { clearNotifications, PREF_ROWS, subscription, unsupported } from "./notifications";
+import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf } from "./chatview";
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
@@ -16,10 +17,10 @@ import { canListen, listen } from "./speech";
 import { renderMarkdown } from "./markdown";
 import { confirmSheet, menuSheet } from "./sheet";
 import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize";
-import { agentIcon, currentTree, renameSession } from "./tree";
+import { agentIcon, currentTree, renameSession, sessionOf } from "./tree";
 import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
-import type { AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
+import type { Answered, AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
@@ -51,12 +52,6 @@ const RUN_FOLD = 3;
  * aside_prompt). */
 const ASIDE_PREFIX = "Aside: ";
 const QUESTION_MARK = "\n\nQuestion: ";
-/** Where this device remembers not to show thinking, tool calls, or extensions' notes, in chats
- * ("0"). */
-const SHOW_THINKING = "mobimux.showThinking";
-const SHOW_TOOLS = "mobimux.showTools";
-const SHOW_NOTES = "mobimux.showNotes";
-const SHOW_FOOTER = "mobimux.showFooter";
 /** A question gone from view and back within this long is the agent redrawing its screen. */
 const REDRAW_MS = 3000;
 /** The reply a new aside is about, handed to the new-aside page. */
@@ -239,7 +234,17 @@ class Turn {
   text(agent: string): string {
     const lead = !this.own && this.lead ? [`**You:**\n\n${this.lead.trim()}`] : [];
     return lead
-      .concat(this.events.flatMap((ev) => (ev.k === "user" ? [`**You:**\n\n${ev.text.trim()}`] : ev.k === "assistant" ? [`**${agent}:**\n\n${ev.text.trim()}`] : [])))
+      .concat(
+        this.events.flatMap((ev) =>
+          ev.k === "user"
+            ? [`**You:**\n\n${ev.text.trim()}`]
+            : ev.k === "answer"
+              ? [`**You:**\n\n${answersMarkdown(ev.answers)}`]
+              : ev.k === "assistant"
+                ? [`**${agent}:**\n\n${ev.text.trim()}`]
+                : [],
+        ),
+      )
       .join("\n\n");
   }
 
@@ -247,6 +252,14 @@ class Turn {
   answers(): string {
     return this.events.flatMap((ev) => (ev.k === "assistant" ? [ev.text.trim()] : [])).join("\n\n");
   }
+}
+
+/** The user's answers as Markdown: each question quoted, then its answer and note (as the
+ * server's export writes them). */
+function answersMarkdown(answers: Answered[]): string {
+  return answers
+    .map((a) => [a.question.trim().split("\n").map((l) => `> ${l}`).join("\n"), a.answer.trim(), ...(a.note ? [`_${a.note.trim()}_`] : [])].join("\n\n"))
+    .join("\n\n");
 }
 
 export function chatView(root: HTMLElement, pane: string, sub: string | null): () => void {
@@ -257,6 +270,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   let meta: ChatMeta | null = null;
   let first = 0;
   let screenMode = false;
+  /** The key this chat's session keeps its own view under; null outside tmux, where the switches
+   * change the defaults. */
+  let viewKey: string | null = sessionOf(pane)?.key ?? null;
+  let view: ChatView = viewOf(viewKey);
+  const viewBox = h("div", { class: "view-box" });
   const cards = new Map<string, ToolCard>();
   const orphanResults = new Map<string, ResultEv>();
 
@@ -684,6 +702,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         case "user":
           body.append((meta?.aside && asideQuestion(ev.text)) || promptBubble(ev.text));
           return;
+        case "answer":
+          body.append(answerBubble(ev.answers));
+          return;
         case "assistant": {
           const md = renderMarkdown(ev.text, scrollerOf);
           const bubble = h("div", { class: "bubble" }, md);
@@ -859,26 +880,48 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
 
   // ---- the session page's Chat card: text size, what to show ----
-  function shows(key: string) {
-    return localStorage.getItem(key) !== "0";
-  }
+
   function applyView() {
-    scroller.classList.toggle("hide-thinking", !shows(SHOW_THINKING));
-    scroller.classList.toggle("hide-tools", !shows(SHOW_TOOLS));
-    scroller.classList.toggle("hide-notes", !shows(SHOW_NOTES));
+    scroller.classList.toggle("hide-thinking", !view.thinking);
+    scroller.classList.toggle("hide-tools", !view.tools);
+    scroller.classList.toggle("hide-notes", !view.notes);
     renderFooter();
   }
 
   function renderFooter() {
-    const lines = !readOnly && !screenMode && shows(SHOW_FOOTER) ? (meta?.footer ?? []) : [];
+    const lines = !readOnly && !screenMode && view.footer ? (meta?.footer ?? []) : [];
     footerBox.hidden = !lines.length;
     footerBox.replaceChildren(...lines.map((l) => h("span", { class: "term-footer-line" }, l)));
   }
-  const setView = (key: string, show: boolean) => {
-    if (show) localStorage.removeItem(key);
-    else localStorage.setItem(key, "0");
+
+  /** Has the chat follow its session's view as it is now, after a change here or elsewhere. */
+  function refreshView() {
+    view = viewOf(viewKey);
     applyView();
-  };
+    renderViewControls();
+  }
+
+  /** The Chat card's switches: the session's own view, or the defaults while it follows them. */
+  function renderViewControls() {
+    const key = viewKey;
+    const defaults = viewDefaults();
+    const own = key ? sessionViews().has(key) : false;
+    const set = (k: keyof ChatView) => (v: boolean) => {
+      const next = { ...view, [k]: v };
+      if (key) setSessionView(key, next);
+      else setViewDefaults(next);
+      refreshView();
+    };
+    viewBox.replaceChildren(
+      h("p", { class: "hint" }, !key ? "Not in tmux: these change the defaults in Settings." : own ? "This session has its own settings." : "This session follows the default from Settings."),
+      h(
+        "div",
+        { class: "switch-list" },
+        ...VIEW_ROWS.filter((r) => !r.typed || !readOnly).map((r) => switchRow(r.label, r.hint, view[r.key], false, set(r.key), !!key && view[r.key] !== defaults[r.key])),
+      ),
+      ...(key ? [h("button", { class: "wide own-reset", disabled: !own, onclick: () => (setSessionView(key, null), refreshView()) }, "Reset to default")] : []),
+    );
+  }
 
   /** How this chat shows on this phone: the session page's Chat card. */
   function chatControls(): Node[] {
@@ -887,6 +930,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       size.textContent = `${setChatFont(px)}px`;
       grow();
     };
+    refreshView();
     return [
       h("h3", { class: "sheet-sub" }, "Text size"),
       h(
@@ -897,24 +941,22 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         h("button", { title: "Larger text", onclick: () => setSize(chatFont() + 1) }, "A+"),
         h("button", { title: `Default size (${DEFAULT_FONT}px)`, onclick: () => setSize(DEFAULT_FONT) }, "Reset"),
       ),
-      h(
-        "div",
-        { class: "switch-list" },
-        switchRow("Show thinking", "", shows(SHOW_THINKING), false, (v) => setView(SHOW_THINKING, v)),
-        switchRow("Show tool calls", "", shows(SHOW_TOOLS), false, (v) => setView(SHOW_TOOLS, v)),
-        switchRow("Show notes from extensions", "What the agent's extensions show in the conversation, under their name in brackets", shows(SHOW_NOTES), false, (v) => setView(SHOW_NOTES, v)),
-        readOnly ? null : switchRow("Show the terminal's footer", "What the agent shows below its input box", shows(SHOW_FOOTER), false, (v) => setView(SHOW_FOOTER, v)),
-        readOnly
-          ? null
-          : switchRow(
+      h("h3", { class: "sheet-sub" }, "What to show"),
+      viewBox,
+      readOnly
+        ? null
+        : h(
+            "div",
+            { class: "switch-list" },
+            switchRow(
               "Hands-free",
               canListen() && canSpeak() ? "Reads each new reply aloud, then listens for your answer and sends it" : "This browser cannot speak or listen",
               hands.on,
               !canListen() || !canSpeak(),
               (v) => hands.set(v),
             ),
-      ),
-    ];
+          ),
+    ].filter((x) => x !== null);
   }
 
   // ---- this session's notifications: the phone's defaults, or settings of its own ----
@@ -936,7 +978,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function renderNotify() {
-    const key = meta?.notify_session;
+    const key = meta?.sub ? null : meta?.session_key;
     const head = h("h3", { class: "sheet-sub" }, "Notifications");
     if (!key) return void notifyBox.replaceChildren();
     if (push === undefined) return void notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
@@ -949,11 +991,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const set = (k: keyof PushPrefs) => (v: boolean) => conn.send({ t: "push_session", endpoint, session: key, prefs: { ...shown, [k]: v } });
     notifyBox.replaceChildren(
       head,
-      h("p", { class: "hint notify-follows" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
-      h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k)))),
+      h("p", { class: "hint" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
+      h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k), shown[k] !== prefs[k]))),
       h(
         "button",
-        { class: "wide notify-reset", disabled: !own, onclick: () => conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
+        { class: "wide own-reset", disabled: !own, onclick: () => conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
         "Reset to default",
       ),
     );
@@ -1212,6 +1254,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
     meta = m;
+    if (m.session_key !== viewKey) {
+      viewKey = m.session_key;
+      refreshView();
+    }
     const agent = m.agent;
     const subInfo = sub ? agent?.subagents.find((s) => s.id === sub) : undefined;
     title.textContent = subInfo ? `${subInfo.kind}: ${subInfo.description}` : m.aside ? `Aside: ${m.aside.question}` : m.session;
@@ -1371,6 +1417,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       text || null,
       named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
     );
+  }
+
+  /** The user's answers to the agent's questions: each question small, above its answer. */
+  function answerBubble(answers: Answered[]): HTMLElement {
+    const el = h(
+      "div",
+      { class: "msg user answer" },
+      h("div", { class: "bubble" }, ...answers.map((a) => h("div", { class: "answered" }, h("div", { class: "answered-q" }, a.question), h("div", null, a.answer), a.note ? h("div", { class: "answered-note" }, a.note) : null))),
+    );
+    onLongPress(el, () => menuSheet("Your answer", [{ label: "Copy", run: () => copyText(answers.map((a) => [a.answer, a.note].filter(Boolean).join("\n")).join("\n\n"), "Answer copied") }]));
+    return el;
   }
 
   function promptBubble(prompt: string): HTMLElement {

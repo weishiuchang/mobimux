@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::agents::kit::one_line;
+
 /// One thing that happened in a conversation, the same for every agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "k", rename_all = "lowercase")]
@@ -9,6 +11,11 @@ pub enum Ev {
     /// A prompt from the user.
     User {
         text: String,
+    },
+    /// The user's answers to the agent's questions, within the turn: said by the user, but not a
+    /// prompt of its own.
+    Answer {
+        answers: Vec<Answered>,
     },
     /// Agent text, Markdown.
     Assistant {
@@ -48,6 +55,51 @@ pub enum Ev {
     Error {
         text: String,
     },
+}
+
+/// One question the agent asked, what the user answered, and any note they added to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Answered {
+    pub question: String,
+    pub answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Answered {
+    /// The answers as Markdown: each question quoted, then its answer and note.
+    pub fn markdown(answers: &[Answered]) -> String {
+        answers
+            .iter()
+            .map(|a| {
+                let quote: Vec<String> = a
+                    .question
+                    .trim()
+                    .lines()
+                    .map(|l| format!("> {l}"))
+                    .collect();
+                match &a.note {
+                    Some(n) => format!(
+                        "{}\n\n{}\n\n_{}_",
+                        quote.join("\n"),
+                        a.answer.trim(),
+                        n.trim()
+                    ),
+                    None => format!("{}\n\n{}", quote.join("\n"), a.answer.trim()),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+
+    /// The answers on one line.
+    pub fn line(answers: &[Answered]) -> String {
+        let each: Vec<String> = answers
+            .iter()
+            .map(|a| a.answer.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        one_line(&each.join(" · "))
+    }
 }
 
 /// A file change, shown as a diff.
