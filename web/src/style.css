@@ -105,6 +105,9 @@ button.titles:active { background: var(--panel2); }
   text-decoration: none; color: var(--text); cursor: pointer;
 }
 .icon:active { background: var(--panel2); }
+/* Back: a wide target from the screen's edge (the header's padding included), its arrow large, and
+   room before the title, which is often a button of its own (renaming the session). */
+.icon.back { min-width: 60px; height: 48px; margin-left: -8px; font-size: 34px; line-height: 1; padding-bottom: 4px; }
 .icon.danger { color: var(--bad); font-size: 18px; }
 .icon.fit-btn { font-size: 15px; font-weight: 600; padding: 0 10px; color: var(--accent); white-space: nowrap; }
 /* This device's notifications: a bell, dimmed and struck through while paused or off. */

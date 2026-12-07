@@ -293,7 +293,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const header = h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", onclick: () => goBack() }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: () => goBack() }, "‹"),
     titles,
     ctxBtn,
     h("button", { class: "icon", title: "Session: settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
@@ -430,12 +430,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     parked = null;
     glideTo(scroller.scrollHeight);
   };
-  /** Shows the conversation's end as it comes in: the start of the last reply when it is too long
-   * to fit on the screen and nothing follows it (the agent is done), else the bottom. `glide`
+  /** Shows the conversation's end as it comes in: the start of the last reply, or of a printout
+   * after it, when it is too long to fit on the screen and nothing follows it (the agent is done),
+   * else the bottom. `glide`
    * eases there; otherwise it is there at once (a chat just opened). */
   function showEnd(glide: boolean) {
     requestAnimationFrame(() => {
-      const reply = typing.hidden ? lastReply?.el : null;
+      const reply = typing.hidden ? (lastPrinted ?? lastReply?.el) : null;
       if (reply?.isConnected) {
         const top = scroller.scrollTop + below(reply) - LAND_GAP;
         if (top < scroller.scrollHeight - scroller.clientHeight - 4) {
@@ -523,6 +524,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   scroller.addEventListener("touchstart", userScrolls, { passive: true });
   scroller.addEventListener("wheel", userScrolls, { passive: true });
 
+  /** What the user said: their prompts, and the commands whose printouts the chat shows. */
+  const PROMPTS = ".msg.user, .printed";
   /** Where a jump that needs earlier pages is headed, while they load. */
   let seek: "prompt" | "start" | null = null;
   /** The top of `el` below the top of the conversation's view, in pixels. */
@@ -531,7 +534,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * is above the screen (the first prompt on the page tells) or earlier pages may hold one. */
   function showJumps() {
     const top = first === 0 && scroller.scrollTop < 8;
-    const firstPrompt = list.querySelector(".msg.user");
+    const firstPrompt = list.querySelector(PROMPTS);
     toStart.hidden = top;
     toPrompt.hidden = !(first > 0 || (firstPrompt && below(firstPrompt) < -4));
     toBottom.hidden = atBottom();
@@ -544,7 +547,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function bubbleAtTop(): HTMLElement | null {
     const r = scroller.getBoundingClientRect();
     for (const x of [r.left + 24, r.right - 90]) {
-      const b = document.elementFromPoint(x, r.top + 2)?.closest<HTMLElement>(".msgs .bubble");
+      const b = document.elementFromPoint(x, r.top + 2)?.closest<HTMLElement>(".msgs .bubble, .msgs .printed");
       if (b && below(b) < -4) return b;
     }
     return null;
@@ -568,7 +571,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function jumpToPrompt() {
     finishGlide();
     let target: Element | null = null;
-    for (const p of list.querySelectorAll(".msg.user")) {
+    for (const p of list.querySelectorAll(PROMPTS)) {
       if (below(p) >= -4) break;
       target = p;
     }
@@ -607,6 +610,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const replies = new Map<number, Reply>();
   /** The reply that is the conversation's last event, if the last event is a reply. */
   let lastReply: Reply | null = null;
+  /** The printout card that ends the conversation, if one does: shown from its start as a reply
+   * would be. */
+  let lastPrinted: HTMLElement | null = null;
 
   /** In an aside: whether its own first question has been shown; turns before it were copied
    * from the main conversation. */
@@ -1129,6 +1135,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     asideBegun = false;
     said.clear();
     printedCards.clear();
+    lastPrinted = null;
     first = start;
     next = start;
     if (lead && events[0]?.k !== "user") tail.continueTurn(lead);
@@ -1155,7 +1162,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       hear(ev, next);
       tail.add(ev, next++);
     }
-    if (events.length) lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
+    if (events.length) {
+      lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
+      lastPrinted = null;
+    }
     settleDelivered();
     renderPrinted();
     showEmpty();
@@ -1330,6 +1340,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       const card = printedCard(p);
       printedCards.set(p.id, card);
       (printedTurn(p.after)?.body ?? list).append(card);
+      if (p.after >= next) lastPrinted = card;
       placed = true;
       // The command itself, sent from here, is in the conversation now, as far as it goes.
       const typed = conn.delivered().filter((d) => d.pane === pane && sameText(d.text) === sameText(p.command));
@@ -1355,10 +1366,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         "div",
         { class: "printed-head" },
         h("code", { class: "printed-command" }, p.command),
-        h("span", { class: "printed-what" }, p.lines ? `${who} showed this on its screen only` : `${who} kept no reply; its screen may show one`),
+        h("span", { class: "printed-what" }, p.screen ? `${who} saved no reply; its screen after it:` : `${who} showed this on its screen only`),
         h("a", { class: "button", href: `#/term/${pane}` }, "Terminal"),
       ),
-      p.lines ? zoomBox(h("pre", { class: "panel-text" }, p.lines.join("\n")), scrollerOf) : null,
+      zoomBox(h("pre", { class: "panel-text" }, p.lines.join("\n")), scrollerOf),
     );
   }
 

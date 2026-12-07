@@ -62,7 +62,7 @@ export function sessionPage(chat: SessionChat) {
     h(
       "header",
       null,
-      h("button", { class: "icon", title: "Back to the chat", "aria-label": "Back to the chat", onclick: () => close() }, "‹"),
+      h("button", { class: "icon back", title: "Back to the chat", "aria-label": "Back to the chat", onclick: () => close() }, "‹"),
       h("div", { class: "titles" }, h("div", { class: "title" }, "Session"), title),
     ),
     body,

@@ -120,7 +120,7 @@ export function settingsView(root: HTMLElement): () => void {
   const header = h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, "Settings")),
   );
   const themeBox = h("div", { class: "choice-list" });

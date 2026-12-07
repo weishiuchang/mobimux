@@ -44,7 +44,7 @@ function header(title: string, back: () => void): HTMLElement {
   return h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", "aria-label": "Back", onclick: back }, "‹"),
+    h("button", { class: "icon back", title: "Back", "aria-label": "Back", onclick: back }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, title)),
   );
 }

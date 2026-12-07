@@ -30,7 +30,7 @@ export function newAsideView(root: HTMLElement, pane: string, at: number): () =>
   const header = h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", onclick: back }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: back }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, "New aside"), h("div", { class: "subtitle" }, about?.session ?? "")),
   );
   const bar = h("div", { class: "aside-bar" }, h("span", { class: "aside-bar-text" }, "Ask about this reply · the main conversation does not see this"));

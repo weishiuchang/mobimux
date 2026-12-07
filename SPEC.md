@@ -399,7 +399,8 @@ Every terminal, an agent's or a shell's, whoever started its session, is fitted 
 
 The agent's conversation as a chat, built for reading on a phone.
 
-The header holds back (‹), the session's name (a tap renames it) over the agent's own name for the
+The header holds back (‹; on every page a wide target, 60 px from the screen's edge, so a thumb
+reaching for it does not land on the session's name), the session's name (a tap renames it) over the agent's own name for the
 conversation, the context meter, ⚙ (the session page), and ⌨ to the terminal (for
 agents in tmux).
 
@@ -432,9 +433,10 @@ agents in tmux).
   its screen (pi's `/session` and `/hotkeys`, which pi tells no extension about) shows as a card
   in its place in the conversation: the command, "<agent> showed this on its screen only", what it
   printed (in a box that zooms and pans like a table), and **Terminal**. It is told once the
-  screen has been still 1.5 s (10 s at most). When what it printed cannot be told apart from the
-  rest of the screen (the agent redrew it), the card says "<agent> kept no reply; its screen may
-  show one". What the agent saves (Claude Code's "Unknown command", `/context`) shows as the
+  screen has been still 1.5 s (10 s at most), and the command has left the input box. When what
+  it printed cannot be told apart from the rest of the screen (pi redraws its screen and drops
+  what scrolled off, and a printout the same as the last one leaves the screen as it was), the
+  card says "<agent> saved no reply; its screen after it:" and shows what is above the input box. What the agent saves (Claude Code's "Unknown command", `/context`) shows as the
   conversation does, and a panel or question as above, with no card. As the agent kept it
   nowhere, mobimux keeps the last 5 per session until it restarts, and only for commands sent
   from mobimux, not typed at the terminal.
@@ -471,7 +473,7 @@ agents in tmux).
   scrolled up, also as things change size after they appear (suggestions above the composer,
   reply footers, pictures loading, the keyboard opening); scrolled up, it stays where it is. The header shows the agent's state.
   - **A long last reply shows from its start**: when the agent is done (no typing dots) and its
-    last reply is too long to fit on the screen, the view puts the reply's start at the top
+    last reply, or a printout after it (below), is too long to fit on the screen, the view puts the reply's start at the top
     instead of its end at the bottom, so it reads from the beginning: as the reply arrives, as the
     agent finishes, and when the chat is opened. It stays there until something comes after the
     reply (a new message, or the typing dots as the agent works again), which shows the bottom as
@@ -480,9 +482,9 @@ agents in tmux).
   anything in the conversation (a table's buttons included):
   - **⇈** (top right): the very start of the conversation, loading every earlier part first (it
     pulses meanwhile).
-  - **↑** (top right, under ⇈): the user's nearest prompt above the screen; each further press
-    goes to the one before, loading earlier parts as needed.
-  - **•** (bottom right, above ↓): the start of the message (a prompt or a reply) the top of the
+  - **↑** (top right, under ⇈): the user's nearest prompt (or command whose printout shows) above
+    the screen; each further press goes to the one before, loading earlier parts as needed.
+  - **•** (bottom right, above ↓): the start of the message (a prompt, a reply or a printout) the top of the
     screen is in, shown while that start is above the screen, for reading a long one from the
     beginning.
   - **↓** (bottom right, while scrolled up): the latest message.

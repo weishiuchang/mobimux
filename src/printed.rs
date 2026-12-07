@@ -28,8 +28,12 @@ pub const KEPT: usize = 5;
 pub struct Printed {
     pub id: u64,
     pub command: String,
-    /// What it printed; None when that could not be told apart (it redrew its screen).
-    pub lines: Option<Vec<String>>,
+    /// What it printed, or with `screen`, what its screen showed above its input box after.
+    pub lines: Vec<String>,
+    /// What it printed could not be told apart from the rest of its screen: an agent may redraw
+    /// its screen and drop what scrolled off (pi does), or print what it printed last time again
+    /// in its place.
+    pub screen: bool,
     /// How many events its conversation had: the printout comes after them.
     pub after: usize,
 }
@@ -87,6 +91,16 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
         return;
     };
     if agent.plugin.dialog(&screen).is_some() || agent.plugin.panel(&screen).is_some() {
+        tracing::info!(key, command, "printout: a panel or question shows instead");
+        return;
+    }
+    // Not taken in yet (the agent is busy, say): no reply to it either.
+    if agent
+        .plugin
+        .input_text(&screen)
+        .is_some_and(|input| screen::holds_prompt(&input, &command))
+    {
+        tracing::info!(key, command, "printout: still in the input box");
         return;
     }
     let plugin = agent.plugin.clone();
@@ -94,24 +108,39 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
     let unrecorded =
         tokio::task::spawn_blocking(move || unrecorded(plugin.transcript(), &path, offset)).await;
     let Ok(Some(after)) = unrecorded else {
+        tracing::info!(
+            key,
+            command,
+            "printout: the agent kept a reply in its conversation"
+        );
         return;
     };
     let (was, is): (Vec<&str>, Vec<&str>) = (before.text.lines().collect(), last.lines().collect());
-    let lines = match screen::printed_since(
+    let printed = screen::printed_since(
         screen::above_ruled_input(&was),
         screen::above_ruled_input(&is),
-    ) {
-        Some(lines) => {
-            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-            // Nothing printed and nothing kept: nothing to show.
-            let Some(lines) = screen::panel_lines(&lines) else {
+    )
+    .and_then(|lines| screen::panel_lines(&lines.iter().map(String::as_str).collect::<Vec<_>>()));
+    let (lines, whole) = match printed {
+        Some(lines) => (lines, false),
+        // Not told apart: the screen as it is, above the input box.
+        None => {
+            let shown: Vec<&str> = screen.lines().collect();
+            let Some(lines) = screen::panel_lines(screen::above_ruled_input(&shown)) else {
+                tracing::info!(key, command, "printout: nothing on the screen");
                 return;
             };
-            Some(lines)
+            (lines, true)
         }
-        None => None,
     };
-    app.add_printed(&key, command, lines, after);
+    tracing::info!(
+        key,
+        command,
+        lines = lines.len(),
+        screen = whole,
+        "printout: kept for the chat"
+    );
+    app.add_printed(&key, command, lines, whole, after);
 }
 
 /// Reads the conversation file with a fresh `parser`: the number of its events when it has none

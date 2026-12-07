@@ -43,7 +43,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
   const header = h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", onclick: () => (location.hash = meta?.agent ? `#/chat/${pane}` : "#/") }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = meta?.agent ? `#/chat/${pane}` : "#/") }, "‹"),
     h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && renameSession(pane, meta.session) }, title, subtitle),
     fitBtn,
     h("a", { class: "icon chat-link", hidden: true, title: "Chat", href: `#/chat/${pane}` }, "💬"),

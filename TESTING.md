@@ -274,13 +274,21 @@ agents, so no test costs money or touches the user's agents.
   `▔` line, with rules above not counting, the detailed transcript, a blank screen) and pi's
   pickers (each kind of key line, a counter, a picker in parts) against its input box, also
   holding a prompt about keys.
+- Printouts in the user's case, on a test server watching a private tmux server: a copy of a long
+  pi conversation, its window shrunk from 177 to 41 columns (pi then redraws and clears tmux's
+  history), `/session` sent from the chat twice: two cards, each the screen above the input box
+  (before, the second was taken for "nothing printed", as its screen was as before).
 - Printouts, on a test server watching a private tmux server with a real pi and a real Claude
   Code, each on a made-up two-message conversation (no prompt to a model; the Claude Code files are
   removed afterwards): pi's `/session` sent from the chat shows a card with "Session Info" and its
-  totals, no input box or footer, and nothing left below as sent; `/settings` is a panel and adds
-  no card; after a reload the card is still there. Claude Code's `/session` ("Unknown command",
+  totals, no input box or footer, and nothing left below as sent; sent again, printing the same, a
+second card; `/settings` is a panel and adds
+  no card; after a reload the cards are still there. On a 420 px tall screen, ↑ twice from the
+  bottom lands the first card (not the prompt above it), and from inside it • shows and lands its
+  top. Claude Code's `/session` ("Unknown command",
   which it saves) and `/context` show in the conversation with no card. Unit tests: what was
-  printed since (a changed last line, the last match, nothing new, redrawn, nothing before), what
+  printed since (a changed last line, the same printout twice, lines scrolled out of reach,
+  nothing new, redrawn, nothing before), what
   is above the input box, and whether a conversation file kept anything past a length (nothing, a
   line being written, a message).
 - Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`, a
@@ -365,6 +373,9 @@ agents, so no test costs money or touches the user's agents.
 
 ## Terminal
 
+- Header at 412 px wide (a stand-in Claude Code's chat): back is 60×48 from the screen's edge, the
+  session's name starts 6 px after it, a tap at 56 px (past the old 40 px button) is back, and
+  back goes home. No page errors.
 - Terminal key bar at 412 px wide (the stand-in release session in terminal mode): all ten keys
   on screen, each at least 34 px wide, ⏎ and ⌨ drawn large; ⏎ presses. Before, ⏎ and ⌨ were past
   the right edge.

@@ -83,6 +83,14 @@ pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &st
     }
     // A command may print what its agent keeps nowhere: the screen before it, to tell.
     let before = crate::printed::before(&rec, text).await;
+    if text.starts_with('/') {
+        tracing::info!(
+            key,
+            command = text,
+            watched = before.is_some(),
+            "typing a command"
+        );
+    }
     let sent = async {
         rec.server.paste(&rec.info.pane_id, text).await?;
         tokio::time::sleep(Duration::from_millis(150)).await;

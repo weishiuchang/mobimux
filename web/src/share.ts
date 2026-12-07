@@ -54,7 +54,7 @@ export function shareView(root: HTMLElement): () => void {
     h(
       "header",
       null,
-      h("button", { class: "icon", title: "Cancel", onclick: () => void forgetShared().then(() => (location.hash = "#/")) }, "‹"),
+      h("button", { class: "icon back", title: "Cancel", onclick: () => void forgetShared().then(() => (location.hash = "#/")) }, "‹"),
       h("div", { class: "titles" }, h("div", { class: "title" }, "Share to an agent")),
     ),
     h("div", { class: "page" }, what, list),

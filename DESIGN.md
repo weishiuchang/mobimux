@@ -366,14 +366,19 @@ input box: both plugins' `input_text` and Claude Code's `footer` give none while
 **Printouts** (`printed.rs`): before `actions::prompt` types text starting with `/` to an agent
 whose conversation file mobimux reads, it keeps the pane's last 2000 lines (`recent_text`:
 `capture-pane -p -J -S -2000`) and the file's length. After typing, a task reads the pane every
-0.5 s until it has not changed for 1.5 s (10 s at most). It gives up when the screen shows a
-`dialog` or `panel`, or when the file, read whole with a fresh `Transcript` (`unrecorded`), has
+0.5 s until it has not changed for 1.5 s (10 s at most), logging what it decides. It gives up
+when the screen shows a `dialog` or `panel`, or the input box still holds the command, or when the
+file, read whole with a fresh `Transcript` (`unrecorded`), has
 more events, or another epoch, past the line the old length fell in. Otherwise
 `screen::printed_since` compares what lies above the input box (`above_ruled_input`) before and
-after: it finds the last 6 lines before (allowing for up to 4 changed last lines, such as a notice)
-in what is there now, and takes what follows, cut to size by `panel_lines`; nothing printed means
-no printout, the end not found means a printout without lines. `App::add_printed` keeps the last
-5 per pane (`Printed`: id, command, lines, `after` = the conversation's event count) until the
+after: what was there before lines up with the start of what is there now once as few of its
+first lines as can be are dropped (those that scrolled out of reach; allowing for up to 4 changed
+last lines, such as a notice), so a printout the same as the last one still counts, and what
+follows it is the printout, cut to size by `panel_lines`. When that finds nothing (pi redraws its
+screen and clears the history, so a printout the same as the last one leaves the screen as it
+was) or does not line up, the printout is the visible screen above the input box, marked
+`screen`; with nothing there, there is none. `App::add_printed` keeps the last
+5 per pane (`Printed`: id, command, lines, `screen`, `after` = the conversation's event count) until the
 pane is gone or mobimux restarts; `chat.meta` carries them as `printed` (empty for subagents). The
 page (`renderPrinted`) puts each card at the end of the turn holding event `after - 1` (the last
 turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
@@ -888,20 +893,21 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
-  and • while `bubbleAtTop` finds a bubble starting above the view (two `elementFromPoint` probes at
+  and • while `bubbleAtTop` finds a bubble or printout starting above the view (two `elementFromPoint` probes at
   the view's top edge: left, for replies, and right of centre, clear of the up jumps, for prompts).
   ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
   scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5, with no
   transition; every scroll removes `.idle`, reads the computed opacity (so the style applies .5) and
   adds it back: opacity .1 with a 2 s transition, so the fade starts at once. `land` puts a message
-  `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` above
-  the view, • the bubble found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
+  `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` or
+  `.printed` (`PROMPTS`) above the view, • the bubble or printout found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
   (cubic) over 220 ms plus 1 ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a
   touch or wheel on the scroller cancels it, a new jump first finishes it (`finishGlide`), and
   `prepend` shifts its ends by the height added. Following new messages stays instant
   (`scrollToBottom`), except a long last reply: `showEnd` (from `reset`, from `append` while
-  `following()`, and as the typing dots hide while following) lands `lastReply` (set when a batch
-  ends on an assistant event) at the top as `land` does, gliding (at once from `reset`), when the
+  `following()`, and as the typing dots hide while following) lands `lastPrinted` (a printout card
+  placed after every event, cleared by the next batch), else `lastReply` (set when a batch ends on
+  an assistant event), at the top as `land` does, gliding (at once from `reset`), when the
   typing dots are hidden and that top is above the bottom-most scroll; it then holds it as `parked`,
   which `following()` counts as at the bottom, so the next append or the dots showing again go to
   the bottom. A touch or wheel on the scroller, or any scroll to the bottom, lets it go. Each scroll

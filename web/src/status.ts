@@ -25,7 +25,7 @@ export function statusView(root: HTMLElement): () => void {
   const header = h(
     "header",
     null,
-    h("button", { class: "icon", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, "Connection status")),
   );
   const conCard = h("section", { class: "card" });

@@ -276,8 +276,10 @@ export interface Queued {
 export interface Printed {
   id: number;
   command: string;
-  /** What it printed; null when that could not be told apart from the rest of its screen. */
-  lines: string[] | null;
+  /** What it printed, or with `screen`, what its screen showed above its input box after. */
+  lines: string[];
+  /** What it printed could not be told apart from the rest of its screen. */
+  screen: boolean;
   /** How many events its conversation had: the printout comes after them. */
   after: number;
 }

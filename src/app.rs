@@ -177,7 +177,8 @@ impl App {
         &self,
         key: &str,
         command: String,
-        lines: Option<Vec<String>>,
+        lines: Vec<String>,
+        screen: bool,
         after: usize,
     ) {
         let id = self.next_printed.fetch_add(1, Ordering::Relaxed);
@@ -187,6 +188,7 @@ impl App {
             id,
             command,
             lines,
+            screen,
             after,
         });
         let over = kept.len().saturating_sub(crate::printed::KEPT);

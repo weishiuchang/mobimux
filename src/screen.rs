@@ -257,13 +257,14 @@ pub fn above_ruled_input<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
     }
 }
 
-/// How many lines at the end of what was there before must be found again to tell what came after
-/// them, and how many of its last lines may have changed meanwhile (a spinner, a notice).
-const ANCHOR_LINES: usize = 6;
-const ANCHOR_SLACK: usize = 4;
+/// How many of the last lines of what was there before may have changed since (a spinner, a
+/// notice) and still be told apart from a redraw.
+const CHANGED_LINES: usize = 4;
 
-/// The lines `after` has below what `before` ended with: what was printed since. None when the end
-/// of `before` is not found in `after` (the agent redrew it, or it scrolled out of reach).
+/// The lines `after` has below what `before` had: what was printed since. Lines may have scrolled
+/// out of the top of `before` meanwhile, so `before` lines up with the start of `after` once its
+/// first lines are dropped: as few as can be, so a printout the same as the one before still
+/// counts. None when it does not line up (the agent redrew its screen).
 pub fn printed_since(before: &[&str], after: &[&str]) -> Option<Vec<String>> {
     let trim = |ls: &[&str]| -> Vec<String> {
         let end = ls
@@ -273,23 +274,16 @@ pub fn printed_since(before: &[&str], after: &[&str]) -> Option<Vec<String>> {
         ls[..end].iter().map(|l| l.trim_end().to_string()).collect()
     };
     let (before, after) = (trim(before), trim(after));
-    if before.is_empty() {
-        return Some(after);
-    }
-    for slack in 0..=ANCHOR_SLACK.min(before.len() - 1) {
-        let end = before.len() - slack;
-        let anchor = &before[end.saturating_sub(ANCHOR_LINES)..end];
-        if anchor.iter().all(|l| l.trim().is_empty()) {
-            continue;
-        }
-        if let Some(at) = (0..=after.len().saturating_sub(anchor.len()))
-            .rev()
-            .find(|&i| after[i..].starts_with(anchor))
-        {
-            return Some(after[at + anchor.len()..].to_vec());
+    for changed in 0..=CHANGED_LINES.min(before.len()) {
+        let kept = &before[..before.len() - changed];
+        for dropped in 0..kept.len() {
+            let rest = &kept[dropped..];
+            if rest.iter().any(|l| !l.trim().is_empty()) && after.starts_with(rest) {
+                return Some(after[rest.len()..].to_vec());
+            }
         }
     }
-    None
+    before.is_empty().then_some(after)
 }
 
 /// What sits below an input box drawn between horizontal rules: an agent's mode, notices (such as
@@ -327,6 +321,7 @@ mod tests {
 
     #[test]
     fn tells_what_was_printed_since() {
+        let own = |ls: &[&str]| ls.iter().map(|l| l.to_string()).collect::<Vec<_>>();
         let before = ["old reply", "  more of it", "", "✻ idle tip"];
         // Printed below, with the tip just above the box replaced.
         let after = [
@@ -339,28 +334,27 @@ mod tests {
         ];
         assert_eq!(
             printed_since(&before, &after),
-            Some(vec![" Session Info".to_string(), " Total: 0".to_string()])
+            Some(own(&[" Session Info", " Total: 0"]))
         );
-        // The same lines earlier on: the last place counts.
-        let after = [
-            "old reply",
-            "  more of it",
-            "x",
-            "old reply",
-            "  more of it",
-            "",
-            "new",
-        ];
+        // The same printout as the one before it.
+        let before = ["reply", "Info", "Total: 1"];
+        let after = ["reply", "Info", "Total: 1", "Info", "Total: 1"];
         assert_eq!(
-            printed_since(&before[..2], &after),
-            Some(vec!["".to_string(), "new".to_string()])
+            printed_since(&before, &after),
+            Some(own(&["Info", "Total: 1"]))
+        );
+        // Its first lines scrolled out of reach meanwhile.
+        let after = ["Total: 1", "Info", "Total: 1"];
+        assert_eq!(
+            printed_since(&before, &after),
+            Some(own(&["Info", "Total: 1"]))
         );
         // Nothing new.
         assert_eq!(printed_since(&before, &before), Some(Vec::new()));
-        // Redrawn: the end of before is gone.
+        // Redrawn: it does not line up.
         assert_eq!(printed_since(&before, &["something else"]), None);
         // Nothing before: all of after.
-        assert_eq!(printed_since(&[""], &["a"]), Some(vec!["a".to_string()]));
+        assert_eq!(printed_since(&[""], &["a"]), Some(own(&["a"])));
     }
 
     #[test]
