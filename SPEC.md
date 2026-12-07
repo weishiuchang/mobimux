@@ -494,8 +494,8 @@ agents in tmux).
   - Token counts are short ("5.4k", "352k", "1.21M"), and short times leave out empty units ("9s").
   - **What these mean**, folded until tapped, explains the figures: each request sends the whole
     conversation again, so Sent is large and mostly cheap cache reads; how the agent's records are
-    counted (pi's every branch); and that it is an estimate, since requests the agent makes on its
-    own, and subagents' work, may be missing.
+    counted (every branch); and that it is an estimate, since requests the agent makes on its own,
+    and subagents' work, may be missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
@@ -504,7 +504,9 @@ agents in tmux).
   is not working, and works the same in Claude Code's vim mode, which it leaves INSERT mode for
   and puts back in after.
 - **History**: the whole conversation is available by scrolling up, loaded as the user goes.
-- **Branches**: for agents whose conversations branch (pi), chat shows the branch the agent is on.
+- **Branches**: when the user goes back and edits an earlier prompt (pi and Claude Code both allow
+  it), chat shows the conversation the agent is now on, not the abandoned one; the same prompt sent
+  twice shows twice, and a prompt sent while the agent works shows as typed.
 
 ### Wide content and gestures
 

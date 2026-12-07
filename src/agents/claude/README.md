@@ -19,13 +19,24 @@ files and screen; the plugin contract is in [../README.md](../README.md).
 - **State**: `status` in the session file (`busy` and similar are working; `needs_user` and
   similar are asking; `idle` and `shell`, idle with a background shell or task running, are
   idle), plus the screen for dialogs.
-- **Transcript**: `user`, `assistant`, and `system` records; `isMeta` and `isCompactSummary` records
-  are hidden; `system-reminder` blocks are stripped; slash commands and their output become notes;
-  `isApiErrorMessage` assistant records become `error` events.
-  Messages also appear as `api-request-blob` records (each distinct message of a model request,
-  stored once), and after some compactions only there. Every content block is keyed (tool call and
-  result by id, text and thinking by content), so a block shown from one kind of record is never
-  shown again from the other.
+- **Transcript**: a tree of records, each with a `uuid` and its parent's (`parentUuid`; a
+  compaction's boundary has none and names `logicalParentUuid` instead). Shown: `user`, `assistant`
+  and `system` records, and `attachment` records of type `queued_command` (a prompt sent while the
+  agent works, `origin.kind` `human`, or a background task's notice, as given to the model);
+  `isMeta` and `isCompactSummary` records are hidden; `system-reminder` blocks are stripped; slash
+  commands and their output become notes; `isApiErrorMessage` assistant records become `error`
+  events. Nothing is matched by its text, so a prompt sent again shows again. The conversation is
+  the branch that ends at the newest record. Going back to edit a prompt writes the new one beside
+  the old (same parent; back to the start, a new root), and the abandoned branch stays in the file.
+  A reply's blocks are records one after another, but calls made together hang off one another as
+  siblings with their results, so beside the branch the conversation holds the other records of a
+  shown reply (its message id) and records of nothing but results of shown calls. Each record is
+  decided as it comes: it extends the conversation (its parent is shown and has no shown child yet),
+  joins it as above, or starts it over from itself (`rebuild`, which bumps `epoch` only when what
+  was shown is not where the new conversation starts). In 36 real transcripts, rebuilds happen only
+  at real forks (at most 4 in 6,087 records; read in 154 ms). `api-request-blob` records (each
+  distinct message of a model request, stored once) are not read: every message in them is also a
+  record.
 - **Background tasks** (`tasks.rs`): from the transcript, read on from where the last look stopped
   (12 MB in about 20 ms the first time), parsing only lines that may concern a task. A `Bash` call
   whose result has `toolUseResult.backgroundTaskId` (run in the background, or sent there with

@@ -178,6 +178,15 @@ agents, so no test costs money or touches the user's agents.
   but does not size the context, a compaction's `postTokens` sizes it, and context windows by model
   name; pi's totals count every branch once while the context follows the shown branch and is
   unknown after a compaction.
+- Claude Code's transcript tree (unit tests): the same prompt twice shows twice; an edited prompt
+  replaces the branch it left (and a new root starts over), bumping `epoch`; calls made together
+  show with all their results, without a bump; prompts sent while it works and task notices from
+  `queued_command` records; a compaction keeps what came before. On the user's real transcripts
+  (a scratch test, not committed): reading record by record ends where a full rebuild from the
+  newest record does, in every file, and against the reader that matched by text, every
+  difference was checked: repeated prompts now show, abandoned versions of edited prompts and
+  Claude Code's own text ("Tool loaded.", skill bodies) no longer do, and mid-turn prompts show as
+  typed rather than wrapped in "The user sent a new message while you were working".
 
 ## Talking to the agent
 

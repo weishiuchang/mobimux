@@ -259,14 +259,14 @@ compaction until a reply says; each plugin counts `compactions` as it reads one 
 on any branch). `turns`, `working_secs`, `turn` and `previous_turn` come from `Turns`
 (`agents/events.rs`), which each plugin feeds every record's time (its top-level `timestamp`, read
 by `utc_millis`, a dependency-free RFC 3339 UTC parser, or None) and the events it added, with the
-usage after it (after the record's reply has set the context); pi feeds each entry once, whatever
-branch it is on. A new `User` event finishes the turn under way, adding its time to the finished
-turns' and keeping it as `previous_turn`, and starts one from the time, token total, request count,
-context and cost then; any other event moves the turn's end (or, with no time on its prompt, its
-start); records that add nothing do not. So `TurnUsage {requests, tokens, context_from, context_to,
-secs, cost}` (null before a prompt) is what a turn's requests added (pi's on every branch), its
-context from the one it began with (null before the first reply or just after a compaction) to the
-latest reply's, and its time from its prompt to its last event. The view sends it as
+usage after it (after the record's reply has set the context); pi and Claude Code feed each record
+once, whatever branch it is on. A new `User` event finishes the turn under way, adding its time to
+the finished turns' and keeping it as `previous_turn`, and starts one from the time, token total,
+request count, context and cost then; any other event moves the turn's end (or, with no time on its
+prompt, its start); records that add nothing do not. So `TurnUsage {requests, tokens, context_from,
+context_to, secs, cost}` (null before a prompt) is what a turn's requests added (on every branch),
+its context from the one it began with (null before the first reply or just after a compaction) to
+the latest reply's, and its time from its prompt to its last event. The view sends it as
 `chat.usage` whenever it changes.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC
@@ -1138,5 +1138,4 @@ Designs for SPEC's Not yet items.
 - pi locate without the companion extension: how often is the heuristic certain in practice?
 - Claude Code subagents of subagents (`spawnDepth` > 1): nest in the tree, or flatten?
 - Agent Teams (`~/.claude/teams/`): teammates as subagents, or their own rows?
-- Claude Code's `api-request-blob` records: whether the last answer of a turn reaches a blob before
-  the next prompt when no regular record is written.
+

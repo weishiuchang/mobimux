@@ -1,8 +1,6 @@
 //! Claude Code's transcript.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use serde_json::Value;
 
@@ -12,19 +10,29 @@ use crate::agents::kit::{
 };
 use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
 
-/// How the summary that replaces a compacted conversation begins.
-const COMPACT_SUMMARY_START: &str = "This session is being continued from a previous conversation";
-
-/// Reads Claude Code's JSONL transcript. It only ever grows, so events are appended.
+/// Reads Claude Code's JSONL transcript: a tree of records, each naming its parent
+/// (`parentUuid`; a compaction's boundary, `logicalParentUuid`). The conversation is the branch
+/// that ends at the newest record: going back and editing a prompt starts another branch, and the
+/// abandoned one stays in the file. A reply that calls several tools at once is itself a small
+/// tree: its blocks and their results hang off one another as siblings, so they belong to the
+/// conversation beside the branch.
 ///
-/// Messages come as `user` and `assistant` records, and also as `api-request-blob` records: the
-/// messages of each request to the model, stored once per distinct content. Some stretches of a
-/// transcript (after some compactions) hold only the blobs. A block already shown from either
-/// kind of record is not shown again.
+/// Each record is decided as it comes: one that extends the conversation (its parent is shown and
+/// has no shown child yet) or joins it (more of a shown reply, or results of shown calls) is
+/// appended; any other starts the conversation over from it (`rebuild`).
 #[derive(Default)]
 pub struct ClaudeTranscript {
     events: Vec<Ev>,
-    seen: HashSet<u64>,
+    records: HashMap<String, Record>,
+    /// Record ids in file order.
+    order: Vec<String>,
+    /// The records shown, the parents of shown records, and the shown replies (by message id)
+    /// and tool calls: what a new record is checked against.
+    shown: HashSet<String>,
+    shown_parents: HashSet<String>,
+    shown_replies: HashSet<String>,
+    shown_calls: HashSet<String>,
+    epoch: u64,
     /// Each reply's tokens by its message id: a reply's blocks come as several records, each
     /// repeating the usage so far.
     replies: HashMap<String, Tokens>,
@@ -38,12 +46,15 @@ pub struct ClaudeTranscript {
     ai_title: Option<String>,
 }
 
-/// Where a message came from: a blob may repeat what a record showed, so a blob shows only what
-/// is new, and its user messages carry no flags to tell prompts from Claude Code's own text.
-#[derive(Clone, Copy, PartialEq)]
-enum Source {
-    Record,
-    Blob,
+/// One record of the tree.
+struct Record {
+    parent: Option<String>,
+    events: Vec<Ev>,
+    /// The reply it is part of (an assistant record's message id), and the calls it makes.
+    reply: Option<String>,
+    calls: Vec<String>,
+    /// The calls whose results it holds, when it holds nothing else.
+    results: Vec<String>,
 }
 
 impl Transcript for ClaudeTranscript {
@@ -51,11 +62,79 @@ impl Transcript for ClaudeTranscript {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let before = self.events.len();
-        self.take(&v);
+        match str_field(&v, "type") {
+            Some("custom-title") => {
+                self.custom_title = str_field(&v, "customTitle").map(str::to_string);
+                return;
+            }
+            Some("ai-title") => {
+                self.ai_title = str_field(&v, "aiTitle").map(str::to_string);
+                return;
+            }
+            Some("assistant") => {
+                let side = v.get("isSidechain").and_then(Value::as_bool) == Some(true);
+                self.count(&v, side);
+            }
+            Some("system") if str_field(&v, "subtype") == Some("compact_boundary") => {
+                self.usage.compactions += 1;
+                self.usage.context = v
+                    .get("compactMetadata")
+                    .and_then(|m| m.get("postTokens"))
+                    .and_then(Value::as_u64);
+            }
+            _ => {}
+        }
+        let events = record_events(&v);
+        // Every branch was paid for and worked on: its turns count.
         let at = str_field(&v, "timestamp").and_then(utc_millis);
-        self.turns.saw(at, &self.events[before..], &self.usage);
+        self.turns.saw(at, &events, &self.usage);
         self.turns.fill(&mut self.usage);
+        // A record without an id has no place in the tree: it goes on the end.
+        let Some(id) = str_field(&v, "uuid").map(str::to_string) else {
+            self.events.extend(events);
+            return;
+        };
+        if self.records.contains_key(&id) {
+            return;
+        }
+        let message = v.get("message");
+        let content = message.and_then(|m| m.get("content"));
+        let assistant = str_field(&v, "type") == Some("assistant");
+        let record = Record {
+            parent: str_field(&v, "parentUuid")
+                .or(str_field(&v, "logicalParentUuid"))
+                .map(str::to_string),
+            events,
+            reply: assistant
+                .then(|| message.and_then(|m| str_field(m, "id")).map(str::to_string))
+                .flatten(),
+            calls: if assistant {
+                block_ids(content, "tool_use", "id")
+            } else {
+                Vec::new()
+            },
+            results: if str_field(&v, "type") == Some("user") {
+                only_results(content)
+            } else {
+                Vec::new()
+            },
+        };
+        let extends = match record.parent.as_deref() {
+            Some(p) if self.records.contains_key(p) => {
+                self.shown.contains(p) && (!self.shown_parents.contains(p) || self.joins(&record))
+            }
+            // A parent the file does not hold: the record goes on from there.
+            Some(_) => true,
+            // A root starts the conversation, or, after one, starts it over (back to the start).
+            None => self.shown.is_empty(),
+        };
+        self.records.insert(id.clone(), record);
+        self.order.push(id.clone());
+        if extends {
+            self.show(&id);
+        } else {
+            self.rebuild(&id);
+        }
     }
 
     fn events(&self) -> &[Ev] {
@@ -63,7 +142,7 @@ impl Transcript for ClaudeTranscript {
     }
 
     fn epoch(&self) -> u64 {
-        0
+        self.epoch
     }
 
     fn usage(&self) -> &Usage {
@@ -79,60 +158,59 @@ impl Transcript for ClaudeTranscript {
 }
 
 impl ClaudeTranscript {
-    /// Takes one record of the file.
-    fn take(&mut self, v: &Value) {
-        let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
-        if str_field(v, "type") == Some("assistant") {
-            self.count(v, flag("isSidechain"));
+    /// Whether a record belongs beside a shown one: more blocks of a shown reply, or the results
+    /// of shown calls.
+    fn joins(&self, r: &Record) -> bool {
+        r.reply
+            .as_ref()
+            .is_some_and(|m| self.shown_replies.contains(m))
+            || (!r.results.is_empty() && r.results.iter().all(|c| self.shown_calls.contains(c)))
+    }
+
+    /// Adds a record to the conversation.
+    fn show(&mut self, id: &str) {
+        let r = &self.records[id];
+        self.events.extend(r.events.iter().cloned());
+        if let Some(p) = &r.parent {
+            self.shown_parents.insert(p.clone());
         }
-        let content = v.get("message").and_then(|m| m.get("content"));
-        match str_field(v, "type") {
-            Some("user") if flag("isMeta") || flag("isCompactSummary") => {
-                // Claude Code's own text: never shown, nor its copy in a blob. A compaction shows
-                // as its boundary record.
-                if let Some(c) = content {
-                    self.mark_seen(c);
-                }
+        if let Some(m) = &r.reply {
+            self.shown_replies.insert(m.clone());
+        }
+        self.shown_calls.extend(r.calls.iter().cloned());
+        self.shown.insert(id.to_string());
+    }
+
+    /// Shows the conversation that ends at `leaf`: its branch back to the root, and in file
+    /// order what joins it. Only a conversation that is no longer what was shown, followed by
+    /// more, is a new one (`epoch`).
+    fn rebuild(&mut self, leaf: &str) {
+        let mut branch = HashSet::new();
+        let mut at = Some(leaf.to_string());
+        while let Some(id) = at {
+            let Some(r) = self.records.get(&id) else {
+                break;
+            };
+            if !branch.insert(id) {
+                break; // a cycle; never loop forever on a damaged file
             }
-            Some("user") => self.user(content, Source::Record),
-            Some("assistant") if flag("isApiErrorMessage") => {
-                let text = content_text(content.unwrap_or(&Value::Null));
-                if !text.trim().is_empty() {
-                    self.events.push(Ev::Error {
-                        text: api_error(&text),
-                    });
-                }
+            at = r.parent.clone();
+        }
+        let before = std::mem::take(&mut self.events);
+        self.shown.clear();
+        self.shown_parents.clear();
+        self.shown_replies.clear();
+        self.shown_calls.clear();
+        for id in std::mem::take(&mut self.order) {
+            let r = &self.records[&id];
+            let joins = r.parent.as_ref().is_some_and(|p| self.shown.contains(p)) && self.joins(r);
+            if branch.contains(&id) || joins {
+                self.show(&id);
             }
-            Some("assistant") => self.assistant(content),
-            Some("custom-title") => {
-                self.custom_title = str_field(v, "customTitle").map(str::to_string);
-            }
-            Some("ai-title") => self.ai_title = str_field(v, "aiTitle").map(str::to_string),
-            Some("api-request-blob") => {
-                let message = v.get("message");
-                match message.and_then(|m| str_field(m, "role")) {
-                    Some("user") => self.user(content, Source::Blob),
-                    Some("assistant") => self.assistant(content),
-                    _ => {}
-                }
-            }
-            Some("system") => match str_field(v, "subtype") {
-                Some("compact_boundary") => {
-                    self.usage.compactions += 1;
-                    self.usage.context = v
-                        .get("compactMetadata")
-                        .and_then(|m| m.get("postTokens"))
-                        .and_then(Value::as_u64);
-                    self.status("Conversation compacted")
-                }
-                Some("local_command") | Some("informational") => {
-                    if let Some(text) = str_field(v, "content") {
-                        self.user_text(text);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
+            self.order.push(id);
+        }
+        if !self.events.starts_with(&before) {
+            self.epoch += 1;
         }
     }
 
@@ -200,139 +278,159 @@ fn window(model: &str, requested: Option<&str>) -> Option<u64> {
     })
 }
 
-/// Identifies a content block, to show it only once.
-fn block_key(b: &Value) -> Option<u64> {
-    let mut h = DefaultHasher::new();
-    match str_field(b, "type")? {
-        "tool_use" => ("u", str_field(b, "id")?).hash(&mut h),
-        "tool_result" => ("r", str_field(b, "tool_use_id")?).hash(&mut h),
-        "text" => ("x", str_field(b, "text")?.trim()).hash(&mut h),
-        "thinking" => ("t", str_field(b, "signature").or(str_field(b, "thinking"))?).hash(&mut h),
-        _ => return None,
-    }
-    Some(h.finish())
+/// The ids in a message's blocks of one kind: `tool_use` ids, or `tool_result` call ids.
+fn block_ids(content: Option<&Value>, kind: &str, key: &str) -> Vec<String> {
+    blocks(content)
+        .iter()
+        .filter(|b| str_field(b, "type") == Some(kind))
+        .filter_map(|b| str_field(b, key).map(str::to_string))
+        .collect()
 }
 
-fn blocks(content: &Value) -> Vec<Value> {
+/// The calls whose results a user message holds, when it holds only results.
+fn only_results(content: Option<&Value>) -> Vec<String> {
+    let all = blocks(content);
+    if all.is_empty()
+        || all
+            .iter()
+            .any(|b| str_field(b, "type") != Some("tool_result"))
+    {
+        return Vec::new();
+    }
+    block_ids(content, "tool_result", "tool_use_id")
+}
+
+fn blocks(content: Option<&Value>) -> Vec<Value> {
     match content {
-        Value::String(s) => vec![serde_json::json!({"type": "text", "text": s})],
-        Value::Array(a) => a.clone(),
+        Some(Value::String(s)) => vec![serde_json::json!({"type": "text", "text": s})],
+        Some(Value::Array(a)) => a.clone(),
         _ => Vec::new(),
     }
 }
 
-impl ClaudeTranscript {
-    /// Records the blocks as shown, and says whether this one is new.
-    fn first_time(&mut self, b: &Value) -> bool {
-        block_key(b).is_none_or(|k| self.seen.insert(k))
-    }
-
-    fn mark_seen(&mut self, content: &Value) {
-        for b in blocks(content) {
-            self.first_time(&b);
-        }
-    }
-
-    fn user(&mut self, content: Option<&Value>, source: Source) {
-        let Some(content) = content else {
-            return;
-        };
-        for b in blocks(content) {
-            if !self.first_time(&b) {
-                continue;
+/// What one record shows.
+fn record_events(v: &Value) -> Vec<Ev> {
+    let mut out = Vec::new();
+    let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
+    let content = v.get("message").and_then(|m| m.get("content"));
+    match str_field(v, "type") {
+        // Claude Code's own text; a compaction shows as its boundary record.
+        Some("user") if flag("isMeta") || flag("isCompactSummary") => {}
+        Some("user") => user(&mut out, content),
+        Some("assistant") if flag("isApiErrorMessage") => {
+            let text = content_text(content.unwrap_or(&Value::Null));
+            if !text.trim().is_empty() {
+                out.push(Ev::Error {
+                    text: api_error(&text),
+                });
             }
-            match str_field(&b, "type") {
-                Some("text") => {
-                    let text = str_field(&b, "text").unwrap_or("");
-                    // A compaction shows as its boundary record, not as its summary.
-                    if source == Source::Record || !text.starts_with(COMPACT_SUMMARY_START) {
-                        self.user_text(text);
-                    }
+        }
+        Some("assistant") => assistant(&mut out, content),
+        // A prompt sent while the agent worked, or a background task's notice, as it was given
+        // to the model.
+        Some("attachment") => {
+            let a = v.get("attachment");
+            if a.and_then(|a| str_field(a, "type")) == Some("queued_command") {
+                user(&mut out, a.and_then(|a| a.get("prompt")));
+            }
+        }
+        Some("system") => match str_field(v, "subtype") {
+            Some("compact_boundary") => status(&mut out, "Conversation compacted"),
+            Some("local_command") | Some("informational") => {
+                if let Some(text) = str_field(v, "content") {
+                    user_text(&mut out, text);
                 }
-                Some("tool_result") => self.events.push(result(
-                    str_field(&b, "tool_use_id").unwrap_or(""),
-                    b.get("content").unwrap_or(&Value::Null),
-                    b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                )),
-                Some("image") => self.status("[image]"),
-                _ => {}
             }
+            _ => {}
+        },
+        _ => {}
+    }
+    out
+}
+
+fn user(out: &mut Vec<Ev>, content: Option<&Value>) {
+    for b in blocks(content) {
+        match str_field(&b, "type") {
+            Some("text") => user_text(out, str_field(&b, "text").unwrap_or("")),
+            Some("tool_result") => out.push(result(
+                str_field(&b, "tool_use_id").unwrap_or(""),
+                b.get("content").unwrap_or(&Value::Null),
+                b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+            )),
+            Some("image") => status(out, "[image]"),
+            _ => {}
         }
     }
+}
 
-    fn assistant(&mut self, content: Option<&Value>) {
-        let Some(Value::Array(blocks)) = content else {
-            return;
-        };
-        for b in blocks {
-            if !self.first_time(b) {
-                continue;
-            }
-            match str_field(b, "type") {
-                Some("text") => {
-                    let text = str_field(b, "text").unwrap_or("").trim();
-                    if !text.is_empty() {
-                        self.events.push(Ev::Assistant {
-                            text: text.to_string(),
-                        });
-                    }
+fn assistant(out: &mut Vec<Ev>, content: Option<&Value>) {
+    for b in blocks(content) {
+        match str_field(&b, "type") {
+            Some("text") => {
+                let text = str_field(&b, "text").unwrap_or("").trim();
+                if !text.is_empty() {
+                    out.push(Ev::Assistant {
+                        text: text.to_string(),
+                    });
                 }
-                Some("thinking") => {
-                    let text = str_field(b, "thinking").unwrap_or("").trim();
-                    if !text.is_empty() {
-                        self.events.push(Ev::Thinking {
-                            text: truncate(text, 6000),
-                        });
-                    }
-                }
-                Some("tool_use") => self.events.push(tool_event(b)),
-                _ => {}
             }
+            Some("thinking") => {
+                let text = str_field(&b, "thinking").unwrap_or("").trim();
+                if !text.is_empty() {
+                    out.push(Ev::Thinking {
+                        text: truncate(text, 6000),
+                    });
+                }
+            }
+            Some("tool_use") => out.push(tool_event(&b)),
+            _ => {}
         }
     }
+}
 
-    fn status(&mut self, text: &str) {
-        let text = text.trim();
-        if !text.is_empty() {
-            self.events.push(Ev::Status {
-                text: truncate(text, 1500),
-            });
-        }
-    }
-
-    /// User text carries Claude Code's markup for slash commands and their output.
-    fn user_text(&mut self, raw: &str) {
-        let text = strip_tag_blocks(raw, "system-reminder");
-        let text = text.trim();
-        if text.is_empty() || text.starts_with("<local-command-caveat>") {
-            return;
-        }
-        if let Some(name) = tag_inner(text, "command-name") {
-            let args = tag_inner(text, "command-args").unwrap_or("");
-            let shown = format!("{} {}", name.trim(), args.trim());
-            self.events.push(Ev::User {
-                text: shown.trim().to_string(),
-            });
-            return;
-        }
-        if let Some(out) = tag_inner(text, "local-command-stdout") {
-            self.status(&strip_ansi(out));
-            return;
-        }
-        if text.starts_with("<task-notification>") {
-            let summary = tag_inner(text, "summary").unwrap_or("Background task update");
-            self.status(summary);
-            return;
-        }
-        // `[Request interrupted by user]`, or `… for tool use]`.
-        if text.starts_with("[Request interrupted") {
-            self.status(INTERRUPTED);
-            return;
-        }
-        self.events.push(Ev::User {
-            text: text.to_string(),
+fn status(out: &mut Vec<Ev>, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        out.push(Ev::Status {
+            text: truncate(text, 1500),
         });
     }
+}
+
+/// User text carries Claude Code's markup for slash commands and their output.
+fn user_text(out: &mut Vec<Ev>, raw: &str) {
+    let text = strip_tag_blocks(raw, "system-reminder");
+    let text = text.trim();
+    if text.is_empty() || text.starts_with("<local-command-caveat>") {
+        return;
+    }
+    if let Some(name) = tag_inner(text, "command-name") {
+        let args = tag_inner(text, "command-args").unwrap_or("");
+        let shown = format!("{} {}", name.trim(), args.trim());
+        out.push(Ev::User {
+            text: shown.trim().to_string(),
+        });
+        return;
+    }
+    if let Some(stdout) = tag_inner(text, "local-command-stdout") {
+        status(out, &strip_ansi(stdout));
+        return;
+    }
+    if text.starts_with("<task-notification>") {
+        status(
+            out,
+            tag_inner(text, "summary").unwrap_or("Background task update"),
+        );
+        return;
+    }
+    // `[Request interrupted by user]`, or `… for tool use]`.
+    if text.starts_with("[Request interrupted") {
+        status(out, INTERRUPTED);
+        return;
+    }
+    out.push(Ev::User {
+        text: text.to_string(),
+    });
 }
 
 fn tool_event(b: &Value) -> Ev {
@@ -612,36 +710,163 @@ mod tests {
         assert_eq!((d.old.as_str(), d.new.as_str()), ("x", "y"));
     }
 
-    #[test]
-    fn reads_message_blobs_without_repeating_records() {
-        let ev = feed(&[
-            r#"{"type":"user","message":{"content":"first"}}"#,
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"type":"api-request-blob","hash":"a","message":{"role":"user","content":"first"}}"#,
-            r#"{"type":"api-request-blob","hash":"b","message":{"role":"assistant","content":[{"type":"text","text":"Done."},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
-            r#"{"type":"api-request-blob","hash":"c","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"x"},{"type":"text","text":"<system-reminder>r</system-reminder>"}]}}"#,
-            r#"{"type":"api-request-blob","hash":"d","message":{"role":"system","content":"You are"}}"#,
-            r#"{"type":"api-request-blob","hash":"e","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}"#,
-            r#"{"type":"api-request-blob","hash":"f","message":{"role":"assistant","content":[{"type":"text","text":"Next."}]}}"#,
-        ]);
-        let kinds: Vec<String> = ev
+    /// A record of the tree: `uuid`, its parent, and the rest of the record.
+    fn rec(id: &str, parent: Option<&str>, rest: serde_json::Value) -> String {
+        let mut v = rest;
+        v["uuid"] = id.into();
+        v["parentUuid"] = parent.into();
+        v.to_string()
+    }
+
+    fn prompt(text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": text}})
+    }
+
+    fn says(msg: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "assistant", "message": {"id": msg, "role": "assistant",
+            "content": [{"type": "text", "text": text}]}})
+    }
+
+    fn calls(msg: &str, call: &str) -> serde_json::Value {
+        serde_json::json!({"type": "assistant", "message": {"id": msg, "role": "assistant",
+            "content": [{"type": "tool_use", "id": call, "name": "Bash", "input": {"command": call}}]}})
+    }
+
+    fn answers(call: &str) -> serde_json::Value {
+        serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": call, "content": "ok"}]}})
+    }
+
+    /// The conversation in short: prompts and replies by their text, tools and results by call.
+    fn shown(t: &ClaudeTranscript) -> Vec<String> {
+        t.events()
             .iter()
-            .map(|e| {
-                serde_json::to_value(e).unwrap()["k"]
-                    .as_str()
-                    .unwrap()
-                    .to_string()
+            .map(|e| match e {
+                Ev::User { text } => format!("you: {text}"),
+                Ev::Assistant { text } => format!("agent: {text}"),
+                Ev::Tool { id, .. } => format!("call {id}"),
+                Ev::Result { id, .. } => format!("result {id}"),
+                Ev::Status { text } => format!("note: {text}"),
+                other => format!("{other:?}"),
             })
-            .collect();
-        assert_eq!(kinds, ["user", "assistant", "tool", "result", "assistant"]);
+            .collect()
     }
 
     #[test]
-    fn meta_text_stays_hidden_in_blobs() {
-        let ev = feed(&[
-            r#"{"type":"user","isMeta":true,"message":{"content":"skill text"}}"#,
-            r#"{"type":"api-request-blob","hash":"a","message":{"role":"user","content":[{"type":"text","text":"skill text"}]}}"#,
-        ]);
+    fn the_same_prompt_sent_again_shows_again() {
+        let mut t = ClaudeTranscript::default();
+        t.feed(&rec("a", None, prompt("Commit")));
+        t.feed(&rec("b", Some("a"), says("m1", "Done.")));
+        t.feed(&rec("c", Some("b"), prompt("Commit")));
+        t.feed(&rec("d", Some("c"), says("m2", "Done.")));
+        assert_eq!(
+            shown(&t),
+            ["you: Commit", "agent: Done.", "you: Commit", "agent: Done."]
+        );
+        assert_eq!(t.epoch(), 0);
+    }
+
+    #[test]
+    fn an_edited_prompt_replaces_the_branch_it_left() {
+        let mut t = ClaudeTranscript::default();
+        t.feed(&rec("a", None, prompt("hi")));
+        t.feed(&rec("b", Some("a"), says("m1", "Hello.")));
+        t.feed(&rec("c", Some("b"), prompt("implement 2, 3 and 5")));
+        t.feed(&rec("d", Some("c"), says("m2", "On it.")));
+        // Back to before that prompt, and asked differently.
+        t.feed(&rec("e", Some("b"), prompt("implement 2, 3 and 4")));
+        assert_eq!(
+            shown(&t),
+            ["you: hi", "agent: Hello.", "you: implement 2, 3 and 4"]
+        );
+        assert_eq!(t.epoch(), 1);
+        t.feed(&rec("f", Some("e"), says("m3", "Done.")));
+        assert_eq!(shown(&t).last().map(String::as_str), Some("agent: Done."));
+        assert_eq!(t.epoch(), 1);
+        // Back to the very start: a new root.
+        t.feed(&rec("g", None, prompt("start over")));
+        assert_eq!(shown(&t), ["you: start over"]);
+        assert_eq!(t.epoch(), 2);
+    }
+
+    #[test]
+    fn calls_made_together_show_with_all_their_results() {
+        let mut t = ClaudeTranscript::default();
+        t.feed(&rec("a", None, prompt("look")));
+        // One reply, two calls: the second call and the first's result both hang off the first.
+        t.feed(&rec("b", Some("a"), calls("m1", "c1")));
+        t.feed(&rec("c", Some("b"), calls("m1", "c2")));
+        t.feed(&rec("d", Some("b"), answers("c1")));
+        t.feed(&rec("e", Some("c"), answers("c2")));
+        t.feed(&rec("f", Some("e"), says("m2", "Both fine.")));
+        assert_eq!(
+            shown(&t),
+            [
+                "you: look",
+                "call c1",
+                "call c2",
+                "result c1",
+                "result c2",
+                "agent: Both fine."
+            ]
+        );
+        assert_eq!(t.epoch(), 0);
+    }
+
+    #[test]
+    fn prompts_sent_while_working_show_as_given() {
+        let queued = |prompt: &str, mode: &str| {
+            serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command",
+                "prompt": prompt, "commandMode": mode}})
+        };
+        let mut t = ClaudeTranscript::default();
+        t.feed(&rec("a", None, prompt("build it")));
+        t.feed(&rec("b", Some("a"), queued("and test it", "prompt")));
+        t.feed(&rec(
+            "c",
+            Some("b"),
+            queued(
+                "<task-notification><status>completed</status><summary>Build finished</summary></task-notification>",
+                "task-notification",
+            ),
+        ));
+        assert_eq!(
+            shown(&t),
+            ["you: build it", "you: and test it", "note: Build finished"]
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_what_came_before() {
+        let mut t = ClaudeTranscript::default();
+        t.feed(&rec("a", None, prompt("hi")));
+        t.feed(&rec("b", Some("a"), says("m1", "Hello.")));
+        t.feed(
+            &serde_json::json!({"type": "system", "subtype": "compact_boundary", "uuid": "c",
+                "parentUuid": null, "logicalParentUuid": "b"})
+            .to_string(),
+        );
+        t.feed(&rec("d", Some("c"), {
+            let mut v = prompt("This session is being continued from a previous conversation");
+            v["isCompactSummary"] = true.into();
+            v
+        }));
+        t.feed(&rec("e", Some("d"), prompt("more")));
+        assert_eq!(
+            shown(&t),
+            [
+                "you: hi",
+                "agent: Hello.",
+                "note: Conversation compacted",
+                "you: more"
+            ]
+        );
+        assert_eq!(t.epoch(), 0);
+    }
+
+    #[test]
+    fn meta_text_stays_hidden() {
+        let ev = feed(&[r#"{"type":"user","isMeta":true,"message":{"content":"skill text"}}"#]);
         assert!(ev.is_empty());
     }
 }
