@@ -556,7 +556,7 @@ Content wider than the screen never squeezes or breaks the layout, and is never 
 unreadable size by default.
 
 - Tables, code blocks, tool input and output, diffs, and screens sit in their own box at full text
-  size. A fade at the box's edge shows there is more to the side.
+  size. A thin coloured bar at the box's edge shows there is more to the side; it covers no text.
 - **One finger dragged sideways pans the box**; dragged up or down it keeps scrolling the
   conversation.
 - **Two fingers inside a box pinch to zoom it and pan around it**, independently of the rest of the

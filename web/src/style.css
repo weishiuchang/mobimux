@@ -540,12 +540,13 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 /* zoomable boxes */
 .zwrap { position: relative; margin: .5em 0; }
 .zbox { position: relative; overflow: hidden; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); touch-action: pan-y; }
-/* Fades at an edge with more content beyond it: a cue to drag sideways. */
+/* A thin bar at an edge with more content beyond it: a cue to drag sideways that hides no text. */
 .zbox.more-right::after, .zbox.more-left::before {
-  content: ""; position: absolute; top: 0; bottom: 0; width: 28px; pointer-events: none; z-index: 1;
+  content: ""; position: absolute; top: 0; bottom: 0; width: 3px; pointer-events: none; z-index: 1;
+  background: var(--accent); opacity: .6;
 }
-.zbox.more-right::after { right: 0; background: linear-gradient(to right, transparent, var(--bg)); }
-.zbox.more-left::before { left: 0; background: linear-gradient(to left, transparent, var(--bg)); }
+.zbox.more-right::after { right: 0; }
+.zbox.more-left::before { left: 0; }
 .zbox.zoomed { border-color: var(--accent); }
 .zoom-content { transform-origin: 0 0; width: max-content; display: block; }
 .zbox pre, .zbox table, pre.zoom-content, table.zoom-content { margin: 0; }

@@ -269,7 +269,9 @@ agents, so no test costs money or touches the user's agents.
   banner above it; Esc closes it on the agent's screen, the card goes and the footer is back;
   `ctrl+o` shows the card; `/model` is a question with buttons and no card, its question without
   `▔`. pi with text typed in its box: no card; `/settings` shows the picker, not the footer; Esc
-  closes it; `/tree` shows its title over its list. No page errors. Afterwards, remove the
+  closes it; `/tree` shows its title over its list. No page errors.
+  `/usage`, wider than the phone, shows its text up to the box's right edge with a 3 px accent bar
+  there and no fade over it (before, a 28 px fade hid the characters at both edges). Afterwards, remove the
   conversation files the test's Claude Code wrote. Unit tests: Claude Code's panels (under its
   `▔` line, with rules above not counting, the detailed transcript, a blank screen) and pi's
   pickers (each kind of key line, a counter, a picker in parts) against its input box, also

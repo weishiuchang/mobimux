@@ -1029,7 +1029,7 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
     `preventDefault`); up or down is left to the browser (`touch-action: pan-y`), or scrolls the
     terminal's scrollback. In full screen and the terminal, content taller than the box pans freely.
   - Two fingers: zoom around their midpoint and pan; the page never sees them.
-  - Double tap: readable scale ↔ whole width. Edge fades show content beyond the box's edges.
+  - Double tap: readable scale ↔ whole width. A 3 px accent bar at an edge (`more-left`, `more-right`) shows content beyond it; no fade, which hid the text under it.
   - Text size in chat is the `--chat-font` custom property, set by pinch, A−/A+, or Reset
     (`textsize.ts`): the conversation, the message box, and the agent's question below it.
   - The viewport meta tag disables browser page zoom, since mobimux handles every pinch itself.
