@@ -256,6 +256,14 @@ impl Server {
         .await
     }
 
+    /// The last `lines` lines of the pane's history and its visible screen, plain, wrapped lines
+    /// joined.
+    pub async fn recent_text(&self, pane: &str, lines: u32) -> Result<String> {
+        let start = format!("-{lines}");
+        self.run(&["capture-pane", "-p", "-J", "-S", &start, "-t", pane])
+            .await
+    }
+
     /// Pastes `text` into the pane as one bracketed paste, as if the user pasted it.
     pub async fn paste(&self, pane: &str, text: &str) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);

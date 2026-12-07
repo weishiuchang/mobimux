@@ -10,6 +10,7 @@ mod devices;
 mod files;
 mod monitor;
 mod notify;
+mod printed;
 mod procs;
 mod push;
 mod queue;

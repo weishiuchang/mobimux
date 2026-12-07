@@ -41,7 +41,8 @@ screen; the plugin contract is in [../README.md](../README.md).
   and what they do joined by ` · ` (`Enter toggle · Ctrl+A all`). Parts above it between rules
   that hold such a key line belong to it (`/tree`'s title). While one shows, there is no input
   box. pi handles its built-in commands in the editor before any extension event, so what
-  `/session` and `/hotkeys` print is seen by no extension.
+  `/session` and `/hotkeys` print is seen by no extension; mobimux reads it from the screen
+  (`printed.rs`).
 - **Suggestions**: `pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp
   --no-skills --no-prompt-templates --no-context-files --no-themes --thinking off --model
   {small_model}`, with `{model}` the conversation's `provider/model` and `{small_model}` the

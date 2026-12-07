@@ -81,6 +81,8 @@ pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &st
     if settled.is_some() {
         return Ok(false);
     }
+    // A command may print what its agent keeps nowhere: the screen before it, to tell.
+    let before = crate::printed::before(&rec, text).await;
     let sent = async {
         rec.server.paste(&rec.info.pane_id, text).await?;
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -93,6 +95,15 @@ pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &st
             .unwrap_or_else(|e| e.into_inner())
             .forget(client, seq);
         return Err(e);
+    }
+    if let Some(before) = before {
+        tokio::spawn(crate::printed::watch(
+            app.clone(),
+            key.to_string(),
+            rec.clone(),
+            text.to_string(),
+            before,
+        ));
     }
     if let Some(agent) = rec.agent {
         tokio::spawn(confirm_submit(

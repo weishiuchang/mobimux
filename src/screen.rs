@@ -248,6 +248,50 @@ pub fn panel_lines(lines: &[&str]) -> Option<Vec<String>> {
     )
 }
 
+/// What lies above an input box drawn between horizontal rules (all of `lines` when there is none):
+/// where an agent shows its conversation.
+pub fn above_ruled_input<'a>(lines: &'a [&'a str]) -> &'a [&'a str] {
+    match rules(lines)[..] {
+        [.., top, _] => &lines[..top],
+        _ => lines,
+    }
+}
+
+/// How many lines at the end of what was there before must be found again to tell what came after
+/// them, and how many of its last lines may have changed meanwhile (a spinner, a notice).
+const ANCHOR_LINES: usize = 6;
+const ANCHOR_SLACK: usize = 4;
+
+/// The lines `after` has below what `before` ended with: what was printed since. None when the end
+/// of `before` is not found in `after` (the agent redrew it, or it scrolled out of reach).
+pub fn printed_since(before: &[&str], after: &[&str]) -> Option<Vec<String>> {
+    let trim = |ls: &[&str]| -> Vec<String> {
+        let end = ls
+            .iter()
+            .rposition(|l| !l.trim().is_empty())
+            .map_or(0, |i| i + 1);
+        ls[..end].iter().map(|l| l.trim_end().to_string()).collect()
+    };
+    let (before, after) = (trim(before), trim(after));
+    if before.is_empty() {
+        return Some(after);
+    }
+    for slack in 0..=ANCHOR_SLACK.min(before.len() - 1) {
+        let end = before.len() - slack;
+        let anchor = &before[end.saturating_sub(ANCHOR_LINES)..end];
+        if anchor.iter().all(|l| l.trim().is_empty()) {
+            continue;
+        }
+        if let Some(at) = (0..=after.len().saturating_sub(anchor.len()))
+            .rev()
+            .find(|&i| after[i..].starts_with(anchor))
+        {
+            return Some(after[at + anchor.len()..].to_vec());
+        }
+    }
+    None
+}
+
 /// What sits below an input box drawn between horizontal rules: an agent's mode, notices (such as
 /// an update waiting for a restart), model and token counts. Lines without text are left out; none
 /// when the screen shows no such box.
@@ -280,6 +324,52 @@ pub fn holds_prompt(input: &str, prompt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_what_was_printed_since() {
+        let before = ["old reply", "  more of it", "", "✻ idle tip"];
+        // Printed below, with the tip just above the box replaced.
+        let after = [
+            "old reply",
+            "  more of it",
+            "",
+            " Session Info",
+            " Total: 0",
+            "",
+        ];
+        assert_eq!(
+            printed_since(&before, &after),
+            Some(vec![" Session Info".to_string(), " Total: 0".to_string()])
+        );
+        // The same lines earlier on: the last place counts.
+        let after = [
+            "old reply",
+            "  more of it",
+            "x",
+            "old reply",
+            "  more of it",
+            "",
+            "new",
+        ];
+        assert_eq!(
+            printed_since(&before[..2], &after),
+            Some(vec!["".to_string(), "new".to_string()])
+        );
+        // Nothing new.
+        assert_eq!(printed_since(&before, &before), Some(Vec::new()));
+        // Redrawn: the end of before is gone.
+        assert_eq!(printed_since(&before, &["something else"]), None);
+        // Nothing before: all of after.
+        assert_eq!(printed_since(&[""], &["a"]), Some(vec!["a".to_string()]));
+    }
+
+    #[test]
+    fn the_conversation_is_above_the_input_box() {
+        let rule = "─".repeat(30);
+        let lines = ["reply", &rule, "> ", &rule, "footer"];
+        assert_eq!(above_ruled_input(&lines), ["reply"]);
+        assert_eq!(above_ruled_input(&["reply", "more"]), ["reply", "more"]);
+    }
 
     #[test]
     fn reads_below_a_ruled_input_box() {

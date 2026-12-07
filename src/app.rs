@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use crate::actions::Ledger;
 use crate::agents::{self, AgentPlugin};
 use crate::auth::Auth;
 use crate::monitor::{AgentRec, Outside, PaneRec, Tree};
+use crate::printed::Printed;
 use crate::push::Push;
 use crate::queue::Queues;
 use crate::store::Store;
@@ -40,6 +42,9 @@ pub struct App {
     viewers: Mutex<HashMap<WindowKey, usize>>,
     /// Held while a window is fitted or given back, so no two of those interleave.
     fitting: tokio::sync::Mutex<()>,
+    /// What agents printed on their screens for commands from a chat and kept nowhere, by pane.
+    printed: Mutex<HashMap<String, Vec<Printed>>>,
+    next_printed: AtomicU64,
     /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
     /// process was ended), so mobimux says what happened. Forgotten on restart.
     pub stopped_tasks: Mutex<HashSet<String>>,
@@ -107,6 +112,8 @@ impl App {
             interrupting: Mutex::default(),
             viewers: Mutex::default(),
             fitting: tokio::sync::Mutex::default(),
+            printed: Mutex::default(),
+            next_printed: AtomicU64::new(1),
             stopped_tasks: Mutex::default(),
             allowed_hosts,
             allow_funnel,
@@ -153,6 +160,42 @@ impl App {
 
     pub fn plugin(&self, id: &str) -> Option<Arc<dyn AgentPlugin>> {
         self.plugins.iter().find(|p| p.id() == id).cloned()
+    }
+
+    fn printed_mut(&self) -> MutexGuard<'_, HashMap<String, Vec<Printed>>> {
+        self.printed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the agent in pane `key` printed for commands and kept nowhere, oldest first.
+    pub fn printed(&self, key: &str) -> Vec<Printed> {
+        self.printed_mut().get(key).cloned().unwrap_or_default()
+    }
+
+    /// Keeps what the agent in pane `key` printed for `command`, after its conversation's first
+    /// `after` events.
+    pub fn add_printed(
+        &self,
+        key: &str,
+        command: String,
+        lines: Option<Vec<String>>,
+        after: usize,
+    ) {
+        let id = self.next_printed.fetch_add(1, Ordering::Relaxed);
+        let mut printed = self.printed_mut();
+        let kept = printed.entry(key.to_string()).or_default();
+        kept.push(Printed {
+            id,
+            command,
+            lines,
+            after,
+        });
+        let over = kept.len().saturating_sub(crate::printed::KEPT);
+        kept.drain(..over);
+    }
+
+    /// Forgets what was printed in panes that are gone.
+    pub fn forget_printed(&self, panes: &HashMap<String, PaneRec>) {
+        self.printed_mut().retain(|key, _| panes.contains_key(key));
     }
 
     fn viewers(&self) -> MutexGuard<'_, HashMap<WindowKey, usize>> {

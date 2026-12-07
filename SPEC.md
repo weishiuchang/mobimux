@@ -427,9 +427,17 @@ agents in tmux).
   date, in a box that zooms and pans like a table, with **Esc** (which usually closes it) and
   **Terminal** (for one that needs keys the chat lacks). It goes when the input box is back. Not
   for chats read from the screen (the screen is the chat already), subagents, or view-only chats.
-  What an agent prints into its conversation without recording it, with its input box still there
-  (pi's `/session` and `/hotkeys`, which pi tells no extension about), is seen only in the
-  terminal.
+- **What a command prints and the agent keeps nowhere**: a command sent from the chat (text
+  starting with `/`) whose agent saves nothing of it in its conversation but prints something on
+  its screen (pi's `/session` and `/hotkeys`, which pi tells no extension about) shows as a card
+  in its place in the conversation: the command, "<agent> showed this on its screen only", what it
+  printed (in a box that zooms and pans like a table), and **Terminal**. It is told once the
+  screen has been still 1.5 s (10 s at most). When what it printed cannot be told apart from the
+  rest of the screen (the agent redrew it), the card says "<agent> kept no reply; its screen may
+  show one". What the agent saves (Claude Code's "Unknown command", `/context`) shows as the
+  conversation does, and a panel or question as above, with no card. As the agent kept it
+  nowhere, mobimux keeps the last 5 per session until it restarts, and only for commands sent
+  from mobimux, not typed at the terminal.
 - **Answers to the agent's questions** (a question form, such as Claude Code's AskUserQuestion,
   read from the transcript): the user's own bubble within the turn, each question small above the
   answer given and any note the user added (in italics). It belongs to the turn the agent asked in:

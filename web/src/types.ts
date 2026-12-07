@@ -263,11 +263,23 @@ export interface ChatMeta {
   /** What the agent shows on its screen in place of its input box (a panel, a picker), when it
    * does. */
   panel: string[] | null;
+  /** What it printed on its screen for commands from a chat and kept nowhere, oldest first. */
+  printed: Printed[];
 }
 
 export interface Queued {
   id: number;
   text: string;
+}
+
+/** What an agent printed on its screen for a command and kept in no conversation file. */
+export interface Printed {
+  id: number;
+  command: string;
+  /** What it printed; null when that could not be told apart from the rest of its screen. */
+  lines: string[] | null;
+  /** How many events its conversation had: the printout comes after them. */
+  after: number;
 }
 
 export interface TermMeta {

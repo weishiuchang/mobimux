@@ -181,6 +181,8 @@ pub async fn chat(
             "footer": agent.filter(|_| sub.is_none()).map_or(&[][..], |a| &a.footer[..]),
             // What the agent shows in place of its input box (not in a subagent's chat).
             "panel": agent.filter(|_| sub.is_none()).and_then(|a| a.panel.as_ref()),
+            // What it printed on its screen for commands and kept nowhere (not in a subagent's).
+            "printed": if sub.is_none() { app.printed(&key) } else { Vec::new() },
             // Where the agent's token figures come from, for the context and tokens sheet.
             "usage_note": agent.map(|a| a.plugin.usage_note()),
             // What the session page can type for the agent.

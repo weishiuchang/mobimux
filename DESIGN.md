@@ -124,6 +124,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
 | `notify.rs` | which agent changes make a notification |
+| `printed.rs` | what a command sent from a chat prints on the agent's screen and the agent keeps nowhere |
 | `queue.rs` | prompts queued for when an agent finishes its turn |
 | `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
@@ -361,6 +362,22 @@ pi's are a picker between its input box's rules, told by its key hints (see the 
 Kept as `AgentRec.panel`; `chat.meta` carries it as `panel` (null for subagents). The page shows
 it as `.panel-card` once it has been there 1.5 s, and Esc sends `keys` with `\x1b`. A panel is no
 input box: both plugins' `input_text` and Claude Code's `footer` give none while one shows.
+
+**Printouts** (`printed.rs`): before `actions::prompt` types text starting with `/` to an agent
+whose conversation file mobimux reads, it keeps the pane's last 2000 lines (`recent_text`:
+`capture-pane -p -J -S -2000`) and the file's length. After typing, a task reads the pane every
+0.5 s until it has not changed for 1.5 s (10 s at most). It gives up when the screen shows a
+`dialog` or `panel`, or when the file, read whole with a fresh `Transcript` (`unrecorded`), has
+more events, or another epoch, past the line the old length fell in. Otherwise
+`screen::printed_since` compares what lies above the input box (`above_ruled_input`) before and
+after: it finds the last 6 lines before (allowing for up to 4 changed last lines, such as a notice)
+in what is there now, and takes what follows, cut to size by `panel_lines`; nothing printed means
+no printout, the end not found means a printout without lines. `App::add_printed` keeps the last
+5 per pane (`Printed`: id, command, lines, `after` = the conversation's event count) until the
+pane is gone or mobimux restarts; `chat.meta` carries them as `printed` (empty for subagents). The
+page (`renderPrinted`) puts each card at the end of the turn holding event `after - 1` (the last
+turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
+is the command.
 
 ### Store
 

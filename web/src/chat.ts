@@ -20,7 +20,7 @@ import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize
 import { agentIcon, currentTree, renameSession, sessionOf } from "./tree";
 import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
-import type { Answered, AsideRef, Block, ChatMeta, Ev, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
+import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
@@ -1128,6 +1128,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     tail.turn = null;
     asideBegun = false;
     said.clear();
+    printedCards.clear();
     first = start;
     next = start;
     if (lead && events[0]?.k !== "user") tail.continueTurn(lead);
@@ -1142,6 +1143,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
     loaded = true;
+    renderPrinted();
     showEmpty();
     showEnd(false);
     if (!readOnly) markSeen();
@@ -1155,6 +1157,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     if (events.length) lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
     settleDelivered();
+    renderPrinted();
     showEmpty();
     if (tail.turn && !readOnly) renderFoot(tail.turn);
     if (stick) showEnd(true);
@@ -1189,6 +1192,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     first = start;
     earlier.hidden = first === 0;
     loadingOlder = false;
+    renderPrinted();
     if (!findBar.hidden) runFind(false);
     // Replies now in view may own asides that a later reply showed until now.
     if (!readOnly) for (const rep of replies.values()) renderReplyFoot(rep);
@@ -1305,8 +1309,57 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (!readOnly && m.state !== "working") markSeen();
     renderDialog();
     renderPanel();
+    renderPrinted();
     flashForState(m.state);
     page.changed();
+  }
+
+  // ---- what the agent printed on its screen for a command and kept nowhere ----
+  /** Their cards, by id. */
+  const printedCards = new Map<number, HTMLElement>();
+
+  /** Puts each printout in the conversation after the events it came after: at the end of the turn
+   * holding the last of them. One after events not loaded yet waits for them. */
+  function renderPrinted() {
+    if (sub || !meta || !loaded) return;
+    const stick = following();
+    let placed = false;
+    for (const p of meta.printed) {
+      if (printedCards.get(p.id)?.isConnected) continue;
+      if (p.after < next && p.after - 1 < first) continue;
+      const card = printedCard(p);
+      printedCards.set(p.id, card);
+      (printedTurn(p.after)?.body ?? list).append(card);
+      placed = true;
+      // The command itself, sent from here, is in the conversation now, as far as it goes.
+      const typed = conn.delivered().filter((d) => d.pane === pane && sameText(d.text) === sameText(p.command));
+      if (typed.length) conn.dropDelivered(typed.map((d) => d.seq));
+    }
+    if (placed && stick) showEnd(true);
+  }
+
+  /** The turn holding the conversation's event `after - 1`: the last one when it is the latest. */
+  function printedTurn(after: number): Turn | null {
+    if (after >= next) return tail.turn;
+    let found: Turn | null = null;
+    for (const [i, t] of turns) if (i <= after - 1 && (!found || i > (found.index ?? -1))) found = t;
+    return found;
+  }
+
+  function printedCard(p: Printed): HTMLElement {
+    const who = agentName();
+    return h(
+      "div",
+      { class: "printed" },
+      h(
+        "div",
+        { class: "printed-head" },
+        h("code", { class: "printed-command" }, p.command),
+        h("span", { class: "printed-what" }, p.lines ? `${who} showed this on its screen only` : `${who} kept no reply; its screen may show one`),
+        h("a", { class: "button", href: `#/term/${pane}` }, "Terminal"),
+      ),
+      p.lines ? zoomBox(h("pre", { class: "panel-text" }, p.lines.join("\n")), scrollerOf) : null,
+    );
   }
 
   // ---- asides: a copy of a conversation, asked about one turn ----

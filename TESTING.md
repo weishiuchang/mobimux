@@ -274,6 +274,15 @@ agents, so no test costs money or touches the user's agents.
   `▔` line, with rules above not counting, the detailed transcript, a blank screen) and pi's
   pickers (each kind of key line, a counter, a picker in parts) against its input box, also
   holding a prompt about keys.
+- Printouts, on a test server watching a private tmux server with a real pi and a real Claude
+  Code, each on a made-up two-message conversation (no prompt to a model; the Claude Code files are
+  removed afterwards): pi's `/session` sent from the chat shows a card with "Session Info" and its
+  totals, no input box or footer, and nothing left below as sent; `/settings` is a panel and adds
+  no card; after a reload the card is still there. Claude Code's `/session` ("Unknown command",
+  which it saves) and `/context` show in the conversation with no card. Unit tests: what was
+  printed since (a changed last line, the last match, nothing new, redrawn, nothing before), what
+  is above the input box, and whether a conversation file kept anything past a length (nothing, a
+  line being written, a message).
 - Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`, a
   few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three questions,
   a long question (70 words) on a 50-column window, a checkbox question, and one question alone. The
