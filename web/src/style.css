@@ -106,6 +106,7 @@ button.titles:active { background: var(--panel2); }
 }
 .icon:active { background: var(--panel2); }
 .icon.danger { color: var(--bad); font-size: 18px; }
+.icon.fit-btn { font-size: 15px; font-weight: 600; padding: 0 10px; color: var(--accent); white-space: nowrap; }
 /* This device's notifications: a bell, dimmed and struck through while paused or off. */
 .icon.bell.muted { color: var(--dim); }
 .hide-thinking details.thinking, .hide-tools .run, .hide-notes .note { display: none; }
@@ -358,7 +359,7 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .tool-task.working .task-mark { color: var(--accent); }
 
 /* ---- sheet ---- */
-.sheet-backdrop { position: fixed; inset: 0; background: #0008; display: flex; align-items: flex-end; z-index: 20; }
+.sheet-backdrop { position: fixed; inset: 0; background: #0008; display: flex; align-items: flex-end; z-index: 35; }
 .sheet {
   width: 100%; background: var(--panel); border-radius: 16px 16px 0 0; padding: 16px;
   padding-bottom: max(16px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 12px;

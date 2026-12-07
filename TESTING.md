@@ -333,8 +333,10 @@ agents, so no test costs money or touches the user's agents.
   version, a web address or a missing file), a thumbnail for an image, the Markdown image loaded,
   a chip for a file named in a code block; the image, Markdown, text (at the chat's text size) and
   a 3 MB log (with its note) open full screen and close with back; a PDF opens in a new tab; a
-  long press offers the file actions; a tool call shows its file; Open a file… completes, opens,
-  and says when a file is missing.
+  long press offers the file actions; a tool call shows its file; View file… completes, opens,
+  and says when a file is missing. In a text file opened from View file…, ⋯ shows the file actions
+  over the viewer; Copy path closes the menu and leaves the viewer open; back with the menu open
+  closes only the menu, and back again the viewer.
 
 ## Terminal
 
@@ -348,7 +350,9 @@ agents, so no test costs money or touches the user's agents.
   pinching in makes the text 9 px, remembered, and fits 74×74; leaving the page unsets
   `window-size`, and a terminal attached at 120×35 then gets 120×34; opened again it fits 74×74 at
   the remembered size, and on leaving the attached terminal's size is back. A session mobimux did
-  not start keeps its 100×40 and its text size through a pinch, which zooms.
+  not start keeps its 100×40 and its text size through a pinch, which zooms. ⤡ Fit stays hidden
+  while the window is fitted (also just after opening); resized from outside (`tmux
+  resize-window`, as another device would), it shows, and a tap fits the window back and hides it.
 
 ## Agents outside tmux
 

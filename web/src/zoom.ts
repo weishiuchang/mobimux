@@ -311,6 +311,9 @@ interface FullscreenOptions {
   bar?: HTMLElement;
 }
 
+/** Fullscreen views opened, numbering each one's history entry. */
+let fullscreens = 0;
+
 /** Shows `content` over the whole page until the close button or the phone's back gesture. */
 export function showFullscreen(content: HTMLElement, opts: FullscreenOptions) {
   const overlay = h("div", { class: "fullscreen" });
@@ -327,13 +330,16 @@ export function showFullscreen(content: HTMLElement, opts: FullscreenOptions) {
   const z = opts.zoom ? new Zoomer(box, content, { autoHeight: false, oneFingerPan: true, readableScale: opts.readableScale ?? 1 }) : null;
   // Scaled before the first paint, not a frame later when the size observer reports.
   z?.layout();
+  // The phone's back gesture closes it rather than leaving the page; going back to its own history
+  // entry (a sheet opened over it closing) leaves it open.
+  const id = ++fullscreens;
   const shut = () => {
+    if ((history.state as { fullscreen?: number } | null)?.fullscreen === id) return;
     z?.dispose();
     overlay.remove();
     window.removeEventListener("popstate", shut);
   };
   close.addEventListener("click", () => history.back());
-  // The phone's back gesture closes it rather than leaving the page.
-  history.pushState({ fullscreen: true }, "");
+  history.pushState({ fullscreen: id }, "");
   window.addEventListener("popstate", shut);
 }

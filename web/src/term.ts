@@ -29,6 +29,9 @@ function fittedFont(): number {
   return px >= MIN_FONT && px <= MAX_FONT ? px : FONT_SIZE;
 }
 
+/** How long after asking for a fit the window's size is judged again. */
+const FIT_SETTLE_MS = 1000;
+
 export function termView(root: HTMLElement, pane: string): () => void {
   let meta: TermMeta | null = null;
   let ctrl = false;
@@ -38,7 +41,9 @@ export function termView(root: HTMLElement, pane: string): () => void {
 
   const title = h("div", { class: "title" }, "…");
   const subtitle = h("div", { class: "subtitle" }, "terminal");
-  const fitBtn = h("button", { class: "icon", hidden: true, title: "Resize to this screen", onclick: () => fitToScreen() }, "⤡");
+  /** Shown while the window is not this screen's size (another device set it): a tap takes it
+   * back. */
+  const fitBtn = h("button", { class: "icon fit-btn", hidden: true, title: "Fit the window to this screen", onclick: () => fitToScreen() }, "⤡ Fit");
   const header = h(
     "header",
     null,
@@ -143,10 +148,10 @@ export function termView(root: HTMLElement, pane: string): () => void {
     });
   }
 
-  /** Asks for the session's window to be resized to fill this screen at its text size. */
-  function fitToScreen() {
+  /** The window size that fills this screen at its text size, for a session mobimux started. */
+  function screenFit(): { cols: number; rows: number } | null {
     const cell = cellSize();
-    if (!cell || !meta?.owned) return;
+    if (!cell || !meta?.owned) return null;
     // The room inside the terminal's own padding.
     const xterm = inner.querySelector<HTMLElement>(".xterm");
     const screen = inner.querySelector<HTMLElement>(".xterm-screen");
@@ -154,7 +159,29 @@ export function termView(root: HTMLElement, pane: string): () => void {
     const padY = xterm && screen ? xterm.offsetHeight - screen.offsetHeight : 0;
     const cols = Math.floor((box.clientWidth - padX) / cell.w);
     const rows = Math.floor((box.clientHeight - padY) / cell.h);
-    if (cols > 0 && rows > 0) conn.send({ t: "fit", pane, cols, rows });
+    return cols > 0 && rows > 0 ? { cols, rows } : null;
+  }
+
+  /** Asks for the session's window to be resized to fill this screen at its text size. */
+  function fitToScreen() {
+    const fit = screenFit();
+    if (!fit) return;
+    conn.send({ t: "fit", pane, ...fit });
+    // Judged again once the resize has had time to land, so Fit does not flash up meanwhile.
+    fitBtn.hidden = true;
+    clearTimeout(settleTimer);
+    settleTimer = window.setTimeout(() => {
+      settleTimer = 0;
+      showFit();
+    }, FIT_SETTLE_MS);
+  }
+
+  /** Offers Fit only while the window is not this screen's size. */
+  let settleTimer = 0;
+  function showFit() {
+    if (settleTimer) return;
+    const fit = screenFit();
+    fitBtn.hidden = !fit || (fit.cols === term.cols && fit.rows === term.rows);
   }
 
   let fitTimer = 0;
@@ -170,7 +197,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     meta = m;
     title.textContent = m.agent?.title || m.session;
     subtitle.textContent = `${m.session} · terminal`;
-    fitBtn.hidden = !m.owned;
+    fitBtn.hidden = true;
     term.options.fontSize = m.owned ? fittedFont() : FONT_SIZE;
     // Fitted again at the size a pinch ends on, so it can make the text smaller than fits now.
     zoomer.opts.minScale = m.owned ? MIN_FONT / fittedFont() : undefined;
@@ -200,7 +227,11 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let cursorY = 0;
   function showFrame(f: TermFrame) {
     const resized = f.w !== term.cols || f.h !== term.rows;
-    if (resized) term.resize(f.w, f.h);
+    if (resized) {
+      term.resize(f.w, f.h);
+      // Once drawn at the new size, whose cells the fit is measured by.
+      requestAnimationFrame(showFit);
+    }
     let out = "\x1b[?25l";
     if (f.rows) {
       rows = f.rows.slice(0, f.h);
@@ -239,6 +270,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
     off();
     conn.open(null);
     window.removeEventListener("resize", onResize);
+    clearTimeout(fitTimer);
+    clearTimeout(settleTimer);
     zoomer.dispose();
     term.dispose();
   };

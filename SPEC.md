@@ -372,16 +372,17 @@ The real terminal of the pane, in the browser.
   ⌨ to bring the phone's keyboard up. The keys share the bar's width, so all of them fit a phone
   held upright (the bar scrolls sideways only on a screen too narrow for that).
 - The header: back (‹), which returns to the agent's chat (or the home page, for a pane with no
-  agent); the session's name, which a tap renames; ⤡ to fit the window to this screen (sessions
-  mobimux started); and 💬 to the agent's chat.
+  agent); the session's name, which a tap renames; **⤡ Fit** (see Fitting the terminal to the
+  screen); and 💬 to the agent's chat.
 - Several devices can view and type into the same pane at once.
 
 ### Fitting the terminal to the screen
 
 - **Owned sessions** start at tmux's own size and follow the viewer's screen while a mobimux page
   shows their terminal: the tmux window is resized to fill the browser at the device's text size
-  when the terminal opens and when the screen rotates or resizes, and on demand from a button. With
-  several viewers, the last one to open or resize sets the size. When no mobimux page shows the
+  when the terminal opens and when the screen rotates or resizes. With several viewers, the last
+  one to open or resize sets the size; while the window is not this screen's size (another device
+  set it), the header shows **⤡ Fit**, which takes it back. When no mobimux page shows the
   terminal any more, tmux sizes the window again, so a computer's terminal attached to the session
   gets its whole size back.
 - **Pinch to resize** (owned sessions): pinching changes the text size, and the window is resized
@@ -664,7 +665,9 @@ Any file on the server that mobimux can read can be opened from the phone.
   - Anything else (PDF, video, audio, archives, HTML…): the browser, which shows it or offers it to
     an app on the phone.
 - **A long press** on a file, or **⋯** in the viewer, offers **Open in the browser**, **Share to an
-  app…** (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**.
+  app…** (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**. From the
+  viewer, the menu opens over it, and closing the menu (by a choice, a tap outside, or back)
+  leaves the viewer open.
 - Video and audio can be skipped through without loading the whole file.
 
 ### Asides

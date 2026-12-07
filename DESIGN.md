@@ -894,7 +894,9 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   text outside code blocks (which zoom and pan), and files named only there become chips. Markdown
   images have their `src` moved to `data-path` by `markdown.ts` (so nothing loads before the server
   confirms an image) and get `/file` URLs from `linkFiles`. Viewers use `showFullscreen`
-  (`zoom.ts`), which the table expand button shares: images in a `Zoomer` opening at the screen's
+  (`zoom.ts`), which the table expand button shares; it pushes a history entry numbered for it
+  and closes on a `popstate` that leaves it, not one that returns to it (a sheet over it closing;
+  sheets stack above it): images in a `Zoomer` opening at the screen's
   width, text in a scrolling page (Range for the first 1 MiB). Other kinds open with
   `window.open`; Share fetches the file into a `File` for `navigator.share`. Adding a viewer is a
   case in `openFile`.
@@ -969,7 +971,9 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   pixel), as tall as the screen over its rows. Its text size is `mobimux.termFont` (6–40 px,
   default 15), which a pinch multiplies by its scale (the `Zoomer`'s `minScale` lets it go below
   the whole width) before the zoom resets and the window is fitted once xterm has drawn at the new
-  size. An attached session's zoom is `mobimux.termScale`.
+  size. ⤡ Fit shows when a frame's size differs from the fit, judged once drawn and never within 1 s
+  of asking for a fit (so it does not flash while one lands). An attached session's zoom is
+  `mobimux.termScale`.
   `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
 - **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
