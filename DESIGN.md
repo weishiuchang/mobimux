@@ -459,7 +459,9 @@ every page sees it.
 - **Page** (`notifications.ts`): `PushManager.subscribe({userVisibleOnly, applicationServerKey})`
   after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for this
   browser's endpoint to show its switches. The home page's bell (`notifyBell`) asks the same, and
-  sends `push_pause` or, with no subscription, subscribes with the default settings.
+  sends `push_pause` or, with no subscription, subscribes with the default settings. While
+  notifications are on, the bell is filled green; paused or off it is the struck-through icon,
+  dimmed.
 
 ### Suggested prompts
 

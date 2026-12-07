@@ -239,11 +239,12 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - The header holds the drawer (☰), the app's name, a bell for this device's notifications, the
   connection dot, and settings (⚙). The bell, where the browser can have notifications, turns them
   on, pauses them and resumes them with one tap each, without asking (the browser asks its
-  permission the first time): on, it pauses them on this device only, keeping every setting; paused
-  or off, it is dimmed and struck through. Below the labels (see Labels), the drawer links to the
-  connection status page, the connected devices page and settings, and, while mobimux is open in the
-  browser rather than as an installed app, **Install as app**: Chrome's install prompt when Chrome
-  offers one, otherwise a note on where Chrome's own menu item is. Tapping the name opens the
+  permission the first time): on, the bell is filled green and a tap pauses them on this device
+  only, keeping every setting; paused or off, it is dimmed and struck through. Below the labels
+  (see Labels), the drawer links to the connection status page, the connected devices page and
+  settings, and, while mobimux is open in the browser rather than as an installed app, **Install
+  as app**: Chrome's install prompt when Chrome offers one, otherwise a note on where Chrome's
+  own menu item is. Tapping the name opens the
   **mobimux sheet**:
   - **Servers**: the mobimux servers the user has added, this one marked; tapping another opens it.
     The user can add a server by its address and forget one. The list is the phone's alone: no

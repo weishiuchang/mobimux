@@ -9,6 +9,7 @@
   --user: #2b4f86;
   --ok: #4cc38a;
   --warn: #f0b429;
+  --bell: #4cc38a;
   --bad: #f06a6a;
   /* Text on the accent, bad and ok colours as backgrounds: whichever reads at 4.5:1 or more. */
   --on-accent: #000;
@@ -29,6 +30,7 @@
   --user: #dbe7ff;
   --ok: #1a8f5a;
   --warn: #b7791f;
+  --bell: #157a4a;
   --bad: #d23c3c;
   --on-accent: #fff;
   --on-bad: #fff;
@@ -47,6 +49,7 @@
   --user: #0b3d91;
   --ok: #3dff9a;
   --warn: #ffd60a;
+  --bell: #3dff9a;
   --bad: #ff6b6b;
   color-scheme: dark;
 }
@@ -110,7 +113,10 @@ button.titles:active { background: var(--panel2); }
 .icon.back { min-width: 60px; height: 48px; margin-left: -8px; font-size: 34px; line-height: 1; padding-bottom: 4px; }
 .icon.danger { color: var(--bad); font-size: 18px; }
 .icon.fit-btn { font-size: 15px; font-weight: 600; padding: 0 10px; color: var(--accent); white-space: nowrap; }
-/* This device's notifications: a bell, dimmed and struck through while paused or off. */
+/* This device's notifications: a bell, filled green while on, dimmed and struck through while
+   paused or off. */
+.icon.bell.on { color: var(--bell); }
+.icon.bell.on .ico { fill: currentColor; }
 .icon.bell.muted { color: var(--dim); }
 .hide-thinking details.thinking, .hide-tools .run, .hide-notes .note { display: none; }
 .note-from { font-weight: 600; }

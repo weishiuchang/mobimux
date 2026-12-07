@@ -469,11 +469,11 @@ second card; `/settings` is a panel and adds
   networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
   arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
 - The home page's bell, through the real push service (an on-disk profile: Chrome refuses push in
-  incognito-like contexts): off and dimmed at first; a tap subscribes ("Notifications on for this
-  device"); a tap pauses (dimmed, struck through), and Settings shows the switch off with the
-  pause explained and the defaults kept; paused on another page and after a reload; a tap
-  resumes. Unit test: a paused subscriber gets nothing whatever its settings, and as before once
-  resumed.
+  incognito-like contexts): off, dimmed and struck through at first; a tap subscribes
+  ("Notifications on for this device") and fills the bell green; a tap pauses (dimmed, struck
+  through), and Settings shows the switch off with the pause explained and the defaults kept;
+  paused on another page and after a reload; a tap resumes. Unit test: a paused subscriber gets
+  nothing whatever its settings, and as before once resumed.
 - Badge, in desktop headless Chrome (which has the Badging API), with `navigator.setAppBadge`
   wrapped to record its calls in the page and the worker: a test notification sets 1, a second
   session's sets 2, opening the first's chat sets 1, closing the last clears it.

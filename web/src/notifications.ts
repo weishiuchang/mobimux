@@ -107,6 +107,7 @@ export function notifyBell(): { el: HTMLElement; stop: () => void } {
     el.title = LABELS[state];
     el.setAttribute("aria-label", LABELS[state]);
     el.classList.toggle("muted", state !== "on");
+    el.classList.toggle("on", state === "on");
     el.disabled = busy;
   }
   /** Finds this browser's subscription and asks the server what it gets. */
