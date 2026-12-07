@@ -1016,14 +1016,19 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   event index with its own footer of asides and actions. A turn's status line re-renders only when
   its state or tool count changes, a reply's footer only when its asides do; all reply footers are
   re-checked after a page of older events arrives, since a reply now in view may own an aside.
-- **Sharing**: the Web Share API (`navigator.share`), with a `.md` file for long text when the
-  phone can share files, falling back to the clipboard.
+- **Sharing**: the Web Share API (`navigator.share`). A reply or turn is shared as its rendered
+  content (plain text, or an HTML file when it is long); the whole conversation as Markdown, with a
+  `.md` file when it is long. Where sharing is unavailable, the clipboard gets the text; for a
+  reply or turn it gets both the rendered HTML and the plain text, so a paste into an app that
+  accepts HTML keeps the formatting.
 - **Install**: `beforeinstallprompt` is caught at start and kept for the drawer's entry, which is
   left out under `display-mode: standalone`.
 - **Markdown**: `markdown-it` with HTML off and `linkify`, output sanitized by `DOMPurify`; inline
   code that is exactly one http(s) address (checked with `URL`) is wrapped in a link, since linkify
   skips code; links open in a new tab with `noopener`. Agent output is untrusted. Tables and code
-  blocks go into zoom boxes.
+  blocks go into zoom boxes. Sharing a reply renders it again without those zoom boxes and with
+  images as their alt text, since a shared copy cannot reach mobimux's files or load what the
+  page's policy blocks.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
 - **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
   A terminal's fit is the box, less xterm's padding, over the cell: as wide as a run of the

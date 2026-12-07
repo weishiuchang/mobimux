@@ -7,9 +7,8 @@ import { zoomBox } from "./zoom";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
 
-export function renderMarkdown(text: string, scroller: () => HTMLElement | null): HTMLElement {
-  const div = document.createElement("div");
-  div.className = "md";
+/** The sanitized rendered Markdown, with the chat's links and images, in `div`. */
+function renderBody(div: HTMLElement, text: string) {
   div.innerHTML = DOMPurify.sanitize(md.render(text));
   // A web address written as code (`https://…`) is still a link: agents often write them so.
   for (const code of div.querySelectorAll("code")) {
@@ -37,6 +36,12 @@ export function renderMarkdown(text: string, scroller: () => HTMLElement | null)
       img.replaceWith(img.alt);
     }
   }
+}
+
+export function renderMarkdown(text: string, scroller: () => HTMLElement | null): HTMLElement {
+  const div = document.createElement("div");
+  div.className = "md";
+  renderBody(div, text);
   for (const el of div.querySelectorAll<HTMLElement>("table, pre")) {
     const parent = el.parentNode;
     if (!parent) continue;
@@ -44,6 +49,17 @@ export function renderMarkdown(text: string, scroller: () => HTMLElement | null)
     parent.replaceChild(marker, el);
     parent.replaceChild(zoomBox(el, scroller), marker);
   }
+  return div;
+}
+
+/** A reply as it is shown, for sharing: the same rendered HTML without the chat's zoom boxes, and
+ * images as their alt text, since a shared copy cannot reach mobimux's files or load what the
+ * page's policy blocks. */
+export function renderSharedMarkdown(text: string): HTMLElement {
+  const div = document.createElement("div");
+  div.className = "md";
+  renderBody(div, text);
+  for (const img of div.querySelectorAll("img")) img.replaceWith(img.alt || "");
   return div;
 }
 

@@ -142,3 +142,62 @@ export async function shareText(title: string, text: string, fileName: string) {
   }
   await copyText(text, "Copied to the clipboard");
 }
+
+/** A reply or turn for another app: its rendered HTML, and the same words as plain text. */
+export interface RenderedShare {
+  html: string;
+  text: string;
+}
+
+/** Copies rendered content: its formatting where the clipboard takes HTML, the plain text
+ * elsewhere. */
+export async function copyRendered(content: RenderedShare, what = "Copied") {
+  if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([content.html], { type: "text/html" }),
+          "text/plain": new Blob([content.text], { type: "text/plain" }),
+        }),
+      ]);
+      toast(what);
+      return;
+    } catch {
+      // A browser may refuse HTML on the clipboard: the rendered words still copy below.
+    }
+  }
+  await copyText(content.text, what);
+}
+
+/** A whole HTML document, so a long shared reply opens as it was rendered. */
+function htmlDocument(title: string, body: string): string {
+  const doc = document.implementation.createHTMLDocument(title);
+  const style = doc.createElement("style");
+  style.textContent = [
+    "body{font:16px/1.45 system-ui,sans-serif;max-width:52em;margin:1em auto;padding:0 12px}",
+    "code,pre{font-family:ui-monospace,monospace}",
+    "pre{white-space:pre-wrap}",
+    "table{border-collapse:collapse}",
+    "th,td{border:1px solid;padding:4px 8px;text-align:left;vertical-align:top}",
+  ].join("");
+  doc.head.append(style);
+  doc.body.innerHTML = body;
+  return `<!doctype html>\n${doc.documentElement.outerHTML}\n`;
+}
+
+/** Opens the phone's share sheet with a rendered reply or turn as text, as an HTML file when it
+ * is long; where sharing is not available, copies it with its formatting. */
+export async function shareRendered(title: string, content: RenderedShare, fileName: string) {
+  const file = new File([htmlDocument(title, content.html)], fileName, { type: "text/html" });
+  const data: ShareData =
+    content.text.length > 4000 && navigator.canShare?.({ files: [file] }) ? { title, files: [file] } : { title, text: content.text };
+  if (navigator.share) {
+    try {
+      await navigator.share(data);
+      return;
+    } catch (e) {
+      if ((e as DOMException).name === "AbortError") return;
+    }
+  }
+  await copyRendered(content, "Copied to the clipboard");
+}

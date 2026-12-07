@@ -3,7 +3,7 @@
 import { conn, type Pending } from "./conn";
 import { dialogView } from "./dialog";
 import { lineDiff } from "./diff";
-import { copyText, h, onLongPress, shareText, switchRow, toast } from "./dom";
+import { copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled, takeReply } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
@@ -14,7 +14,7 @@ import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, do
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
-import { renderMarkdown } from "./markdown";
+import { renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet } from "./sheet";
 import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize";
 import { agentIcon, currentTree, renameSession, sessionOf } from "./tree";
@@ -255,6 +255,45 @@ class Turn {
   answers(): string {
     return this.events.flatMap((ev) => (ev.k === "assistant" ? [ev.text.trim()] : [])).join("\n\n");
   }
+}
+
+/** A label and its body, as one part of a shared reply or turn. */
+function sharedPart(label: string, body: HTMLElement): HTMLElement {
+  return h("section", null, h("div", null, h("strong", null, `${label}:`)), body);
+}
+
+/** The text of a rendered element as the page lays it out: what a text-only share target gets.
+ * The element is laid out off screen, then left detached for the caller to use. */
+function laidOutText(el: HTMLElement): string {
+  const host = h(
+    "div",
+    { style: "position:fixed;left:-10000px;top:0;width:800px;opacity:0;pointer-events:none;", "aria-hidden": "true" },
+    el,
+  );
+  document.body.append(host);
+  const text = el.innerText;
+  host.remove();
+  return text.trim();
+}
+
+/** A reply or turn as it is shown, for sharing: the prompt as plain text, and each reply rendered
+ * from its Markdown without the chat's controls, so no Markdown marks or zoom buttons come along. */
+function sharedReply(agent: string, prompt: string, replies: Reply[]): RenderedShare {
+  const html: string[] = [];
+  const text: string[] = [];
+  const p = prompt.trim();
+  if (p) {
+    const body = h("div", { style: "white-space: pre-wrap" }, p);
+    html.push(sharedPart("You", body).outerHTML);
+    text.push(`You:\n${p}`);
+  }
+  for (const r of replies) {
+    const body = renderSharedMarkdown(r.text);
+    const words = laidOutText(body);
+    html.push(sharedPart(agent, body).outerHTML);
+    text.push(`${agent}:\n${words}`);
+  }
+  return { html: html.join("\n"), text: text.join("\n\n") };
 }
 
 /** The user's answers as Markdown: each question quoted, then its answer and note (as the
@@ -853,15 +892,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  /** Shares a reply with the prompt it answered; in a turn with earlier replies, asks whether to
-   * share the turn up to this reply instead. */
+  /** Shares a reply with the prompt it answered, as rendered rather than as Markdown source; in a
+   * turn with earlier replies, asks whether to share the turn up to this reply instead. */
   function shareReply(r: Reply) {
     const t = turnOf.get(r.el.closest(".turn") ?? r.el);
     const agent = agentName();
-    const you = (text: string) => `**You:**\n\n${text.trim()}`;
-    const them = (text: string) => `**${agent}:**\n\n${text.trim()}`;
-    const prompt = t?.prompt ? [you(t.prompt)] : [];
-    const one = () => shareText("A reply from mobimux", prompt.concat(them(r.text)).join("\n\n"), "reply.md");
+    const prompt = t?.prompt ?? "";
+    const one = () => void shareRendered("A reply from mobimux", sharedReply(agent, prompt, [r]), "reply.html");
     const turnEl = r.el.closest(".turn");
     const before = [...replies.values()].filter((x) => x.index <= r.index && x.el.closest(".turn") === turnEl).sort((x, y) => x.index - y.index);
     if (before.length < 2) {
@@ -870,7 +907,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     menuSheet("Share", [
       { label: "This reply and its prompt", run: one },
-      { label: `The turn up to here (${before.length} replies)`, run: () => shareText("A turn from mobimux", prompt.concat(before.map((x) => them(x.text))).join("\n\n"), "turn.md") },
+      { label: `The turn up to here (${before.length} replies)`, run: () => void shareRendered("A turn from mobimux", sharedReply(agent, prompt, before), "turn.html") },
     ]);
   }
 

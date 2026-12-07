@@ -587,11 +587,13 @@ unreadable size by default.
   error, with how many tool calls it made.
 - When the loaded part of a conversation starts inside a turn, that turn still has its status line,
   and a note at its top shows the prompt it began with; tapping the note loads the start.
-- **Share** on a reply opens the phone's share sheet with the turn's prompt and that reply as text.
+- **Share** on a reply opens the phone's share sheet with the turn's prompt and that reply as they
+  are shown, not as Markdown source: the reply as rendered text, or as an HTML file when it is long.
   When the turn has earlier replies, it first asks: this reply and its prompt, or the turn up to
-  this reply (tool calls and thinking left out). Where sharing is not available, it copies instead.
-- **Share the conversation**, on the session page, shares the whole conversation the same way, as a
-  Markdown file when it is long.
+  this reply (tool calls and thinking left out). Where sharing is not available, it copies the
+  rendered reply instead, with its formatting for apps that accept it.
+- **Share the conversation**, on the session page, shares the whole conversation as Markdown, as a
+  file when it is long.
 - The title at the top is the session's name; tapping it renames the session. The agent's own name
   for the conversation, when different, is in the line under it. For Claude Code, that is the
   name the session was given, but not one Claude Code made up for itself to address its sessions

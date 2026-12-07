@@ -133,7 +133,11 @@ agents, so no test costs money or touches the user's agents.
   process found by its command. Unit tests (`claude/tasks.rs`): a shell and a watch start,
   report and end; a call run in the foreground is no task; expired, stopped and timed-out
   watches; reading goes on from where it stopped and waits for whole lines; the process match.
-- Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet.
+- Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet. A
+  reply or turn is shared as rendered, not Markdown source: no `**`, backticks, code fences or
+  zoom buttons in the text, and pasted into a rich-text target it keeps headings, lists, code and
+  tables; a long one is an HTML file. On a desktop browser without Web Share the button copies
+  both HTML and plain text. The whole conversation is still Markdown.
 - The chevron appears when scrolled up and goes back to the latest message.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
