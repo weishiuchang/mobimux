@@ -125,6 +125,7 @@ pub async fn run(app: Arc<App>) {
         watch.observe(&app, &panes);
         crate::queue::run(&app, &panes);
         let tree = build_tree(&app, &panes, &outside);
+        app.release_unviewed(&panes);
         app.set_panes(panes, outside);
         app.tree.send_if_modified(|current| {
             let changed = **current != tree;

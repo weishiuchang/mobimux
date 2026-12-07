@@ -1,6 +1,7 @@
-// Terminal mode: the pane's real screen in xterm.js, with scrollback by dragging and a key bar. A
-// session mobimux started is fitted to the screen, and a pinch changes its text size and fits it
-// again; any other opens at a readable zoom at the cursor, with pinch zoom and sideways panning.
+// Terminal mode: the pane's real screen in xterm.js, with scrollback by dragging and a key bar. The
+// pane's window is fitted to the screen while the view shows it, and a pinch changes the text size
+// and fits it again. While another terminal has set the window's size, it shows at the cursor, with
+// sideways panning, and Fit takes the window back.
 
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -16,10 +17,7 @@ const FONT_FAMILY = "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospac
 const DRAG_LINE = 18;
 /** Characters measured for the width of a cell. */
 const PROBE_CHARS = 64;
-/** The zoom a terminal opens at on a narrow screen, unless the user chose another. */
-const READABLE_SCALE = 1;
-const SCALE_KEY = "mobimux.termScale";
-/** The text size this device fits sessions mobimux started at, chosen by pinching. */
+/** The text size this device fits terminals at, chosen by pinching. */
 const FONT_KEY = "mobimux.termFont";
 const MIN_FONT = 6;
 const MAX_FONT = 40;
@@ -36,8 +34,6 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let meta: TermMeta | null = null;
   let ctrl = false;
   let rows: string[] = [];
-  /** Whether the user has zoomed or panned since the view opened. */
-  let adjusted = false;
 
   const title = h("div", { class: "title" }, "…");
   const subtitle = h("div", { class: "subtitle" }, "terminal");
@@ -105,12 +101,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
   const zoomer = new Zoomer(box, inner, {
     autoHeight: false,
     oneFingerPan: true,
-    readableScale: READABLE_SCALE,
-    onZoomEnd: (scale) => {
-      if (meta?.owned) return resizeText(scale);
-      adjusted = true;
-      localStorage.setItem(SCALE_KEY, String(scale));
-    },
+    readableScale: 1,
+    onZoomEnd: resizeText,
     onDrag: (() => {
       let acc = 0;
       return (dy: number) => {
@@ -133,8 +125,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
     return { w: probe.getBoundingClientRect().width / zoomer.scale / PROBE_CHARS, h: screen.offsetHeight / term.rows };
   }
 
-  /** A pinch on a fitted session: its text size by the pinch's scale, then the window fitted to the
-   * screen at that size. */
+  /** A pinch: the text size by the pinch's scale, then the window fitted to the screen at that
+   * size. */
   function resizeText(scale: number) {
     const px = Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(fittedFont() * scale)));
     localStorage.setItem(FONT_KEY, String(px));
@@ -148,10 +140,10 @@ export function termView(root: HTMLElement, pane: string): () => void {
     });
   }
 
-  /** The window size that fills this screen at its text size, for a session mobimux started. */
+  /** The window size that fills this screen at its text size. */
   function screenFit(): { cols: number; rows: number } | null {
     const cell = cellSize();
-    if (!cell || !meta?.owned) return null;
+    if (!cell || !meta) return null;
     // The room inside the terminal's own padding.
     const xterm = inner.querySelector<HTMLElement>(".xterm");
     const screen = inner.querySelector<HTMLElement>(".xterm-screen");
@@ -162,7 +154,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     return cols > 0 && rows > 0 ? { cols, rows } : null;
   }
 
-  /** Asks for the session's window to be resized to fill this screen at its text size. */
+  /** Asks for the pane's window to be resized to fill this screen at its text size. */
   function fitToScreen() {
     const fit = screenFit();
     if (!fit) return;
@@ -187,9 +179,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let fitTimer = 0;
   const onResize = () => {
     clearTimeout(fitTimer);
-    fitTimer = window.setTimeout(() => {
-      if (meta?.owned) fitToScreen();
-    }, 300);
+    fitTimer = window.setTimeout(fitToScreen, 300);
   };
   window.addEventListener("resize", onResize);
 
@@ -198,9 +188,9 @@ export function termView(root: HTMLElement, pane: string): () => void {
     title.textContent = m.agent?.title || m.session;
     subtitle.textContent = `${m.session} · terminal`;
     fitBtn.hidden = true;
-    term.options.fontSize = m.owned ? fittedFont() : FONT_SIZE;
+    term.options.fontSize = fittedFont();
     // Fitted again at the size a pinch ends on, so it can make the text smaller than fits now.
-    zoomer.opts.minScale = m.owned ? MIN_FONT / fittedFont() : undefined;
+    zoomer.opts.minScale = MIN_FONT / fittedFont();
     header.querySelector<HTMLElement>(".chat-link")!.hidden = !m.agent;
     term.reset();
     if (m.history) {
@@ -208,19 +198,17 @@ export function termView(root: HTMLElement, pane: string): () => void {
       // Push the history above the screen, where the first frame cannot overwrite it.
       term.write("\r\n".repeat(term.rows));
     }
-    if (m.owned) setTimeout(fitToScreen, 200);
+    setTimeout(fitToScreen, 200);
   }
 
-  /** Opens at the user's zoom (or a readable one) around the cursor, until they move it. */
+  /** Shows the screen around the cursor: all of it once fitted, and while another terminal has set
+   * a larger size, the part with the cursor. */
   function focusCursor() {
-    if (adjusted) return;
     zoomer.layout();
     const cell = cellSize();
     if (!cell) return;
-    // A fitted session fills the screen at its own text size; any other opens at the user's zoom.
-    const scale = meta?.owned ? 1 : Number(localStorage.getItem(SCALE_KEY)) || READABLE_SCALE;
     const last = rows.length ? rows.length - 1 : 0;
-    zoomer.view(scale, (cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
+    zoomer.view(1, (cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
   }
 
   let cursorX = 0;

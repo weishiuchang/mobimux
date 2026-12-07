@@ -1107,10 +1107,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** The index the next appended event will have. */
   let next = 0;
-  /** The conversation's user messages by index, to tell a delivered prompt when it is there. */
+  /** What the user said in the conversation by index, to tell a delivered prompt when it is there:
+   * their messages, and their answers to the agent's questions (text typed while it asks one is
+   * its answer). */
   const said = new Map<number, string>();
   const hear = (ev: Ev, index: number) => {
     if (ev.k === "user") said.set(index, ev.text);
+    else if (ev.k === "answer") said.set(index, ev.answers.flatMap((a) => [a.answer, a.note ?? ""]).join("\n"));
   };
   /** Where a prompt sent now will show up: at the conversation's next index or later. Unknown
    * before the conversation has loaded, and in a subagent's (whose indices are its own). */

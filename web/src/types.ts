@@ -274,7 +274,6 @@ export interface TermMeta {
   t: "term.meta";
   pane: string;
   session: string;
-  owned: boolean;
   agent: Agent | null;
   history: string;
 }

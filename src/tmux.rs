@@ -20,6 +20,9 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The session user option that marks a session mobimux created.
 pub const OWNED_OPTION: &str = "@mobimux-owned";
+/// The window user option that says mobimux fitted the window to a page's screen, and how to give
+/// it back (`FitMark`).
+pub const FIT_OPTION: &str = "@mobimux-fit";
 /// Session user options of an aside: the transcript it was forked from, the event it is about,
 /// the question that started it, and the reply the user last saw.
 pub const ASIDE_OF_OPTION: &str = "@mobimux-aside-of";
@@ -49,13 +52,13 @@ pub struct PaneInfo {
     pub pane_pid: u32,
     pub command: String,
     pub path: String,
-    pub width: u32,
-    pub height: u32,
     pub dead: bool,
     /// The user archived the session.
     pub archived: bool,
     /// When the session was created, in whole seconds since the Unix epoch.
     pub created: u64,
+    /// mobimux fitted the pane's window to a page's screen and has not given it back yet.
+    pub fitted: bool,
     /// Set when the session is an aside mobimux started.
     pub aside: Option<AsideInfo>,
     /// When the pane's window last had output, in whole seconds since the Unix epoch; `u64::MAX`
@@ -87,8 +90,6 @@ const PANE_FORMAT: &[&str] = &[
     "#{pane_pid}",
     "#{pane_current_command}",
     "#{pane_current_path}",
-    "#{pane_width}",
-    "#{pane_height}",
     "#{pane_dead}",
     "#{@mobimux-aside-of}",
     "#{@mobimux-aside-at}",
@@ -97,6 +98,7 @@ const PANE_FORMAT: &[&str] = &[
     "#{window_activity}",
     "#{@mobimux-archived}",
     "#{session_created}",
+    "#{@mobimux-fit}",
 ];
 
 /// tmux's program file, found on `PATH` once rather than on every one of the many calls.
@@ -297,7 +299,7 @@ impl Server {
 
     /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with the
     /// session `options` given. Its window is sized by tmux until a page fits it to its screen
-    /// (`resize_window`). Returns the new pane's id.
+    /// (`fit_window`). Returns the new pane's id.
     pub async fn new_owned_session(
         &self,
         name: &str,
@@ -364,28 +366,106 @@ impl Server {
             .map(drop)
     }
 
-    /// Resizes the window holding `pane`, which keeps that size (tmux sets its `window-size` to
-    /// `manual`) until `release_window`.
-    pub async fn resize_window(&self, pane: &str, cols: u32, rows: u32) -> Result<()> {
-        self.run(&[
-            "resize-window",
-            "-t",
-            pane,
-            "-x",
-            &cols.to_string(),
-            "-y",
-            &rows.to_string(),
-        ])
-        .await
-        .map(drop)
+    /// The window holding `pane`: how many panes it has, whether one is zoomed, mobimux's fit mark
+    /// (`FIT_OPTION`), and its own `window-size` (empty when it follows the server's).
+    async fn window_state(&self, pane: &str) -> Result<(u32, bool, String, String)> {
+        let out = self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                &format!("#{{window_panes}} #{{window_zoomed_flag}} #{{{FIT_OPTION}}}"),
+                ";",
+                "show-options",
+                "-wqv",
+                "-t",
+                pane,
+                "window-size",
+            ])
+            .await?;
+        let mut lines = out.lines();
+        let state = lines.next().context("no window state")?;
+        let mut f = state.splitn(3, ' ');
+        let panes = f
+            .next()
+            .and_then(|n| n.parse().ok())
+            .context("no pane count")?;
+        let zoomed = f.next() == Some("1");
+        let mark = f.next().unwrap_or("").to_string();
+        Ok((
+            panes,
+            zoomed,
+            mark,
+            lines.next().unwrap_or("").trim().to_string(),
+        ))
     }
 
-    /// Gives the size of the window holding `pane` back to tmux: it follows the terminals attached
-    /// to it again (the server's `window-size`), and keeps its size while none is.
+    /// Fits the window holding `pane` to a page's screen of `cols` by `rows`: zooms the pane if
+    /// the window has others, so it fills the screen, and resizes the window, which keeps that size
+    /// (tmux sets its `window-size` to `manual`) until `release_window`. The first fit marks the
+    /// window with what to give back. Callers do not fit or release one window at once.
+    pub async fn fit_window(&self, pane: &str, cols: u32, rows: u32) -> Result<()> {
+        let (panes, zoomed, mark, window_size) = self.window_state(pane).await?;
+        let zoom = panes > 1 && !zoomed;
+        let mut mark = FitMark::parse(&mark).unwrap_or(FitMark {
+            zoomed: false,
+            window_size: (!window_size.is_empty()).then_some(window_size),
+        });
+        mark.zoomed |= zoom;
+        let mark = mark.to_string();
+        let (cols, rows) = (cols.to_string(), rows.to_string());
+        let mut args = vec!["set-option", "-w", "-t", pane, FIT_OPTION, &mark, ";"];
+        if zoom {
+            args.extend(["resize-pane", "-Z", "-t", pane, ";"]);
+        }
+        args.extend(["resize-window", "-t", pane, "-x", &cols, "-y", &rows]);
+        self.run(&args).await.map(drop)
+    }
+
+    /// Gives the window holding `pane` back as mobimux found it, as a terminal detaching would:
+    /// its own `window-size` again (so it follows the terminals attached to it, or keeps its size
+    /// while none is), and the pane unzoomed if mobimux zoomed it. Does nothing to a window
+    /// mobimux has not fitted.
     pub async fn release_window(&self, pane: &str) -> Result<()> {
-        self.run(&["set-option", "-w", "-u", "-t", pane, "window-size"])
-            .await
-            .map(drop)
+        let (_, zoomed, mark, _) = self.window_state(pane).await?;
+        let Some(mark) = FitMark::parse(&mark) else {
+            return Ok(());
+        };
+        let mut args = vec!["set-option", "-w", "-u", "-t", pane, FIT_OPTION, ";"];
+        match &mark.window_size {
+            Some(size) => args.extend(["set-option", "-w", "-t", pane, "window-size", size]),
+            None => args.extend(["set-option", "-w", "-u", "-t", pane, "window-size"]),
+        }
+        if mark.zoomed && zoomed {
+            args.extend([";", "resize-pane", "-Z", "-t", pane]);
+        }
+        self.run(&args).await.map(drop)
+    }
+}
+
+/// What mobimux changed to fit a window, kept in the window's `FIT_OPTION` so it is given back even
+/// after a restart: whether it zoomed the pane, and the window's own `window-size` before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FitMark {
+    pub zoomed: bool,
+    pub window_size: Option<String>,
+}
+
+impl FitMark {
+    fn parse(s: &str) -> Option<FitMark> {
+        let (zoomed, size) = s.split_once(' ')?;
+        Some(FitMark {
+            zoomed: zoomed == "zoomed",
+            window_size: (size != "-").then(|| size.to_string()),
+        })
+    }
+}
+
+impl std::fmt::Display for FitMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let zoomed = if self.zoomed { "zoomed" } else { "-" };
+        write!(f, "{zoomed} {}", self.window_size.as_deref().unwrap_or("-"))
     }
 }
 
@@ -416,19 +496,18 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
         pane_pid: f[7].parse().ok()?,
         command: f[8].to_string(),
         path: f[9].to_string(),
-        width: f[10].parse().ok()?,
-        height: f[11].parse().ok()?,
-        dead: f[12] == "1",
-        aside: (!f[13].is_empty()).then(|| AsideInfo {
-            of: PathBuf::from(f[13]),
-            at: f[14].parse().unwrap_or(0),
-            question: f[15].to_string(),
-            seen: f[16].to_string(),
+        dead: f[10] == "1",
+        aside: (!f[11].is_empty()).then(|| AsideInfo {
+            of: PathBuf::from(f[11]),
+            at: f[12].parse().unwrap_or(0),
+            question: f[13].to_string(),
+            seen: f[14].to_string(),
         }),
         // Unknown means "maybe just now", so the screen is read again.
-        activity: f[17].parse().unwrap_or(u64::MAX),
-        archived: f[18] == "1",
-        created: f[19].parse().unwrap_or(0),
+        activity: f[15].parse().unwrap_or(u64::MAX),
+        archived: f[16] == "1",
+        created: f[17].parse().unwrap_or(0),
+        fitted: !f[18].is_empty(),
     })
 }
 
@@ -459,8 +538,6 @@ mod tests {
             "123",
             "claude",
             "/home/u/p",
-            "100",
-            "40",
             "0",
             "",
             "",
@@ -469,6 +546,7 @@ mod tests {
             "1796431846",
             "1",
             "1796420000",
+            "",
         ]
         .join(&SEP.to_string());
         let p = parse_pane_line(&line).unwrap();
@@ -476,12 +554,29 @@ mod tests {
         assert!(p.owned);
         assert_eq!(p.pane_id, "%3");
         assert_eq!(p.pane_pid, 123);
-        assert_eq!((p.width, p.height), (100, 40));
         assert!(!p.dead);
         assert!(p.aside.is_none());
         assert_eq!(p.activity, 1_796_431_846);
         assert!(p.archived);
         assert_eq!(p.created, 1_796_420_000);
+        assert!(!p.fitted);
+    }
+
+    #[test]
+    fn a_fit_mark_says_what_to_give_back() {
+        let mark = FitMark {
+            zoomed: true,
+            window_size: None,
+        };
+        assert_eq!(mark.to_string(), "zoomed -");
+        assert_eq!(FitMark::parse("zoomed -"), Some(mark));
+        let mark = FitMark {
+            zoomed: false,
+            window_size: Some("largest".into()),
+        };
+        assert_eq!(mark.to_string(), "- largest");
+        assert_eq!(FitMark::parse("- largest"), Some(mark));
+        assert_eq!(FitMark::parse(""), None);
     }
 
     #[test]

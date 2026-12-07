@@ -375,12 +375,11 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
         "t": "term.meta",
         "pane": key,
         "session": rec.info.session_name,
-        "owned": rec.info.owned,
         "agent": rec.agent.as_ref().map(TreeAgent::of),
         "history": history,
     });
-    // A session mobimux started is fitted to the page's screen while the page shows it.
-    let _viewing = rec.info.owned.then(|| app.viewing(&rec));
+    // The window is fitted to the page's screen while the page shows it.
+    let _viewing = app.viewing(&rec);
     if out.send(meta.to_string()).await.is_err() {
         return;
     }

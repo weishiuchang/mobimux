@@ -85,7 +85,8 @@ agents, so no test costs money or touches the user's agents.
 - From the home page's menus: delete an aside, end a session (on a test server only).
 - Add a second (test) mobimux server in the mobimux sheet, switch to it and back; both know both,
   and no request carries the list.
-- An attached session's options and size are as they were after mobimux stops viewing it.
+- A session mobimux did not start: after mobimux stops viewing it, its options are as they were
+  and tmux sizes it again.
 
 ## Chat
 
@@ -231,6 +232,10 @@ agents, so no test costs money or touches the user's agents.
   conversation and nothing is left below it (before the fix it stayed below as delivered). Sent and
   the page reloaded 80 ms later (the confirmation lost, answered on reconnect): shown once, nothing
   left below.
+- A prompt typed while a stand-in Claude Code asks a question, which it records as the question's
+  answer (as Claude Code does with a typed answer): shown below until then, then shown as the
+  user's answer, with nothing left below within seconds (before the fix it stayed below until the
+  agent had been idle 15 s).
 - Sending on a bad network (the test holds or drops WebSocket messages): the bubble shows at once;
   Edit while the prompt is held takes it back and it is not typed when it arrives; Edit after it
   was typed says so; a lost prompt shows "Not sent" with Retry after 15 seconds, and Retry types it
@@ -354,14 +359,21 @@ agents, so no test costs money or touches the user's agents.
 - Terminal key bar at 412 px wide (the stand-in release session in terminal mode): all ten keys
   on screen, each at least 34 px wide, ⏎ and ⌨ drawn large; ⏎ presses. Before, ⏎ and ⌨ were past
   the right edge.
-- Terminal mode: opens readable at the cursor; owned session resizing with rotation; attached
-  session fitted by scaling; pinch and pan; scrollback by dragging; key bar.
+- Terminal mode: opens fitted; resizing with rotation; pinch; scrollback by dragging; key bar.
 - Sizing, on the test's own tmux servers: a shell started from mobimux opens fitted to a 412 px
   phone (44×41, fewer columns than tmux's 80, `window-size` manual) with the screen inside the box;
   pinching in makes the text 9 px, remembered, and fits 74×74; leaving the page unsets
   `window-size`, and a terminal attached at 120×35 then gets 120×34; opened again it fits 74×74 at
-  the remembered size, and on leaving the attached terminal's size is back. A session mobimux did
-  not start keeps its 100×40 and its text size through a pinch, which zooms. ⤡ Fit stays hidden
+  the remembered size, and on leaving the attached terminal's size is back.
+- Fitting any terminal, on the test's own tmux servers: a shell mobimux did not start (100×40)
+  opens fitted to a 412 px phone (44×41, `window-size` manual, marked `- -`); pinched apart, the
+  text is 30 px (not a picture zoom) and the window 22×21; leaving gives it back (no mark, no own
+  `window-size`). A window split in two with its own `window-size largest` and a terminal attached
+  at 120×35 (120×34): opened, the viewed pane is zoomed and fitted, marked `zoomed largest`;
+  leaving unzooms it, sets `largest` again, and the attached terminal's 120×34 is back. Opened again
+  at the size it was left at, it is still marked (held while viewed). mobimux killed (SIGKILL)
+  while showing it and started again with no page on it: the window is given back. No page
+  errors. ⤡ Fit stays hidden
   while the window is fitted (also just after opening); resized from outside (`tmux
   resize-window`, as another device would), it shows, and a tap fits the window back and hides it.
 

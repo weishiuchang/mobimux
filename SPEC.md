@@ -378,22 +378,22 @@ The real terminal of the pane, in the browser.
 
 ### Fitting the terminal to the screen
 
-- **Owned sessions** start at tmux's own size and follow the viewer's screen while a mobimux page
-  shows their terminal: the tmux window is resized to fill the browser at the device's text size
-  when the terminal opens and when the screen rotates or resizes. With several viewers, the last
-  one to open or resize sets the size; while the window is not this screen's size (another device
-  set it), the header shows **⤡ Fit**, which takes it back. When no mobimux page shows the
-  terminal any more, tmux sizes the window again, so a computer's terminal attached to the session
-  gets its whole size back.
-- **Pinch to resize** (owned sessions): pinching changes the text size, and the window is resized
-  to fill the screen at the new size. The text size is remembered on that device for every session
-  it fits.
-- **Attached sessions** keep their size; mobimux scales the text instead.
-- **Readable by default**: the terminal opens at a text size readable on a phone, at the cursor
-  (where the agent's prompt is), rather than shrunk to show the whole width.
-- **Pinch to zoom and pan** (attached sessions): two fingers zoom the terminal in and out and move
-  around it; one finger moves sideways across it. A double tap switches between the readable size
-  and the whole width. The zoom the user picks is remembered on that device.
+Every terminal, an agent's or a shell's, whoever started its session, is fitted the same way.
+
+- **Fitted while viewed**: while a mobimux page shows a terminal, its tmux window is resized to
+  fill the browser at the device's text size, when the terminal opens and when the screen rotates
+  or resizes, even with a computer's terminal attached to the session (which meanwhile shows the
+  phone-sized window). A window split into panes has the viewed one zoomed, so it fills the screen.
+  With several viewers, the last one to open or resize sets the size; while the window is not this
+  screen's size (another device set it), the terminal shows at the cursor, and the header shows
+  **⤡ Fit**, which takes it back.
+- **Pinch to resize**: pinching changes the text size, and the window is resized to fill the
+  screen at the new size. The text size is remembered on that device for every terminal.
+- **Given back on leaving**: when no mobimux page shows the terminal any more, the window is as if
+  mobimux had detached from it: tmux sizes it again (a computer's terminal attached to the session
+  gets its whole size back; with none, it keeps its size), its own `window-size` setting is back,
+  and a pane mobimux zoomed is unzoomed. A window mobimux could not give back (it stopped while a
+  page showed the terminal) is given back once it runs again.
 
 ## Chat mode
 
@@ -777,8 +777,9 @@ An aside asks about one reply without steering the main conversation.
     saw it, unless it had reached the agent already.
 - A sent prompt shows at once as a faded bubble, "Sending…" (or "Waiting for connection…"), until
   mobimux confirms the agent got it. Then it shows as sent, at full strength, at the end of the
-  conversation until the agent takes it in and its conversation shows it there: a working agent
-  takes in a prompt typed meanwhile at its next step, or when its turn ends. It stays through a
+  conversation until the agent takes it in and its conversation shows it there, as a message or as
+  the answer to a question the agent was asking: a working agent takes in a prompt typed meanwhile
+  at its next step, or when its turn ends. It stays through a
   reload; the agent has it already, so it has no buttons. If the conversation never shows it (an
   agent read from its screen, or one that recorded it differently), it goes once the agent has
   been idle 15 seconds after it was sent.

@@ -155,14 +155,23 @@ as `_`, including the `\x1f` between `list-panes` fields.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
   `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
   for history when a terminal opens.
-- **Sizing** (measured on tmux 3.6): owned sessions are created at tmux's size (`default-size`, or
-  that of attached clients) and resized with `resize-window` (which sets the window's `window-size`
-  to `manual`) to the screen of the page showing their terminal. `App::viewing` counts the pages
-  showing each owned window (by server, session id and window index) for as long as their terminal
-  view runs; when the last one's `Viewing` drops, `release_window` unsets the window's
-  `window-size`, so it follows the server's setting again (an attached client's size at once; a
-  window no client shows keeps its size). Attached sessions are never resized; the browser scales
-  them.
+- **Sizing** (measured on tmux 3.6): sessions mobimux starts are created at tmux's size
+  (`default-size`, or that of attached clients). Every window whose terminal a page shows is fitted
+  (`fit` → `App::fit` → `fit_window`) to the page's screen, on every `fit`, even at the size it has,
+  so it keeps it: the pane is zoomed (`resize-pane -Z`) when its window has others and none is
+  zoomed, and the window resized with `resize-window`, which sets its `window-size` to `manual`.
+  Before that, the window's user option `@mobimux-fit` (`FitMark`) is set, on the first fit, to
+  what to give back: `zoomed` or `-`, and the window's own `window-size` before or `-`
+  (`show-options -wqv`); a later zoom updates it. `App::viewing` counts the pages showing each
+  window (by server, session id and window index) for as long as their terminal view runs; when
+  the last one's `Viewing` drops, `release_window` restores the own `window-size` (unset or set
+  again), so the window follows the server's setting again (an attached client's size at once; a
+  window no client shows keeps its size), unzooms the pane if the mark says mobimux zoomed it and
+  it still is, and unsets the mark. The list of panes reads `#{@mobimux-fit}` (`PaneInfo.fitted`),
+  and each monitor tick gives back fitted windows no page shows (`release_unviewed`), so a window
+  left fitted by a mobimux that stopped is given back by the next. One lock (`App.fitting`) keeps
+  fits and releases from interleaving, as each reads the window before changing it, and a release
+  checks the viewers under it.
 - **Edited prompts** (`edits.ts`): the page puts the note before the text, as the first two
   lines: `[Edited message] It replaces my earlier message, which began: <quote>` and `Answer this
   version, even if you answered that one.`, then a blank line. The quote is the earlier text on one
@@ -677,7 +686,8 @@ is unread.
   a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox. A
   prompt the server confirms leaves the outbox for `mobimux.delivered` (`conn.delivered()`, at most
   30 minutes old), drawn at the end of its chat as an opaque `.msg.user.delivered` bubble until a
-  user message contains its text, whitespace collapsed (an agent may join prompts that came in
+  user message, or the user's answers to a question (text typed while the agent asks one becomes
+  its answer), contains its text, whitespace collapsed (an agent may join prompts that came in
   together), or the chat's meta says screen mode, or idle 15 s (`DELIVERED_IDLE_MS`) after it was
   confirmed. A prompt sent from a chat carries `after`, the conversation's next event index then;
   the chat keeps its user messages by index (`said`) and checks them whenever the conversation or
@@ -979,14 +989,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   blocks go into zoom boxes.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
 - **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
-  An owned session's fit is the box, less xterm's padding, over the cell: as wide as a run of the
+  A terminal's fit is the box, less xterm's padding, over the cell: as wide as a run of the
   font's characters (`.term-probe`, as xterm measures it; the screen's width is rounded to the
   pixel), as tall as the screen over its rows. Its text size is `mobimux.termFont` (6–40 px,
   default 15), which a pinch multiplies by its scale (the `Zoomer`'s `minScale` lets it go below
   the whole width) before the zoom resets and the window is fitted once xterm has drawn at the new
   size. ⤡ Fit shows when a frame's size differs from the fit, judged once drawn and never within 1 s
-  of asking for a fit (so it does not flash while one lands). An attached session's zoom is
-  `mobimux.termScale`.
+  of asking for a fit (so it does not flash while one lands). Each frame shows the screen at scale
+  1 around the cursor, which matters only while the window is larger than the fit.
   `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
 - **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
@@ -1170,8 +1180,7 @@ Designs for SPEC's Not yet items.
   line) to split turns.
 - **Control mode**: one `tmux -C` client per server for `%output` (live terminal bytes, and a cue to
   re-read screens instead of polling) and tree events. A control client with no size set does not
-  resize windows; `refresh-client -C WxH` would let mobimux resize an attached session and give the
-  size back by restoring it before detaching.
+  resize windows, so it does not change the fitting.
 
 ## Prior art
 

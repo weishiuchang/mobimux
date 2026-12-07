@@ -344,19 +344,11 @@ pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {
         .await
 }
 
-/// Resizes an owned session's window to the browser's terminal size.
+/// Fits the pane's window to the browser's terminal size.
 pub async fn fit(app: &Arc<App>, key: &str, cols: u32, rows: u32) -> Result<()> {
     let rec = pane(app, key)?;
-    if !rec.info.owned {
-        bail!("Only sessions started from mobimux follow the screen size");
-    }
-    let (cols, rows) = (cols.clamp(20, 500), rows.clamp(5, 300));
-    if (cols, rows) != (rec.info.width, rec.info.height) {
-        rec.server
-            .resize_window(&rec.info.pane_id, cols, rows)
-            .await?;
-    }
-    Ok(())
+    // Even at the size it has, so it keeps it while the page shows it.
+    app.fit(&rec, cols.clamp(20, 500), rows.clamp(5, 300)).await
 }
 
 /// What the user asks to start.

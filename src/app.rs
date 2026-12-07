@@ -36,8 +36,10 @@ pub struct App {
     queues: Mutex<Queues>,
     /// The panes whose agents are being interrupted: a press meanwhile does nothing.
     pub interrupting: Mutex<HashSet<String>>,
-    /// How many pages show each owned window's terminal, fitting it to their screens.
+    /// How many pages show each window's terminal, fitting it to their screens.
     viewers: Mutex<HashMap<WindowKey, usize>>,
+    /// Held while a window is fitted or given back, so no two of those interleave.
+    fitting: tokio::sync::Mutex<()>,
     /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
     /// process was ended), so mobimux says what happened. Forgotten on restart.
     pub stopped_tasks: Mutex<HashSet<String>>,
@@ -104,6 +106,7 @@ impl App {
             queues: Mutex::new(Queues::open(&store.path().with_file_name("queues.json"))),
             interrupting: Mutex::default(),
             viewers: Mutex::default(),
+            fitting: tokio::sync::Mutex::default(),
             stopped_tasks: Mutex::default(),
             allowed_hosts,
             allow_funnel,
@@ -156,15 +159,11 @@ impl App {
         self.viewers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Notes that a page shows the terminal of `rec`, a pane of a session mobimux started, which
-    /// the page fits to its screen. When the last page showing its window lets go of its
-    /// `Viewing`, the window's size goes back to tmux.
+    /// Notes that a page shows the terminal of `rec`, which the page fits to its screen
+    /// (`fit`). When the last page showing its window lets go of its `Viewing`, the window goes
+    /// back to tmux as mobimux found it.
     pub fn viewing(self: &Arc<Self>, rec: &PaneRec) -> Viewing {
-        let key = (
-            rec.server.clone(),
-            rec.info.session_id.clone(),
-            rec.info.window_index,
-        );
+        let key = window_key(rec);
         *self.viewers().entry(key.clone()).or_default() += 1;
         Viewing {
             app: self.clone(),
@@ -177,7 +176,48 @@ impl App {
 /// A window, by its tmux server, session id and index.
 type WindowKey = (Server, String, u32);
 
-/// A page showing an owned window's terminal; see `App::viewing`.
+fn window_key(rec: &PaneRec) -> WindowKey {
+    (
+        rec.server.clone(),
+        rec.info.session_id.clone(),
+        rec.info.window_index,
+    )
+}
+
+impl App {
+    /// Fits the window of `rec` to a page's screen of `cols` by `rows`.
+    pub async fn fit(&self, rec: &PaneRec, cols: u32, rows: u32) -> anyhow::Result<()> {
+        let _fitting = self.fitting.lock().await;
+        rec.server.fit_window(&rec.info.pane_id, cols, rows).await
+    }
+
+    /// Gives the window of `rec` back to tmux unless a page shows it.
+    async fn release(&self, server: &Server, key: &WindowKey, pane: &str) {
+        let _fitting = self.fitting.lock().await;
+        if self.viewers().contains_key(key) {
+            return;
+        }
+        if let Err(e) = server.release_window(pane).await {
+            tracing::debug!(%pane, "could not give the window back to tmux: {e:#}");
+        }
+    }
+
+    /// Gives back the windows mobimux fitted that no page shows: those whose page went while
+    /// mobimux was not running to give them back (a restart), or failed to.
+    pub fn release_unviewed(self: &Arc<Self>, panes: &HashMap<String, PaneRec>) {
+        let mut seen = HashSet::new();
+        for rec in panes.values().filter(|r| r.info.fitted) {
+            let key = window_key(rec);
+            if self.viewers().contains_key(&key) || !seen.insert(key.clone()) {
+                continue;
+            }
+            let (app, pane) = (self.clone(), rec.info.pane_id.clone());
+            tokio::spawn(async move { app.release(&key.0, &key, &pane).await });
+        }
+    }
+}
+
+/// A page showing a window's terminal; see `App::viewing`.
 pub struct Viewing {
     app: Arc<App>,
     key: WindowKey,
@@ -203,14 +243,7 @@ impl Drop for Viewing {
             return;
         };
         let (app, key, pane) = (self.app.clone(), self.key.clone(), self.pane.clone());
-        rt.spawn(async move {
-            if app.viewers().contains_key(&key) {
-                return;
-            }
-            if let Err(e) = key.0.release_window(&pane).await {
-                tracing::debug!(%pane, "could not give the window's size back to tmux: {e:#}");
-            }
-        });
+        rt.spawn(async move { app.release(&key.0, &key, &pane).await });
     }
 }
 
