@@ -390,11 +390,17 @@ agents, so no test costs money or touches the user's agents.
   lock screen within 30 s; the log says that passkey was removed; the phone still works; no page
   errors. The `devices.rs` tests cover merging a device back soon (and not
   across another device or an hour), keeping 10, and saving the history.
-- Rebuild and restart mobimux with a chat open: the update bar offers to reload, and reloading
-  clears it. In a browser test, with the socket routed so that after a dropped connection the
-  server's hello names another build: no bar before; then the bar on the settings page, with the
-  header just below it; it stays on the status page, the home page and a chat; the session page
+- Rebuild and restart mobimux with a chat open and in use: the update bar offers to reload, and
+  reloading clears it. In a browser test, with the socket routed so that after a dropped connection
+  the server's hello names another build: no bar before; then the bar on the settings page, with
+  the header just below it; it stays on the status page, the home page and a chat; the session page
   opens below it; a tap reloads; no page errors.
+- Updating by itself, on a test server run from a copy of the binary, touched and restarted for
+  each "new build" (the build id follows the file's time), with `visibilityState` set and
+  `visibilitychange` dispatched for leaving and coming back: touched after 10 s, then restarted:
+  no reload, the bar; coming back: reloaded, no bar. Restarted while away, then back: reloaded
+  without a tap. Restarted while away and found by the socket's own retry more than 10 s after
+  opening: the bar, no reload, until back: reloaded. No page errors.
 
 ## Notifications
 

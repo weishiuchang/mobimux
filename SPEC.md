@@ -1140,12 +1140,17 @@ From the drawer: the devices connected to mobimux, now and lately.
   happened on and the browser, since a phone has no console to read.
 - The page always fits the visible window: the composer is never under the phone's gesture bar,
   in the browser or as an installed app, and rises with the keyboard.
-- **Updates**: when mobimux is rebuilt and restarted while a page is open, the page notices on
-  reconnecting, and a bar across the top of the screen says "Update available. Tap to reload". It
-  shows on every page (the home page, chats, the terminal, settings, status, sharing), stays as the
-  user moves between them, and sits over anything open (the session page, sheets, a full-screen
-  table), which moves down below it rather than under it. A tap reloads the page onto the new
-  build.
+- **Updates**: when mobimux is rebuilt and restarted, the page notices on reconnecting. Opening
+  mobimux (starting it, or coming back to it from another app or the home screen) moves onto the
+  new build by itself: if the update is found within 10 s of opening, before the user touches the
+  screen or types, the page reloads at once. Otherwise the user is using the page, which is never
+  pulled from under them: a bar across the top of the screen says "Update available. Tap to
+  reload", and the next opening reloads by itself. The bar shows on every page (the home page,
+  chats, the terminal, settings, status, sharing), stays as the user moves between them, and sits
+  over anything open (the session page, sheets, a full-screen table), which moves down below it
+  rather than under it. A tap reloads the page onto the new build. A reload keeps what the
+  composer holds. If a reload made by itself still leaves the page out of date (the new build could
+  not be fetched), it does not reload by itself again for that update: the bar shows.
 
 ## Not yet
 

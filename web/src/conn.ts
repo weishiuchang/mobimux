@@ -94,6 +94,8 @@ class Conn {
   private build: string | null = null;
   /** Whether the server now runs a different build than this page came from. */
   updated = false;
+  /** The server's build and script that made this page out of date. */
+  updateTarget = "";
   private updateListeners = new Set<() => void>();
   /** The server says this page's login is locked: only the passkey steps until it is in. */
   locked = false;
@@ -295,6 +297,7 @@ class Conn {
     const stale = build !== this.build || (script !== null && mine.startsWith("/assets/") && script !== mine);
     if (stale && !this.updated) {
       this.updated = true;
+      this.updateTarget = `${build} ${script ?? ""}`;
       for (const l of this.updateListeners) l();
     }
   }

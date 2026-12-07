@@ -655,8 +655,12 @@ is unread.
   and modification time and the page's main script) and the main script's path in the embedded
   `index.html`, whose file name carries a content hash. A page is out of date when that script is
   not the one it runs (`import.meta.url`), or when the build differs from the first one it saw;
-  `watchForUpdate` (`update.ts`, started once by `main.ts`) then appends a fixed bar to `body`
-  (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
+  `watchForUpdate` (`update.ts`, started once by `main.ts`) reloads at once while opening (10 s
+  from the page's start or a `visibilitychange` to visible, ended early by a `pointerdown` or
+  `keydown`), and on a `visibilitychange` to visible when already out of date. A reload made by
+  itself is recorded in `sessionStorage` (`mobimux.reloadedFor`, the `build` and `script` that made
+  the page out of date), and the same update does not do it twice. Otherwise it appends a fixed
+  bar to `body` (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
   `body.has-update` and `--update-h` (its height, again on `resize`), which moves `#app`, the
   session page and full-screen boxes down; a tap asks the service worker to update and reloads.
 - **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to
