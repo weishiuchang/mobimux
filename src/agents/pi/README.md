@@ -34,6 +34,14 @@ screen; the plugin contract is in [../README.md](../README.md).
   when the model changes.
 - **Screen**: pi draws no numbered dialogs. Its input box sits between the last two horizontal
   rules (`screen::ruled_input`); the folder, branch, tokens and cost below it are the footer.
+- **Pickers** ([panel.rs](panel.rs)): `/model`, `/settings`, `/tree`, `/resume`, `/login`,
+  `/scoped-models` and the like take the input box's place between the same rules
+  (`showSelector` swaps the editor out). One is told by a line in that box: the cancel key
+  (`escape/ctrl+c`, as `tui.select.cancel` shows by default), a list's counter (`(1/16)`), or keys
+  and what they do joined by ` · ` (`Enter toggle · Ctrl+A all`). Parts above it between rules
+  that hold such a key line belong to it (`/tree`'s title). While one shows, there is no input
+  box. pi handles its built-in commands in the editor before any extension event, so what
+  `/session` and `/hotkeys` print is seen by no extension.
 - **Suggestions**: `pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp
   --no-skills --no-prompt-templates --no-context-files --no-themes --thinking off --model
   {small_model}`, with `{model}` the conversation's `provider/model` and `{small_model}` the

@@ -46,8 +46,10 @@ a shared helper to behave differently writes its own instead of changing the sha
    - `transcript()` reads the file as it grows: `feed` gets each complete line once; `epoch`
      changes when earlier events are replaced rather than appended.
    - Every event is one of `Ev`'s kinds, so the page never needs to know the agent.
-   - `dialog`, `input_text` and `footer` read the agent's screen, usually with `crate::screen`'s
-     tools; leave them out if the agent draws no such thing.
+   - `dialog`, `input_text`, `footer` and `panel` read the agent's screen, usually with
+     `crate::screen`'s tools; leave them out if the agent draws no such thing. `panel` is what
+     shows in the input box's place that is not a `dialog` (a panel, a picker), so the chat can
+     show it too.
    - `start_args` adds its labels' instructions to the agent's own and sends it a first prompt, as
      its command line allows.
    - `clear_command` and `reload_command` name the agent's own commands for starting the

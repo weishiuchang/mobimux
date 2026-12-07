@@ -202,8 +202,12 @@ fn merge_row_lines(lines: &[Vec<String>]) -> Vec<String> {
 const FOOTER_LINES: usize = 6;
 const FOOTER_WIDTH: usize = 300;
 
+/// The most lines of a panel kept, and characters in each.
+const PANEL_LINES: usize = 200;
+const PANEL_WIDTH: usize = 300;
+
 /// Where the horizontal rules are, for agents that draw their input box between the last two.
-fn rules(lines: &[&str]) -> Vec<usize> {
+pub fn rules(lines: &[&str]) -> Vec<usize> {
     lines
         .iter()
         .enumerate()
@@ -228,6 +232,20 @@ pub fn ruled_input(screen: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ");
     Some(text.trim().to_string())
+}
+
+/// Screen lines as a panel shows them: without the blank lines around them or trailing spaces, cut
+/// to size. None when nothing is left.
+pub fn panel_lines(lines: &[&str]) -> Option<Vec<String>> {
+    let first = lines.iter().position(|l| !l.trim().is_empty())?;
+    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    Some(
+        lines[first..=last]
+            .iter()
+            .take(PANEL_LINES)
+            .map(|l| l.trim_end().chars().take(PANEL_WIDTH).collect())
+            .collect(),
+    )
 }
 
 /// What sits below an input box drawn between horizontal rules: an agent's mode, notices (such as

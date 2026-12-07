@@ -258,6 +258,17 @@ agents, so no test costs money or touches the user's agents.
   answer, the note in italics, all in one turn. Unit tests: the plugin gives the answers in the
   questions' order, with notes, after the call's result, and nothing for a declined form; the
   export quotes each question.
+- Panels, on a test server watching a private tmux server with a real Claude Code and a real pi
+  (no prompt sent: only their own commands and keys, typed with `tmux send-keys`): idle, no card;
+  Claude Code's `/usage` shows the card after 1.5 s (not before) with the panel and not the
+  banner above it; Esc closes it on the agent's screen, the card goes and the footer is back;
+  `ctrl+o` shows the card; `/model` is a question with buttons and no card, its question without
+  `▔`. pi with text typed in its box: no card; `/settings` shows the picker, not the footer; Esc
+  closes it; `/tree` shows its title over its list. No page errors. Afterwards, remove the
+  conversation files the test's Claude Code wrote. Unit tests: Claude Code's panels (under its
+  `▔` line, with rules above not counting, the detailed transcript, a blank screen) and pi's
+  pickers (each kind of key line, a counter, a picker in parts) against its input box, also
+  holding a prompt about keys.
 - Question forms, on a test server with a real Claude Code on the cheapest model (`--model haiku`, a
   few cents) in a private tmux socket, asked to call AskUserQuestion: with two and three questions,
   a long question (70 words) on a 50-column window, a checkbox question, and one question alone. The

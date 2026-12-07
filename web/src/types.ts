@@ -260,6 +260,9 @@ export interface ChatMeta {
   queue: { items: Queued[]; held: string | null } | null;
   /** What the agent's terminal shows below its input box: its mode, notices, model and tokens. */
   footer: string[];
+  /** What the agent shows on its screen in place of its input box (a panel, a picker), when it
+   * does. */
+  panel: string[] | null;
 }
 
 export interface Queued {

@@ -139,6 +139,12 @@ pub trait AgentPlugin: Send + Sync {
     fn footer(&self, _screen: &str) -> Vec<String> {
         Vec::new()
     }
+    /// What the agent shows on this screen in place of its input box, other than a question its
+    /// `dialog` reads: a panel, a picker or a view of its own (the lines to show). None while its
+    /// input box is there, and for agents that cannot tell.
+    fn panel(&self, _screen: &str) -> Option<Vec<String>> {
+        None
+    }
     /// Whether the process with these arguments, a child of the agent's, runs `task`: the one
     /// stopping the task ends. By default none, so tasks cannot be stopped.
     fn runs_task(&self, _task: &Task, _args: &[String]) -> bool {

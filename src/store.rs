@@ -29,6 +29,8 @@ const DEFAULT_PROMPTS: &[&str] = &[
     "/mcp",
     "/restart",
     "/reload",
+    "/usage",
+    "/session",
 ];
 /// The most conversations whose seen reply is remembered.
 const SEEN_MAX: usize = 200;

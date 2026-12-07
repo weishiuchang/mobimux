@@ -419,6 +419,17 @@ agents in tmux).
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
   Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Web addresses are
   links, also when written as inline code; the browser opens them in a new tab.
+- **What the agent shows in place of its input box**: panels, pickers and views of the agent's own
+  that no transcript records (Claude Code's `/usage`, `/status` and detailed transcript, pi's
+  `/settings`, `/model` and `/tree`), and that are not a question the chat offers as buttons. Once
+  one has been up for 1.5 s (not a moment's redraw), a card below the conversation, where a
+  question would be, says "<agent> is showing this on its screen" and shows its text, kept up to
+  date, in a box that zooms and pans like a table, with **Esc** (which usually closes it) and
+  **Terminal** (for one that needs keys the chat lacks). It goes when the input box is back. Not
+  for chats read from the screen (the screen is the chat already), subagents, or view-only chats.
+  What an agent prints into its conversation without recording it, with its input box still there
+  (pi's `/session` and `/hotkeys`, which pi tells no extension about), is seen only in the
+  terminal.
 - **Answers to the agent's questions** (a question form, such as Claude Code's AskUserQuestion,
   read from the transcript): the user's own bubble within the turn, each question small above the
   answer given and any note the user added (in italics). It belongs to the turn the agent asked in:

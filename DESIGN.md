@@ -243,6 +243,7 @@ trait AgentPlugin: Send + Sync {
     fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key>; // default: Pick's number
     fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
     fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
+    fn panel(&self, screen: &str) -> Option<Vec<String>>; // what it shows in the input box's place
     fn insert_mode(&self, screen: &str) -> bool;  // a vim-style insert mode Esc would only leave
     fn runs_task(&self, task: &Task, args: &[String]) -> bool; // which child process runs a task
     fn usage_note(&self) -> &'static str;          // where its token figures come from
@@ -343,6 +344,14 @@ non-empty lines below the last of the two rules that frame the input box, at mos
 characters), read from the screen the monitor already has and kept as `AgentRec.footer`; `chat.meta` carries it as
 `footer` (empty for subagents). The page shows it under the composer unless the chat is read
 from the screen, or when the chat's view hides it (`chatview.ts`).
+
+**Panels** (the plugin's `panel`): what the agent shows in its input box's place that is not a
+`dialog`, as screen lines (`screen::panel_lines`: blank lines around them dropped, at most 200 of
+300 characters). Claude Code's are what lies under its last line of `▔` with no input box below;
+pi's are a picker between its input box's rules, told by its key hints (see the plugins' READMEs).
+Kept as `AgentRec.panel`; `chat.meta` carries it as `panel` (null for subagents). The page shows
+it as `.panel-card` once it has been there 1.5 s, and Esc sends `keys` with `\x1b`. A panel is no
+input box: both plugins' `input_text` and Claude Code's `footer` give none while one shows.
 
 ### Store
 

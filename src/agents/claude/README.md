@@ -79,6 +79,11 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   comes `Review your answers` with `1. Submit answers` and `2. Cancel`. Otherwise the input box
   sits between the last two horizontal rules (`screen::ruled_input`), and the mode and notices
   below it are the footer; while a dialog shows, its rules are not an input box.
+- **Panels**: `/usage`, `/status`, `/config` and the detailed transcript (`ctrl+o`) are drawn in
+  place of the input box, under a line of `▔` (none for the detailed transcript) and recorded
+  nowhere. With no input box under the last `▔` line (or on the screen), what is under it is the
+  panel. `/model` draws a numbered dialog under its `▔` line, which counts as its top. `/context`
+  writes its output to the transcript as a command's output, so it shows as a note.
 - **Suggestions**: `claude -p --no-session-persistence --tools "" --strict-mcp-config
   --setting-sources project --output-format text --model {small_model}`, with `{small_model}`
   `haiku` and `{model}` the latest reply's. `--setting-sources project` keeps user hooks, plugins

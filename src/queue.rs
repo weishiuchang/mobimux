@@ -548,6 +548,7 @@ mod tests {
                 reply: None,
                 failed: failed.map(str::to_string),
                 footer: Vec::new(),
+                panel: None,
                 cwd: None,
                 context: None,
                 since: 0,

@@ -65,6 +65,8 @@ pub struct AgentRec {
     pub failed: Option<String>,
     /// What the agent shows below its input box, from its screen.
     pub footer: Vec<String>,
+    /// What the agent shows in place of its input box (a panel, a picker), from its screen.
+    pub panel: Option<Vec<String>>,
     /// The agent's working folder.
     pub cwd: Option<PathBuf>,
     /// How full the model's context is, in percent, from the transcript.
@@ -281,6 +283,7 @@ async fn scan(
                         reply: tail.reply,
                         failed: tail.failed,
                         footer: Vec::new(),
+                        panel: None,
                         cwd,
                         context: tail.context,
                         since: 0,
@@ -339,6 +342,7 @@ async fn scan(
                 }
                 let dialog = plugin.dialog(&text);
                 let footer = plugin.footer(&text);
+                let panel = plugin.panel(&text);
                 let recently_changed = now.duration_since(track.changed) < ACTIVE_WINDOW;
                 let state = match (&dialog, located.reported) {
                     (Some(_), _) | (None, Some(Reported::Asking)) => State::Asking,
@@ -357,6 +361,7 @@ async fn scan(
                     reply: tail.reply,
                     failed: tail.failed,
                     footer,
+                    panel,
                     cwd,
                     context: tail.context,
                     since: 0,

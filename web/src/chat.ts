@@ -52,6 +52,9 @@ const RUN_FOLD = 3;
  * aside_prompt). */
 const ASIDE_PREFIX = "Aside: ";
 const QUESTION_MARK = "\n\nQuestion: ";
+/** How long the agent shows something in place of its input box before the chat shows it too:
+ * not for a moment's redraw. */
+const PANEL_DELAY_MS = 1500;
 /** A question gone from view and back within this long is the agent redrawing its screen. */
 const REDRAW_MS = 3000;
 /** The reply a new aside is about, handed to the new-aside page. */
@@ -358,6 +361,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const toBubble = h("button", { class: "jump", hidden: true, title: "Start of this message", "aria-label": "Start of this message", onclick: () => jumpToBubble() }, dotIcon());
   const downJumps = h("div", { class: "jumps down" }, toBubble, toBottom);
   const dialogBox = h("div", { class: "dialog", hidden: true });
+  const panelBox = h("div", { class: "panel-card", hidden: true });
   const input = h("textarea", { rows: 1, placeholder: readOnly ? "" : "Message the agent", enterkeyhint: "enter" });
   const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
   onLongPress(sendBtn, () => sendChoice());
@@ -403,7 +407,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         grow();
         setDraft(pane, input.value);
       });
-  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), dialogBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
+  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
   applyView();
 
   const scrollerOf = () => scroller;
@@ -1239,6 +1243,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function setScreenMode(on: boolean) {
     if (on === screenMode) return;
     screenMode = on;
+    renderPanel();
     renderUsage();
     renderFooter();
     renderQuick();
@@ -1296,6 +1301,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     input.placeholder = readOnly ? "" : m.agent && m.state !== "idle" ? "Hold ➤ to queue" : "Message the agent";
     if (!readOnly && m.state !== "working") markSeen();
     renderDialog();
+    renderPanel();
     flashForState(m.state);
     page.changed();
   }
@@ -1388,6 +1394,47 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     setDraft(pane, input.value);
     grow();
     input.focus();
+  }
+
+  // ---- what the agent shows in place of its input box, which no transcript records ----
+  let panelTimer = 0;
+  /** Whether the agent has shown a panel for PANEL_DELAY_MS. */
+  let panelShown = false;
+  let panelText = "";
+  function renderPanel() {
+    const lines = readOnly || screenMode || sub ? null : (meta?.panel ?? null);
+    if (!lines) {
+      clearTimeout(panelTimer);
+      panelTimer = 0;
+      panelShown = false;
+      panelText = "";
+      panelBox.hidden = true;
+      return;
+    }
+    if (!panelShown) {
+      panelTimer ||= window.setTimeout(() => {
+        panelTimer = 0;
+        panelShown = true;
+        renderPanel();
+      }, PANEL_DELAY_MS);
+      return;
+    }
+    const text = lines.join("\n");
+    if (text === panelText) return;
+    panelText = text;
+    panelBox.hidden = false;
+    const body = h("div", { class: "panel-body" });
+    body.append(zoomBox(h("pre", { class: "panel-text" }, text), () => body));
+    panelBox.replaceChildren(
+      h(
+        "div",
+        { class: "panel-head" },
+        h("span", { class: "panel-title" }, `${agentName()} is showing this on its screen`),
+        h("button", { title: "Close it (Esc)", onclick: () => conn.send({ t: "keys", pane, data: "\x1b" }) }, "Esc"),
+        h("a", { class: "button", href: `#/term/${pane}` }, "Terminal"),
+      ),
+      body,
+    );
   }
 
   function renderDialog() {
@@ -2023,6 +2070,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   return () => {
     clearTimeout(flashTimer);
+    clearTimeout(panelTimer);
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();

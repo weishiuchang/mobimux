@@ -161,19 +161,26 @@ impl AgentPlugin for Claude {
         dialog::keys(screen, input)
     }
 
-    // A dialog takes the input box's place, between rules of its own: what is between and below
-    // them is the dialog, not a prompt or a footer.
+    // A dialog or a panel takes the input box's place, between rules of its own: what is between
+    // and below them is not a prompt or a footer.
     fn input_text(&self, screen: &str) -> Option<String> {
-        match dialog::read(screen) {
-            Some(_) => None,
-            None => screen::ruled_input(screen),
+        if dialog::read(screen).is_some() || panel(screen).is_some() {
+            return None;
         }
+        screen::ruled_input(screen)
     }
 
     fn footer(&self, screen: &str) -> Vec<String> {
+        if dialog::read(screen).is_some() || panel(screen).is_some() {
+            return Vec::new();
+        }
+        screen::below_ruled_input(screen)
+    }
+
+    fn panel(&self, screen: &str) -> Option<Vec<String>> {
         match dialog::read(screen) {
-            Some(_) => Vec::new(),
-            None => screen::below_ruled_input(screen),
+            Some(_) => None,
+            None => panel(screen),
         }
     }
 
@@ -317,9 +324,65 @@ impl Claude {
     }
 }
 
+/// What Claude Code shows in place of its input box (`/usage`, `/status`, `/model`, the detailed
+/// transcript): with no input box drawn between rules, the screen. It draws a panel under a line
+/// of `▔`, over the conversation, so only what is under the last such line counts.
+fn panel(screen: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|l| l.trim().starts_with("▔▔▔"))
+        .map_or(0, |i| i + 1);
+    let shown = &lines[start..];
+    match screen::rules(shown)[..] {
+        [.., _, _] => None,
+        _ => screen::panel_lines(shown),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RULE: &str = "────────────────────────────────────────────────────────────";
+    const OVER: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+
+    #[test]
+    fn panels_in_place_of_the_input_box() {
+        let c = Claude::default();
+        let idle = format!(
+            " ▐▛███▜▌   Claude Code\n\n{RULE}\n❯ \n{RULE}\n  -- INSERT -- ⏵⏵ accept edits on\n"
+        );
+        assert_eq!(c.panel(&idle), None);
+        assert_eq!(c.input_text(&idle).as_deref(), Some(""));
+        // /usage: a panel under a line of ▔, with no input box (rules above it do not count).
+        let usage = format!(
+            " earlier\n{RULE}\n output\n{RULE}\n{OVER}\n  Settings  Status   Config   Usage\n\n  Current session\n  ████████                 40% used\n\n  Esc to close\n\n"
+        );
+        assert_eq!(
+            c.panel(&usage).unwrap(),
+            vec![
+                "  Settings  Status   Config   Usage",
+                "",
+                "  Current session",
+                "  ████████                 40% used",
+                "",
+                "  Esc to close"
+            ]
+        );
+        assert_eq!(c.input_text(&usage), None);
+        assert!(c.footer(&usage).is_empty());
+        // The detailed transcript (ctrl+o): one rule, no box.
+        let detailed = format!(
+            " ⏺ Read(src/main.rs)\n   fn main() {{}}\n{RULE}\n  Showing detailed transcript · ctrl+o to toggle\n"
+        );
+        assert_eq!(
+            c.panel(&detailed).unwrap().last().unwrap(),
+            "  Showing detailed transcript · ctrl+o to toggle"
+        );
+        // Nothing drawn yet.
+        assert_eq!(c.panel("\n\n"), None);
+    }
 
     #[test]
     fn a_new_conversation_is_where_its_file_will_be() {

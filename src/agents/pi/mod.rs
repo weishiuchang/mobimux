@@ -17,6 +17,7 @@ use std::pin::Pin;
 use serde_json::Value;
 
 mod models;
+mod panel;
 mod providers;
 mod transcript;
 
@@ -149,8 +150,16 @@ impl AgentPlugin for Pi {
         Box::<PiTranscript>::default()
     }
 
+    // A picker takes the input box's place between the same rules: its text is no prompt.
     fn input_text(&self, screen: &str) -> Option<String> {
+        if panel::read(screen).is_some() {
+            return None;
+        }
         screen::ruled_input(screen)
+    }
+
+    fn panel(&self, screen: &str) -> Option<Vec<String>> {
+        panel::read(screen)
     }
 
     fn footer(&self, screen: &str) -> Vec<String> {

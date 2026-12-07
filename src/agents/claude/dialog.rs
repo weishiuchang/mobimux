@@ -239,9 +239,10 @@ fn indent(line: &str) -> usize {
 }
 
 /// A horizontal rule across the screen: `─────`.
+/// A dialog's top: a rule, or the line of `▔` a panel's dialog (such as `/model`) is drawn under.
 fn is_rule(line: &str) -> bool {
     let t = line.trim();
-    t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    t.chars().count() >= 10 && (t.chars().all(|c| c == '─') || t.chars().all(|c| c == '▔'))
 }
 
 /// A form's tab bar: each question's title and whether it is answered, and whether the arrows move
@@ -302,6 +303,17 @@ mod tests {
     use super::*;
 
     const RULE: &str = "──────────────────────────────────────────";
+
+    #[test]
+    fn a_panels_dialog_starts_under_its_line() {
+        let screen = " ▝▝   ▝▝   ~/projects/app\n▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n  Select model\n  Your pick is the default for new sessions.\n\n  ❯ 1.  Default (recommended) ✔  Opus · Best for everyday tasks\n    2.  Sonnet                    Most efficient\n\n  ↑/↓ to navigate · Enter to save · Esc to cancel\n";
+        let d = read(screen).unwrap();
+        assert_eq!(
+            d.question,
+            "Select model Your pick is the default for new sessions."
+        );
+        assert_eq!(d.options.len(), 2);
+    }
 
     #[test]
     fn reads_a_permission_prompt() {
