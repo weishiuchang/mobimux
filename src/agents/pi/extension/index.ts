@@ -97,7 +97,10 @@ export default function mobimuxReceipt(pi: ExtensionAPI) {
   });
   pi.on("model_select", (_event, ctx) => write(ctx));
 
+  // Other extensions' in-memory SDK sessions (such as aside's) load this extension too, in this
+  // process, and end with a "quit" shutdown. They have no session file, so they never wrote the
+  // receipt, which is this pid's: removing it would unmatch the pi that is still running.
   pi.on("session_shutdown", (event) => {
-    if (event.reason === "quit") rmSync(file, { force: true });
+    if (event.reason === "quit" && sessionFile) rmSync(file, { force: true });
   });
 }
