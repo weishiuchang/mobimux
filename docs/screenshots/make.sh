@@ -42,6 +42,9 @@ t -f /dev/null new-session -d -s config-parser -x 100 -y 40 -c "$home/projects/m
 t new-session -d -s release -x 100 -y 40 -c "$home/projects/mobimux" "$claude"
 t new-session -d -s api-docs -x 100 -y 40 -c "$home/projects/docs" "WORK=1 SESSION=$tmp/sessions/docs.jsonl $pi"
 t new-session -d -s garden -x 100 -y 40 -c "$home/projects/garden" "SESSION=$tmp/sessions/garden.jsonl $pi"
+# Follow-ups switched on, for the rows' follow-up icons: neither agent stops, so none runs.
+t set-option -t api-docs @mobimux-followups "{\"reviewers\":{\"r0\":{\"enabled\":true},\"r2\":{\"enabled\":true}},\"actions\":{\"commit\":{\"enabled\":true},\"push\":{\"enabled\":true}},\"project_dir\":\"$home/projects/docs\"}"
+t set-option -t release @mobimux-followups "{\"reviewers\":{\"r0\":{\"enabled\":true}},\"actions\":{\"shell\":{\"enabled\":true}},\"files_changed\":false,\"project_dir\":\"$home/projects/mobimux\"}"
 sleep 1
 
 HOME="$home" PATH="$tmp/bin:$PATH" XDG_STATE_HOME="$tmp/state" "$bin" --port $port > "$tmp/server.log" 2>&1 &

@@ -205,6 +205,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     up to two lines on what they did last. Both only when chat reads the transcript.
   - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
     red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
+  - **Follow-ups**: at the end of the folder line, small icons for what the session's follow-ups
+    (see Follow-ups) will do when its agent stops: a struck-through file first when **Only when
+    files changed** is off (every stop starts a run, files changed or not), an eye with the number
+    of reviewers switched on, then an icon for each action switched on, in the order they run (AI
+    remediation, git branch, git add, git commit, git push, shell command). They are dim, and in
+    the accent colour while a run for the session is active. Pointed at or read aloud, they say
+    what they stand for, naming the reviewers; a tap on them opens the chat like the rest of the
+    row. A session with nothing switched on shows none, nor do reviewer and AI remediation
+    sessions. Every agent pane of a session shows the same icons: the choices are the session's.
 - Each subagent row, nested under its agent, shows its kind, description, and whether it is still
   running. Finished subagents fold under their running siblings. What the user unfolded stays
   unfolded on that device.
@@ -440,8 +449,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   Each reviewer's ⚙ changes its name, agent, model and prompt; a reviewer can be added or removed
   (1–4). Each action's ⚙ changes its options, or removes it from the defaults. The defaults are
   one list, not a set of recipes.
-- **Every agent session** has the same reviewers and actions available. The row menu's
-  **Follow-ups** opens its sheet (reviewer and AI remediation sessions excepted):
+- **Every agent session** has the same reviewers and actions available, and its home-page row
+  shows which are switched on. The row menu's **Follow-ups** opens its sheet (reviewer and AI
+  remediation sessions excepted):
   - **Only when files changed** (on by default): Review when agent has stopped AND there are file
     changes.
   - Every reviewer has a switch (off until the session switches it on) and a ⚙ to override its

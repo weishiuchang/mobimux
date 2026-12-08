@@ -171,6 +171,12 @@ agents, so no test costs money or touches the user's agents.
   pasted into the new session rather than passed in argv, so it starts and is submitted without a
   long command line. With a stand-in remediation agent, check its edits land before git branch
   and are included by selective git add; never use a real remediation run for this check.
+- Follow-up icons on the home page, with stand-in agents: switching on two reviewers, git commit
+  and git push puts an eye with 2, then the commit and push icons, at the end of the session's
+  folder line, and its `aria-label` names both reviewers and both actions; switching **Only when
+  files changed** off adds the struck-through file first; switching everything off removes them.
+  While a run for the session is active they take the accent colour. Reviewer rows show none, a
+  second agent pane of the session shows the same, and a tap on the icons opens the chat.
 - Gestures, with touches sent through CDP: a swipe left shows one button, End subs when the
   session has nested agents or child processes and End otherwise, and stays open across a tree
   update; a tap elsewhere closes it. End subs ends the reviewer/remediation sessions and stops
@@ -249,6 +255,12 @@ agents, so no test costs money or touches the user's agents.
   in its bottom border, ` NORMAL ` after `send-keys Escape`, and ` INSERT ` again after `i`. Unit
   tests: pi's borders with each label (the working status, `↑ 3 more`, the mode), and pi's footer,
   input and insert mode read through them.
+- Receipt ownership, with a real file-backed pi and a test extension that opens and disposes an
+  auxiliary in-memory SDK session without sending a model prompt: the two extension instances share
+  one PID, and the file-backed instance writes its receipt. Disposing the in-memory session emits a
+  `quit` shutdown with no session file, leaves that receipt byte-for-byte unchanged, and mobimux
+  continues showing the running pi's transcript. Quitting the owning file-backed pi then removes
+  the receipt.
 - A Claude Code idle with a background task (its session file says `shell`) shows idle, not
   working. Unit test: each `status` value's state.
 - Background tasks, on a test server with a real Claude Code (`--model haiku`) asked to start a

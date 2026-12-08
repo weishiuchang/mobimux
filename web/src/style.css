@@ -390,6 +390,12 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere;
 }
 .row-label { flex: none; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* What a session's follow-ups do when its agent stops, at the end of its folder line. */
+.followup-marks { flex: none; display: inline-flex; align-items: center; gap: 5px; }
+.followup-marks.running { color: var(--accent); }
+.followup-mark { display: inline-flex; align-items: center; gap: 1px; }
+.followup-mark .ico { width: 1.15em; height: 1.15em; }
+.followup-count { font-variant-numeric: tabular-nums; }
 .agent-icon { width: 20px; height: 20px; flex: none; vertical-align: -4px; }
 .subtitle .agent-icon { width: 15px; height: 15px; margin-right: 5px; vertical-align: -3px; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
@@ -417,7 +423,6 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
   background: none; border: 0; color: var(--dim); padding: 6px 4px; font-size: 0.8125rem; cursor: pointer;
 }
 .others-toggle .state { margin-left: 8px; }
-/* A pinned session's pin, beside its name. */
 /* A pinned session: its pin left of its icon, and a stripe down the row's left edge. */
 .pin-mark { flex: none; display: inline-flex; color: var(--accent); margin-right: -4px; }
 .row.pinned { box-shadow: inset 3px 0 0 var(--accent); }

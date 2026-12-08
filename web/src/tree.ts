@@ -13,7 +13,7 @@ import { pathCompletion } from "./pathcomplete";
 import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { connectionDot } from "./statusdot";
-import { openFollowups, openFollowupsFor } from "./followups";
+import { followupMarks, openFollowups, openFollowupsFor } from "./followups";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
@@ -1249,6 +1249,7 @@ export function treeView(root: HTMLElement): () => void {
             .filter(Boolean)
             .join(" · "),
         ),
+        session.reviewer ? null : followupMarks(session),
       ),
       working && agent.preview
         ? h(

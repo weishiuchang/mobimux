@@ -3,7 +3,7 @@
 
 import { conn } from "./conn";
 import { clearable, h, switchRow, toast } from "./dom";
-import { gearIcon } from "./icons";
+import { addIcon, anyStopIcon, branchIcon, commitIcon, gearIcon, pushIcon, reviewIcon, shellIcon, sparkleIcon } from "./icons";
 import { renderSharedMarkdown } from "./markdown";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
@@ -39,6 +39,14 @@ const ACTION_LABEL: Record<ActionKey, string> = {
   commit: "git commit",
   push: "git push",
   shell: "Shell command",
+};
+const ACTION_ICON: Record<ActionKey, () => SVGSVGElement> = {
+  branch: branchIcon,
+  ai: sparkleIcon,
+  add: addIcon,
+  commit: commitIcon,
+  push: pushIcon,
+  shell: shellIcon,
 };
 const emptyActions = (): FollowupActions => ({ branch: null, ai: null, add: null, commit: null, push: null, shell: null });
 function defaultOptions<K extends ActionKey>(key: K): OptionsFor[K] {
@@ -143,6 +151,35 @@ function effectiveReviewers(config: SessionFollowups, defaults: FollowupConfig) 
       overridden: agent !== r.agent || model !== r.model || prompt !== r.prompt,
     };
   });
+}
+
+/** What a session's follow-ups do when its agent stops, as icons for its home-page row: a struck
+ * file when every stop runs them, files changed or not; an eye with the number of reviewers on;
+ * then each action on, in the order they run. In the accent colour while a run is active. Null
+ * when nothing is on. */
+export function followupMarks(session: Session): HTMLElement | null {
+  const config = normalize(session.followups);
+  const reviewers = effectiveReviewers(config, defaults())
+    .filter((r) => r.enabled)
+    .map((r) => r.def.name);
+  const actions = ACTION_KEYS.filter((key) => config.actions[key].enabled);
+  if (!reviewers.length && !actions.length) return null;
+  const running = (currentTree()?.followups ?? []).some((r) => r.parent === session.key && r.state === "running");
+  const anyStop = "On every stop, files changed or not";
+  const reviewersText = `Reviewers: ${reviewers.join(", ")}`;
+  const mark = (title: string, ...children: (Node | string)[]) => h("span", { class: "followup-mark", title }, ...children);
+  const said = [config.files_changed ? "" : anyStop, reviewers.length ? reviewersText : "", ...actions.map((key) => ACTION_LABEL[key])];
+  return h(
+    "span",
+    {
+      class: `followup-marks${running ? " running" : ""}`,
+      role: "img",
+      "aria-label": `Follow-ups${running ? ", running" : ""}: ${said.filter(Boolean).join("; ")}`,
+    },
+    config.files_changed ? null : mark(anyStop, anyStopIcon()),
+    reviewers.length ? mark(reviewersText, reviewIcon(), h("span", { class: "followup-count" }, String(reviewers.length))) : null,
+    ...actions.map((key) => mark(ACTION_LABEL[key], ACTION_ICON[key]())),
+  );
 }
 
 /** A model picker for a reviewer or remediation action: the agent's own list, with its current

@@ -696,7 +696,11 @@ gone). `Tree.followups` carries the newest runs as `RunView`; `followups.ts` ren
 page (including `RunView.ai` for remediation's live state and result), the Settings defaults card
 (reviewer names and action names with a ⚙ each, no on/off switches), and the swipe-right
 per-session sheet (every reviewer and action with a switch and a ⚙, plus the files-changed switch
-and Run enabled reviewers & actions now). Option sheets have no Save or reset buttons:
+and Run enabled reviewers & actions now). `followupMarks` builds the home-page row's icons from
+the same `normalize` and `effectiveReviewers` the sheet uses, so a reviewer counts only while it
+is on and still in the defaults, as in `SessionFollowups::effective`; `tree.ts` puts them at the end
+of an agent row's `row-bottom` (not for reviewer sessions), with `running` while a
+`Tree.followups` run for the session is active. Option sheets have no Save or reset buttons:
 changes are saved as they are made, and a reviewer/action whose effective values differ from the
 defaults gets the same "≠ default" mark as notification switches, as a button that restores the
 defaults. Reviewer and AI remediation model pickers use the same `models` request and the same

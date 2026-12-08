@@ -19,8 +19,10 @@ screen; the plugin contract is in [../README.md](../README.md).
      (or `/tmp/mobimux-<uid>-pi/` without a runtime directory, as on macOS), written by the companion extension
      in [extension/](extension/) on every `session_start`, `agent_start` (status `working`),
      `agent_settled` (`idle`: pi will not go on by itself, after its retries, compactions and
-     follow-ups) and `model_select`, and removed when pi quits. `procStart` (a number on Linux, `ps -o lstart` text on
-     macOS) is checked like Claude Code's; `status` is
+     follow-ups) and `model_select`. On a `quit` shutdown, the extension instance with a session file
+     removes the receipt; an auxiliary in-memory SDK session has no session file and leaves the active
+     pi process's receipt alone. `procStart` (a number on Linux, `ps -o lstart` text on macOS) is
+     checked like Claude Code's; `status` is
      the reported state (receipts without it leave the state to the screen).
   2. Without a receipt: the only pi in its folder, with no `PI_CODING_AGENT_SESSION_DIR`, and the
      newest session file in that folder's session directory written since the process started.

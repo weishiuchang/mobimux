@@ -43,9 +43,13 @@ export const micIcon = () => icon(["M12 3a3 3 0 0 0 -3 3v6a3 3 0 0 0 6 0V6a3 3 0
 export const clipIcon = () =>
   icon(["M20 11.5l-7.6 7.6a5 5 0 0 1 -7.1 -7.1l8.1 -8.1a3.3 3.3 0 0 1 4.7 4.7l-8 8a1.7 1.7 0 0 1 -2.4 -2.4l7.3 -7.3"]);
 
-/** A sheet of paper with a folded corner: a file. */
+/** A folder with a tab: a folder. */
 export const folderIcon = () => icon(["M3 6.5a1.5 1.5 0 0 1 1.5 -1.5h4.2l2 2.2h8.8a1.5 1.5 0 0 1 1.5 1.5v9.8a1.5 1.5 0 0 1 -1.5 1.5h-15a1.5 1.5 0 0 1 -1.5 -1.5z"]);
-export const fileIcon = () => icon(["M14 3H7a2 2 0 0 0 -2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2V8z", "M14 3v5h5"]);
+const FILE = ["M14 3H7a2 2 0 0 0 -2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2V8z", "M14 3v5h5"];
+/** A sheet of paper with a folded corner: a file. */
+export const fileIcon = () => icon(FILE);
+/** A file struck through: follow-ups run on every stop, files changed or not. */
+export const anyStopIcon = () => icon([...FILE, "M3.5 3.5l17 17"]);
 
 /** A gear: eight teeth around a hole, for settings and menus. */
 export const gearIcon = () => {
@@ -60,9 +64,11 @@ export const gearIcon = () => {
   return icon([`M${rim} Z`, "M15 12a3 3 0 1 0 -6 0a3 3 0 1 0 6 0"]);
 };
 
-/** The usual share mark: three dots joined by two lines. */
+/** A speaker with sound waves: read a reply aloud. */
 export const speakerIcon = () => icon(["M4 9.5h3.5L12 5.5v13l-4.5-4H4z", "M15.5 9a4 4 0 0 1 0 6", "M18 6.5a7.5 7.5 0 0 1 0 11"]);
+/** A square: stop. */
 export const stopIcon = () => icon(["M7 7h10v10H7z"]);
+/** The usual share mark: three dots joined by two lines. */
 export const shareIcon = () => icon(["M8.6 10.7l6.8-4M8.6 13.3l6.8 4"], [[18, 5.5, 2.6], [6, 12, 2.6], [18, 18.5, 2.6]]);
 
 /** An aside: a small speech bubble branching off a larger one. */
@@ -81,10 +87,23 @@ export const pencilIcon = () => icon(["M4 20h4L19 9l-4 -4L4 16z"]);
 /** A cross: end. */
 export const crossIcon = () => icon(["M6 6l12 12M18 6L6 18"]);
 
-/** A curved arrow back: reply. */
+/** Three shortening lines and an arrow onward: follow-ups. */
 export const followupsIcon = () => icon(["M4 6h16", "M4 12h10", "M4 18h7", "M17 15l3 3-3 3"]);
+/** An eye: reviewers. */
+export const reviewIcon = () => icon(["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"], [[12, 12, 2.8]]);
+/** A sparkle: AI remediation. */
+export const sparkleIcon = () => icon(["M10 5l1.8 4.7L16.5 11.5l-4.7 1.8L10 18l-1.8-4.7L3.5 11.5l4.7-1.8z", "M18 3v5M15.5 5.5h5"]);
+/** A line forking off another: git branch. */
+export const branchIcon = () => icon(["M6 7v10", "M18 9c0 5-12 3-12 8"], [[6, 5, 2.2], [6, 19, 2.2], [18, 7, 2.2]]);
+/** A plus in a box: git add. */
+export const addIcon = () => icon(["M4.5 4.5h15v15h-15z", "M12 8.5v7M8.5 12h7"]);
+/** A ring on a line: git commit. */
+export const commitIcon = () => icon(["M3 12h5.5M15.5 12H21", "M15.5 12a3.5 3.5 0 1 1 -7 0a3.5 3.5 0 1 1 7 0"]);
+/** An arrow up to a bar: git push. */
+export const pushIcon = () => icon(["M5 4h14", "M12 20V8.5", "M7 13l5-5 5 5"]);
+/** A prompt and cursor: a shell command. */
+export const shellIcon = () => icon(["M4 7l5 5-5 5", "M12 18h8"]);
 
-/** A push pin: pin a session to the top of the home page. */
 /** A laptop: continue on the computer. */
 export const laptopIcon = () => icon(["M5 5h14v10H5z", "M2.5 19h19"]);
 /** A power symbol: end the session. */
@@ -93,6 +112,7 @@ export const powerIcon = () => icon(["M12 3v8", "M7.5 6.5a7 7 0 1 0 9 0"]);
 export const clearIcon = () => icon(["M4.5 12a7.5 7.5 0 1 0 2.2 -5.3", "M4 4v4h4"]);
 /** A plus: start a new one. */
 export const plusIcon = () => icon(["M12 5v14M5 12h14"]);
+/** A push pin: pin a session to the top of the home page. */
 export const pinIcon = () => icon(["M9 3h6l-1 6 4 4H6l4-4z", "M12 13v8"]);
 
 /** A box with a lid: archive a session. */
