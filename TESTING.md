@@ -378,6 +378,11 @@ agents, so no test costs money or touches the user's agents.
   answer (as Claude Code does with a typed answer): shown below until then, then shown as the
   user's answer, with nothing left below within seconds (before the fix it stayed below until the
   agent had been idle 15 s).
+- Reconnect with a chat open and navigate to another session while the handshake is in flight: the
+  new session's title and conversation load, not the old view's; the old view's meta, reset and
+  screen messages carry its pane/sub and are ignored, so the page is not blank. On macOS, an agent
+  whose process cwd is under Downloads does not make mobimux ask for Downloads access or block the
+  scan: tmux supplies the pane path, and the agent's receipt supplies its transcript.
 - Sending on a bad network (the test holds or drops WebSocket messages): the bubble shows at once;
   Edit while the prompt is held takes it back and it is not typed when it arrives; Edit after it
   was typed says so; a lost prompt shows "Not sent" with Retry after 15 seconds, and Retry types it
@@ -517,7 +522,11 @@ second card; `/settings` is a panel and adds
   long press offers the file actions; a tool call shows its file; View file… completes, opens,
   and says when a file is missing. In a text file opened from View file…, ⋯ shows the file actions
   over the viewer; Copy path closes the menu and leaves the viewer open; back with the menu open
-  closes only the menu, and back again the viewer.
+  closes only the menu, and back again the viewer. A small `.rs` file opens with syntax colors
+  (`hljs` spans); **Syntax colors: on** turns them off and the choice survives closing and
+  reopening the file, then **Syntax colors: off** restores them. A `.patch` over 256 KiB starts
+  plain with **Syntax colors: off**, and turning it on colors additions and deletions. Unit tests
+  map extensions/basenames to languages and cover the size default and per-file override.
 - Page previews, on a test server with a made-up site (an HTML page with a local script, a style
   sheet, a `data.json` it fetches and an `assets/` folder with a script): `/render` answers 401
   to a locked browser; a non-HTML path is refused; with Chrome or Chromium (`MOBIMUX_CHROME` can

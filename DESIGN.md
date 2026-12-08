@@ -300,7 +300,18 @@ prompt, its start); records that add nothing do not. So `TurnUsage {requests, to
 context_to, secs, cost}` (null before a prompt) is what a turn's requests added (on every branch),
 its context from the one it began with (null before the first reply or just after a compaction) to
 the latest reply's, and its time from its prompt to its last event. The view sends it as
-`chat.usage` whenever it changes.
+`chat.usage` whenever it changes. Every chat stream message (`chat.meta`, `chat.reset`,
+`chat.append`, `chat.older`, `chat.screen`, `chat.usage`, `chat.suggest`, `chat.export`) carries
+its `pane` and `sub`, and the page ignores one for another view, so a message already on its way
+when the user opens another conversation cannot replace it. `Conn.start` remembers the view it put
+in the handshake; if `this.view` changed before the handshake completes, `entered` sends the current
+view (or `unview` on the home page) instead of leaving the stale view open.
+
+The scan never reads a process's cwd through `proc_pidinfo`: on macOS that can block on a TCC
+prompt for Downloads/Documents/Desktop and stall the whole monitor. A tmux agent's `LocateCtx.cwd`
+is tmux's `pane_current_path`; an outside agent gets none and is found by its receipt (pi's
+`from_folder` fallback needs a cwd, so an outside pi without the extension shows its screen only).
+`procs::cwd` is test-only.
 
 `locate` returns no transcript rather than its best guess when it cannot be certain (SPEC principle
 4). A transcript it is certain of may not exist yet (a Claude Code before its first prompt): the
@@ -1211,8 +1222,13 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   and closes on a `popstate` that leaves it, not one that returns to it (a sheet over it closing;
   sheets stack above it): images in a `Zoomer` opening at the screen's
   width, text in a scrolling page (Range for the first 1 MiB). Other kinds open with
-  `window.open`; Share fetches the file into a `File` for `navigator.share`. Adding a viewer is a
-  case in `openFile`.
+  `window.open`; Share fetches the file into a `File` for `navigator.share`. `syntax.ts` registers
+  a curated highlight.js core with the languages mobimux names, maps extensions/basenames to them,
+  and renders with `highlightElement` (text, so file content is never injected as HTML). A text
+  file with a known language starts colored up to 256 KiB and plain above; **Syntax colors** in the
+  viewer's ⋯ menu flips it, and `mobimux.syntaxColors` remembers per-file overrides (200 at most,
+  forgetting one that matches the size default). Markdown keeps its rendered view and has no
+  switch. Adding a viewer is a case in `openFile`.
 - **Speech to text** (`speech.ts`): the browser's `SpeechRecognition` (continuous unless `once`,
   interim results, the page's language); the composer shows the button only where it exists. A
   blocked microphone's message names the phone's or the computer's Chrome settings (by `pointer:

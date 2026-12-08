@@ -907,16 +907,19 @@ Any file on the server that mobimux can read can be opened from the phone.
   without an extension is an image):
   - Images: full screen, pinch to zoom, opening at the screen's width.
   - Text (code, Markdown, logs, JSON, and other text): full screen at the chat's text size, lines
-    wrapped; Markdown is formatted. Past 1 MB only the start is shown, with a note saying so.
+    wrapped; Markdown is formatted. Code and other text with a known extension have syntax colors
+    by default up to 256 KiB, and start plain above that; **⋯ → Syntax colors: on/off** changes
+    it, remembered per file. Unknown types and Markdown have no color switch. Past 1 MB only the
+    start is shown, with a note saying so.
   - A web page (HTML): the browser, which shows it without its scripts; **Preview** (in the
     file's menu, or in View file…) shows a picture of it (see Page previews).
   - Anything else (PDF, video, audio, archives…): the browser, which shows it or offers it to an
     app on the phone.
 - **A long press** on a file, or **⋯** in the viewer, offers **Open** (the file as it is), and
-  **Preview** for a web page, **Open in the browser** for images and text, **Share to an app…**
-  (the phone's share sheet, up to 100 MB), **Download**, and **Copy path**. From the viewer, the
-  menu opens over it, and closing the menu (by a choice, a tap outside, or back) leaves the
-  viewer open.
+  **Preview** for a web page, **Open in the browser** for images and text, **Syntax colors: on/off**
+  for a text file with a known language, **Share to an app…** (the phone's share sheet, up to
+  100 MB), **Download**, and **Copy path**. From the viewer, the menu opens over it, and closing
+  the menu (by a choice, a tap outside, or back) leaves the viewer open.
 - Video and audio can be skipped through without loading the whole file.
 
 ### Page previews
@@ -1439,8 +1442,15 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 ## Reliability
 
+- mobimux does not read another process's working directory on macOS: tmux supplies a pane's
+  folder, and an agent's own receipt names its conversation. That avoids the system's
+  Downloads/Documents/Desktop access prompts, which would otherwise block the scan and leave pages
+  waiting.
 - A dropped connection reconnects by itself and picks up where it left off, without reloading the
-  page or losing scroll position.
+  page or losing scroll position. If another conversation is opened while the reconnect's
+  handshake is still in flight, that conversation opens when the channel is back; messages from
+  the view the handshake started with carry its pane and subagent and are ignored, so they cannot
+  leave the page blank or overwrite the new conversation.
 - When the phone wakes or its network comes back, the page checks its connection and, if the
   connection died silently while the phone slept, reconnects within a few seconds.
 - Through the relay, mobimux reconnects by itself after a drop, a network change or the laptop

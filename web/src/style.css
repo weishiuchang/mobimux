@@ -18,6 +18,17 @@
   --mono: ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
   --chat-font: 18px;
   --ui-font: 100%;
+  --hl-comment: #8b949e;
+  --hl-keyword: #ff7b72;
+  --hl-string: #a5d6ff;
+  --hl-number: #79c0ff;
+  --hl-title: #d2a8ff;
+  --hl-attr: #79c0ff;
+  --hl-built-in: #ffa657;
+  --hl-meta: #8b949e;
+  --hl-addition: #7ee787;
+  --hl-deletion: #ffa198;
+  --hl-type: #ffa657;
   color-scheme: dark;
 }
 :root[data-theme="light"] {
@@ -36,6 +47,17 @@
   --on-accent: #fff;
   --on-bad: #fff;
   --on-ok: #000;
+  --hl-comment: #6e7781;
+  --hl-keyword: #cf222e;
+  --hl-string: #0a3069;
+  --hl-number: #0550ae;
+  --hl-title: #8250df;
+  --hl-attr: #0550ae;
+  --hl-built-in: #953800;
+  --hl-meta: #6e7781;
+  --hl-addition: #116329;
+  --hl-deletion: #82071e;
+  --hl-type: #953800;
   color-scheme: light;
 }
 /* For eyes that need it: pure black and white, brighter secondary text, heavier type. */
@@ -682,6 +704,20 @@ table.zoom-content th { background: var(--panel2); }
 .viewer-image { display: block; max-width: none; }
 .viewer-page { padding: 4px 16px 48px; font-size: var(--chat-font); }
 .viewer-text { margin: 0; font-family: var(--mono); font-size: .92em; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.hljs { color: var(--text); background: transparent; }
+.hljs-comment, .hljs-quote { color: var(--hl-comment); font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-name, .hljs-section { color: var(--hl-keyword); }
+.hljs-string, .hljs-regexp { color: var(--hl-string); }
+.hljs-number, .hljs-literal { color: var(--hl-number); }
+.hljs-title, .hljs-title.function_, .hljs-title.class_ { color: var(--hl-title); }
+.hljs-attr, .hljs-attribute, .hljs-symbol, .hljs-bullet, .hljs-link { color: var(--hl-attr); }
+.hljs-built_in, .hljs-builtin-name { color: var(--hl-built-in); }
+.hljs-type, .hljs-params, .hljs-variable, .hljs-template-variable { color: var(--hl-type); }
+.hljs-meta, .hljs-meta .hljs-keyword { color: var(--hl-meta); }
+.hljs-addition { color: var(--hl-addition); }
+.hljs-deletion { color: var(--hl-deletion); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
 a.file-link { text-decoration: underline dotted; text-underline-offset: 3px; overflow-wrap: anywhere; }
 a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .msg.agent .file-chip, .tool .file-chip { background: var(--panel2); border: 1px solid var(--line); }

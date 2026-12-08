@@ -2203,22 +2203,29 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   // ---- wiring ----
+  // A view task sends only for its own pane and subagent: a message already on its way when the
+  // user opened another conversation must not replace this one.
+  const forThisView = (m: { pane: string; sub: string | null }) => m.pane === pane && (m.sub ?? null) === sub;
   const off = conn.on((m: ServerMsg) => {
     switch (m.t) {
       case "chat.meta":
-        if (m.pane === pane && (m.sub ?? null) === sub) updateMeta(m);
+        if (forThisView(m)) updateMeta(m);
         break;
       case "chat.reset":
+        if (!forThisView(m)) break;
         setScreenMode(false);
         reset(m.start, m.events, m.lead);
         break;
       case "chat.append":
+        if (!forThisView(m)) break;
         append(m.events);
         break;
       case "chat.older":
+        if (!forThisView(m)) break;
         prepend(m.start, m.events);
         break;
       case "chat.export":
+        if (!forThisView(m)) break;
         shareAll(m.text);
         break;
       case "queue.failed":
@@ -2247,16 +2254,19 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         }
         break;
       case "chat.suggest":
+        if (!forThisView(m)) break;
         suggestions = m.items;
         renderQuick();
         break;
       case "chat.usage":
+        if (!forThisView(m)) break;
         usage = m.usage;
         renderUsage();
         if (usageSheet && !usageSheet.update(usage, meta)) usageSheet = null;
         page.changed();
         break;
       case "chat.screen":
+        if (!forThisView(m)) break;
         setScreenMode(true);
         showScreen(m.blocks);
         break;

@@ -17,6 +17,7 @@ import { pathCompletion } from "./pathcomplete";
 import { menuSheet, openSheet } from "./sheet";
 import type { FileInfo, ServerMsg } from "./types";
 import { showFullscreen } from "./zoom";
+import { highlightText, setSyntaxEnabled, syntaxEnabled, syntaxLanguage } from "./syntax";
 
 /** The most paths one `look` asks about (the server checks no more). */
 const LOOK_MAX = 64;
@@ -192,10 +193,20 @@ async function share(pane: string, path: string, info: FileInfo) {
   }
 }
 
-/** The actions for a file, for a long press or the viewer's menu. */
-export function fileMenu(pane: string, path: string, info: FileInfo, opened = false) {
+/** The actions for a file, for a long press or the viewer's menu. `syntax` is the text viewer's
+ * color switch, shown only there. */
+export function fileMenu(
+  pane: string,
+  path: string,
+  info: FileInfo,
+  opened = false,
+  syntax?: { on: boolean; toggle: () => void },
+) {
   menuSheet(nameOf(path), [
     ...(opened ? [] : [{ label: "Open", run: () => openFile(pane, path, info) }]),
+    ...(opened && syntax
+      ? [{ label: `Syntax colors: ${syntax.on ? "on" : "off"}`, run: syntax.toggle }]
+      : []),
     ...(isHtml(info)
       ? [{ label: "Preview", run: () => viewRendered(pane, path, info) }]
       : isImage(info) || isText(info)
@@ -208,12 +219,26 @@ export function fileMenu(pane: string, path: string, info: FileInfo, opened = fa
 }
 
 /** The viewer's top bar: the file's name and its menu. */
-function viewerBar(pane: string, path: string, info: FileInfo, note = ""): HTMLElement {
+function viewerBar(
+  pane: string,
+  path: string,
+  info: FileInfo,
+  note = "",
+  syntax?: { on: boolean; toggle: () => void },
+): HTMLElement {
   return h(
     "div",
     null,
     h("span", { class: "viewer-name" }, nameOf(path), note ? h("span", { class: "viewer-note" }, note) : null),
-    h("button", { class: "viewer-menu", "aria-label": "File actions", onclick: () => fileMenu(pane, path, info, true) }, "⋯"),
+    h(
+      "button",
+      {
+        class: "viewer-menu",
+        "aria-label": "File actions",
+        onclick: () => fileMenu(pane, path, info, true, syntax),
+      },
+      "⋯",
+    ),
   );
 }
 
@@ -240,11 +265,31 @@ async function viewText(pane: string, path: string, info: FileInfo) {
     toast(`Could not open it: ${(e as Error).message}`, "error");
     return;
   }
-  const body = info.mime.startsWith("text/markdown")
-    ? renderMarkdown(text, () => null)
-    : h("pre", { class: "viewer-text" }, text);
+  const markdown = info.mime.startsWith("text/markdown");
+  const language = markdown ? null : syntaxLanguage(path);
+  let on = language !== null && syntaxEnabled(path, info.size);
   const note = part ? `the first ${mb(TEXT_MAX)} of ${mb(info.size)}` : "";
-  showFullscreen(h("div", { class: "viewer-page" }, body), { zoom: false, bar: viewerBar(pane, path, info, note) });
+  const page = h("div", { class: "viewer-page" });
+  let bar: HTMLElement | null = null;
+  const draw = () => {
+    const body = markdown
+      ? renderMarkdown(text, () => null)
+      : (on ? highlightText(text, path) : null) ?? h("pre", { class: "viewer-text" }, text);
+    page.replaceChildren(body);
+    const next = viewerBar(pane, path, info, note, language ? { on, toggle } : undefined);
+    if (bar) {
+      next.classList.add("fullscreen-bar");
+      bar.replaceWith(next);
+    }
+    bar = next;
+  };
+  const toggle = () => {
+    on = !on;
+    setSyntaxEnabled(path, on, info.size);
+    draw();
+  };
+  draw();
+  showFullscreen(page, { zoom: false, bar: bar! });
 }
 
 const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB` : `${Math.ceil(n / 1024)} KB`);

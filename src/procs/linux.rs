@@ -1,6 +1,7 @@
 //! The process table on Linux, from `/proc`.
 
 use std::fs;
+#[cfg(test)]
 use std::path::PathBuf;
 
 use super::Proc;
@@ -51,6 +52,7 @@ pub fn owner(pid: u32) -> Option<u32> {
 }
 
 /// The process's working directory.
+#[cfg(test)]
 pub fn cwd(pid: u32) -> Option<PathBuf> {
     fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }

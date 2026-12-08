@@ -1,5 +1,6 @@
 //! The process table on macOS, from sysinfo (which reads libproc and `sysctl(KERN_PROCARGS2)`).
 
+#[cfg(test)]
 use std::path::PathBuf;
 
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -63,6 +64,7 @@ pub fn owner(pid: u32) -> Option<u32> {
 }
 
 /// The process's working directory.
+#[cfg(test)]
 pub fn cwd(pid: u32) -> Option<PathBuf> {
     one(
         pid,

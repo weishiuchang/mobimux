@@ -507,16 +507,16 @@ export interface TurnUsage {
 export type ServerMsg =
   | Tree
   | ChatMeta
-  | { t: "chat.reset"; start: number; events: Ev[]; lead: { index: number; text: string } | null }
-  | { t: "chat.append"; events: Ev[] }
-  | { t: "chat.older"; start: number; events: Ev[] }
-  | { t: "chat.screen"; blocks: Block[] }
-  | { t: "chat.export"; text: string }
-  | { t: "chat.usage"; usage: Usage }
+  | { t: "chat.reset"; pane: string; sub: string | null; start: number; events: Ev[]; lead: { index: number; text: string } | null }
+  | { t: "chat.append"; pane: string; sub: string | null; events: Ev[] }
+  | { t: "chat.older"; pane: string; sub: string | null; start: number; events: Ev[] }
+  | { t: "chat.screen"; pane: string; sub: string | null; blocks: Block[] }
+  | { t: "chat.export"; pane: string; sub: string | null; text: string }
+  | { t: "chat.usage"; pane: string; sub: string | null; usage: Usage }
   /** The devices connected now (oldest first) and the last that were (newest first). */
   | { t: "devices"; this: number; live: DeviceConn[]; past: DeviceConn[]; keys: string[] }
   /** Suggested next prompts for the latest turn; empty while none. */
-  | { t: "chat.suggest"; items: string[] }
+  | { t: "chat.suggest"; pane: string; sub: string | null; items: string[] }
   /** A prompt not queued, or a queued one not sent: its text goes back to the composer. */
   | { t: "queue.failed"; pane: string; text: string | null; error: string }
   /** A queued prompt taken back. */

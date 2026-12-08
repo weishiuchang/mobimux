@@ -13,7 +13,9 @@ mod macos;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-pub use platform::{cwd, env_var, owner};
+#[cfg(test)]
+pub use platform::cwd;
+pub use platform::{env_var, owner};
 
 /// Walks stop after this many processes, so a fork bomb in a pane cannot stall a scan.
 pub const MAX_WALK_NODES: usize = 256;

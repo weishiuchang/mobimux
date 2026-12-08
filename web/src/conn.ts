@@ -114,8 +114,11 @@ class Conn {
     clearTimeout(this.retryTimer);
     if (this.sock || this.connecting) return;
     this.connecting = true;
-    // The view goes with the handshake, so it opens without another round trip.
-    const first = this.view && !this.locked ? [this.view] : [];
+    // The view goes with the handshake, so it opens without another round trip. If the user
+    // navigates while the handshake is in flight, the view that was sent is no longer the one
+    // on screen: `entered` must send the current one instead of leaving the old view open.
+    const view = this.view;
+    const first = view && !this.locked ? [view] : [];
     connect({ kind: "page", msgs: first }, { offline: (since) => this.setAway(since) }).then(
       ({ hello, sock }) => {
         this.connecting = false;
@@ -130,7 +133,7 @@ class Conn {
         // start asking about this browser's subscription.
         this.received(h);
         if (h.locked) this.lockOut();
-        else this.entered(first.length > 0);
+        else this.entered(first.length > 0 && this.view === view);
         this.setOnline(true);
         // What came after the handshake, in order, once it has been dealt with.
         sock.listen((kind, body) => {
@@ -149,7 +152,9 @@ class Conn {
    * counts it as here), opens its view and sends what waits in the outbox. */
   private entered(viewSent: boolean) {
     this.send({ t: "visible", on: document.visibilityState !== "hidden" });
-    if (this.view && !viewSent) this.send(this.view);
+    // A view that changed during the handshake was not the one it carried: open the current one,
+    // or close the stale one when the page is back on the home screen.
+    if (!viewSent) this.send(this.view ?? { t: "unview" });
     for (const p of this.outbox()) {
       if (p.withdrawn) this.sendWithdraw(p);
       else if (!p.error) this.sendPrompt(p);

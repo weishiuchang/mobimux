@@ -255,11 +255,16 @@ async fn scan(
         let Ok(panes) = panes else { continue };
         roots.extend(panes.iter().map(|p| p.pane_pid));
         for info in panes.into_iter().filter(|p| !p.dead) {
+            // tmux already knows the pane's folder. Reading the process's cwd through
+            // proc_pidinfo would make macOS ask for Downloads/Documents/Desktop access and block
+            // the scan until the user answers, so the agent's own receipt is the fallback for a
+            // folder that differs.
+            let cwd = (!info.path.is_empty()).then(|| PathBuf::from(&info.path));
             let agent = table.subtree(info.pane_pid).into_iter().find_map(|p| {
                 app.plugins
                     .iter()
                     .find(|plugin| plugin.matches(p))
-                    .map(|plugin| (plugin.clone(), p.clone(), procs::cwd(p.pid)))
+                    .map(|plugin| (plugin.clone(), p.clone(), cwd.clone()))
             });
             found.push(Found {
                 key: pane_key(server, &info.pane_id),
@@ -569,7 +574,9 @@ fn outside_agents(
             })
         })
         .filter(|(_, p)| procs::owner(p.pid) == Some(app.uid))
-        .map(|(plugin, p)| (plugin.clone(), p.clone(), procs::cwd(p.pid)))
+        // An outside agent's cwd would need proc_pidinfo, which can block on a macOS privacy
+        // prompt. Its receipt names its conversation; without one there is no safe fallback.
+        .map(|(plugin, p)| (plugin.clone(), p.clone(), None))
         .collect();
     out.sort_by_key(|(_, p, _)| (p.start, p.pid));
     out.truncate(OUTSIDE_MAX);

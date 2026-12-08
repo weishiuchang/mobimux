@@ -244,16 +244,18 @@ pub async fn chat(
                                 _ => None,
                             });
                     Some(
-                        json!({"t": "chat.reset", "start": first, "events": &events[first..], "lead": lead}),
+                        json!({"t": "chat.reset", "pane": key, "sub": sub, "start": first, "events": &events[first..], "lead": lead}),
                     )
                 } else if events.len() > sent {
-                    let m = json!({"t": "chat.append", "events": &events[sent..]});
+                    let m = json!({"t": "chat.append", "pane": key, "sub": sub, "events": &events[sent..]});
                     sent = events.len();
                     Some(m)
                 } else {
                     None
                 };
-                let usage = json!({"t": "chat.usage", "usage": f.parser.usage()}).to_string();
+                let usage =
+                    json!({"t": "chat.usage", "pane": key, "sub": sub, "usage": f.parser.usage()})
+                        .to_string();
                 // Next prompts, for a pane's agent that finished a turn with a reply.
                 let settings = app.store.settings();
                 let turn = match (agent, rec, &sub) {
@@ -279,7 +281,9 @@ pub async fn chat(
                         saved: settings.prompts.clone(),
                     })
                 });
-                let suggested = json!({"t": "chat.suggest", "items": items}).to_string();
+                let suggested =
+                    json!({"t": "chat.suggest", "pane": key, "sub": sub, "items": items})
+                        .to_string();
                 follower = Some(f);
                 if let Some(m) = msg
                     && out.send(m.to_string()).await.is_err()
@@ -309,7 +313,7 @@ pub async fn chat(
                     && let Ok(text) = rec.server.screen_text(&rec.info.pane_id).await
                     && text != last_screen
                 {
-                    let m = json!({"t": "chat.screen", "blocks": screen::blocks(&text)});
+                    let m = json!({"t": "chat.screen", "pane": key, "sub": sub, "blocks": screen::blocks(&text)});
                     if out.send(m.to_string()).await.is_err() {
                         return;
                     }
@@ -328,11 +332,11 @@ pub async fn chat(
                         let before = before.min(first).min(events.len());
                         let start = before.saturating_sub(PAGE);
                         first = start;
-                        json!({"t": "chat.older", "start": start, "events": &events[start..before]})
+                        json!({"t": "chat.older", "pane": key, "sub": sub, "start": start, "events": &events[start..before]})
                     }
                     ChatReq::Export => {
                         let kind = agent.map_or("agent", |a| a.plugin.id());
-                        json!({"t": "chat.export", "text": markdown(events, kind)})
+                        json!({"t": "chat.export", "pane": key, "sub": sub, "text": markdown(events, kind)})
                     }
                 };
                 if out.send(m.to_string()).await.is_err() {
