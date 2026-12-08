@@ -105,6 +105,15 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - Text stays laid out and wraps at the chosen size. Wide content keeps its own zoom box, and the
   terminal keeps its own font size and pinch-to-fit behaviour.
 
+## Text boxes
+
+- Every box the user types into (the message box, find, the start sheet's fields, labels and
+  their instructions, the setup code, saved prompts, a typed answer, an aside's question, and the
+  rest) shows ✕ at its end while it holds text: at the right of a one-line box, at the top right
+  of a taller one. A tap empties the box and leaves the cursor, and the phone's keyboard, in it;
+  what follows from emptying it follows as if the text had been deleted by hand (the saved prompts
+  come back over an empty message box, a find shows no matches). There is no ✕ in an empty box.
+
 ## Main page: the agents
 
 The home page lists every agent running in the user's tmux, sorted by name, or (the user's
@@ -453,9 +462,12 @@ agents in tmux).
   it printed cannot be told apart from the rest of the screen (pi redraws its screen and drops
   what scrolled off, and a printout the same as the last one leaves the screen as it was), the
   card says "<agent> saved no reply; its screen after it:" and shows what is above the input box. What the agent saves (Claude Code's "Unknown command", `/context`) shows as the
-  conversation does, and a panel or question as above, with no card. As the agent kept it
-  nowhere, mobimux keeps the last 5 per session until it restarts, and only for commands sent
-  from mobimux, not typed at the terminal.
+  conversation does, and a panel or question as above, with no card. A command that opens another
+  conversation, such as pi's `/new` (what **Clear session** types for pi), shows that
+  conversation, with no card. As the
+  agent kept it nowhere, mobimux keeps the last 5 per session until it restarts, and only for
+  commands sent from mobimux, not typed at the terminal; each shows only with the conversation it
+  was printed in.
 - **Answers to the agent's questions** (a question form, such as Claude Code's AskUserQuestion,
   read from the transcript): the user's own bubble within the turn, each question small above the
   answer given and any note the user added (in italics). It belongs to the turn the agent asked in:
@@ -562,8 +574,8 @@ agents in tmux).
   less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
   agent; chats that are view only show the dots alone. It interrupts once however often it is
   tapped (the button rests, dimmed, until the agent stops), never presses anything while the agent
-  is not working, and works the same in Claude Code's vim mode, which it leaves INSERT mode for
-  and puts back in after.
+  is not working, and works the same in a vim-style input box (Claude Code's vim mode, pi with
+  the pi-vim-editor extension), which it leaves INSERT mode for and puts back in after.
 - **History**: the whole conversation is available by scrolling up, loaded as the user goes.
 - **Branches**: when the user goes back and edits an earlier prompt (pi and Claude Code both allow
   it), chat shows the conversation the agent is now on, not the abandoned one; the same prompt sent
@@ -1057,6 +1069,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   certain only for a pi that is the only one running in its folder and uses pi's usual session
   folder, and whether pi is working is judged by its screen changing.
 - Branches shown as the active branch.
+- Whatever pi and its extensions write into its input box's border (its working status, "↑ 3
+  more", pi-vim-editor's mode), the terminal's footer, pickers and the stop button keep working.
 
 ## Access and security
 

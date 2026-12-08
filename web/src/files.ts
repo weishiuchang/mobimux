@@ -10,7 +10,7 @@
 
 import { sealedFetch } from "./channel";
 import { conn } from "./conn";
-import { copyText, h, onLongPress, toast } from "./dom";
+import { clearable, copyText, h, onLongPress, toast } from "./dom";
 import { fileIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
 import { pathCompletion } from "./pathcomplete";
@@ -421,7 +421,7 @@ export function askFile(pane: string) {
       },
       h("h2", null, "View a file"),
       completion.box,
-      h("label", null, "Path, from the agent's folder", input),
+      h("label", null, "Path, from the agent's folder", clearable(input)),
       h(
         "div",
         { class: "sheet-actions" },

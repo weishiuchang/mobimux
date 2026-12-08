@@ -3,7 +3,7 @@
 // Next between the questions of a form. Shown under a chat and in the home page's rows.
 
 import { conn } from "./conn";
-import { h } from "./dom";
+import { clearable, h } from "./dom";
 import { pathCompletion } from "./pathcomplete";
 import type { Dialog } from "./types";
 
@@ -54,7 +54,7 @@ export function dialogView(pane: string, d: Dialog, done = false, sent?: () => v
     });
     const ok = h("button", { class: "dialog-send", onclick: go }, "Send");
     buttons.push(ok);
-    b.replaceWith(h("div", { class: "dialog-typed" }, input, ok), completion.box);
+    b.replaceWith(h("div", { class: "dialog-typed" }, clearable(input), ok), completion.box);
     input.focus();
   }
   const nav = d.nav

@@ -4,7 +4,7 @@
 // success lets in this browser's device key, the one that channel was opened with.
 
 import { conn } from "./conn";
-import { h, toast } from "./dom";
+import { clearable, h, toast } from "./dom";
 import { lockIcon } from "./icons";
 import { pin, pinFromLink } from "./keys";
 import type { ServerMsg } from "./types";
@@ -165,7 +165,7 @@ function showLock(ask: boolean) {
       { class: "hint" },
       "On a device that is already in, open Settings, Passkey lock, Add another device. For the first device, run mobimux enroll on the server. Then type the code here.",
     ),
-    code,
+    clearable(code),
     h("button", { class: "wide", onclick: () => void run(() => createPasskey(deviceName(), code.value)) }, "Create passkey"),
   );
   let busy = false;

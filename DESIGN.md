@@ -370,7 +370,8 @@ input box: both plugins' `input_text` and Claude Code's `footer` give none while
 whose conversation file mobimux reads, it keeps the pane's last 2000 lines (`recent_text`:
 `capture-pane -p -J -S -2000`) and the file's length. After typing, a task reads the pane every
 0.5 s until it has not changed for 1.5 s (10 s at most), logging what it decides. It gives up
-when the screen shows a `dialog` or `panel`, or the input box still holds the command, or when the
+when the pane's agent has another conversation file open by then (pi's `/new`), when the screen
+shows a `dialog` or `panel`, or the input box still holds the command, or when the
 file, read whole with a fresh `Transcript` (`unrecorded`), has
 more events, or another epoch, past the line the old length fell in. Otherwise
 `screen::printed_since` compares what lies above the input box (`above_ruled_input`) before and
@@ -381,8 +382,9 @@ follows it is the printout, cut to size by `panel_lines`. When that finds nothin
 screen and clears the history, so a printout the same as the last one leaves the screen as it
 was) or does not line up, the printout is the visible screen above the input box, marked
 `screen`; with nothing there, there is none. `App::add_printed` keeps the last
-5 per pane (`Printed`: id, command, lines, `screen`, `after` = the conversation's event count) until the
-pane is gone or mobimux restarts; `chat.meta` carries them as `printed` (empty for subagents). The
+5 per pane (`Printed`: id, the conversation file, command, lines, `screen`, `after` = the
+conversation's event count) until the pane is gone or mobimux restarts; `chat.meta` carries those
+of the conversation it shows as `printed` (empty for subagents). The
 page (`renderPrinted`) puts each card at the end of the turn holding event `after - 1` (the last
 turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
 is the command.
@@ -1017,6 +1019,13 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   otherwise choose what is there.
 - **Long press** (`dom.ts`): 500 ms without moving 10 px; it suppresses the browser's own menu and
   the click that follows. Session rows use `rowgestures.ts` instead.
+- **Clearing a text box** (`dom.ts` `clearable`): every text field goes into the page wrapped, in
+  its place, in a `.clearable` span with a `.clear-field` button laid over its end. The stylesheet
+  hides the button while the field's placeholder shows (a field without one gets `" "`), so a
+  value set by code needs no bookkeeping. The button cancels `pointerdown`/`mousedown`, which
+  keeps the focus and the phone's keyboard in the field, and on click empties it and dispatches
+  `input`, so each field's own handlers (draft, completion, find, counters, growing) run as for
+  typing. It carries `icon` so the 8-bit theme leaves it unbevelled.
 - **Turns** (`chat.ts`): events group into turns at each user prompt, keyed by the prompt's event
   index; a page of older events that ends mid-turn joins the turn the list starts with.
   `chat.reset` carries `lead`, the index and text of the last prompt before the page, so a page that

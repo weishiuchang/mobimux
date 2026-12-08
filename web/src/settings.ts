@@ -3,7 +3,7 @@
 
 import { conn } from "./conn";
 import { shortKey } from "./devices";
-import { copyText, h, switchRow, toast } from "./dom";
+import { clearable, copyText, h, switchRow, toast } from "./dom";
 import { blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
@@ -285,7 +285,7 @@ export function settingsView(root: HTMLElement): () => void {
           "div",
           { class: "command-row" },
           h("h3", { class: "sheet-sub" }, `${agent} · ${own ? "changed" : "default"}`),
-          area,
+          clearable(area),
           h(
             "div",
             { class: "sheet-actions" },

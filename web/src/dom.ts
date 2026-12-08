@@ -45,6 +45,24 @@ export function h<K extends keyof HTMLElementTagNameMap>(
   return el;
 }
 
+/** `field` with ✕ at its end, shown while it holds text (the stylesheet tells by its placeholder
+ * showing): a tap empties it as typing would, so whatever follows its typing follows, and keeps the
+ * focus (and a phone's keyboard) in it. Put this in the page in the field's place. */
+export function clearable(field: HTMLInputElement | HTMLTextAreaElement): HTMLElement {
+  field.classList.add("clearable-field");
+  if (!field.placeholder) field.placeholder = " ";
+  const clear = h("button", { type: "button", class: "icon clear-field", tabindex: "-1", title: "Clear", "aria-label": "Clear" }, "✕");
+  const keepFocus = (e: Event) => e.preventDefault();
+  clear.addEventListener("pointerdown", keepFocus);
+  clear.addEventListener("mousedown", keepFocus);
+  clear.addEventListener("click", () => {
+    field.value = "";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    field.focus();
+  });
+  return h("span", { class: `clearable ${field.tagName === "TEXTAREA" ? "multi" : "single"}` }, field, clear);
+}
+
 export function toast(text: string, kind: "info" | "error" = "info") {
   const box = document.getElementById("toasts");
   if (!box || !text) return;

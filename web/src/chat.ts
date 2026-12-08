@@ -3,7 +3,7 @@
 import { conn, type Pending } from "./conn";
 import { dialogView } from "./dialog";
 import { lineDiff } from "./diff";
-import { copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
+import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled, takeReply } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
@@ -357,7 +357,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const findBar = h(
     "div",
     { class: "findbar", hidden: true },
-    findInput,
+    clearable(findInput),
     findCount,
     findEarlier,
     h("button", { class: "icon", title: "Earlier match", "aria-label": "Earlier match", onclick: () => stepFind(-1) }, "↑"),
@@ -434,7 +434,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     ? h("div", { class: "composer note" }, "Subagent conversation · ", h("a", { href: `#/chat/${pane}` }, "back to the agent"))
     : outside
     ? h("div", { class: "composer note" }, "View only: another application runs this agent, outside tmux")
-    : h("div", { class: "composer" }, attachBtn, picker, input, micBtn, sendBtn);
+    : h("div", { class: "composer" }, attachBtn, picker, clearable(input), micBtn, sendBtn);
   // Hands-free: replies read aloud, then the user's answer heard and sent.
   const hands = handsFree({
     state: () => ({ state: meta?.state ?? "idle", dialog: meta?.dialog ?? null }),

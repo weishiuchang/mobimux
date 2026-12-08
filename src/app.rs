@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Instant;
@@ -169,16 +170,26 @@ impl App {
         self.printed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// What the agent in pane `key` printed for commands and kept nowhere, oldest first.
-    pub fn printed(&self, key: &str) -> Vec<Printed> {
-        self.printed_mut().get(key).cloned().unwrap_or_default()
+    /// What the agent in pane `key` printed for commands and kept nowhere, in `conversation`,
+    /// oldest first.
+    pub fn printed(&self, key: &str, conversation: &Path) -> Vec<Printed> {
+        self.printed_mut()
+            .get(key)
+            .map(|kept| {
+                kept.iter()
+                    .filter(|p| p.conversation == conversation)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
-    /// Keeps what the agent in pane `key` printed for `command`, after its conversation's first
-    /// `after` events.
+    /// Keeps what the agent in pane `key` printed for `command`, after the first `after` events
+    /// of `conversation`.
     pub fn add_printed(
         &self,
         key: &str,
+        conversation: PathBuf,
         command: String,
         lines: Vec<String>,
         screen: bool,
@@ -189,6 +200,7 @@ impl App {
         let kept = printed.entry(key.to_string()).or_default();
         kept.push(Printed {
             id,
+            conversation,
             command,
             lines,
             screen,
@@ -303,4 +315,43 @@ fn hostname() -> Option<String> {
         .trim()
         .to_string();
     (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printouts_show_only_with_their_conversation() {
+        let dir = std::env::temp_dir().join(format!("mobimux-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: None,
+                relay: None,
+                identity: crate::secure::Identity::open(&dir).unwrap(),
+            },
+            Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(Auth::open(&dir)),
+            crate::devices::Devices::open(&dir),
+        );
+        let (old, new) = (Path::new("/p/old.jsonl"), Path::new("/p/new.jsonl"));
+        app.add_printed(
+            "s:1",
+            old.into(),
+            "/session".into(),
+            vec!["id".into()],
+            false,
+            4,
+        );
+        assert_eq!(app.printed("s:1", old).len(), 1);
+        // Once the pane has another conversation open, the card stays with the old one.
+        assert!(app.printed("s:1", new).is_empty());
+        assert!(app.printed("s:2", old).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

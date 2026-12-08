@@ -16,6 +16,7 @@ use std::pin::Pin;
 
 use serde_json::Value;
 
+mod editor;
 mod models;
 mod panel;
 mod providers;
@@ -152,18 +153,24 @@ impl AgentPlugin for Pi {
 
     // A picker takes the input box's place between the same rules: its text is no prompt.
     fn input_text(&self, screen: &str) -> Option<String> {
-        if panel::read(screen).is_some() {
+        let screen = editor::plain(screen);
+        if panel::read(&screen).is_some() {
             return None;
         }
-        screen::ruled_input(screen)
+        screen::ruled_input(&screen)
     }
 
     fn panel(&self, screen: &str) -> Option<Vec<String>> {
-        panel::read(screen)
+        panel::read(&editor::plain(screen))
     }
 
     fn footer(&self, screen: &str) -> Vec<String> {
-        screen::below_ruled_input(screen)
+        screen::below_ruled_input(&editor::plain(screen))
+    }
+
+    // pi-vim-editor names its mode in the input box's border.
+    fn insert_mode(&self, screen: &str) -> bool {
+        editor::insert_mode(screen)
     }
 
     fn usage_note(&self) -> &'static str {
@@ -285,6 +292,23 @@ mod tests {
         );
         assert_eq!(pi.input_text(&screen).as_deref(), Some(""));
         assert!(pi.dialog("Pick one\n ❯ 1. a\n   2. b\n").is_none());
+        assert!(!pi.insert_mode(&screen));
+    }
+
+    #[test]
+    fn reads_its_screen_through_labelled_borders() {
+        // Working, with pi-vim-editor's mode in the bottom border.
+        let screen = format!(
+            "answer\n── ⠏ Working... {}\n fix the tests\n{} INSERT ─\n~ (main)\n$0.996 5.2%/1.0M (auto)\n",
+            "─".repeat(30),
+            "─".repeat(30)
+        );
+        let pi = Pi::default();
+        assert_eq!(pi.footer(&screen), ["~ (main)", "$0.996 5.2%/1.0M (auto)"]);
+        assert_eq!(pi.input_text(&screen).as_deref(), Some("fix the tests"));
+        assert_eq!(pi.panel(&screen), None);
+        assert!(pi.insert_mode(&screen));
+        assert!(!pi.insert_mode(&screen.replace("INSERT", "NORMAL")));
     }
 
     #[test]

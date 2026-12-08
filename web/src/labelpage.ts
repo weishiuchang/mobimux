@@ -3,7 +3,7 @@
 // its name, the instructions agents started with it get, and which sessions have it.
 
 import { conn } from "./conn";
-import { h, shortPath, toast } from "./dom";
+import { clearable, h, shortPath, toast } from "./dom";
 import { editLabel, leaveLabelEditor } from "./labels";
 import { confirmSheet } from "./sheet";
 import { agentIcon, currentTree } from "./tree";
@@ -135,12 +135,12 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
       h(
         "section",
         { class: "card" },
-        h("label", { class: "field" }, h("span", null, "Name"), name),
+        h("label", { class: "field" }, h("span", null, "Name"), clearable(name)),
         h(
           "label",
           { class: "field" },
           h("span", { class: "field-head" }, "Instructions", count),
-          text,
+          clearable(text),
         ),
         h(
           "p",
@@ -152,7 +152,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
         "section",
         { class: "card" },
         h("h3", null, "Sessions with this label"),
-        rows(t).length > 6 ? filter : null,
+        rows(t).length > 6 ? clearable(filter) : null,
         sessionList,
       ),
       h(

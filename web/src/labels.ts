@@ -4,7 +4,7 @@
 // with it. The label pages (labelpage.ts) create and edit labels whole.
 
 import { conn } from "./conn";
-import { h } from "./dom";
+import { clearable, h } from "./dom";
 import { installItem } from "./install";
 import { openSheet } from "./sheet";
 import { currentTree } from "./tree";
@@ -130,7 +130,7 @@ export function pickLabels(targets: LabelTarget[], labels: string[], done: () =>
       },
       h("h2", null, targets.length === 1 ? `Labels for ${targets[0].session.name}` : `Labels for ${targets.length} sessions`),
       boxes.length ? h("div", { class: "check-list" }, ...boxes.map((b) => b.row)) : h("p", { class: "hint" }, "No labels yet: name one below."),
-      h("label", null, "New label", input),
+      h("label", null, "New label", clearable(input)),
       h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => close() }, "Cancel"), h("button", { type: "submit", class: "primary" }, "Save")),
     ),
   );

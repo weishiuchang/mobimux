@@ -1,7 +1,7 @@
 // Bottom sheets: forms, menus, and questions that slide up over the page. The phone's back
 // gesture closes the top one.
 
-import { h } from "./dom";
+import { clearable, h } from "./dom";
 
 type Child = Node | string | null | undefined | false;
 
@@ -111,7 +111,7 @@ export function askText(title: string, label: string, value: string, done: (text
         },
       },
       h("h2", null, title),
-      h("label", null, label, input),
+      h("label", null, label, clearable(input)),
       h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => close() }, "Cancel"), h("button", { type: "submit", class: "primary" }, action)),
     ),
   );

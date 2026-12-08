@@ -30,6 +30,12 @@ agents, so no test costs money or touches the user's agents.
   content's zoom. At 26 px no important text is clipped or overlaps, and long names still give
   way with an ellipsis. Raising the browser's default font size scales the pages too, while chat
   keeps its own size.
+- Text boxes, at 412 px wide by touch, in the light and 8-bit themes: the setup code, the message
+  box, find, the start sheet, the label editor and a saved prompt's box show no ✕ while empty
+  (the start sheet's filled-in folder shows one); typed into, ✕ sits inside the box at the right
+  (top right in a taller one), plain (no button frame on pages or in 8-bit), and the text stops
+  short of it; a tap leaves the box empty and focused, and the message box's saved prompts come
+  back. Search boxes show no second, browser-drawn ✕.
 - Started with no locale, as launchd starts it (`env -i HOME=$HOME PATH=$PATH mobimux`): the main
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
@@ -129,6 +135,13 @@ agents, so no test costs money or touches the user's agents.
   meanwhile, and no Rewind menu opens; in vim mode's INSERT the same, and INSERT is back after; in
   NORMAL mode (as with vim mode off) one Esc. Unit test: Claude Code's footer with and without
   `-- INSERT --`.
+- Stop button in pi with pi-vim-editor, on a test server with a real pi (its cheapest model)
+  running a 40-second `sleep`: in INSERT (the mode after sending a prompt) one tap interrupts it
+  ("Interrupted") and INSERT is back after; in NORMAL one Esc. Without a model: an idle pi with
+  only that extension (`--no-extensions -e`) on a private socket, 40 columns wide, shows ` INSERT `
+  in its bottom border, ` NORMAL ` after `send-keys Escape`, and ` INSERT ` again after `i`. Unit
+  tests: pi's borders with each label (the working status, `↑ 3 more`, the mode), and pi's footer,
+  input and insert mode read through them.
 - A Claude Code idle with a background task (its session file says `shell`) shows idle, not
   working. Unit test: each `status` value's state.
 - Background tasks, on a test server with a real Claude Code (`--model haiku`) asked to start a
@@ -302,7 +315,10 @@ second card; `/settings` is a panel and adds
   no card; after a reload the cards are still there. On a 420 px tall screen, ↑ twice from the
   bottom lands the first card (not the prompt above it), and from inside it • shows and lands its
   top. Claude Code's `/session` ("Unknown command",
-  which it saves) and `/context` show in the conversation with no card. Unit tests: what was
+  which it saves) and `/context` show in the conversation with no card. pi's `/new` sent from
+  the chat, after a `/session` card: the chat shows the new, empty conversation, with neither the
+  `/session` card nor a `/new` one; the server's log says "another conversation is open". Unit
+  test: a printout shows only with its conversation. Unit tests: what was
   printed since (a changed last line, the same printout twice, lines scrolled out of reach,
   nothing new, redrawn, nothing before), what
   is above the input box, and whether a conversation file kept anything past a length (nothing, a

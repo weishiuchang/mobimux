@@ -477,7 +477,6 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .switch-row { display: flex; align-items: center; gap: 12px; padding: 10px 2px; font-size: 1.0625rem; color: var(--text); cursor: pointer; }
 .switch-row.off { opacity: .55; }
 .sheet label.switch-row { flex-direction: row; font-size: 1.0625rem; color: var(--text); gap: 12px; }
-.findbar input::-webkit-search-cancel-button { display: none; }
 .switch-text { flex: 1; min-width: 0; }
 .switch-text .differs {
   display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 9px; vertical-align: 2px;
@@ -1004,3 +1003,18 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .printed-command { font-weight: 600; }
 .printed-what { flex: 1; min-width: 0; color: var(--dim); font-size: 0.875rem; }
 .printed-head > .button { flex: none; min-height: 32px; padding: 0 12px; }
+
+/* A text box's ✕, which empties it: at the end of one line, at the top right of several. Hidden
+   while the box is empty (its placeholder shows), read only or disabled. It replaces the browser's
+   own ✕ in search boxes, and is plain wherever buttons are dressed up (pages, the 8-bit theme). */
+.clearable { position: relative; display: flex; flex: 1 1 auto; min-width: 0; }
+.clearable > .clearable-field.clearable-field { flex: 1; min-width: 0; padding-right: 40px; }
+.clearable > .clear-field {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 32px; min-width: 0; height: 32px;
+  min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--dim);
+  font-size: 1rem; line-height: 1;
+}
+.clearable.multi > .clear-field { top: 5px; transform: none; }
+.clearable > .clear-field:active { background: var(--panel2); }
+.clearable:has(> .clearable-field:placeholder-shown, > .clearable-field:read-only, > .clearable-field:disabled) > .clear-field { display: none; }
+input[type="search"]::-webkit-search-cancel-button { display: none; }

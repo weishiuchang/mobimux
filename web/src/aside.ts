@@ -4,7 +4,7 @@
 
 import { NEW_ASIDE_KEY } from "./chat";
 import { conn } from "./conn";
-import { h } from "./dom";
+import { clearable, h } from "./dom";
 import { renderMarkdown } from "./markdown";
 import { pathCompletion } from "./pathcomplete";
 import type { ServerMsg } from "./types";
@@ -52,7 +52,7 @@ export function newAsideView(root: HTMLElement, pane: string, at: number): () =>
   scroller.append(turnBox, h("div", { class: "status" }, "A copy of the conversation answers here. It can read files but not change them."), sent, typing);
   const input = h("textarea", { rows: 1, placeholder: "Ask about this reply", enterkeyhint: "enter", autofocus: true });
   const sendBtn = h("button", { class: "send", title: "Ask", onclick: () => ask() }, "➤");
-  const composer = h("div", { class: "composer" }, input, sendBtn);
+  const composer = h("div", { class: "composer" }, clearable(input), sendBtn);
   // The aside reads files in the conversation's folder: their names complete from there.
   const completion = pathCompletion(input, { pane }, () => grow());
   root.append(header, bar, h("div", { class: "chat-wrap" }, scroller), completion.box, composer);

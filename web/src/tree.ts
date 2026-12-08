@@ -5,7 +5,7 @@
 
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
-import { copyText, h, onLongPress, shortPath, toast } from "./dom";
+import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { replyTo } from "./drafts";
 import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
@@ -644,7 +644,7 @@ export function treeView(root: HTMLElement): () => void {
     const close = openSheet(
       h("h2", null, targets.length === 1 ? `Send to ${targets[0].session.name}` : `Send to ${targets.length} agents`),
       h("p", { class: "hint" }, names(targets.map((a) => a.session.name))),
-      h("label", null, "Prompt or command", text),
+      h("label", null, "Prompt or command", clearable(text)),
       completion.box,
       saved.length ? h("h3", { class: "sheet-sub" }, "Saved prompts") : null,
       saved.length
@@ -1230,7 +1230,7 @@ export function treeView(root: HTMLElement): () => void {
     const labelChips = h("div", { class: "start-labels" });
     const instructionsNote = h("p", { class: "hint" });
     const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
-    const promptRow = h("label", null, "First prompt", prompt);
+    const promptRow = h("label", null, "First prompt", clearable(prompt));
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
     function showInstructions() {
@@ -1300,10 +1300,10 @@ export function treeView(root: HTMLElement): () => void {
         },
         h("h2", null, template ? `Template: ${template.name}` : "Start an agent"),
         h("label", null, "Agent", agentSel),
-        h("label", null, "Folder", dir),
+        h("label", null, "Folder", clearable(dir)),
         folderCompletion.box,
-        h("label", null, "Session name", name),
-        h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, newLabel),
+        h("label", null, "Session name", clearable(name)),
+        h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, clearable(newLabel)),
         instructionsNote,
         promptRow,
         h(

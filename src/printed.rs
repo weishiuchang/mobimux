@@ -1,8 +1,9 @@
 //! What an agent prints on its screen for a command sent from a chat and keeps in no conversation
 //! file, such as pi's `/session` or an agent's "Unknown command", for the chat to show as a card.
-//! Kept in memory only, as the agent kept it nowhere: the last few per pane, gone on restart.
+//! Kept in memory only, as the agent kept it nowhere: the last few per pane, gone on restart. Each
+//! belongs to the conversation it was printed in, and shows only with it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,9 @@ pub const KEPT: usize = 5;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Printed {
     pub id: u64,
+    /// The conversation file it was printed in.
+    #[serde(skip)]
+    pub conversation: PathBuf,
     pub command: String,
     /// What it printed, or with `screen`, what its screen showed above its input box after.
     pub lines: Vec<String>,
@@ -86,6 +90,13 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
             break;
         }
     }
+    // A command that opened another conversation (pi's `/new`) left the old one as it was: what
+    // the screen shows now is the new one, not a printout.
+    let open = app.pane(&key).and_then(|r| r.agent?.located.transcript);
+    if open.as_ref() != Some(&path) {
+        tracing::info!(key, command, "printout: another conversation is open");
+        return;
+    }
     // A panel or a question in place of the input box shows in the chat already.
     let Ok(screen) = rec.server.screen_text(pane).await else {
         return;
@@ -105,8 +116,9 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
     }
     let plugin = agent.plugin.clone();
     let offset = before.offset;
+    let file = path.clone();
     let unrecorded =
-        tokio::task::spawn_blocking(move || unrecorded(plugin.transcript(), &path, offset)).await;
+        tokio::task::spawn_blocking(move || unrecorded(plugin.transcript(), &file, offset)).await;
     let Ok(Some(after)) = unrecorded else {
         tracing::info!(
             key,
@@ -140,7 +152,7 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
         screen = whole,
         "printout: kept for the chat"
     );
-    app.add_printed(&key, command, lines, whole, after);
+    app.add_printed(&key, path, command, lines, whole, after);
 }
 
 /// Reads the conversation file with a fresh `parser`: the number of its events when it has none

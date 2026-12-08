@@ -35,6 +35,13 @@ screen; the plugin contract is in [../README.md](../README.md).
   `~/.pi/agent/models-store.json` (`<provider>.models[]`), read when the model changes.
 - **Screen**: pi draws no numbered dialogs. Its input box sits between the last two horizontal
   rules (`screen::ruled_input`); the folder, branch, tokens and cost below it are the footer.
+  Labels are set into those rules, each with a space either side: pi's working status at the top
+  left and `↑ N more` / `↓ N more` when the prompt scrolls (`CustomEditor.renderTopBorder`,
+  pi-tui's `createScrollBorder`), and pi-vim-editor's mode (` INSERT `, ` NORMAL `, pending keys)
+  in a corner, bottom right by default. [editor.rs](editor.rs) draws labelled rules plain before
+  the shared readers look, and `insert_mode` is ` INSERT ` in either: there Esc only leaves the
+  mode (Esc in NORMAL interrupts), and the editor stays in NORMAL after an interrupt, so mobimux's
+  `i` puts INSERT back. Checked against pi-vim-editor 0.10.1.
 - **Pickers** ([panel.rs](panel.rs)): `/model`, `/settings`, `/tree`, `/resume`, `/login`,
   `/scoped-models` and the like take the input box's place between the same rules
   (`showSelector` swaps the editor out). One is told by a line in that box: the cancel key
