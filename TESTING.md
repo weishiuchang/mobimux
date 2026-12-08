@@ -244,6 +244,14 @@ agents, so no test costs money or touches the user's agents.
 - The last prompt sent: no ↺ chip before anything is sent; after a typed prompt, a ↺ chip with it
   first, before the suggested and saved prompts; in another chat a tap fills the composer and sends nothing; a typed
   "continue" (a saved prompt) is not offered twice; the chip stays after a reload.
+- Saved prompts, on a test server: a fresh list is the defaults in order; a list saved before a
+  new default was added gains it after a restart, with `/compact` before `/model` among the
+  defaults; the user's own prompts come first, kept once however many times they are saved;
+  defaults have no ✕, each default has its own on/off switch (on at first), and switching one off
+  removes it from the merged list on this device and after a restart until it is switched on;
+  adding a 13th of the user's own is refused while the defaults are not counted. Unit test: own
+  prompts and defaults
+  merge in order, an empty saved list reads as the defaults, and the custom limit still applies.
 - A new Claude Code (a stand-in named `claude` whose `~/.claude/sessions/<pid>.json` names a
   session with no file yet): listed; its chat is an empty conversation from the transcript with
   "No messages yet", not its screen; a trust prompt on its screen shows in the question box; once

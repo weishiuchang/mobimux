@@ -99,6 +99,8 @@ export interface Tree {
   servers: Server[];
   folders: string[];
   agents: string[];
+  /** The saved prompts every list includes, before the user's own. */
+  default_prompts: string[];
   /** Each agent's default command line for suggesting next prompts. */
   suggest_defaults: Record<string, string>;
   labels: string[];
@@ -120,8 +122,10 @@ export interface OutsideAgent {
 export type Theme = "system" | "dark" | "light" | "contrast" | "8bit";
 
 export interface Settings {
-  /** Prompts sent with one tap from above the composer. */
+  /** The user's own prompts first, then the default prompts that are switched on. */
   prompts: string[];
+  /** Default prompts switched off by name; empty means all on. */
+  prompts_off: string[];
   /** Suggested next prompts: on or off, and the command lines the user changed, by agent. */
   suggest: { on: boolean; commands: Record<string, string> };
   /** What the user starts often, each with one tap. */

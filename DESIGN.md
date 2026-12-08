@@ -894,10 +894,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   whose panes are gone drop out at each redraw.
 - **Saved prompts** (`chat.ts`, `settings.ts`): `settings.prompts` from the tree, as chips above
   the composer while it is empty; a tap is `conn.prompt` (the outbox, as for typed prompts), a long
-  press fills the composer. Settings sends the whole list as `prompts {prompts}`; the store trims,
-  drops empties and repeats, and holds at most 12 of at most 500 characters, defaulting to
-  "continue", "run the tests", "commit this", "/model", "/thinking", "/mcp", "/restart",
-  "/reload" until set.
+  press fills the composer. The store's list is the user's own prompts first, without repeats,
+  then `DEFAULT_PROMPTS` ("continue", "run the tests", "commit this", "/compact", "/model",
+  "/thinking", "/mcp", "/restart", "/reload", "/usage", "/session"), so a new default reaches
+  every device. Each default has an on/off switch in Settings (`prompt_default {name, on}`), kept
+  in `settings.prompts_off` (empty, and all defaults on, until one is switched off); a default
+  added later starts on. Settings sends the user's own list as `prompts {prompts}`; the store
+  trims, drops empties, repeats and the defaults (they are merged on read), and holds at most 12
+  of the user's own, each at most 500 characters. The tree also carries `default_prompts`, so the
+  page can show every default's switch and how many of the user's own are left.
 - **The last prompt sent** (`chat.ts`): `send` keeps the composer's trimmed text (before files and
   an edit's wrapping are added) in `localStorage` as `mobimux.lastPrompt`; `renderQuick` adds it as
   a `.quick-prompt.last-sent` chip (↺) first, before the suggestions and the saved prompts, unless

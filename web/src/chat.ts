@@ -1886,8 +1886,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** Adds `text` to the saved prompts, the chips above the composer. Files are not saved. */
   function addSavedPrompt(text: string) {
     const saved = currentTree()?.settings.prompts ?? [];
+    const defaults = currentTree()?.default_prompts ?? [];
+    const own = saved.filter((p) => !defaults.includes(p)).length;
     if (saved.includes(text)) return toast("That prompt is in your saved prompts already");
-    if (saved.length >= 12) return toast("At most 12 saved prompts: remove one in Settings first", "error");
+    if (own >= 12) return toast("At most 12 saved prompts of your own: remove one in Settings first", "error");
     conn.send({ t: "prompts", prompts: [...saved, text] });
     toast(files.length ? "Added, without the files: it shows as a chip when the box is empty" : "Added: it shows as a chip when the box is empty");
   }

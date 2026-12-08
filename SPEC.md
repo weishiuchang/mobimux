@@ -933,10 +933,13 @@ An aside asks about one reply without steering the main conversation.
   users of the machine (for example in its list of running programs).
 - **Saved prompts**: a row of chips above the composer (while it is empty), scrolling sideways
   when they do not fit. A tap sends one at once; a long press puts it in the composer to change
-  first. The list is edited in Settings and kept on the server, for every device; at most 12, each
-  at most 500 characters. Until the user changes it: "continue", "run the tests", "commit this",
-  and the agents' commands "/model", "/thinking", "/mcp", "/restart" and "/reload" (a command
-  the agent does not have is typed all the same, and the agent says so).
+  first. The list is edited in Settings and kept on the server, for every device. The user's own
+  prompts come first, without repeats, at most 12 of them, each at most 500 characters. Then come
+  the defaults: "continue", "run the tests", "commit this", and the agents' commands "/compact",
+  "/model", "/thinking", "/mcp", "/restart", "/reload", "/usage" and "/session" (a command the
+  agent does not have is typed all the same, and the agent says so). Each default has its own
+  switch in Settings, on at first: switching one off takes it out of the list on every device
+  until it is switched on again. A default added later starts on too.
 - **The last prompt sent** from this device, in any chat, is offered among those chips, marked ↺,
   first, before the suggested ones (not when a chip offers the same text). A tap puts it in the
   composer, to send as is or change: it may have been meant for another session. It is what the user

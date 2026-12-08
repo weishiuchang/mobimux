@@ -659,6 +659,8 @@ pub struct Tree {
     agents: Vec<&'static str>,
     /// Each agent's default command line for suggesting next prompts.
     suggest_defaults: std::collections::BTreeMap<&'static str, &'static str>,
+    /// The saved prompts every list includes, before the user's own.
+    default_prompts: Vec<String>,
     /// Every label, sorted.
     labels: Vec<String>,
     /// What each label tells the agents started with it, for labels that have instructions.
@@ -829,6 +831,7 @@ impl Tree {
                 .iter()
                 .map(|p| (p.id(), p.suggest_command()))
                 .collect(),
+            default_prompts: crate::store::default_prompts(),
             labels: store.labels(),
             instructions: store.instructions(),
             settings: store.settings(),
@@ -943,6 +946,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
             .iter()
             .map(|p| (p.id(), p.suggest_command()))
             .collect(),
+        default_prompts: crate::store::default_prompts(),
         labels: app.store.labels(),
         instructions: app.store.instructions(),
         settings: app.store.settings(),

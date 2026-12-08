@@ -16,14 +16,16 @@ const INSTRUCTIONS_MAX: usize = 2000;
 const TEMPLATES_MAX: usize = 20;
 const TEMPLATE_NAME_MAX: usize = 40;
 const TEMPLATE_PROMPT_MAX: usize = 4000;
-/// The most saved prompts, and the longest one.
+/// The most of the user's own saved prompts (the defaults are always included too), and the
+/// longest one.
 const PROMPTS_MAX: usize = 12;
 const PROMPT_MAX: usize = 500;
 /// Saved prompts until the user changes them.
-const DEFAULT_PROMPTS: &[&str] = &[
+pub const DEFAULT_PROMPTS: &[&str] = &[
     "continue",
     "run the tests",
     "commit this",
+    "/compact",
     "/model",
     "/thinking",
     "/mcp",
@@ -38,9 +40,12 @@ const SEEN_MAX: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    /// Prompts sent with one tap from above the composer.
-    #[serde(default = "default_prompts")]
+    /// The user's own saved prompts; the defaults are merged in on read.
+    #[serde(default)]
     pub prompts: Vec<String>,
+    /// Default prompts the user switched off, by name. Empty means all are on.
+    #[serde(default)]
+    pub prompts_off: Vec<String>,
     /// Next prompts suggested after each turn.
     #[serde(default)]
     pub suggest: Suggest,
@@ -53,6 +58,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             prompts: default_prompts(),
+            prompts_off: Vec::new(),
             suggest: Suggest::default(),
             templates: Vec::new(),
         }
@@ -98,8 +104,23 @@ impl Default for Suggest {
 /// The longest suggestion command line kept.
 const COMMAND_MAX: usize = 1000;
 
-fn default_prompts() -> Vec<String> {
+pub fn default_prompts() -> Vec<String> {
     DEFAULT_PROMPTS.iter().map(|p| p.to_string()).collect()
+}
+
+/// The user's own prompts first, then the defaults that are switched on (without repeats).
+fn merge_prompts(saved: &[String], off: &[String]) -> Vec<String> {
+    let mut prompts: Vec<String> = saved
+        .iter()
+        .filter(|p| !DEFAULT_PROMPTS.contains(&p.as_str()))
+        .cloned()
+        .collect();
+    for p in default_prompts() {
+        if !off.contains(&p) && !prompts.iter().any(|own| own == &p) {
+            prompts.push(p);
+        }
+    }
+    prompts
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -394,7 +415,9 @@ impl Store {
     }
 
     pub fn settings(&self) -> Settings {
-        self.lock().settings.clone()
+        let mut settings = self.lock().settings.clone();
+        settings.prompts = merge_prompts(&settings.prompts, &settings.prompts_off);
+        settings
     }
 
     /// Gives a session exactly these labels, creating any that are new.
@@ -484,11 +507,31 @@ impl Store {
                 clean.push(p.to_string());
             }
         }
-        if clean.len() > PROMPTS_MAX {
-            bail!("At most {PROMPTS_MAX} saved prompts");
+        // The defaults are always in the list; only the user's own prompts are stored.
+        let own: Vec<String> = clean
+            .into_iter()
+            .filter(|p| !DEFAULT_PROMPTS.contains(&p.as_str()))
+            .collect();
+        if own.len() > PROMPTS_MAX {
+            bail!("At most {PROMPTS_MAX} saved prompts of your own");
         }
         self.change(|d| {
-            d.settings.prompts = clean;
+            d.settings.prompts = own;
+            Ok(())
+        })
+    }
+
+    /// Switches one default prompt on or off for every device. Off defaults are remembered; a
+    /// default added later starts on, like the ones here now.
+    pub fn set_default_prompt(&self, name: &str, on: bool) -> Result<()> {
+        if !DEFAULT_PROMPTS.contains(&name) {
+            bail!("There is no default prompt called {name}");
+        }
+        self.change(|d| {
+            d.settings.prompts_off.retain(|p| p != name);
+            if !on {
+                d.settings.prompts_off.push(name.to_string());
+            }
             Ok(())
         })
     }
@@ -701,21 +744,33 @@ mod tests {
             "".into(),
             "go on".into(),
             "ship it".into(),
+            "/compact".into(),
         ])
         .unwrap();
-        assert_eq!(s.settings().prompts, ["go on", "ship it"]);
+        assert_eq!(
+            s.settings().prompts,
+            [vec!["go on".into(), "ship it".into()], default_prompts()].concat()
+        );
         assert!(s.set_prompts(&["x".repeat(501)]).is_err());
         assert!(
             s.set_prompts(&(0..13).map(|i| i.to_string()).collect::<Vec<_>>())
                 .is_err()
         );
         s.set_prompts(&[]).unwrap();
-        assert!(
-            Store::open(&dir.join("state.json"))
-                .settings()
-                .prompts
-                .is_empty()
+        assert_eq!(
+            Store::open(&dir.join("state.json")).settings().prompts,
+            default_prompts()
         );
+        // A default switched off leaves the merged list; switched on, it is back in place.
+        s.set_default_prompt("/compact", false).unwrap();
+        assert!(!s.settings().prompts.iter().any(|p| p == "/compact"));
+        assert_eq!(
+            Store::open(&dir.join("state.json")).settings().prompts,
+            s.settings().prompts
+        );
+        s.set_default_prompt("/compact", true).unwrap();
+        assert!(s.settings().prompts.iter().any(|p| p == "/compact"));
+        assert!(s.set_default_prompt("no such default", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

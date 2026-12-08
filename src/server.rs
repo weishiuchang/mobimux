@@ -787,6 +787,11 @@ enum In {
     Prompts {
         prompts: Vec<String>,
     },
+    /// Switches one default saved prompt on or off.
+    PromptDefault {
+        name: String,
+        on: bool,
+    },
     /// Asks for the status page's figures.
     Status,
     /// Starts an aside about one reply in the pane's conversation: the reply at event `at`, its
@@ -1602,6 +1607,9 @@ async fn handle(
             stored(app, out, r).await
         }
         In::Prompts { prompts } => stored(app, out, app.store.set_prompts(&prompts)).await,
+        In::PromptDefault { name, on } => {
+            stored(app, out, app.store.set_default_prompt(&name, on)).await
+        }
         In::Status => {
             // Measuring CPU use takes a moment; the connection keeps serving meanwhile.
             let msg = json!({

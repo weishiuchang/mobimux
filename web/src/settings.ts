@@ -212,32 +212,49 @@ export function settingsView(root: HTMLElement): () => void {
     );
   }
 
-  /** Saved prompts: tap one to change it, ✕ to remove it. Kept on the server. */
+  /** Saved prompts: the user's own first, then each default with its own on/off switch. Kept on
+   * the server for every device. */
   function renderPrompts() {
-    const prompts = currentTree()?.settings.prompts ?? [];
-    const save = (next: string[]) => conn.send({ t: "prompts", prompts: next });
+    const tree = currentTree();
+    const defaults = tree?.default_prompts ?? [];
+    const off = tree?.settings.prompts_off ?? [];
+    const ownPrompts = (tree?.settings.prompts ?? []).filter((p) => !defaults.includes(p));
+    const saveOwn = (own: string[]) => conn.send({ t: "prompts", prompts: [...own, ...defaults] });
     promptsCard.replaceChildren(
       h("h3", null, "Saved prompts"),
-      h("p", { class: "hint" }, "Shown above the message box: a tap sends one, a long press puts it in the box to change first. For all your devices."),
+      h(
+        "p",
+        { class: "hint" },
+        "Shown above the message box: a tap sends one, a long press puts it in the box to change first. For all your devices. Your prompts come first; each default can be switched on or off.",
+      ),
       h(
         "div",
         { class: "server-list" },
-        ...prompts.map((p, i) =>
+        ...ownPrompts.map((p, i) =>
           h(
             "div",
             { class: "server-entry" },
             h(
               "button",
-              { class: "server-pick", onclick: () => askText("Change saved prompt", "Prompt", p, (text) => save(prompts.map((x, j) => (j === i ? text : x)))) },
+              { class: "server-pick", onclick: () => askText("Change saved prompt", "Prompt", p, (text) => saveOwn(ownPrompts.map((x, j) => (j === i ? text : x)))) },
               h("span", { class: "server-names" }, p),
             ),
-            h("button", { class: "server-remove", title: `Remove "${p}"`, "aria-label": `Remove "${p}"`, onclick: () => save(prompts.filter((_, j) => j !== i)) }, "✕"),
+            h("button", { class: "server-remove", title: `Remove "${p}"`, "aria-label": `Remove "${p}"`, onclick: () => saveOwn(ownPrompts.filter((_, j) => j !== i)) }, "✕"),
           ),
         ),
       ),
-      prompts.length >= 12
-        ? h("p", { class: "hint" }, "That is the most there can be: remove one to add another.")
-        : h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => save([...prompts, text]), "Add") }, "Add a prompt"),
+      h(
+        "div",
+        { class: "switch-list" },
+        ...defaults.map((p) =>
+          switchRow(p, off.includes(p) ? "Not included" : "Included", !off.includes(p), false, (on) =>
+            conn.send({ t: "prompt_default", name: p, on }),
+          ),
+        ),
+      ),
+      ownPrompts.length >= 12
+        ? h("p", { class: "hint" }, "That is 12 of your own: remove one to add another.")
+        : h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => saveOwn([...ownPrompts, text]), "Add") }, "Add a prompt"),
     );
   }
 
