@@ -19,7 +19,7 @@ import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
-import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
+import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
 
 const OPEN_KEY = "mobimux.openGroups";
 /** Set once the user has swiped a row or put the tip away. */
@@ -1016,16 +1016,70 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
-  /** A session's row with its gestures: swipe left for rename and end, right for follow-ups, hold
-   * to select it, drag onto a label chip. */
-  function gestures(row: HTMLElement, pane: Pane, session: Session, followups: boolean): HTMLElement {
+  /** Ends one subprocess of a pane after confirmation, leaving the session and its agent. */
+  function endProcess(pane: Pane, p: Subprocess) {
+    const what = p.label ? `${p.name} · ${p.label}` : p.name;
+    confirmSheet(
+      `End process "${what}"?`,
+      `This stops pid ${p.pid} and its child processes. The session keeps running.`,
+      "End process",
+      () => {
+        conn.send({ t: "end_process", pane: pane.key, pid: p.pid });
+        toast("Ending process");
+      },
+    );
+  }
+
+  /** Ends a session's nested agents and child processes after confirmation, leaving the session
+   * itself and its own agent running. */
+  function endSubprocesses(pane: Pane, session: Session, agents: number, processes: number) {
+    const what = [
+      agents ? `${agents} subagent session${agents === 1 ? "" : "s"}` : "",
+      processes ? `${processes} child process${processes === 1 ? "" : "es"}` : "",
+    ]
+      .filter(Boolean)
+      .join(" and ");
+    confirmSheet(
+      `End subprocesses of "${session.name}"?`,
+      `This ends ${what}. The session and its agent keep running.`,
+      "End subprocesses",
+      () => {
+        conn.send({ t: "end_subprocesses", pane: pane.key });
+        toast("Ending subprocesses");
+      },
+    );
+  }
+
+  /** A session's row with its gestures: swipe left for end actions, right for follow-up/rename,
+   * hold to select it, drag onto a label chip. Reviewer sessions have no right-side actions. */
+  function gestures(row: HTMLElement, pane: Pane, session: Session): HTMLElement {
+    const agents = reviewersOf(session, pane).length;
+    const subprocesses = session.windows
+      .flatMap((w) => w.panes)
+      .reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0);
+    const actions =
+      agents || subprocesses
+        ? [
+            {
+              label: "End subs",
+              icon: crossIcon(),
+              kind: "end",
+              run: () => endSubprocesses(pane, session, agents, subprocesses),
+            },
+          ]
+        : [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }];
+    const rightActions = session.reviewer
+      ? []
+      : [
+          ...(pane.agent
+            ? [{ label: "Follow-up", icon: followupsIcon(), kind: "new", run: () => openFollowups(pane, session) }]
+            : []),
+          { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
+        ];
     return swipeRow(pane.key, row, {
       name: session.name,
-      actions: [
-        { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
-        { label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) },
-      ],
-      right: followups ? { label: "Follow-ups", icon: followupsIcon(), run: () => openFollowups(pane, session) } : null,
+      actions,
+      rightActions,
       menu: () => rowMenu(pane, session),
       selecting: () => selected !== null,
       select: () => select(pane.key),
@@ -1101,6 +1155,68 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
+  /** The collapsed subprocess tree under one pane's row. Empty when it has no descendants. */
+  function subprocessSection(pane: Pane): (Node | string)[] {
+    const processes = pane.subprocesses ?? [];
+    if (!processes.length) return [];
+    const id = `${pane.key}:subprocesses`;
+    const expanded = openGroups().has(id);
+    const out: (Node | string)[] = [
+      h(
+        "button",
+        {
+          class: "sub-toggle",
+          "aria-expanded": `${expanded}`,
+          onclick: () => (toggleGroup(id), render()),
+        },
+        `${expanded ? "▾" : "▸"} Subprocesses · ${processes.length}${pane.subprocesses_truncated ? "+" : ""}`,
+      ),
+    ];
+    if (expanded) {
+      out.push(...processes.map((p) => processRow(pane, p)));
+      if (pane.subprocesses_truncated) {
+        out.push(h("div", { class: "sub-note" }, "Process list capped; some descendants are not shown."));
+      }
+    }
+    return out;
+  }
+
+  /** One OS process below a pane, indented by its place in the process tree. Swiping it left
+   * offers to end that process and its children; the pane's own agent is never in this list. */
+  function processRow(pane: Pane, p: Subprocess): HTMLElement {
+    const marks: Record<Subprocess["kind"], string> = {
+      agent: "●",
+      subagent: "◐",
+      task: "▶",
+      tool: "⚙",
+      process: "·",
+    };
+    const label = p.label ? `${p.name} · ${p.label}` : p.name;
+    const row = h(
+      "div",
+      {
+        class: `row sub process k-${p.kind}`,
+        style: `margin-left: ${22 + p.depth * 16}px`,
+        title: `pid ${p.pid}, parent ${p.ppid}`,
+      },
+      h("span", { class: "sub-state", "aria-hidden": "true" }, marks[p.kind]),
+      h("span", { class: "kind" }, p.kind === "process" ? "proc" : p.kind),
+      h("span", { class: "row-title" }, label),
+      h("span", { class: "row-label" }, `#${p.pid}`),
+    );
+    return swipeRow(`${pane.key}:process:${p.pid}`, row, {
+      name: `${p.name} (pid ${p.pid})`,
+      actions: [{ label: "End", icon: crossIcon(), kind: "end", run: () => endProcess(pane, p) }],
+      rightActions: [],
+      menu: () => {},
+      selecting: () => false,
+      select: () => {},
+      drop: () => {},
+      swiped: () => {},
+      hold: false,
+    });
+  }
+
   function agentRow(
     pane: Pane,
     agent: Agent,
@@ -1171,7 +1287,7 @@ export function treeView(root: HTMLElement): () => void {
     const group = h(
       "div",
       { class: `agent-group ${agent.state}` },
-      gestures(main, pane, session, !session.reviewer),
+      gestures(main, pane, session),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
       ...reviewersOf(session, pane).map((r) => reviewerRows(r, server)),
@@ -1194,6 +1310,7 @@ export function treeView(root: HTMLElement): () => void {
           )
         : null,
       ...(open.has(tasksId) ? tasksEnded.map((t) => taskRow(pane.key, t, true)) : []),
+      ...subprocessSection(pane),
     );
     return nested ? h("div", { class: "reviewer-nest" }, group) : group;
   }
@@ -1291,7 +1408,7 @@ export function treeView(root: HTMLElement): () => void {
       h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)), server ? h("span", { class: "row-label" }, `tmux: ${server}`) : null),
       chips(session),
     );
-    return h("div", { class: "agent-group" }, gestures(row, pane, session, false));
+    return h("div", { class: "agent-group" }, gestures(row, pane, session), ...subprocessSection(pane));
   }
 
   /** A template's one-tap start: its name, agent, folder and labels. A hold offers to edit or

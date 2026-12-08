@@ -66,6 +66,19 @@ export interface Agent {
   alert: AgentAlert | null;
 }
 
+/** One OS process below a pane, for its subprocess tree. */
+export interface Subprocess {
+  pid: number;
+  ppid: number;
+  /** Levels below the pane's direct children, which are depth 0. */
+  depth: number;
+  /** The process's own name (`comm`). */
+  name: string;
+  kind: "agent" | "subagent" | "tool" | "task" | "process";
+  /** A subagent's agent id, or a background task's description. */
+  label: string | null;
+}
+
 export interface Pane {
   key: string;
   index: number;
@@ -76,6 +89,10 @@ export interface Pane {
   agent?: Agent;
   /** Asides forked from this pane's conversation. */
   asides?: AsideRef[];
+  /** The pane process's descendants, for its collapsed subprocess tree. */
+  subprocesses: Subprocess[];
+  /** The process walk hit its bounds, so the list is partial. */
+  subprocesses_truncated: boolean;
 }
 
 interface Win {
@@ -95,6 +112,7 @@ export interface FollowupReviewer {
 
 export interface FollowupActions {
   branch: { name: string } | null;
+  ai: { name: string; agent: string; model: string; prompt: string } | null;
   add: { all: boolean } | null;
   commit: { message: string } | null;
   push: { force: boolean } | null;
@@ -138,6 +156,7 @@ export interface ActionToggle<T> {
 
 export interface SessionActions {
   branch: ActionToggle<{ name: string }>;
+  ai: ActionToggle<{ name: string; agent: string; model: string; prompt: string }>;
   add: ActionToggle<{ all: boolean }>;
   commit: ActionToggle<{ message: string }>;
   push: ActionToggle<{ force: boolean }>;
@@ -149,6 +168,8 @@ export interface SessionFollowups {
   reviewers: Record<string, ReviewerOverride>;
   actions: SessionActions;
   files_changed: boolean;
+  /** Where reviewers and actions run; empty means the session's current folder. */
+  project_dir: string;
 }
 
 export interface FollowupRun {
@@ -158,6 +179,7 @@ export interface FollowupRun {
   created: number;
   state: "running" | "done";
   reviewers: FollowupReviewerView[];
+  ai: FollowupReviewerView | null;
   actions: FollowupActionResult[];
 }
 
@@ -205,6 +227,8 @@ export interface Tree {
   labels: string[];
   /** What each label tells the agents started with it, for labels that have instructions. */
   instructions: Record<string, string>;
+  /** The project folder each label gives sessions when applied, by label. */
+  label_projects: Record<string, string>;
   settings: Settings;
   /** Agents outside tmux, which another application runs: mobimux only reads them. */
   outside: OutsideAgent[];

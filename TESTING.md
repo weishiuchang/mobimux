@@ -25,6 +25,17 @@ agents, so no test costs money or touches the user's agents.
   its activity line and running time counting by the second, one that answered while its chat was
   closed in Finished, unread until its chat is opened, an agent found idle in Idle. A transcript
   whose usage nears the window shows a red "nearly full" bar.
+- Subprocesses, on a private tmux server with stand-in agents that have `sleep` and
+  `node … pi-subagents` children: each pane with child work shows a collapsed **Subprocesses · N**
+  at the bottom of its group, below the subagents and background tasks, and a pane with only its
+  own agent (or nothing) shows no entry. Expanding lists the parent-before-child tree with
+  indentation, executable, PID, and agent/subagent/tool/task labels; full command lines are not
+  sent. The open state survives a reload on that device, and rows disappear as processes exit.
+  Swiping a process row left shows one **End**; confirming stops that process and its children,
+  its row disappears, and the session and its own agent keep running. Unit tests:
+  `subtree_with_depth` is parent-before-child and bounded, pi subagent runner arguments are
+  recognized, and a process can be ended only when it is a live descendant of the pane, not the
+  pane or its agent.
 - Text size, at 412 px wide: at 18 and 26 px the home rows, start/new-session sheet, labels,
   menus, session page, settings, dialogs and lock screen all follow the same per-device size. A
   two-finger pinch on the home page or a sheet changes it, and it is the same on every page,
@@ -47,8 +58,8 @@ agents, so no test costs money or touches the user's agents.
   With a stand-in whose `pi --list-models` prints 1,200 models, the start sheet's model button
   opens a popup: Default plus the first 200 models and the count, a search field that narrows by
   provider and model terms as they are typed (and hides Default when it does not match), a
-  no-match line, and a selected model kept when a filter hides it. Add with nothing chosen says "Select a model first." and stays open; choosing
-  a model and Add closes the popup and shows it on the button; Default can be chosen explicitly;
+  no-match line, and a selected model kept when a filter hides it. Set with nothing chosen says "Select a model first." and stays open; choosing
+  a model and Set closes the popup and shows it on the button; Default can be chosen explicitly;
   Cancel changes nothing. Typing makes no additional model-list request. The same popup works in
   a reviewer's ⚙ in Settings → Follow-ups. Unit tests: pi's `--list-models` table read as
   `provider/model`, and each plugin's model list and start arguments; `modelsearch.test.ts` covers
@@ -76,7 +87,8 @@ agents, so no test costs money or touches the user's agents.
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
-  until Start; a row's swipe shows only Rename and End, with no New, Pin or Unpin.
+  until Start; a row's swipe shows only End subs when it has nested agents or child processes, else
+  End, with no Rename, New, Pin or Unpin.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
 - Labels: filter by them in the chips and the drawer (which has no All sessions or No label
@@ -104,6 +116,13 @@ agents, so no test costs money or touches the user's agents.
   them), and the new session has the label; in a running labelled agent's chat, the session page
   puts the instructions in the message box. The plugins' tests cover the arguments, the store's
   merging and dropping instructions.
+- Label project folders: a label's editor has a **Project folder** field (empty = none) and an
+  **Apply to sessions** button. Saving a label with a folder and adding it to sessions sets their
+  project folder once; later label edits and removal do not change it, and the session can
+  override it afterward. Adding several labels uses the last non-empty folder. A new session
+  created with a labelled template/start directory takes the label folder after the creation
+  directory. Empty label folders are ignored. The store's tests cover persistence, rename and
+  delete.
 - Sorts: Created lists the newest session first; Label shows a section per label (a session with two
   labels under both) and No label last. The start sheet fills in the program and folder this device
   started last. Its folder field, focused empty, lists the running agents' folders; `~/pro` adds
@@ -114,19 +133,22 @@ agents, so no test costs money or touches the user's agents.
   cover replacing by name, the limit, and labels following renames and deletions.
 - Continue on the computer: the row menu copies `tmux -L <test server> attach -t alpha`.
 - Follow-ups, on a test server with stand-in agents: Settings → Follow-ups lists the default
-  reviewers (Code, Performance, Document) and actions with a ⚙ each and no on/off switches; a
-  session's swipe-right sheet lists every reviewer and action with switches and ⚙ overrides, and
-  **Run enabled reviewers & actions now**; there is no Done button, so it closes by a tap outside
-  or Back. A ⚙ opens its options over the sheet, nearly as tall as Follow-ups, with the reviewer
+  reviewers (Code, Performance, Document) and actions with a ⚙ each and no on/off switches; AI
+  remediation has a ⚙ with the same name/agent/model/prompt fields as a reviewer, saved as the
+  default. A session's swipe-right sheet lists a **Project folder** (required; empty blocks the
+  reviewer/action switches and **Run enabled reviewers & actions now**; `~/…` and absolute paths
+  work, a missing folder is refused when enabling/running), then every reviewer and action with switches and ⚙
+  overrides. Starting reviewers uses the project folder; baselines, changed-file lists, prompts
+  and git actions use it too. Clearing the folder switches the enabled reviewers/actions off. There is no Done button, so it closes by a tap outside or Back. A ⚙ opens its options over the sheet, nearly as tall as Follow-ups, with the reviewer
   prompt field filling it; changes apply as they are made, a value changed from the default is
   marked "≠ default", and there are no Save or Use defaults buttons; tapping outside closes only
   that options sheet and leaves Follow-ups open. Tapping a "≠ default" mark restores that reviewer
   or action's defaults without toggling its switch. Switching on two reviewers starts them after
   the stand-in's stop, four quiet seconds after it worked; a stop after a failure or interruption
   starts them the same way, a question does not, and a session with Only when files changed starts none when the folder is unchanged. A session can switch on an action with no reviewers and run
-  it after the stop. Reviewer sessions nest under the parent agent's row (and a reviewer whose
-  parent ended stays visible at the top level, marked). The run page shows each reviewer's state
-  and reply; the completion notification opens it. Post-action tests use a temporary git
+  it after the stop. Reviewer and remediation sessions nest under the parent agent's row (and one
+  whose parent ended stays visible at the top level, marked). The run page shows each reviewer's
+  and the remediation agent's state and reply; the completion notification opens it. Post-action tests use a temporary git
   repository: branch creation, staging only the files changed while it worked, commit, and push of
   only the current branch to a local bare remote (never `--all`); `-A`, force-with-lease, the shell
   command and its timeout are covered. A guard test changes the folder while reviewers run and
@@ -134,15 +156,33 @@ agents, so no test costs money or touches the user's agents.
   triggers once with its baseline after the quiet period, a failed stop triggers too, a question
   and a reviewer do not trigger, a session can switch on actions only, placeholders are expanded
   and branch names sanitized, a repository baseline changes with files and stages them, and the
-  default prompts mention security, secrets and responsiveness.
-- Gestures, with touches sent through CDP: a swipe left shows Rename and End only and stays open
-  across a tree update, a tap elsewhere closes them; a swipe right opens the session's Follow-ups
-  sheet (a
-  reviewer session has none); a hold and drag onto a chip lights it, does not scroll the page, and
-  gives the label. In selection mode the bar has Label, Pin, Follow-up, End and ⋯; Archive is
+  default prompts mention security, secrets and responsiveness. `ai_prompt` carries the run and
+  folder, baseline commit, changed files, and the live reviewer sessions associated with the
+  parent, with their plugin-resolved transcript paths; it has no parent transcript and does not
+  use tmux to read them. State tests show AI waits for every reviewer, starts once, completes
+  (including work and idle between scans), fails before the git actions, and is failed rather than
+  repeated after a restart. Reviewers from an earlier run are found by their live tmux session
+  association; with no associated reviewers, or none with a transcript, AI remediation is skipped
+  without starting a session and the run page says why; the git actions still run. A long remediation prompt is
+  pasted into the new session rather than passed in argv, so it starts and is submitted without a
+  long command line. With a stand-in remediation agent, check its edits land before git branch
+  and are included by selective git add; never use a real remediation run for this check.
+- Gestures, with touches sent through CDP: a swipe left shows one button, End subs when the
+  session has nested agents or child processes and End otherwise, and stays open across a tree
+  update; a tap elsewhere closes it. End subs ends the reviewer/remediation sessions and stops
+  the child processes but leaves the session and its own agent running. A swipe right shows
+  Follow-up and Rename for an agent session, Rename for another pane, and nothing for a reviewer
+  session; Follow-ups is also in the row menu; a hold and drag onto a chip lights it, does not scroll the page, and
+  gives the label. On a touch screen, a tap on the revealed right-side **Follow-up** opens the
+  Follow-ups sheet (the tray is not closed on pointerdown first). On a desktop
+  (hover/fine-pointer) viewport, every row with swipe actions has a
+  gear at its bottom right: it opens the same actions (Follow-up, Rename, End subs), Escape closes
+  it, and the swipe trays keep their icons; a subprocess row's gear has End and confirming removes
+  the process while the session stays. The gear is hidden on touch-only screens and in selection
+  mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯; Archive is
   under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides apply to every
-  selected agent session, reviewer sessions left out, and saves each one, replacing its own
-  overrides.
+  selected agent session, reviewer and remediation sessions left out, and saves each one,
+  replacing its own overrides.
 - Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
   the back gesture leaves it, staying on the home page; a tap selects another without opening it;
   Label for two half-ticks a label one of them has and gives it to both; dragging a selected row
@@ -188,9 +228,11 @@ agents, so no test costs money or touches the user's agents.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
 - Typing dots, by touch: the dots expand the same bubble to the latest thinking and a second tap
-  collapses them back to dots. A transcript that gains a tool call then thinking shows only the
-  thinking, not the tool call or reply; new thinking updates the open bubble, and with none it
-  says so. The stop button beside it still interrupts rather than toggling the bubble.
+  collapses them back to dots. Two opposing highlights rotate slowly around the bubble's border
+  in both states and are still under `prefers-reduced-motion`. A transcript that gains a tool call
+  then thinking shows only the thinking, not the tool call or reply; new thinking updates the open
+  bubble, and with none it says so. The stop button beside it still interrupts rather than
+  toggling the bubble.
 - Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
   foreground loop: five taps 120 ms apart interrupt it once ("Interrupted"), the button is dimmed
   meanwhile, and no Rewind menu opens; in vim mode's INSERT the same, and INSERT is back after; in

@@ -217,6 +217,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   restarts; the agent itself records it as failed). Tapping one opens the agent's chat. Agents
   outside tmux show their running tasks, without a stop button. An agent idle with only
   background tasks running counts as idle.
+- A pane whose process has descendants has a collapsed **Subprocesses · N** entry at the bottom
+  of its row's group, below the subagents and background tasks (per pane for a multi-pane session).
+  Expanding it shows that pane's live OS process tree, indented parent-before-child: nested agents
+  and subagents, direct tools and background tasks are labeled, and every row shows its executable
+  and PID. The pane's own agent is not repeated. Full command lines are not shown. A process row
+  swipes left to one button, **End**, which asks first and stops that process and its children;
+  the session and its own agent keep running. The entry updates with the page and remembers
+  whether it was opened on that device; a pane with no subprocesses shows none. The walk is bounded
+  (256 processes, 8 levels), and a `+` after the count means the list is partial.
 - Panes running something other than a supported agent (a shell, an editor) are folded under "other
   panes", each with its program, its session's name and when it was created, like an agent's; they
   open in terminal mode only.
@@ -226,15 +235,23 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: shows **Rename** and **End** behind the row. A tap on one does it (End after a
-    confirmation), a tap anywhere else closes them. The row stays open when the page updates.
-    Pinning and unpinning are not swipe actions; they stay in the row's menu and the selection bar.
-  - **Swipe right** (agents only): opens its **Follow-ups** sheet (see Follow-ups). Reviewer
-    sessions have no swipe-right action.
+  - **Swipe left**: one button: **End subs** when the session has nested agents or child processes,
+    otherwise **End**. **End subs** ends the session's reviewer/remediation sessions and stops its
+    child processes, but leaves the session and its own agent running; **End** ends the session.
+    Both ask first. A tap on the button uses it; a tap anywhere else closes it, and it stays open
+    when the page updates. Pinning and unpinning are not swipe actions; they stay in the row's
+    menu and the selection bar.
+  - **Swipe right**: agent sessions show **Follow-up** and **Rename**; other panes show
+    **Rename**. Reviewer sessions have no swipe-right action. A tap on a revealed action uses it;
+    a tap anywhere else closes the tray. Follow-ups is also in the row menu.
+  - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
+    right of each row that has swipe actions opens the same actions in a menu: **Follow-up** and
+    **Rename** where the row has them, then **End subs** or **End**; a subprocess row's gear has
+    **End**. It is hidden on touch-only screens and in selection mode.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
-    rename the session, pick its labels, copy the folder path, **Continue on the computer** (as on
-    a chat's session page), and end the session.
+    rename the session, pick its labels, open its **Follow-ups** (agents), copy the folder path,
+    **Continue on the computer** (as on a chat's session page), and end the session.
   - **Hold and drag** onto a label chip: gives the session that label (every selected session,
     when the row is selected). The chips are outlined while a row is dragged, the one under the
     finger lights up, and the row's name rides above the finger. Dropping it elsewhere does
@@ -251,9 +268,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - **Pin** pins or unpins every selected session (when all already are, it takes the pin away).
   - **Follow-up** opens a sheet for every selected agent session: every reviewer and action has a
     switch and a ⚙, and each applies to all of them (the hint says how many are on). The ⚙
-    replaces those sessions' own reviewer or action settings with the same values. Reviewer
-    sessions are left out. Changes are saved to each session as they are made. The sheet stays
-    open until dismissed; selection mode stays as it was.
+    replaces those sessions' own reviewer or action settings with the same values. Reviewer and AI
+    remediation sessions are left out. Changes are saved to each session as they are made. The
+    sheet stays open until dismissed; selection mode stays as it was.
   - **End** ends them all after one confirmation that names them (and those mobimux did not
     start).
   - ⋯ offers **Select all shown**, **Archive** (**Unarchive** when all are archived); for
@@ -335,14 +352,18 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     label's name.
   - **Instructions**, with a count of characters left and a placeholder that shows what they are
     for (the project, its tools, rules such as "never push to main", what to ask about first).
+  - **Project folder** (empty = none). Adding the label to a session applies it once, overriding
+    that session's folder; later label edits and removal do not change it, and the session can
+    override it afterward. **Apply to sessions** pushes the folder to every live session that
+    currently has the label. Empty label folders are ignored.
   - **Sessions with this label**: every session in tmux (not asides), archived ones last and
     marked, each with its agent's icon (or its program), name, folder and other labels, ticked
     when it has the label; ticking or unticking gives or takes the label. With more than six, a
     find box narrows the list by name or folder. Sessions that come and go while the editor is
     open join or leave the list; what the user ticked stays.
-  - **Create label** or **Save** sends it all as one change, **Cancel** leaves it, and **Delete
-    label** (for an existing label, after a confirmation) takes it off every session and template
-    and stops nothing. Each returns to the page the editor was opened from.
+  - **Create label** or **Save** sends it all as one change (name, instructions, project folder,
+    sessions), **Cancel** leaves it, and **Delete label** (for an existing label, after a
+    confirmation) takes it off every session and template and stops nothing. Each returns to the page the editor was opened from.
 - **Instructions**: a label's instructions (at most 2,000 characters) are added to those of every
   agent mobimux starts with that label, each label's once when it starts with several, without
   showing in its conversation. The start sheet says so as labels are picked. Agents already
@@ -383,7 +404,7 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   a list: typing narrows it on this device to models whose names contain every
   whitespace-separated term, ignoring case, and sends no request. **Default** is a choice when the
   search is empty or matches it. Long lists show the first 200 with a count, so a narrower search
-  reaches the rest. **Add**
+  reaches the rest. **Set**
   confirms the choice and closes the popup; with nothing chosen it says to select a model first
   and stays open. **Cancel** leaves the model as it was. A selected model stays selected while the
   filter hides it, and clearing the search restores the whole list.
@@ -419,8 +440,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   Each reviewer's ⚙ changes its name, agent, model and prompt; a reviewer can be added or removed
   (1–4). Each action's ⚙ changes its options, or removes it from the defaults. The defaults are
   one list, not a set of recipes.
-- **Every agent session** has the same reviewers and actions available. Swipe right on a session
-  (reviewer sessions excepted) to open its **Follow-ups** sheet:
+- **Every agent session** has the same reviewers and actions available. The row menu's
+  **Follow-ups** opens its sheet (reviewer and AI remediation sessions excepted):
   - **Only when files changed** (on by default): Review when agent has stopped AND there are file
     changes.
   - Every reviewer has a switch (off until the session switches it on) and a ⚙ to override its
@@ -429,11 +450,22 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - Every action has a switch (off until the session switches it on) and a ⚙ to override its
     options for this session, with the same immediate changes and "≠ default" mark, tappable to
     put the default back.
-  - **Run enabled reviewers & actions now** starts the session's enabled reviewers and actions at once.
-  - The session's runs are listed, and open their pages.
+  - **Run enabled reviewers & actions now** starts the session's enabled reviewers and actions at
+  once. While a run is active it appears under **Runs** and opens its page; finished runs are not
+  kept.
   Choices are kept in the tmux session, so they end with it; a new session starts with everything
   off and the defaults unchanged. A reviewer or action switched on while the agent works takes
   its files-changed baseline then.
+- **Project folder**: required before any reviewer or action can run; there is no default. A new
+  session gets its creation directory as the project folder, and a session attached from outside
+  starts empty until one is set. Empty blocks enabling reviewers/actions and starting runs. A
+  label can carry a project folder (empty = none): it is applied once when the label is added to
+  a session, overriding that session's folder, and the label editor's **Apply to sessions** button
+  pushes it to every live session with the label. Users can override the session's folder
+  afterward; later label edits do not. The folder is used for baselines, changed-file lists,
+  reviewer/remediation working folders and prompts, git actions, and the "folder free of other
+  working agents" guard. Reviewer sessions are tagged with their project folder, so remediation
+  only uses reviewers from the same project.
 - **When it runs**: the same stop as a **When an agent stops** notification: after the agent has
   worked, once it has been idle for 4 seconds, so a pause between tool calls does not count. A
   question resets that, as it does for the notification; a stop after a failure or interruption
@@ -443,9 +475,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   cannot be met. A run needs at least one reviewer or action switched on. A trigger while a run is already
   active for the session is skipped, and each stop starts at most one run. Actions can run without
   reviewers.
-- **Reviewers** are ordinary owned tmux sessions in the parent's folder, started with the agent,
-  model and prompt chosen for the session, plus the parent session, baseline commit and
-  changed-file list. They get no labels or label instructions from the parent. They are told to
+- **Reviewers** are ordinary owned tmux sessions in the session's project folder, started with
+  the agent, model and prompt chosen for the session, plus the parent session, baseline commit
+  and changed-file list. They get no labels or label instructions from the parent. They are told to
   review only: not to edit, commit, push or end their session. They are visible and interactive
   like any other session, and they never trigger follow-ups themselves. On the home page they
   nest under the agent that started them, in the same tree as subagents and background tasks; if
@@ -454,16 +486,30 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   is done when it is idle after working, its session ends, or it fails. A reviewer's question still
   raises the usual **Needs you** notification, and the run waits for it. When every reviewer is
   done, mobimux runs the session's actions and sends one notification; the run page lists each
-  reviewer, its final reply, and the action results. Ending the parent session does not end its
-  reviewers, and the run still finishes and notifies.
-- **Post-actions**, in order, each optional: **git branch**, **git add**, **git commit**,
-  **git push**, then a **shell command**, then the notification. A failed step stops the later
-  ones. Each action's ⚙ offers its options:
-  - **git branch**: create and switch to the named branch first. The name may use `{session}`,
-    `{run}`, `{date}` and `{folder}`; it must be valid and unused.
-  - **git add**: stage the files changed while the agent worked. **-A** stages every change in the
-    folder, including changes from before this run. Staging a file also stages earlier unstaged
-    edits in that same file.
+  reviewer, the remediation outcome if configured, and the action results. Ending the parent
+  session does not end its reviewers, and the run still finishes and notifies.
+- **Post-actions**, in order, each optional: **AI remediation**, **git branch**, **git add**,
+  **git commit**, **git push**, then a **shell command**, then the notification. A failed step
+  stops the later ones. Each action's ⚙ offers its options:
+  - **AI remediation**: starts its own agent session with the run and folder context, baseline
+    commit, changed files, and the chosen name, agent, model and prompt (the same fields as a
+    reviewer). It runs before the git steps, edits the folder, and is waited for until it has
+    worked and gone idle; its session is visible and interactive like a reviewer's, and never
+    triggers follow-ups itself. A prompt too long for a safe command line is typed into the new
+    session through tmux's input buffer rather than passed as an argument. The git steps after it
+    stage and commit its changes too. A failure or a session that ends first stops the later
+    steps. Its prompt lists the live reviewer
+    sessions associated with the parent session (from any run), with each one's agent, state,
+    tmux session, pane and transcript path, resolved by the same plugin logic as the chat view.
+    It reads those transcript files directly; no parent transcript or tmux lookup is involved.
+    With no associated reviewer sessions, or none whose transcript mobimux could resolve, it is
+    skipped without starting a session and the run page says why; the git steps still run. The run
+    page shows its state, reply and error.
+  - **git branch**: create and switch to the named branch after remediation. The name may use
+    `{session}`, `{run}`, `{date}` and `{folder}`; it must be valid and unused.
+  - **git add**: stage the files changed while the agent worked and by AI remediation. **-A**
+    stages every change in the folder, including changes from before this run. Staging a file also
+    stages earlier unstaged edits in that same file.
   - **git commit**: commit what is staged with the configured message (the same placeholders).
     Nothing staged is a no-op. Hooks and signing run as configured; mobimux never bypasses them.
   - **git push**: push **only the current branch**, never all branches. Without a branch action it
@@ -472,10 +518,13 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - **Shell command**: run in the session's folder without a terminal, with path completion in
     its editor and a timeout (default 10 minutes, 1–3600 seconds). Output is kept on the run page.
 - Post-actions are guarded: they run only when every reviewer finished idle, the parent is idle,
-  no other agent in the folder is working, and the repository is unchanged since the reviewers
-  started. A failed guard skips the actions and says why. Shell-only follow-ups do not need a git
-  repository, but still need the parent idle and the folder free of other working agents. A
-  mobimux restart never runs a follow-up's actions twice.
+  and no other agent in the folder is working. The repository must also be unchanged since the
+  reviewers started before AI (or before the git steps without AI); its later changes are the
+  remediation's expected work. A failed guard skips the actions and says why. Shell-only and
+  AI-only follow-ups do not need a git repository, but still need the parent idle and the folder
+  free of other working agents. A mobimux restart never runs a follow-up's git actions twice. If
+  it interrupts an active AI remediation, that phase fails clearly and the later actions are
+  skipped rather than starting another remediation session.
 
 ## Attaching to agents the user started
 
@@ -707,8 +756,10 @@ agents in tmux).
     and subagents' work, may be missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
-  less motion). A tap on the dots expands the same bubble to the latest thinking in the
-  conversation, updating as newer thinking arrives; another tap collapses it back to the dots.
+  less motion). Two opposing highlights travel slowly around the bubble's border, whether it
+  shows the dots or the expanded thinking; less motion leaves the border still. A tap on the dots
+  expands the same bubble to the latest thinking in the conversation, updating as newer thinking
+  arrives; another tap collapses it back to the dots.
   It shows only thinking, not tool calls or replies, and says so when there is none. Beside the
   dots, a stop button interrupts the agent's turn, as Esc does in the agent; chats that are view
   only show the dots alone. It interrupts once however often it is tapped (the button rests,

@@ -223,7 +223,10 @@ mod platform {
         s.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[me]),
             false,
-            ProcessRefreshKind::nothing().with_memory(),
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .without_cwd()
+                .without_root(),
         );
         (s.process(me).map(|p| p.memory() / 1024), None)
     }

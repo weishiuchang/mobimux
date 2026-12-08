@@ -14,7 +14,10 @@ pub fn all() -> Vec<Proc> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .without_cwd()
+            .without_root(),
     );
     sys.processes()
         .values()
@@ -51,7 +54,10 @@ fn one<T>(
 pub fn owner(pid: u32) -> Option<u32> {
     one(
         pid,
-        ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_user(UpdateKind::Always)
+            .without_cwd()
+            .without_root(),
         |p| p.user_id().map(|u| **u),
     )
 }
@@ -60,7 +66,9 @@ pub fn owner(pid: u32) -> Option<u32> {
 pub fn cwd(pid: u32) -> Option<PathBuf> {
     one(
         pid,
-        ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cwd(UpdateKind::Always)
+            .without_root(),
         |p| {
             p.cwd()
                 .filter(|c| !c.as_os_str().is_empty())
@@ -73,7 +81,10 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
 pub fn args(pid: u32) -> Option<Vec<String>> {
     one(
         pid,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .without_cwd()
+            .without_root(),
         |p| {
             Some(
                 p.cmd()
@@ -89,7 +100,10 @@ pub fn args(pid: u32) -> Option<Vec<String>> {
 pub fn env_var(pid: u32, key: &str) -> Option<String> {
     one(
         pid,
-        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+        ProcessRefreshKind::nothing()
+            .with_environ(UpdateKind::Always)
+            .without_cwd()
+            .without_root(),
         |p| {
             p.environ()
                 .iter()

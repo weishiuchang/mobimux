@@ -79,6 +79,8 @@ pub struct FollowupActions {
     #[serde(default)]
     pub branch: Option<BranchAction>,
     #[serde(default)]
+    pub ai: Option<AiAction>,
+    #[serde(default)]
     pub add: Option<AddAction>,
     #[serde(default)]
     pub commit: Option<CommitAction>,
@@ -91,11 +93,49 @@ pub struct FollowupActions {
 impl FollowupActions {
     pub fn any(&self) -> bool {
         self.branch.is_some()
+            || self.ai.is_some()
             || self.add.is_some()
             || self.commit.is_some()
             || self.push.is_some()
             || self.shell.is_some()
     }
+}
+
+/// An AI remediation action: an agent started with the reviewers' findings, with the same
+/// name/agent/model/prompt fields as a reviewer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AiAction {
+    #[serde(default = "default_ai_name")]
+    pub name: String,
+    #[serde(default = "default_ai_agent")]
+    pub agent: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_ai_prompt")]
+    pub prompt: String,
+}
+
+impl Default for AiAction {
+    fn default() -> Self {
+        AiAction {
+            name: default_ai_name(),
+            agent: default_ai_agent(),
+            model: String::new(),
+            prompt: default_ai_prompt(),
+        }
+    }
+}
+
+fn default_ai_name() -> String {
+    "AI remediation".into()
+}
+
+fn default_ai_agent() -> String {
+    "pi".into()
+}
+
+fn default_ai_prompt() -> String {
+    "Address the reviewers' findings and report what you change.".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -166,6 +206,9 @@ pub struct SessionFollowups {
     pub actions: SessionActions,
     #[serde(default = "default_true")]
     pub files_changed: bool,
+    /// Where reviewers and actions run. Empty means the session's current folder.
+    #[serde(default)]
+    pub project_dir: String,
 }
 
 impl Default for SessionFollowups {
@@ -174,6 +217,7 @@ impl Default for SessionFollowups {
             reviewers: BTreeMap::new(),
             actions: SessionActions::default(),
             files_changed: true,
+            project_dir: String::new(),
         }
     }
 }
@@ -194,6 +238,8 @@ pub struct ReviewerOverride {
 pub struct SessionActions {
     #[serde(default)]
     pub branch: ActionToggle<BranchAction>,
+    #[serde(default)]
+    pub ai: ActionToggle<AiAction>,
     #[serde(default)]
     pub add: ActionToggle<AddAction>,
     #[serde(default)]
@@ -269,6 +315,7 @@ impl SessionFollowups {
             reviewers,
             actions: FollowupActions {
                 branch: action(&self.actions.branch, &defaults.actions.branch),
+                ai: action(&self.actions.ai, &defaults.actions.ai),
                 add: action(&self.actions.add, &defaults.actions.add),
                 commit: action(&self.actions.commit, &defaults.actions.commit),
                 push: action(&self.actions.push, &defaults.actions.push),
@@ -448,6 +495,17 @@ pub fn validate_action_options(actions: &FollowupActions) -> Result<()> {
     {
         bail!("A branch name needs 1 to 200 characters");
     }
+    if let Some(a) = &actions.ai {
+        if a.name.trim().is_empty() || a.name.chars().count() > 40 {
+            bail!("An AI action needs a name of 1 to 40 characters");
+        }
+        if a.agent.trim().is_empty() {
+            bail!("An AI action needs an agent");
+        }
+        if a.prompt.chars().count() > 4000 {
+            bail!("An AI action's prompt can be at most 4000 characters");
+        }
+    }
     if let Some(a) = &actions.commit
         && (a.message.trim().is_empty() || a.message.chars().count() > 500)
     {
@@ -473,6 +531,9 @@ struct Data {
     /// What each label tells the agents started with it, by label.
     #[serde(default)]
     instructions: BTreeMap<String, String>,
+    /// The project folder a label gives sessions when it is applied, by label.
+    #[serde(default)]
+    label_projects: BTreeMap<String, String>,
     /// Sessions pinned to the top of the home page, keyed like `sessions`.
     #[serde(default)]
     pinned: BTreeSet<String>,
@@ -555,6 +616,12 @@ fn rename_in(d: &mut Data, from: &str, to: &str) {
         *l = to.to_string();
     }
     d.instructions.remove(from);
+    if let Some(project) = d.label_projects.remove(from) {
+        let target = d.label_projects.entry(to.to_string()).or_default();
+        if target.is_empty() {
+            *target = project;
+        }
+    }
 }
 
 /// A label to create or change: see `Store::save_label`.
@@ -563,6 +630,8 @@ pub struct LabelEdit<'a> {
     pub from: Option<&'a str>,
     pub name: &'a str,
     pub instructions: &'a str,
+    /// The project folder the label gives sessions when applied; empty for none.
+    pub project_dir: &'a str,
     /// Sessions to give the label, and sessions to take it from.
     pub add: &'a [String],
     pub remove: &'a [String],
@@ -611,9 +680,11 @@ impl Store {
         let Data {
             labels,
             instructions,
+            label_projects,
             ..
         } = &mut *data;
         instructions.retain(|l, i| !i.is_empty() && labels.contains(l));
+        label_projects.retain(|l, p| !p.is_empty() && labels.contains(l));
         if serde_json::to_string(&*data)? == before {
             return Ok(());
         }
@@ -640,6 +711,28 @@ impl Store {
     /// Every label's instructions, by label; labels without any are left out.
     pub fn instructions(&self) -> BTreeMap<String, String> {
         self.lock().instructions.clone()
+    }
+
+    /// Every label's project folder, by label; labels without one are left out.
+    pub fn label_projects(&self) -> BTreeMap<String, String> {
+        self.lock().label_projects.clone()
+    }
+
+    /// Sets a label's project folder, or clears it when `project_dir` is empty.
+    pub fn set_label_project(&self, name: &str, project_dir: &str) -> Result<()> {
+        self.change(|d| {
+            if !d.labels.iter().any(|l| l == name) {
+                bail!("No label named {name}");
+            }
+            let project_dir = project_dir.trim();
+            if project_dir.is_empty() {
+                d.label_projects.remove(name);
+            } else {
+                d.label_projects
+                    .insert(name.to_string(), project_dir.to_string());
+            }
+            Ok(())
+        })
     }
 
     /// The instructions of these labels, in their order, each once; None when none has any.
@@ -795,6 +888,13 @@ impl Store {
             }
             d.instructions
                 .insert(name.clone(), instructions.to_string());
+            let project_dir = edit.project_dir.trim();
+            if project_dir.is_empty() {
+                d.label_projects.remove(&name);
+            } else {
+                d.label_projects
+                    .insert(name.clone(), project_dir.to_string());
+            }
             for key in edit.add {
                 let list = d.sessions.entry(key.clone()).or_default();
                 list.push(name.clone());
@@ -814,6 +914,7 @@ impl Store {
     pub fn delete_label(&self, name: &str) -> Result<()> {
         self.change(|d| {
             d.labels.retain(|l| l != name);
+            d.label_projects.remove(name);
             let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
             for l in d.sessions.values_mut().chain(templates) {
                 l.retain(|x| x != name);
@@ -896,6 +997,9 @@ impl Store {
             }
             r.name = r.name.trim().to_string();
         }
+        if let Some(ai) = config.actions.ai.as_mut() {
+            ai.name = ai.name.trim().to_string();
+        }
         self.change(|d| {
             d.settings.followup_defaults = config;
             Ok(())
@@ -973,9 +1077,46 @@ mod tests {
             from,
             name,
             instructions,
+            project_dir: "",
             add,
             remove,
         }
+    }
+
+    #[test]
+    fn label_project_folders_persist_and_follow_rename_and_delete() {
+        let (s, dir) = store();
+        let edit = |from, name, project_dir| LabelEdit {
+            from,
+            name,
+            instructions: "",
+            project_dir,
+            add: &[],
+            remove: &[],
+        };
+        s.save_label(&edit(None, "work", "/tmp/work")).unwrap();
+        assert_eq!(
+            s.label_projects().get("work").map(String::as_str),
+            Some("/tmp/work")
+        );
+        s.save_label(&edit(Some("work"), "job", "/tmp/work"))
+            .unwrap();
+        assert!(!s.label_projects().contains_key("work"));
+        assert_eq!(
+            s.label_projects().get("job").map(String::as_str),
+            Some("/tmp/work")
+        );
+        s.save_label(&edit(Some("job"), "job", "")).unwrap();
+        assert!(!s.label_projects().contains_key("job"));
+        s.save_label(&edit(None, "work", "/tmp/work")).unwrap();
+        s.set_label_project("work", "/tmp/other").unwrap();
+        assert_eq!(
+            s.label_projects().get("work").map(String::as_str),
+            Some("/tmp/other")
+        );
+        s.delete_label("work").unwrap();
+        assert!(!s.label_projects().contains_key("work"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -227,8 +227,10 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .swipe { position: relative; border-radius: 12px; }
 .swipe.left, .swipe.right { overflow: hidden; background: var(--panel2); }
 .swipe > .row { position: relative; z-index: 1; touch-action: pan-y; }
-.swipe-actions { position: absolute; top: 0; right: 0; bottom: 0; display: flex; visibility: hidden; }
-.swipe.left .swipe-actions { visibility: visible; }
+.swipe-actions { position: absolute; top: 0; bottom: 0; display: flex; visibility: hidden; }
+.swipe-actions.left-actions { right: 0; }
+.swipe-actions.right-actions { left: 0; }
+.swipe.left .left-actions, .swipe.right .right-actions { visibility: visible; }
 .swipe-act {
   width: 76px; border: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 4px; font-size: 0.8125rem; color: var(--on-accent); background: var(--accent); cursor: pointer;
@@ -237,15 +239,38 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .swipe-act.new { background: var(--ok); color: var(--on-ok); }
 .swipe-act.pin { background: #8a6d3b; color: #fff; }
 .swipe-act.end { background: var(--bad); color: var(--on-bad); }
-.swipe-right {
-  position: absolute; top: 0; bottom: 0; left: 0; width: 120px; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 4px; font-size: 0.8125rem; color: var(--on-ok); background: var(--ok);
-  visibility: hidden;
-}
-.swipe.right .swipe-right { visibility: visible; }
-.swipe.right-ready .swipe-right { font-weight: 700; }
+.swipe.right-ready .right-actions { font-weight: 700; }
 .swipe.held > .row { box-shadow: 0 0 0 2px var(--accent); }
 .swipe.dragging > .row { opacity: .35; }
+/* A mouse has no swipe: a gear at the bottom right opens the row's actions in a small menu.
+   Touch layouts keep the swipe actions only. */
+.row-gear { display: none; }
+.row-actions {
+  position: fixed; z-index: 1000; min-width: 160px; max-width: calc(100vw - 16px);
+  display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 8px 24px #0006;
+}
+.row-actions-item {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 6px 10px;
+  border: 0; border-radius: 7px; background: none; color: var(--text); font: inherit;
+  text-align: left; cursor: pointer;
+}
+.row-actions-item:hover, .row-actions-item:focus-visible { background: var(--panel2); }
+.row-actions-item .ico { width: 18px; height: 18px; flex: none; }
+.row-actions-item.end { color: var(--bad); }
+@media (hover: hover) and (pointer: fine) {
+  .swipe.has-gear > .row { padding-right: 30px; }
+  .row-gear {
+    position: absolute; right: 4px; bottom: 4px; z-index: 2;
+    display: flex; align-items: center; justify-content: center;
+    width: 22px; height: 22px; padding: 0; border: 0; border-radius: 6px;
+    background: none; color: var(--dim); opacity: .55; cursor: pointer;
+  }
+  .row-gear:hover, .row-gear:focus-visible { background: var(--panel2); color: var(--text); opacity: 1; }
+  .row-gear .ico { width: 14px; height: 14px; }
+  .swipe.left .row-gear, .swipe.right .row-gear, .selecting .row-gear { display: none; }
+}
 .drag-ghost {
   position: fixed; left: 0; top: 0; z-index: 30; pointer-events: none; display: flex; align-items: center; gap: 6px;
   padding: 8px 14px; border-radius: 99px; background: var(--text); color: var(--bg); font-size: 1rem; font-weight: 600;
@@ -384,6 +409,13 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 }
 .pin-mark .ico { width: 16px; height: 16px; }
 .sub-toggle { margin-left: 22px; }
+/* A pane's OS subprocess tree, indented by parent/child depth; swipe a row left to end it. */
+.row.sub.process { cursor: default; }
+.row.sub.process .row-title { font-family: var(--mono); font-size: 0.875rem; }
+.row.sub.process .sub-state { color: var(--dim); }
+.row.sub.process.k-agent .sub-state, .row.sub.process.k-subagent .sub-state { color: var(--accent); }
+.row.sub.process.k-tool .sub-state, .row.sub.process.k-task .sub-state { color: var(--warn); }
+.sub-note { margin: 4px 0 0 22px; color: var(--dim); font-size: 0.8125rem; }
 /* A background task: its description over what it said last, a stop button at the end. */
 .row.sub.task { text-decoration: none; color: inherit; }
 .task-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
@@ -844,10 +876,24 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .turn-lead-text { color: var(--text); }
-/* The agent is working: three dots, like someone typing a reply. */
+/* The agent is working: three dots, like someone typing a reply. The bubble's border carries two
+   opposing highlights, whether the dots are shown or the latest thinking is open. */
+@property --typing-border-angle {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
 .msg.typing { align-items: center; gap: 8px; }
 .msg.typing .bubble { width: auto; display: inline-flex; gap: 6px; padding: 12px 16px; }
-.msg.typing .typing-toggle { max-width: 100%; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.msg.typing .typing-toggle {
+  max-width: 100%; color: var(--text); font: inherit; text-align: left; cursor: pointer;
+  border: 1px solid transparent;
+  background:
+    linear-gradient(var(--panel), var(--panel)) padding-box,
+    conic-gradient(from var(--typing-border-angle), var(--line) 0 10%, var(--accent) 25%, var(--line) 40% 60%, var(--accent) 75%, var(--line) 90% 100%) border-box;
+  animation: typing-border-spin 8s linear infinite;
+}
+@keyframes typing-border-spin { to { --typing-border-angle: 360deg; } }
 .typing-dots { display: inline-flex; align-items: center; gap: 6px; }
 .typing-thinking {
   min-width: 0; max-height: 40dvh; overflow-y: auto; white-space: pre-wrap;
@@ -861,7 +907,10 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .tdot:nth-child(2) { animation-delay: .15s; }
 .tdot:nth-child(3) { animation-delay: .3s; }
 @keyframes tdot { 0%, 60%, 100% { opacity: .3; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-4px); } }
-@media (prefers-reduced-motion: reduce) { .tdot { animation: none; opacity: .7; } }
+@media (prefers-reduced-motion: reduce) {
+  .tdot { animation: none; opacity: .7; }
+  .msg.typing .typing-toggle { animation: none; }
+}
 .turn-btn {
   padding: 6px 12px; min-height: 34px; border-radius: 99px; border: 1px solid var(--line); background: var(--panel);
   color: var(--dim); font-size: 0.875rem; cursor: pointer;

@@ -58,7 +58,7 @@ export function labelsView(root: HTMLElement): () => void {
   let drawn = "";
   function render() {
     const t = currentTree();
-    const key = JSON.stringify([t?.labels, t?.instructions, t && rows(t).map((r) => [r.id, r.session.labels])]);
+    const key = JSON.stringify([t?.labels, t?.instructions, t?.label_projects, t && rows(t).map((r) => [r.id, r.session.labels])]);
     if (key === drawn) return;
     drawn = key;
     if (!t) return void list.replaceChildren(h("div", { class: "empty" }, "Connecting…"));
@@ -78,7 +78,13 @@ export function labelsView(root: HTMLElement): () => void {
                   "span",
                   { class: "label-card-text" },
                   h("span", { class: "label-name" }, "🏷 ", l),
-                  h("span", { class: "label-instructions" }, t.instructions[l] ?? "No instructions"),
+                  h(
+                    "span",
+                    { class: "label-instructions" },
+                    [t.label_projects[l] ? `Project: ${shortPath(t.label_projects[l], t.home)}` : "", t.instructions[l] ?? "No instructions"]
+                      .filter(Boolean)
+                      .join(" · "),
+                  ),
                 ),
                 h("span", { class: "label-count" }, `${n} session${n === 1 ? "" : "s"}`),
                 h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
@@ -118,6 +124,30 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     }
     built = true;
     const name = h("input", { type: "text", value: label ?? "", maxlength: NAME_MAX, placeholder: "api, urgent, personal…", autocapitalize: "off", spellcheck: "false", required: true });
+    const project = h("input", {
+      type: "text",
+      value: label === null ? "" : (t.label_projects[label] ?? ""),
+      placeholder: "~/gitcm/… or /absolute/path",
+      autocapitalize: "off",
+      autocorrect: "off",
+      spellcheck: "false",
+    }) as HTMLInputElement;
+    const apply = h(
+      "button",
+      {
+        type: "button",
+        disabled: label === null || !project.value.trim(),
+        onclick: () => {
+          if (label === null) return;
+          conn.send({ t: "label_apply", name: label, project_dir: project.value.trim() });
+          toast("Project folder applied to sessions with this label");
+        },
+      },
+      "Apply to sessions",
+    ) as HTMLButtonElement;
+    project.addEventListener("input", () => {
+      apply.disabled = label === null || !project.value.trim();
+    });
     const text = h("textarea", { class: "instructions", rows: 8, maxlength: INSTRUCTIONS_MAX, placeholder: PLACEHOLDER }, label === null ? "" : (t.instructions[label] ?? ""));
     const count = h("span", { class: "hint count" });
     const counted = () => (count.textContent = `${text.value.length} / ${INSTRUCTIONS_MAX}`);
@@ -135,13 +165,25 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
         class: "label-form",
         onsubmit: (e: Event) => {
           e.preventDefault();
-          save(name.value.trim(), text.value.trim());
+          save(name.value.trim(), text.value.trim(), project.value.trim());
         },
       },
       h(
         "section",
         { class: "card" },
         h("label", { class: "field" }, h("span", null, "Name"), clearable(name)),
+        h(
+          "label",
+          { class: "field" },
+          h("span", null, "Project folder"),
+          clearable(project),
+        ),
+        label === null ? null : apply,
+        h(
+          "p",
+          { class: "hint" },
+          "Applied once when this label is added to a session, overriding its project folder. Empty = no project folder from this label.",
+        ),
         h(
           "label",
           { class: "field" },
@@ -228,7 +270,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     );
   }
 
-  function save(name: string, instructions: string) {
+  function save(name: string, instructions: string, project_dir: string) {
     const t = currentTree();
     if (!t || !conn.online) return toast("Not connected: nothing was saved", "error");
     if (!name) return toast("Give the label a name", "error");
@@ -244,7 +286,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
       if (!want && had) remove.push(r.pane.key);
     }
     const send = () => {
-      conn.send({ t: "label_save", from: label, name, instructions, add, remove });
+      conn.send({ t: "label_save", from: label, name, instructions, project_dir, add, remove });
       leaveLabelEditor();
     };
     if (taken)

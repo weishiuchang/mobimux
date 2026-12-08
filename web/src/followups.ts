@@ -14,6 +14,7 @@ import type {
   FollowupActions,
   FollowupConfig,
   FollowupReviewer,
+  FollowupReviewerView,
   Pane,
   ServerMsg,
   Session,
@@ -22,6 +23,7 @@ import type {
 
 type OptionsFor = {
   branch: { name: string };
+  ai: { name: string; agent: string; model: string; prompt: string };
   add: { all: boolean };
   commit: { message: string };
   push: { force: boolean };
@@ -29,19 +31,27 @@ type OptionsFor = {
 };
 type ActionKey = keyof OptionsFor;
 
-const ACTION_KEYS: ActionKey[] = ["branch", "add", "commit", "push", "shell"];
+const ACTION_KEYS: ActionKey[] = ["ai", "branch", "add", "commit", "push", "shell"];
 const ACTION_LABEL: Record<ActionKey, string> = {
   branch: "git branch",
+  ai: "AI remediation",
   add: "git add",
   commit: "git commit",
   push: "git push",
   shell: "Shell command",
 };
-const emptyActions = (): FollowupActions => ({ branch: null, add: null, commit: null, push: null, shell: null });
+const emptyActions = (): FollowupActions => ({ branch: null, ai: null, add: null, commit: null, push: null, shell: null });
 function defaultOptions<K extends ActionKey>(key: K): OptionsFor[K] {
   switch (key) {
     case "branch":
       return { name: "{session}-{date}" } as OptionsFor[K];
+    case "ai":
+      return {
+        name: "AI remediation",
+        agent: preferredAgent(),
+        model: "",
+        prompt: "Address the reviewers' findings and report what you change.",
+      } as OptionsFor[K];
     case "add":
       return { all: false } as OptionsFor[K];
     case "commit":
@@ -58,8 +68,10 @@ function normalize(s?: SessionFollowups | null): SessionFollowups {
   return {
     reviewers: { ...(s?.reviewers ?? {}) },
     files_changed: s?.files_changed ?? true,
+    project_dir: s?.project_dir ?? "",
     actions: {
       branch: { enabled: a?.branch?.enabled ?? false, options: a?.branch?.options ?? null },
+      ai: { enabled: a?.ai?.enabled ?? false, options: a?.ai?.options ?? null },
       add: { enabled: a?.add?.enabled ?? false, options: a?.add?.options ?? null },
       commit: { enabled: a?.commit?.enabled ?? false, options: a?.commit?.options ?? null },
       push: { enabled: a?.push?.enabled ?? false, options: a?.push?.options ?? null },
@@ -82,6 +94,11 @@ function sameAction<K extends ActionKey>(key: K, a: OptionsFor[K], b: OptionsFor
   switch (key) {
     case "branch":
       return (a as OptionsFor["branch"]).name === (b as OptionsFor["branch"]).name;
+    case "ai": {
+      const x = a as OptionsFor["ai"];
+      const y = b as OptionsFor["ai"];
+      return x.name === y.name && x.agent === y.agent && x.model === y.model && x.prompt === y.prompt;
+    }
     case "add":
       return (a as OptionsFor["add"]).all === (b as OptionsFor["add"]).all;
     case "commit":
@@ -128,8 +145,8 @@ function effectiveReviewers(config: SessionFollowups, defaults: FollowupConfig) 
   });
 }
 
-/** A model picker for a reviewer: the agent's own list, with its current model kept even when it
- * is no longer offered. The search field filters the list on this device only. */
+/** A model picker for a reviewer or remediation action: the agent's own list, with its current
+ * model kept even when it is no longer offered. The search field filters on this device only. */
 function modelPicker(agent: string, current: string, changed: (model: string) => void) {
   const models = modelSelect(changed);
   let req = 0;
@@ -286,6 +303,10 @@ function actionSummary<K extends ActionKey>(key: K, options: OptionsFor[K]): str
   switch (key) {
     case "branch":
       return `Branch ${(options as OptionsFor["branch"]).name}`;
+    case "ai": {
+      const ai = options as OptionsFor["ai"];
+      return `${ai.name || "AI remediation"} · ${ai.agent}${ai.model ? ` · ${ai.model}` : ""}`;
+    }
     case "add":
       return (options as OptionsFor["add"]).all ? "Stage all changes (-A)" : "Stage the files changed while it worked";
     case "commit":
@@ -366,6 +387,10 @@ function editActionOptions<K extends ActionKey>(
   initial: OptionsFor[K],
   change: (options: OptionsFor[K]) => void,
 ) {
+  if (key === "ai") {
+    editAiAction(initial as OptionsFor["ai"], change as (options: OptionsFor["ai"]) => void);
+    return;
+  }
   const opts: OptionsFor[K] = { ...initial };
   const emit = () => change({ ...opts });
   const body: (Node | string)[] = [h("h2", null, `${ACTION_LABEL[key]} options`)];
@@ -444,6 +469,47 @@ function editActionOptions<K extends ActionKey>(
   void close.done.then(() => stopCompletion?.());
 }
 
+/** The AI remediation action's options: the same name/agent/model/prompt fields as a reviewer. */
+function editAiAction(initial: OptionsFor["ai"], change: (options: OptionsFor["ai"]) => void) {
+  const name = h("input", { type: "text", maxlength: 40, value: initial.name }) as HTMLInputElement;
+  const agentSel = h(
+    "select",
+    { "aria-label": "Agent" },
+    ...(currentTree()?.agents ?? []).map((a) => h("option", { value: a }, a)),
+  ) as HTMLSelectElement;
+  agentSel.value = initial.agent || preferredAgent();
+  let model = initial.model;
+  const models = modelPicker(agentSel.value, model, (m) => {
+    model = m;
+    emit();
+  });
+  const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
+  prompt.value = initial.prompt;
+  function emit() {
+    change({ name: name.value.trim(), agent: agentSel.value, model, prompt: prompt.value });
+  }
+  name.addEventListener("input", emit);
+  agentSel.addEventListener("change", () => {
+    model = "";
+    models.setAgent(agentSel.value);
+    emit();
+  });
+  prompt.addEventListener("input", emit);
+  const close = openOptions(
+    h("h2", null, "AI remediation"),
+    h("label", null, "Name", clearable(name)),
+    h("label", null, "Agent", agentSel),
+    h("label", null, "Model", models.el),
+    h("label", null, "Prompt", clearable(prompt)),
+    h(
+      "p",
+      { class: "hint" },
+      "Runs after the reviewers finish, before git branch/add/commit/push. It reads the transcripts of the session's live reviewers and edits files; the git actions then stage and commit them. With no associated reviewer sessions, or no reviewer transcript available, it is skipped.",
+    ),
+  );
+  void close.done.then(() => models.stop());
+}
+
 function editDefaultAction<K extends ActionKey>(key: K, draft: FollowupConfig, done: () => void) {
   const current = (draft.actions[key] ?? defaultOptions(key)) as OptionsFor[K];
   editActionOptions(key, current, (options) => {
@@ -453,7 +519,7 @@ function editDefaultAction<K extends ActionKey>(key: K, draft: FollowupConfig, d
   });
 }
 
-/** The swipe-right sheet: every reviewer and action, with a switch and a cog for this session. */
+/** The Follow-ups sheet: every reviewer and action, with a switch and a cog for this session. */
 export function openFollowups(pane: Pane, session: Session) {
   const config = normalize(session.followups);
   const list = h("div", { class: "server-list" });
@@ -466,10 +532,42 @@ export function openFollowups(pane: Pane, session: Session) {
   const draw = () => {
     const defs = defaults();
     const reviewers = effectiveReviewers(config, defs);
+    const canRun = config.project_dir.trim().length > 0;
+    const running = (currentTree()?.followups ?? []).filter(
+      (r) => r.parent === session.key && r.state === "running",
+    );
     list.replaceChildren(
       h(
         "div",
         { class: "switch-list" },
+        h(
+          "label",
+          null,
+          "Project folder",
+          h("input", {
+            type: "text",
+            value: config.project_dir,
+            placeholder: "~/gitcm/… or /absolute/path",
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+            onchange: (e: Event) => {
+              const dir = (e.target as HTMLInputElement).value.trim();
+              config.project_dir = dir;
+              if (!dir) {
+                for (const r of Object.values(config.reviewers)) r.enabled = false;
+                for (const key of ACTION_KEYS) config.actions[key].enabled = false;
+              }
+              save();
+              draw();
+            },
+          }),
+        ),
+        h(
+          "p",
+          { class: "hint" },
+          "Required: reviewers and actions run here. Empty blocks them.",
+        ),
         switchRow(
           "Only when files changed",
           "Review when agent has stopped AND there are file changes",
@@ -491,7 +589,7 @@ export function openFollowups(pane: Pane, session: Session) {
             r.def.name,
             `${r.agent}${r.model ? ` · ${r.model}` : ""}`,
             r.enabled,
-            false,
+            !canRun && !r.enabled,
             (on) => {
               const over = config.reviewers[r.def.id] ?? { enabled: false, agent: null, model: null, prompt: null };
               config.reviewers[r.def.id] = { ...over, enabled: on };
@@ -534,7 +632,7 @@ export function openFollowups(pane: Pane, session: Session) {
             ACTION_LABEL[key],
             actionSummary(key, a.options),
             a.enabled,
-            false,
+            !canRun && !a.enabled,
             (on) => {
               (config.actions as unknown as Record<string, { enabled: boolean; options: unknown }>)[key] = {
                 ...config.actions[key],
@@ -565,31 +663,32 @@ export function openFollowups(pane: Pane, session: Session) {
           ),
         );
       }),
-      h("h3", { class: "sheet-sub" }, "Runs"),
-      ...((currentTree()?.followups ?? [])
-        .filter((r) => r.parent === session.key)
-        .map((r) =>
-          h(
-            "a",
-            { class: "server-entry", href: `#/followups/${r.id}` },
-            h(
-              "span",
-              { class: "server-names" },
-              h("div", null, "Follow-up"),
+      ...(running.length
+        ? [
+            h("h3", { class: "sheet-sub" }, "Runs"),
+            ...running.map((r) =>
               h(
-                "div",
-                { class: "hint" },
-                r.state === "running"
-                  ? `${r.reviewers.filter((x) => x.state === "idle" || x.state === "ended" || x.state === "failed").length}/${r.reviewers.length} reviewers done`
-                  : "finished",
+                "a",
+                { class: "server-entry", href: `#/followups/${r.id}` },
+                h(
+                  "span",
+                  { class: "server-names" },
+                  h("div", null, "Follow-up"),
+                  h(
+                    "div",
+                    { class: "hint" },
+                    `${r.reviewers.filter((x) => x.state === "idle" || x.state === "ended" || x.state === "failed").length}/${r.reviewers.length} reviewers done`,
+                  ),
+                ),
               ),
             ),
-          ),
-        )),
+          ]
+        : []),
       h(
         "button",
         {
           class: "wide",
+          disabled: !canRun,
           onclick: () => {
             conn.send({ t: "followup_run", pane: pane.key });
             toast("Starting follow-up");
@@ -733,6 +832,7 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
     const reviewerOn = (id: string) => count((c) => c.reviewers[id]?.enabled ?? false);
     const actionOn = (key: ActionKey) => count((c) => c.actions[key].enabled);
     const filesOn = count((c) => c.files_changed);
+    const canRun = values.every((c) => c.project_dir.trim().length > 0);
     list.replaceChildren(
       h(
         "p",
@@ -742,6 +842,36 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
       h(
         "div",
         { class: "switch-list" },
+        h(
+          "label",
+          null,
+          "Project folder (all selected)",
+          h("input", {
+            type: "text",
+            value: values[0]?.project_dir ?? "",
+            placeholder: "~/gitcm/… or /absolute/path",
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+            onchange: (e: Event) => {
+              const dir = (e.target as HTMLInputElement).value.trim();
+              for (const c of values) {
+                c.project_dir = dir;
+                if (!dir) {
+                  for (const r of Object.values(c.reviewers)) r.enabled = false;
+                  for (const key of ACTION_KEYS) c.actions[key].enabled = false;
+                }
+              }
+              saveAll();
+              draw();
+            },
+          }),
+        ),
+        h(
+          "p",
+          { class: "hint" },
+          "Required: reviewers and actions run here. Empty blocks them.",
+        ),
         switchRow(
           "Only when files changed",
           `${filesOn} of ${targets.length} on`,
@@ -760,7 +890,7 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
         return h(
           "div",
           { class: "switch-gear" },
-          switchRow(r.name, `${on} of ${targets.length} on`, on === targets.length, false, (enabled) => {
+          switchRow(r.name, `${on} of ${targets.length} on`, on === targets.length, !canRun, (enabled) => {
             for (const c of values) {
               const over = c.reviewers[r.id] ?? { enabled: false, agent: null, model: null, prompt: null };
               c.reviewers[r.id] = { ...over, enabled };
@@ -790,7 +920,7 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
             ACTION_LABEL[key],
             `${on} of ${targets.length} on`,
             on === targets.length,
-            false,
+            !canRun,
             (enabled) => {
               for (const c of values) {
                 (c.actions as unknown as Record<string, { enabled: boolean; options: unknown }>)[key] = {
@@ -823,7 +953,36 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
   );
 }
 
-/** A run's page: each reviewer's state and final reply, and the post-action results. */
+function runAgentResult(r: FollowupReviewerView): HTMLElement {
+  return h(
+    "div",
+    { class: "run-reviewer" },
+    h(
+      "div",
+      { class: "run-reviewer-head" },
+      h("span", { class: "row-title" }, r.name),
+      h(
+        "span",
+        {
+          class: `state ${
+            r.state === "idle"
+              ? "idle"
+              : r.state === "failed" || r.state === "ended"
+                ? "alert"
+                : "working"
+          }`,
+        },
+        r.state,
+      ),
+    ),
+    h("div", { class: "hint" }, r.agent),
+    r.error ? h("p", { class: "hint" }, r.error) : null,
+    r.reply ? renderSharedMarkdown(r.reply) : null,
+    r.pane ? h("a", { class: "button", href: `#/chat/${r.pane}` }, "Open chat") : null,
+  );
+}
+
+/** A run's page: each reviewer's and remediation agent's outcome, then the other actions. */
 export function followupsView(root: HTMLElement, id: string): () => void {
   const header = h(
     "header",
@@ -851,36 +1010,12 @@ export function followupsView(root: HTMLElement, id: string): () => void {
         { class: "card" },
         h("h3", null, "Reviewers"),
         ...(run.reviewers.length
-          ? run.reviewers.map((r) =>
-              h(
-                "div",
-                { class: "run-reviewer" },
-                h(
-                  "div",
-                  { class: "run-reviewer-head" },
-                  h("span", { class: "row-title" }, r.name),
-                  h(
-                    "span",
-                    {
-                      class: `state ${
-                        r.state === "idle"
-                          ? "idle"
-                          : r.state === "failed" || r.state === "ended"
-                            ? "alert"
-                            : "working"
-                      }`,
-                    },
-                    r.state,
-                  ),
-                ),
-                h("div", { class: "hint" }, r.agent),
-                r.error ? h("p", { class: "hint" }, r.error) : null,
-                r.reply ? renderSharedMarkdown(r.reply) : null,
-                r.pane ? h("a", { class: "button", href: `#/chat/${r.pane}` }, "Open chat") : null,
-              ),
-            )
+          ? run.reviewers.map(runAgentResult)
           : [h("p", { class: "hint" }, "No reviewers; this run only performs actions.")]),
       ),
+      ...(run.ai
+        ? [h("section", { class: "card" }, h("h3", null, "AI remediation"), runAgentResult(run.ai))]
+        : []),
       ...(run.actions.length
         ? [
             h(

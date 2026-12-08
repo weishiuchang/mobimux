@@ -1,9 +1,9 @@
 // Gestures on a home page row: swipe it left to show its actions, swipe it right for its own
-// action (follow-ups), hold it to select it (and then tap others), and hold it then drag it onto
-// a label chip to label it.
+// action (rename), hold it to select it (and then tap others), and hold it then drag it onto a
+// label chip to label it.
 
 import { h } from "./dom";
-import { tagIcon } from "./icons";
+import { gearIcon, tagIcon } from "./icons";
 
 export interface RowAction {
   label: string;
@@ -18,12 +18,15 @@ interface Options {
   name: string;
   /** Shown under the row when it is swiped left. */
   actions: RowAction[];
-  /** What a swipe to the right offers (follow-ups); null when the row has none. */
-  right: { label: string; icon: Node; run: () => void } | null;
+  /** Shown under the row when it is swiped right. */
+  rightActions: RowAction[];
   /** The row's menu, for a right click. */
   menu: () => void;
   /** Whether the page is in selection mode: a tap then selects, and rows do not swipe. */
   selecting: () => boolean;
+  /** Whether a hold selects the row and a drag moves it (default true). Off for rows that only
+   * have swipe actions, such as a subprocess. */
+  hold?: boolean;
   /** Selects the row, or unselects it if it was: for a hold that does not move, and a tap while
    * selecting. */
   select: () => void;
@@ -37,8 +40,6 @@ interface Options {
 const HOLD_MS = 450;
 /** How far a finger moves before it counts as a swipe, a scroll or a drag. */
 const SLOP = 10;
-/** A swipe to the right past this far runs its action. */
-const RIGHT_AT = 96;
 /** Each action button's width. */
 const ACTION_W = 76;
 /** How far above the finger a dragged row's name rides, so the chip under the finger shows. */
@@ -46,8 +47,68 @@ const GHOST_LIFT = 56;
 /** A swipe that starts this close to the screen's side belongs to the phone's back gesture. */
 const EDGE = 24;
 
+/** The open gear menu, so a second gear (or an outside tap) closes the first. */
+let closeActions: (() => void) | null = null;
+
+/** A small menu beside a row's gear: the row's swipe actions, for a mouse. */
+function actionPopover(anchor: HTMLElement, name: string, items: RowAction[], closed: () => void) {
+  closeActions?.();
+  const pop = h(
+    "div",
+    { class: "row-actions", role: "menu", "aria-label": `Actions for ${name}` },
+    ...items.map((a) =>
+      h(
+        "button",
+        {
+          class: `row-actions-item ${a.kind}`,
+          role: "menuitem",
+          onclick: () => {
+            closeActions?.();
+            a.run();
+          },
+        },
+        a.icon.cloneNode(true),
+        h("span", null, a.label),
+      ),
+    ),
+  );
+  document.body.append(pop);
+  const place = () => {
+    const r = anchor.getBoundingClientRect();
+    const left = Math.max(8, Math.min(r.right - pop.offsetWidth, window.innerWidth - pop.offsetWidth - 8));
+    let top = r.bottom + 4;
+    if (top + pop.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - pop.offsetHeight - 4);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  };
+  place();
+  const onDown = (e: PointerEvent) => {
+    if (e.target instanceof Node && !pop.contains(e.target) && !anchor.contains(e.target)) closeActions?.();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") closeActions?.();
+  };
+  const onLeave = () => closeActions?.();
+  document.addEventListener("pointerdown", onDown, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("scroll", onLeave, true);
+  window.addEventListener("resize", onLeave);
+  window.addEventListener("hashchange", onLeave);
+  closeActions = () => {
+    document.removeEventListener("pointerdown", onDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("scroll", onLeave, true);
+    window.removeEventListener("resize", onLeave);
+    window.removeEventListener("hashchange", onLeave);
+    pop.remove();
+    closed();
+    closeActions = null;
+  };
+}
+
 /** The row swiped open, by its key, so it stays open when the page draws the rows again. */
 let openKey: string | null = null;
+let openSide: "left" | "right" | null = null;
 let closeOpen: (() => void) | null = null;
 /** A finger or the mouse is on a row: the page waits to redraw until it lifts. */
 let pressed = false;
@@ -57,7 +118,7 @@ const settled = new Set<() => void>();
 document.addEventListener(
   "pointerdown",
   (e) => {
-    if (closeOpen && !(e.target instanceof Element && e.target.closest(".swipe.left"))) closeOpen();
+    if (closeOpen && !(e.target instanceof Element && e.target.closest(".swipe-actions"))) closeOpen();
   },
   true,
 );
@@ -75,29 +136,61 @@ export function onRowSettled(fn: () => void): () => void {
 
 /** Wraps `row` (the link that opens it) with its gestures. `key` names it across redraws. */
 export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement {
-  const actions = h(
-    "div",
-    { class: "swipe-actions" },
-    ...o.actions.map((a) =>
-      h(
-        "button",
-        {
-          class: `swipe-act ${a.kind}`,
-          onclick: () => {
-            close(true);
-            a.run();
+  const buttons = (items: RowAction[], side: "left" | "right") =>
+    h(
+      "div",
+      { class: `swipe-actions ${side}-actions` },
+      ...items.map((a) =>
+        h(
+          "button",
+          {
+            class: `swipe-act ${a.kind}`,
+            onclick: () => {
+              close(true);
+              a.run();
+            },
           },
-        },
-        a.icon,
-        h("span", null, a.label),
+          a.icon,
+          h("span", null, a.label),
+        ),
       ),
-    ),
-  );
-  const rightBg = o.right
-    ? h("div", { class: "swipe-right", "aria-hidden": "true" }, o.right.icon, h("span", null, o.right.label))
-    : null;
-  const wrap = h("div", { class: "swipe", "data-key": key }, rightBg, actions, row);
-  const width = ACTION_W * o.actions.length;
+    );
+  const left = o.actions.length ? buttons(o.actions, "left") : null;
+  const right = o.rightActions.length ? buttons(o.rightActions, "right") : null;
+  const wrap = h("div", { class: "swipe", "data-key": key }, right, left, row);
+  // A mouse has no swipe: a small gear at the bottom right opens the same actions.
+  const gearItems = [...o.rightActions, ...o.actions];
+  if (gearItems.length) {
+    const gear = h(
+      "button",
+      {
+        class: "row-gear",
+        title: "Actions",
+        "aria-label": `Actions for ${o.name}`,
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        onclick: (e: Event) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (gear.getAttribute("aria-expanded") === "true") {
+            closeActions?.();
+            return;
+          }
+          actionPopover(gear, o.name, gearItems, () => {
+            gear.setAttribute("aria-expanded", "false");
+            wrap.classList.remove("actions-open");
+          });
+          gear.setAttribute("aria-expanded", "true");
+          wrap.classList.add("actions-open");
+        },
+      },
+      gearIcon(),
+    );
+    wrap.append(gear);
+    wrap.classList.add("has-gear");
+  }
+  const leftWidth = ACTION_W * o.actions.length;
+  const rightWidth = ACTION_W * o.rightActions.length;
   let x = 0;
 
   const place = (v: number, animate: boolean) => {
@@ -106,23 +199,25 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     row.style.transform = v ? `translateX(${v}px)` : "";
     wrap.classList.toggle("left", v < 0);
     wrap.classList.toggle("right", v > 0);
-    wrap.classList.toggle("right-ready", v >= RIGHT_AT);
+    wrap.classList.toggle("right-ready", rightWidth > 0 && v >= rightWidth / 2);
   };
   function close(animate: boolean) {
     place(0, animate);
     if (openKey === key) {
       openKey = null;
+      openSide = null;
       closeOpen = null;
     }
   }
-  const open = () => {
+  const open = (side: "left" | "right") => {
     if (openKey !== key) closeOpen?.();
-    place(-width, true);
+    place(side === "left" ? -leftWidth : rightWidth, true);
     openKey = key;
+    openSide = side;
     closeOpen = () => close(true);
   };
-  if (openKey === key) {
-    place(-width, false);
+  if (openKey === key && openSide) {
+    place(openSide === "left" ? -leftWidth : rightWidth, false);
     closeOpen = () => close(true);
   }
 
@@ -188,8 +283,9 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
       startDrag(e);
     }
     if (g.mode === "swipe") {
-      const most = o.right ? RIGHT_AT + 40 : 0;
-      place(Math.max(-width - 24, Math.min(most, g.base + dx)), false);
+      const min = leftWidth > 0 ? -leftWidth - 24 : 0;
+      const max = rightWidth > 0 ? rightWidth + 24 : 0;
+      place(Math.max(min, Math.min(max, g.base + dx)), false);
     } else if (g.mode === "drag") moveDrag(e);
   };
   const onUp = (e: PointerEvent) => finish(e, false);
@@ -205,13 +301,12 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     wrap.classList.remove("held");
     eatClick = mode !== "maybe" && mode !== "scroll";
     if (mode === "swipe") {
-      if (!cancelled && x <= -width / 2) {
-        open();
+      if (!cancelled && leftWidth > 0 && x <= -leftWidth / 2) {
+        open("left");
         o.swiped();
-      } else if (!cancelled && x >= RIGHT_AT && o.right) {
-        close(true);
+      } else if (!cancelled && rightWidth > 0 && x >= rightWidth / 2) {
+        open("right");
         o.swiped();
-        o.right.run();
       } else close(true);
     } else if (mode === "held" && !cancelled) o.select();
     else if (mode === "drag") endDrag(!cancelled);
@@ -229,12 +324,14 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onCancel);
     clearTimeout(holdTimer);
-    holdTimer = window.setTimeout(() => {
-      if (g?.mode !== "maybe") return;
-      g.mode = "held";
-      wrap.classList.add("held");
-      navigator.vibrate?.(15);
-    }, HOLD_MS);
+    if (o.hold !== false) {
+      holdTimer = window.setTimeout(() => {
+        if (g?.mode !== "maybe") return;
+        g.mode = "held";
+        wrap.classList.add("held");
+        navigator.vibrate?.(15);
+      }, HOLD_MS);
+    }
   });
   // Once the row is held, swiped or dragged, the finger moves it, not the page.
   row.addEventListener(

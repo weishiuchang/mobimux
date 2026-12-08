@@ -40,6 +40,9 @@ const OUTSIDE: &str = "proc:";
 const OUTSIDE_AFTER: f64 = 30.0;
 /// The most agents outside tmux listed.
 const OUTSIDE_MAX: usize = 20;
+/// How many direct children of one agent have their arguments read per scan, for subprocess
+/// labels. The rest still show, as tools.
+const MAX_INSPECT_CHILDREN: usize = 64;
 
 /// What mobimux knows about one pane.
 #[derive(Clone)]
@@ -127,8 +130,8 @@ pub async fn run(app: Arc<App>) {
     let mut watch = notify::Watch::default();
     let mut clock = Clock::default();
     loop {
-        let (mut panes, mut outside);
-        (panes, outside, previews) = scan(&app, &mut screens, previews).await;
+        let (mut panes, mut outside, subprocesses);
+        (panes, outside, previews, subprocesses) = scan(&app, &mut screens, previews).await;
         clock.stamp(&mut panes, &mut outside, unix_secs());
         mark_unread(&app.store, &mut panes);
         let auto_fix = app.store.settings().auto_fix;
@@ -182,7 +185,7 @@ pub async fn run(app: Arc<App>) {
         }
         watch.observe(&app, &panes);
         crate::queue::run(&app, &panes);
-        let tree = build_tree(&app, &panes, &outside);
+        let tree = build_tree(&app, &panes, &outside, &subprocesses);
         app.release_unviewed(&panes);
         app.forget_printed(&panes);
         app.set_panes(panes, outside);
@@ -211,6 +214,8 @@ struct Found {
 
 /// What was last read from the end of each transcript, and the transcript's length then.
 type Previews = HashMap<PathBuf, (u64, Tail)>;
+/// Each pane's subprocess rows, and whether the walk hit its bounds.
+type SubprocessMap = HashMap<String, (Vec<TreeProcess>, bool)>;
 
 /// What the end of a transcript says.
 #[derive(Clone, Default)]
@@ -237,7 +242,7 @@ async fn scan(
     app: &App,
     screens: &mut HashMap<String, ScreenTrack>,
     previews: Previews,
-) -> (HashMap<String, PaneRec>, Outside, Previews) {
+) -> (HashMap<String, PaneRec>, Outside, Previews, SubprocessMap) {
     let servers = tmux::discover(app.uid);
     let listed = join_all(servers.iter().map(|s| s.panes())).await;
     let table = tokio::task::spawn_blocking(ProcTable::scan)
@@ -457,7 +462,91 @@ async fn scan(
         );
     }
     screens.retain(|k, _| out.contains_key(k));
-    (out, outside, previews)
+    let subprocesses = out
+        .iter()
+        .map(|(key, rec)| (key.clone(), subprocess_rows(app, &table, rec)))
+        .collect();
+    (out, outside, previews, subprocesses)
+}
+
+/// The pane process's descendants, labeled where mobimux recognizes them. Only direct children
+/// of the agent have their arguments read, and only up to `MAX_INSPECT_CHILDREN`, so a busy
+/// process tree does not make every scan expensive.
+fn subprocess_rows(app: &App, table: &ProcTable, rec: &PaneRec) -> (Vec<TreeProcess>, bool) {
+    let (walk, truncated) = table.subtree_with_depth(rec.info.pane_pid);
+    let agent = rec.agent.as_ref();
+    let mut inspected = 0;
+    let mut rows = Vec::new();
+    for (p, depth) in walk.into_iter().skip(1) {
+        // The session's own agent is not a subprocess of itself, even when a shell wraps it.
+        if agent.is_some_and(|a| a.process.0 == p.pid) {
+            continue;
+        }
+        let direct = agent.is_some_and(|a| p.ppid == a.process.0);
+        let (kind, label) =
+            classify_process(app, p, rec.info.pane_pid, agent, direct, &mut inspected);
+        rows.push(TreeProcess {
+            pid: p.pid,
+            ppid: p.ppid,
+            depth: depth.saturating_sub(1).min(u8::MAX as usize) as u8,
+            name: p.comm.clone(),
+            kind,
+            label,
+        });
+    }
+    (rows, truncated)
+}
+
+/// What one descendant is: the pane's own agent, a nested agent, a direct tool of the agent, a
+/// background task mobimux knows, or an ordinary process.
+fn classify_process(
+    app: &App,
+    p: &procs::Proc,
+    root: u32,
+    agent: Option<&AgentRec>,
+    direct_child: bool,
+    inspected: &mut usize,
+) -> (&'static str, Option<String>) {
+    if let Some(plugin) = app.plugins.iter().find(|plugin| plugin.matches(p)) {
+        let main = agent.map_or(p.ppid == root, |a| a.process.0 == p.pid);
+        return if main {
+            ("agent", Some(plugin.id().to_string()))
+        } else {
+            ("subagent", Some(plugin.id().to_string()))
+        };
+    }
+    let Some(agent) = agent else {
+        return ("process", None);
+    };
+    if !direct_child {
+        return ("process", None);
+    }
+    if *inspected >= MAX_INSPECT_CHILDREN {
+        return ("tool", None);
+    }
+    *inspected += 1;
+    let args = procs::args(p.pid).unwrap_or_default();
+    if is_subagent_runner(&args) {
+        return ("subagent", Some("pi".into()));
+    }
+    if let Some(task) = agent
+        .located
+        .tasks
+        .iter()
+        .find(|task| agent.plugin.runs_task(task, &args))
+    {
+        let label = (!task.description.trim().is_empty()).then(|| task.description.clone());
+        return ("task", label);
+    }
+    ("tool", None)
+}
+
+/// Whether a direct child's arguments are a pi subagent runner, including the async runner the
+/// pi-subagents extension starts.
+fn is_subagent_runner(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a.contains("pi-subagents") || a.contains("subagent-runner") || a.contains("pi-coding-agent")
+    })
 }
 
 /// The user's agent processes that run under no tmux pane and have run a while, oldest first.
@@ -764,6 +853,8 @@ pub struct Tree {
     labels: Vec<String>,
     /// What each label tells the agents started with it, for labels that have instructions.
     instructions: std::collections::BTreeMap<String, String>,
+    /// The project folder each label gives sessions when applied, by label.
+    label_projects: std::collections::BTreeMap<String, String>,
     settings: Settings,
     /// Agents outside tmux, to read only, oldest first.
     outside: Vec<TreeOutside>,
@@ -836,6 +927,26 @@ struct TreePane {
     /// Asides forked from this pane's conversation, shown nested under it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     asides: Vec<serde_json::Value>,
+    /// The pane process's descendants, for its collapsed subprocess tree.
+    subprocesses: Vec<TreeProcess>,
+    /// The process walk hit its bounds, so the page marks the list partial.
+    subprocesses_truncated: bool,
+}
+
+/// One OS process below a pane, with a label when mobimux recognizes what runs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct TreeProcess {
+    pid: u32,
+    ppid: u32,
+    /// Levels below the pane's direct children, which are depth 0.
+    depth: u8,
+    /// The process's own name (`comm`).
+    name: String,
+    /// `agent`, `subagent`, `tool`, `task` or `process`.
+    kind: &'static str,
+    /// A subagent's agent id, or a background task's description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -961,6 +1072,7 @@ impl Tree {
             default_prompts: crate::store::default_prompts(),
             labels: store.labels(),
             instructions: store.instructions(),
+            label_projects: store.label_projects(),
             settings: store.settings(),
             outside: Vec::new(),
             followups: Vec::new(),
@@ -968,7 +1080,12 @@ impl Tree {
     }
 }
 
-fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) -> Tree {
+fn build_tree(
+    app: &App,
+    panes: &HashMap<String, PaneRec>,
+    outside: &Outside,
+    subprocesses: &SubprocessMap,
+) -> Tree {
     // Conversations open in a pane that is not itself an aside: their asides nest under them.
     let mains: std::collections::HashSet<&Path> = panes
         .values()
@@ -1041,6 +1158,8 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                 panes: Vec::new(),
             });
         }
+        let (pane_subprocesses, subprocesses_truncated) =
+            subprocesses.get(key).cloned().unwrap_or_default();
         windows
             .last_mut()
             .expect("pushed above")
@@ -1061,6 +1180,8 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 },
+                subprocesses: pane_subprocesses,
+                subprocesses_truncated,
             });
     }
     // Reviewers nest under the session that started them, by tmux session id (a rename keeps
@@ -1105,6 +1226,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
         default_prompts: crate::store::default_prompts(),
         labels: app.store.labels(),
         instructions: app.store.instructions(),
+        label_projects: app.store.label_projects(),
         settings: app.store.settings(),
         outside: {
             let mut list: Vec<(&String, &AgentRec)> = outside.iter().collect();
@@ -1150,7 +1272,7 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Times, build_tree, latest_thinking, output_since};
+    use super::{State, Times, build_tree, is_subagent_runner, latest_thinking, output_since};
     use crate::agents::{Ev, Located};
     use crate::app::{App, Net};
     use crate::auth::Auth;
@@ -1160,6 +1282,28 @@ mod tests {
     use crate::tmux::{FollowupInfo, PaneInfo, Server};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn recognizes_pi_subagent_runners_by_their_arguments() {
+        assert!(is_subagent_runner(&[
+            "node".into(),
+            "/Users/x/.pi/agent/npm/node_modules/pi-subagents/runner.js".into(),
+        ]));
+        assert!(is_subagent_runner(&[
+            "node".into(),
+            "/tmp/subagent-runner-bootstrap.js".into(),
+        ]));
+        assert!(is_subagent_runner(&[
+            "node".into(),
+            "/usr/local/lib/node_modules/@mariozechner/pi-coding-agent/cli.js".into(),
+        ]));
+        assert!(!is_subagent_runner(&["node".into(), "server.js".into()]));
+        assert!(!is_subagent_runner(&[
+            "bash".into(),
+            "-c".into(),
+            "cargo test".into()
+        ]));
+    }
 
     #[test]
     fn reviewer_sessions_nest_under_the_agent_that_started_them() {
@@ -1244,10 +1388,11 @@ mod tests {
                 name: "Code reviewer".into(),
                 parent: "$1".into(),
                 parent_pane: parent_key.clone(),
+                cwd: "/tmp".into(),
             }),
         );
         let panes = HashMap::from([(parent_key, parent), (reviewer_key, reviewer)]);
-        let tree = build_tree(&app, &panes, &HashMap::new());
+        let tree = build_tree(&app, &panes, &HashMap::new(), &HashMap::new());
         assert_eq!(tree.settings.followup_defaults.reviewers.len(), 3);
         let json = serde_json::to_value(&tree).unwrap();
         assert_eq!(

@@ -50,6 +50,7 @@ pub struct Server {
 /// A session `new_owned_session` created: its first pane's id.
 #[derive(Clone, Debug)]
 pub struct NewSession {
+    pub session: String,
     pub pane: String,
 }
 
@@ -82,12 +83,12 @@ pub struct PaneInfo {
     pub activity: u64,
     /// This session's follow-up choices: reviewers and actions on, and their overrides.
     pub followups: crate::store::SessionFollowups,
-    /// Set when this is a reviewer session started by a follow-up run.
+    /// Set when this is a reviewer or AI remediation session started by a follow-up run.
     pub followup: Option<FollowupInfo>,
 }
 
-/// What a reviewer session's option says: the run, the reviewer, and the parent session/pane it
-/// belongs under.
+/// What a follow-up agent session's option says: the run, the reviewer or remediation id, and
+/// the parent session/pane it belongs under.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowupInfo {
     pub run: String,
@@ -95,6 +96,9 @@ pub struct FollowupInfo {
     pub name: String,
     pub parent: String,
     pub parent_pane: String,
+    /// The project folder this reviewer or remediation session was started in.
+    #[serde(default)]
+    pub cwd: String,
 }
 
 /// What an aside session's options say about it.
@@ -378,12 +382,21 @@ impl Server {
             self.set_session_option(session, option, value).await?;
         }
         Ok(NewSession {
+            session: session.to_string(),
             pane: pane.to_string(),
         })
     }
 
     /// Sets a session user option. Control characters become spaces, so the value reads back on
     /// one line of `list-panes`.
+    pub async fn session_option(&self, session: &str, option: &str) -> Option<String> {
+        self.run(&["show-options", "-v", "-t", session, option])
+            .await
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     pub async fn set_session_option(&self, session: &str, option: &str, value: &str) -> Result<()> {
         let value: String = value
             .chars()

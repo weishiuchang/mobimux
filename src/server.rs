@@ -743,6 +743,15 @@ enum In {
     Kill {
         pane: String,
     },
+    /// Ends the subprocesses of the session holding the pane, leaving the session and its agent.
+    EndSubprocesses {
+        pane: String,
+    },
+    /// Ends one subprocess of the pane and its children, if it is still a descendant.
+    EndProcess {
+        pane: String,
+        pid: u32,
+    },
     /// Renames the session holding the pane.
     Rename {
         pane: String,
@@ -760,9 +769,16 @@ enum In {
         name: String,
         instructions: String,
         #[serde(default)]
+        project_dir: String,
+        #[serde(default)]
         add: Vec<String>,
         #[serde(default)]
         remove: Vec<String>,
+    },
+    /// Applies a label's project folder to every live session that has the label.
+    LabelApply {
+        name: String,
+        project_dir: String,
     },
     LabelDelete {
         name: String,
@@ -1589,13 +1605,23 @@ async fn handle(
                 reply(failed(e)).await;
             }
         }
+        In::EndSubprocesses { pane } => {
+            if let Err(e) = actions::end_subprocesses(app, &pane).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::EndProcess { pane, pid } => {
+            if let Err(e) = actions::end_process(app, &pane, pid).await {
+                reply(failed(e)).await;
+            }
+        }
         In::Rename { pane, name } => {
             if let Err(e) = actions::rename(app, &pane, &name).await {
                 reply(failed(e)).await;
             }
         }
         In::Labels { pane, labels } => {
-            if let Err(e) = actions::set_labels(app, &pane, &labels) {
+            if let Err(e) = actions::set_labels(app, &pane, &labels).await {
                 reply(failed(e)).await;
             }
         }
@@ -1603,11 +1629,26 @@ async fn handle(
             from,
             name,
             instructions,
+            project_dir,
             add,
             remove,
         } => {
-            let r = actions::save_label(app, from.as_deref(), &name, &instructions, &add, &remove);
+            let r = actions::save_label(
+                app,
+                from.as_deref(),
+                &name,
+                &instructions,
+                &project_dir,
+                &add,
+                &remove,
+            )
+            .await;
             if let Err(e) = r {
+                reply(failed(e)).await;
+            }
+        }
+        In::LabelApply { name, project_dir } => {
+            if let Err(e) = actions::apply_label_project(app, &name, &project_dir).await {
                 reply(failed(e)).await;
             }
         }
@@ -1629,6 +1670,15 @@ async fn handle(
                 .any(|r| app.plugin(&r.agent).is_none())
             {
                 Err(anyhow::anyhow!("A reviewer names an unknown agent"))
+            } else if config
+                .actions
+                .ai
+                .as_ref()
+                .is_some_and(|a| app.plugin(&a.agent).is_none())
+            {
+                Err(anyhow::anyhow!(
+                    "The AI remediation action names an unknown agent"
+                ))
             } else {
                 app.store.save_followup_defaults(&config)
             };

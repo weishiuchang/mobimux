@@ -39,8 +39,8 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
   subscribers, the last 10 connections (`devices.json`), queued prompts (`queues.json`), uploads,
   the suggestion runs' empty folder, and follow-up runs (`followups.json`, with their reviewer
-  states and post-action results). Per-device choices (text size, zoom, the label filter, the
-  theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
+  and remediation states and post-action results). Per-device choices (text size, zoom, the label
+  filter, the theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
 ## Backend
 
@@ -436,6 +436,7 @@ through a temporary file and a rename on every change, and rolled back in memory
 It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
 after the session ends, so a session started again under the same name gets them back), each label's
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
+each label's project folder (`label_projects`; empty ones, and those of labels gone, are dropped),
 the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
 suggested prompts (on or off, and each agent's command when changed), auto-fix for stuck/loop
 warnings (`auto_fix`: `off`, `prompt`, `auto`), the start templates (`{name, agent, dir, session,
@@ -580,18 +581,21 @@ carries `queue: {items: [{id, text}], held} | null`.
 
 ### Follow-ups
 
-`followups.rs` holds an `Engine` in `App`: the saved runs (`followups.json`, every running run and
-the newest 100 finished ones) and a per-pane trigger track. `Store` holds one
+`followups.rs` holds an `Engine` in `App`: the saved runs (`followups.json`, only runs still going
+or awaiting their completion notification; finished runs are dropped the next time a run starts)
+and a per-pane trigger track. `Store` holds one
 `followup_defaults: FollowupConfig`: the reviewer list (id, name, agent, model, prompt; at most
 four, starting with Code, Performance and Document reviewers) and the action options
-(`FollowupActions`, each absent until configured). A session's choices are a `SessionFollowups` in
-its `@mobimux-followups` tmux option: per-reviewer `{enabled, agent, model, prompt}` overrides, per
-action `{enabled, options}` overrides, and `files_changed`. `SessionFollowups::effective` fills in
-the defaults: a reviewer is on only when its override says so, and an action is on only when its
-toggle says so; an action's options are its override, else the default, else the built-in default.
+(`FollowupActions`, each absent until configured). `FollowupActions` has a `branch`, an `ai`
+(`AiAction`: name, agent, model, prompt), `add`, `commit`, `push` and `shell`; `any()` includes
+them all. A session's choices are a `SessionFollowups` in its `@mobimux-followups` tmux option:
+per-reviewer `{enabled, agent, model, prompt}` overrides, per action `{enabled, options}`
+overrides, and `files_changed`. `SessionFollowups::effective` fills in the defaults: a reviewer is
+on only when its override says so, and an action is on only when its toggle says so; an action's
+options are its override, else the default, else the built-in default.
 
 **Trigger.** `Engine::observe` runs after each scan with `settings.followup_defaults`. For each
-non-reviewer pane it computes the session's effective reviewers/actions. A session with any on is
+pane not marked as a follow-up agent it computes the session's effective reviewers/actions. A session with any on is
 active; a baseline is needed when its files-changed condition is on or an enabled `git add` is not
 `-A`. The stop is the same as `notify::Watch`'s: after the agent worked, once it has been Idle for
 `notify::STOP_QUIET` (4 s). Working sets worked, Asking clears it, and an agent first seen Idle is
@@ -603,46 +607,95 @@ checks no run is active for the session, snapshots the folder again for the run'
 creates the enabled reviewers with `actions::create_on` on the parent's tmux server, with no
 labels, the chosen agent/model/prompt, a prompt containing the parent, baseline and changed files,
 and the `@mobimux-followup` option (`FollowupInfo`: run, reviewer id/name, parent session id and
-pane). The run stores the effective `post_actions`, so later default or session changes do not
-alter it. A run is one per session at a time; a trigger while one is active is skipped.
+pane, project folder). The run stores the effective `post_actions`, so later default or session
+changes do not alter it. `SessionFollowups.project_dir` is the required per-session project
+folder (empty blocks runs); `project_dir` resolves it and is used for baselines, `Run.cwd`,
+reviewer/remediation working folders, and the `parent_guard` busy check. `create_on` sets it from
+the creation directory, then applies any project folders of the labels the session starts with
+(last non-empty wins). Labels keep their folder in `Data.label_projects`; `set_labels` applies a
+newly added label's folder once, and `LabelApply` pushes it to every live session with the label.
+`save_session` refuses to enable reviewers/actions with an empty or missing folder, `Engine::observe`
+does not trigger one, and `start_run` refuses it. A run is one per session at a time; a trigger
+while one is active is skipped.
 
 **Run state.** `followups::update` runs after the tree's panes are set: it matches each reviewer's
-pane to the scan (starting, working, asking, idle after working, ended, failed), saves changes, and
-marks a run done when every reviewer is terminal. Done runs are finalized in a background task, so
-a long shell action never stalls the monitor; an in-memory `finalizing` set keeps one task per
-run. `Run.actions_started` is saved before post-actions, so a restart cannot run them twice: a run
-found with it set and no notification reports that mobimux restarted during the actions instead.
+pane to the scan (starting, working, asking, idle after working, ended, failed) and saves changes.
+A reply is evidence of work too, so a turn that works and goes idle between two scans still
+completes. When every reviewer is idle, `update_states` returns `RunStep::StartAi` once; `start_ai`
+saves `Run.ai` (another `RunReviewer`) before creating the session, so overlapping scans cannot
+start another. The same scan-driven transitions then track it; only its idle state releases
+`RunStep::Finalize` to the git and shell actions. Ended and failed remediation stop those actions.
+AI starts and final actions run in background tasks, serialized per run by `finalizing`. A saved AI
+phase still active when `Engine::open` runs is marked failed: its tmux session may have continued
+while mobimux was down, so it is neither resumed nor repeated. `Run.actions_started` is saved
+before the git and shell actions, and a run reopened with it set reports the interruption instead
+of running those actions again.
 
 **Post-actions** (`git.rs`): `git::snapshot` records HEAD, `git status --porcelain -z`, a content
 hash per changed path (the diff's per-file sections, and untracked files' sizes and mtimes), and a
 fingerprint of them; `Baseline::changed_files` compares two snapshots, so a turn's files are told
-from files already dirty before this run. `git::branch` validates and runs `switch -c`; `git::add` stages the run's
-changed paths or `-A`; `git::commit` is a no-op when nothing is staged and otherwise runs
-`commit -m`; `git::push` always names one refspec: the current branch to its upstream, or, with a
+from files already dirty before this run. `git::branch` validates and runs `switch -c`; `git::add`
+stages the run's changed paths or `-A`; `git::commit` is a no-op when nothing is staged and
+otherwise runs `commit -m`; `git::push` always names one refspec: the current branch to its upstream, or, with a
 branch action, the new branch to `origin` with `-u`; force is `--force-with-lease`. `git::shell`
-runs `$SHELL -c` in the folder with no TTY, a timeout and 64 KiB of output. Before any action,
-`run_actions` checks every reviewer is idle (vacuously true for an actions-only run), the parent is
-idle, no agent in the folder is working, and (for git actions) the snapshot still matches the run's
-baseline; a failure skips the actions and is reported. Each result is saved on the run, and the
+runs `$SHELL -c` in the folder with no TTY, a timeout and 64 KiB of output. Before AI,
+`parent_guard` requires an idle parent and no working agent in the folder; for a run with git
+actions, the snapshot must also match the run's baseline. An enabled `ai` action starts when at
+least one live reviewer session associated with the parent and its project folder has a
+transcript. `live_reviewers` scans the scan's pane map for `FollowupInfo.parent ==
+run.parent_session_id` on the run's server, excludes `reviewer == "ai"` and reviewers whose
+`FollowupInfo.cwd` (or, for older sessions, their pane path) differs from `Run.cwd`, and reads
+`AgentRec.located.transcript`, the same plugin-resolved path chat uses. It includes reviewers from any run and needs no tmux command or run-history
+fallback. `ai_prompt` lists each reviewer's name, agent, state, session, pane and transcript
+path; it does not embed reviewer replies or a parent transcript. With no associated reviewers,
+or none with a transcript, `update_states` records a skipped `RunReviewer` (idle, no pane) and no
+session is created. It starts its own session through `spawn_followup_session` and
+`actions::create_on`, with the same plugin model validation as a reviewer and `FollowupInfo` so it
+never triggers follow-ups. `ai_prompt` carries the configured prompt, run and folder, baseline
+commit, changed files, and instructions to read the transcripts and edit without committing,
+pushing or ending the session. A prompt over `MAX_ARGV_PROMPT` (1000 bytes) is not passed in argv:
+the session starts with no prompt, `wait_for_agent` waits for the monitor to see its agent, and
+`actions::prompt` pastes the text through tmux's stdin buffer and submits it, so a long command
+line cannot get the process killed at exec. `Run.ai_baseline`
+holds the pre-remediation snapshot; its difference from the final one joins the run's changed files
+for a selective `git add`. `run_actions` repeats the parent guard, then executes git branch, add,
+commit, push and shell in that order. AI and action results are saved on the run, and the
 completion note (`Kind::Followup`, `followups` preference, `url` `#/followups/<id>`) names the
 session and opens the run page.
 
-**Tree and page.** A reviewer session's `FollowupInfo` gives its parent session id and pane;
-`build_tree` resolves the parent key and marks the session `parent`, `parent_pane`, `reviewer`, so
+**Subprocesses.** `scan` keeps the scan's `ProcTable` and, for each pane, `subprocess_rows` walks
+`pane_pid` with `subtree_with_depth`: a depth-first, parent-before-child list bounded by
+`MAX_WALK_NODES` (256) and `MAX_WALK_DEPTH` (8), with a truncation flag. The pane process and its
+own agent are left out. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
+pane's `agent` or a `subagent`; a direct child of the agent is a `tool`, or a `subagent` when its
+arguments name a pi runner, or a `task` when the plugin's `runs_task` matches one of the agent's
+background tasks. Only direct children have their arguments read (`procs::args`), at most
+`MAX_INSPECT_CHILDREN` (64) per pane per scan; full command lines never leave the server. The
+rows ride on `TreePane.subprocesses` with `subprocesses_truncated`; `tree.ts` renders the
+collapsed per-pane entry at the bottom of the agent's group, below its subagents and background
+tasks, and remembers its open state in `mobimux.openGroups`. Each process row swipes left to
+**End**: after confirmation the page sends `end_process`, and the server checks that the pid is a
+live descendant of the pane, not the pane or its agent, before `procs::terminate` signals it.
+
+**Tree and page.** A reviewer or remediation session's `FollowupInfo` gives its parent session id
+and pane; `build_tree` resolves the parent key and marks the session `parent`, `parent_pane`,
+`reviewer`, so
 the page nests it under the parent agent's row (or at the top level, marked, when the parent is
 gone). `Tree.followups` carries the newest runs as `RunView`; `followups.ts` renders the run
-page, the Settings defaults card (reviewer names and action names with a ⚙ each, no on/off
-switches), and the swipe-right per-session sheet (every reviewer and action with a switch and a
-⚙, plus the files-changed switch and Run enabled reviewers & actions now). Option sheets have no Save or reset buttons:
+page (including `RunView.ai` for remediation's live state and result), the Settings defaults card
+(reviewer names and action names with a ⚙ each, no on/off switches), and the swipe-right
+per-session sheet (every reviewer and action with a switch and a ⚙, plus the files-changed switch
+and Run enabled reviewers & actions now). Option sheets have no Save or reset buttons:
 changes are saved as they are made, and a reviewer/action whose effective values differ from the
 defaults gets the same "≠ default" mark as notification switches, as a button that restores the
-defaults. Reviewer model pickers use the same `models` request and the same `modelselect.ts`
-control as the start sheet. The control is a button showing the current choice; it opens an
-`openSheet` popup with a search field and the already-delivered models. `modelsearch.ts` filters
-them by every whitespace-separated term, case-insensitively, with no request while typing.
+defaults. Reviewer and AI remediation model pickers use the same `models` request and the same
+`modelselect.ts` control as the start sheet. The control is a button showing the current choice;
+it opens an `openSheet` popup with a search field and the already-delivered models.
+`modelsearch.ts` filters them by every whitespace-separated term, case-insensitively, with no
+request while typing.
 **Default** is a row when the search is empty or matches it; a selected model stays visible when
 the filter excludes it. The list
-renders at most 200 matches at a time with a count, so a narrower search reaches the rest. **Add**
+renders at most 200 matches at a time with a count, so a narrower search reaches the rest. **Set**
 commits the choice and closes; with no row chosen it shows "Select a model first." and stays
 open; **Cancel** changes nothing. `modelsearch.test.ts` covers the filter.
 `followup_defaults_save`, `followup_session_save` and `followup_run` are the page's messages.
@@ -812,10 +865,11 @@ is unread.
   none), `models {agent, req}` (answered by `models {agent, req, models}` from a task of its own),
   `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
-  `label_save {from | null, name, instructions, add, remove}` (one store change: creates the label,
-  or renames `from` (merging onto an existing one), sets its instructions, and gives it to the
-  sessions of the panes in `add` and takes it from those in `remove`; a new label may not take an
-  existing name), `label_delete {name}`, `template_save {template}`, `template_delete {name}`,
+  `label_save {from | null, name, instructions, project_dir, add, remove}` (one store change:
+  creates the label, or renames `from` (merging onto an existing one), sets its instructions and
+  project folder, and gives it to the sessions of the panes in `add` and takes it from those in
+  `remove`; a new label may not take an existing name), `label_apply {name, project_dir}` (sets
+  the label's folder and pushes it to every live session with the label), `label_delete {name}`, `template_save {template}`, `template_delete {name}`,
   `suggest {on}`, `suggest_command {agent, command | null}`, `status`, `aside {pane, at, prompt,
   reply, question}`, `seen {pane}` (the open chat showed the agent's latest reply: an aside's mark
   goes in its session option, any other's in the store by transcript), `export`, `ping`,
@@ -956,10 +1010,13 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   is a new question.
 - **Typing dots** (`chat.ts`): the dots are a button in the working bubble. A tap toggles
   `typingOpen` and swaps the dots for the latest thinking in the same bubble; another tap restores
-  the dots. `latestThinking` is tracked from `reset`/`append`, and from `prepend` only when newer
-  events had none; the main chat falls back to `chat.meta`'s `agent.thinking`, while a subagent
-  uses its own loaded events. `renderTyping` updates the text as new thinking arrives and when the
-  state changes; leaving working collapses it again. Tool calls and replies are not shown.
+  the dots. A registered `--typing-border-angle` custom property drives two opposing conic-gradient
+  highlights around the bubble in both states; the animation is 8 s linear, and
+  `prefers-reduced-motion` stops it. `latestThinking` is tracked from `reset`/`append`, and from
+  `prepend` only when newer events had none; the main chat falls back to `chat.meta`'s
+  `agent.thinking`, while a subagent uses its own loaded events. `renderTyping` updates the text as
+  new thinking arrives and when the state changes; leaving working collapses it again. Tool calls
+  and replies are not shown.
 - **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
@@ -1019,8 +1076,17 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   across redraws), right past 96 px replies; a hold selects; a drag drops on the element
   under the finger with `data-drop-label` (`elementFromPoint`, the ghost being
   `pointer-events: none`), and scrolls the chips near their ends. The click after any of these is
-  swallowed. A swipe right opens the session's follow-ups. The left actions are Rename and End
-  only; pin/unpin stay in the row menu and selection bar. While the page is selecting
+  swallowed. A tap on either open tray counts as inside the row: the document's outside-tap test
+  uses `.swipe-actions`, so a right-hand Follow-up/Rename is not closed on pointerdown before its
+  click. A swipe left shows one button: End subs when the session has nested agents or child
+  processes, otherwise End; End subs ends the reviewer/remediation sessions and stops the child
+  processes, leaving the session and its own agent running. A swipe right reveals Follow-up and
+  Rename for agent sessions, Rename for other panes; reviewer sessions have neither. On a
+  hover/fine-pointer screen, a gear at the row's bottom right opens the same actions in a small
+  fixed `actionPopover` (right actions, then left ones): it flips above the gear near the bottom,
+  closes on an outside tap, Escape, scroll or hash change, and clones the icons so the swipe tray
+  keeps its own. `hold: false` rows (subprocesses) do not select or drag. Follow-ups is also in the row menu; pin/unpin stay in the row
+  menu and selection bar. While the page is selecting
   (`selecting()`), a tap selects instead and a sideways press scrolls.
 - **Selection mode** (`tree.ts`): the selected rows' pane keys, null when not selecting; each row
   wrapper carries its key (`data-key`), so selecting re-styles the rows in place, without a

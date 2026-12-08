@@ -1,6 +1,6 @@
 //! Things a browser asks mobimux to do to a pane or a session.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +12,7 @@ use crate::app::App;
 use crate::monitor::{PaneRec, State, pane_key, reply_mark};
 use crate::procs::{self, ProcTable};
 use crate::screen::{self, DialogInput, Key};
-use crate::store::session_key;
+use crate::store::{SessionFollowups, session_key};
 use crate::tmux::{self, Server};
 
 /// The most of a prompt or reply quoted to an aside.
@@ -513,6 +513,29 @@ pub async fn create_on(
     let new = server
         .new_owned_session(&name, &dir, &argv, options)
         .await?;
+    // Creation sets the project folder: the chosen directory, then any project folders of the
+    // labels it starts with (the last non-empty one wins). Empty stays empty.
+    let mut followups = SessionFollowups {
+        project_dir: if s.dir.trim().is_empty() {
+            String::new()
+        } else {
+            dir.to_string_lossy().into_owned()
+        },
+        ..SessionFollowups::default()
+    };
+    let label_projects = app.store.label_projects();
+    for label in s.labels {
+        if let Some(project) = label_projects.get(label).filter(|p| !p.is_empty()) {
+            followups.project_dir = project.clone();
+        }
+    }
+    server
+        .set_session_option(
+            &new.session,
+            tmux::FOLLOWUPS_OPTION,
+            &serde_json::to_string(&followups)?,
+        )
+        .await?;
     if !s.labels.is_empty() {
         app.store
             .set_session_labels(&session_key(&server.name(), &name), s.labels)?;
@@ -521,6 +544,102 @@ pub async fn create_on(
     Ok(Created {
         pane: pane_key(server, &new.pane),
     })
+}
+
+/// Ends the session's subprocesses, leaving its panes and their agents running. The pane's own
+/// process is never signalled; when it wraps an agent, that agent is spared too.
+pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
+    let parent = pane(app, key)?;
+    let all = app.panes();
+    let panes: Vec<PaneRec> = all
+        .values()
+        .filter(|r| {
+            r.server.name() == parent.server.name() && r.info.session_id == parent.info.session_id
+        })
+        .cloned()
+        .collect();
+    let table = ProcTable::scan();
+    let mut roots = Vec::new();
+    for rec in &panes {
+        let agent = rec.agent.as_ref().map(|a| a.process.0);
+        let mut direct: Vec<u32> = table
+            .subtree(rec.info.pane_pid)
+            .into_iter()
+            .skip(1)
+            .filter(|p| p.ppid == rec.info.pane_pid)
+            .map(|p| p.pid)
+            .collect();
+        if let Some(agent) = agent {
+            direct.retain(|pid| *pid != agent);
+            direct.extend(
+                table
+                    .subtree(agent)
+                    .into_iter()
+                    .skip(1)
+                    .filter(|p| p.ppid == agent)
+                    .map(|p| p.pid),
+            );
+        }
+        roots.extend(direct);
+    }
+    roots.sort_unstable();
+    roots.dedup();
+    let mut ended = 0;
+    for pid in roots {
+        if procs::terminate(&table, pid).is_ok() {
+            ended += 1;
+        }
+    }
+    // The session's nested reviewer/remediation sessions are its subagents: end them too, but
+    // never the parent session itself.
+    let mut subagents = HashSet::new();
+    for rec in all.values() {
+        let Some(info) = rec.info.followup.as_ref() else {
+            continue;
+        };
+        if info.parent == parent.info.session_id && rec.server.name() == parent.server.name() {
+            subagents.insert(rec.info.session_id.clone());
+        }
+    }
+    for session_id in subagents {
+        if let Some(rec) = all
+            .values()
+            .find(|r| r.server.name() == parent.server.name() && r.info.session_id == session_id)
+            && rec.server.kill_session(&session_id).await.is_ok()
+        {
+            ended += 1;
+        }
+    }
+    tracing::info!(session = %parent.info.session_name, ended, "ended subprocesses");
+    app.refresh.notify_one();
+    Ok(ended)
+}
+
+/// Whether `pid` is a process the pane's subprocess list may end: a live descendant, not the
+/// pane's own process and not its agent.
+fn check_subprocess(table: &ProcTable, pane_pid: u32, agent: Option<u32>, pid: u32) -> Result<()> {
+    if pid == pane_pid {
+        bail!("That is the pane's own process");
+    }
+    if Some(pid) == agent {
+        bail!("That is the session's own agent");
+    }
+    if !table.subtree(pane_pid).iter().any(|p| p.pid == pid) {
+        bail!("That process is no longer running under this pane");
+    }
+    Ok(())
+}
+
+/// Ends one subprocess of the pane and its children, leaving the session and its agent.
+pub async fn end_process(app: &Arc<App>, key: &str, pid: u32) -> Result<()> {
+    let rec = pane(app, key)?;
+    let table = ProcTable::scan();
+    let agent = rec.agent.as_ref().map(|a| a.process.0);
+    check_subprocess(&table, rec.info.pane_pid, agent, pid)?;
+    procs::terminate(&table, pid)?;
+    tracing::info!(pane = %key, pid, "ended subprocess");
+    app.refresh.notify_one();
+    Ok(())
 }
 
 /// Archives the session holding the pane (off the home page's list until unarchived), or
@@ -587,27 +706,104 @@ pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Gives the session holding the pane exactly these labels.
-pub fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<()> {
+/// The session's follow-up choices, read back from tmux so a label change does not overwrite a
+/// project folder saved moments earlier.
+async fn followups_for(rec: &PaneRec) -> SessionFollowups {
+    if let Some(text) = rec
+        .server
+        .session_option(&rec.info.session_id, tmux::FOLLOWUPS_OPTION)
+        .await
+        && let Ok(config) = serde_json::from_str(&text)
+    {
+        return config;
+    }
+    rec.info.followups.clone()
+}
+
+/// Gives the session holding the pane exactly these labels. A label newly given to the session
+/// applies its project folder once; later label edits do not change it.
+pub async fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<()> {
     let rec = pane(app, key)?;
-    app.store.set_session_labels(
-        &session_key(&rec.server.name(), &rec.info.session_name),
-        labels,
-    )?;
+    let key = session_key(&rec.server.name(), &rec.info.session_name);
+    let old = app.store.session_labels(&key);
+    app.store.set_session_labels(&key, labels)?;
+    let label_projects = app.store.label_projects();
+    let mut project = None;
+    for label in labels {
+        if old.contains(label) {
+            continue;
+        }
+        if let Some(dir) = label_projects.get(label).filter(|p| !p.is_empty()) {
+            project = Some(dir.clone());
+        }
+    }
+    if let Some(project) = project {
+        let mut followups = followups_for(&rec).await;
+        followups.project_dir = project;
+        rec.server
+            .set_session_option(
+                &rec.info.session_id,
+                tmux::FOLLOWUPS_OPTION,
+                &serde_json::to_string(&followups)?,
+            )
+            .await?;
+    }
+    app.refresh.notify_one();
+    Ok(())
+}
+
+/// Applies a label's project folder to every live session that currently has the label.
+pub async fn apply_label_project(app: &Arc<App>, name: &str, project_dir: &str) -> Result<()> {
+    let project_dir = project_dir.trim();
+    if project_dir.is_empty() {
+        bail!("Set a project folder first");
+    }
+    app.store.set_label_project(name, project_dir)?;
+    let panes = app.panes();
+    let mut seen = HashSet::new();
+    for rec in panes.values() {
+        let key = session_key(&rec.server.name(), &rec.info.session_name);
+        if !app.store.session_labels(&key).iter().any(|l| l == name) {
+            continue;
+        }
+        if !seen.insert((rec.server.name(), rec.info.session_id.clone())) {
+            continue;
+        }
+        let mut followups = followups_for(rec).await;
+        followups.project_dir = project_dir.to_string();
+        rec.server
+            .set_session_option(
+                &rec.info.session_id,
+                tmux::FOLLOWUPS_OPTION,
+                &serde_json::to_string(&followups)?,
+            )
+            .await?;
+    }
     app.refresh.notify_one();
     Ok(())
 }
 
 /// Creates or changes a label, giving it to the sessions of the panes in `add` and taking it
 /// from those in `remove`.
-pub fn save_label(
+pub async fn save_label(
     app: &Arc<App>,
     from: Option<&str>,
     name: &str,
     instructions: &str,
+    project_dir: &str,
     add: &[String],
     remove: &[String],
 ) -> Result<()> {
+    let add_recs: Vec<PaneRec> = add.iter().map(|k| pane(app, k)).collect::<Result<_>>()?;
+    let was_labelled: Vec<bool> = add_recs
+        .iter()
+        .map(|rec| {
+            app.store
+                .session_labels(&session_key(&rec.server.name(), &rec.info.session_name))
+                .iter()
+                .any(|l| l == name)
+        })
+        .collect();
     let keys = |panes: &[String]| -> Result<Vec<String>> {
         panes
             .iter()
@@ -618,9 +814,28 @@ pub fn save_label(
         from,
         name,
         instructions,
+        project_dir,
         add: &keys(add)?,
         remove: &keys(remove)?,
     })?;
+    let project_dir = project_dir.trim();
+    if !project_dir.is_empty() {
+        let mut seen = HashSet::new();
+        for (rec, had) in add_recs.iter().zip(was_labelled) {
+            if had || !seen.insert((rec.server.name(), rec.info.session_id.clone())) {
+                continue;
+            }
+            let mut followups = followups_for(rec).await;
+            followups.project_dir = project_dir.to_string();
+            rec.server
+                .set_session_option(
+                    &rec.info.session_id,
+                    tmux::FOLLOWUPS_OPTION,
+                    &serde_json::to_string(&followups)?,
+                )
+                .await?;
+        }
+    }
     app.refresh.notify_one();
     Ok(())
 }
@@ -826,6 +1041,33 @@ mod tests {
         let auto = session_name("  ", "pi", Path::new("/home/u/my.proj"));
         assert!(auto.starts_with("pi-my-proj-"), "{auto}");
         assert!(auto.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    }
+
+    #[test]
+    fn subprocesses_are_only_the_panes_descendants_not_its_agent() {
+        use crate::procs::Proc;
+        let mut table = ProcTable::default();
+        for (pid, ppid, comm) in [
+            (1, 0, "init"),
+            (10, 1, "bash"),
+            (11, 10, "pi"),
+            (12, 11, "sleep"),
+            (13, 12, "child"),
+            (20, 1, "other"),
+        ] {
+            table.insert(Proc {
+                pid,
+                ppid,
+                comm: comm.into(),
+                start: 0,
+            });
+        }
+        assert!(check_subprocess(&table, 10, Some(11), 12).is_ok());
+        assert!(check_subprocess(&table, 10, Some(11), 13).is_ok());
+        assert!(check_subprocess(&table, 10, Some(11), 11).is_err());
+        assert!(check_subprocess(&table, 10, Some(11), 10).is_err());
+        assert!(check_subprocess(&table, 10, Some(11), 20).is_err());
+        assert!(check_subprocess(&table, 10, Some(11), 99).is_err());
     }
 
     #[test]

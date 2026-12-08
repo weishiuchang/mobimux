@@ -137,7 +137,7 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
           drawTrigger();
         },
       },
-      "Add",
+      "Set",
     );
     const close = openSheet(
       h("h2", null, "Model"),

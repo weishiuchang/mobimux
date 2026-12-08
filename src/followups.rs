@@ -1,22 +1,48 @@
-//! Follow-ups: after a session stops, start the reviewers that session enabled; when they all
-//! finish, run its actions and notify. Every session starts from the same defaults and keeps its
-//! own choices in its tmux options, so nothing runs until it is switched on there.
+//! Follow-ups: after a session stops, start its enabled reviewers; when they all finish, let the
+//! optional AI remediation edit the folder, then run the git and shell actions and notify. Every
+//! session starts from the same defaults and keeps its own choices in its tmux options, so nothing
+//! runs until it is switched on there.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{self, Start};
+use crate::agents::kit::one_line;
 use crate::app::App;
 use crate::git::{self, Baseline};
 use crate::monitor::{PaneRec, State};
 use crate::push::{Kind, Note};
-use crate::store::{self, FollowupActions, FollowupConfig, SessionFollowups};
+use crate::store::{self, AiAction, FollowupActions, FollowupConfig, SessionFollowups};
 use crate::tmux::{self, FollowupInfo, Server};
+
+/// Longest prompt passed as an argv entry. A process with a very long command line can be killed
+/// at exec on this host, so longer prompts are pasted into the agent's input instead.
+const MAX_ARGV_PROMPT: usize = 1000;
+
+/// The session's configured project folder, resolved from its tmux path (`~` from home, relative
+/// paths from the session's folder). None when it is empty or cannot be resolved.
+fn resolve_project_dir(rec: &PaneRec, typed: &str) -> Option<PathBuf> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return None;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    crate::files::resolve(Path::new(&rec.info.path), home.as_deref(), typed)
+}
+
+fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
+    resolve_project_dir(rec, &rec.info.followups.project_dir)
+}
+
+/// Where this session's reviewers and actions run: its project folder, or its current folder.
+fn project_dir(rec: &PaneRec) -> PathBuf {
+    configured_project_dir(rec).unwrap_or_else(|| PathBuf::from(&rec.info.path))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,9 +121,15 @@ pub struct Run {
     /// The actions this run will perform, with only the enabled ones present.
     #[serde(default)]
     pub post_actions: FollowupActions,
+    /// The remediation agent, present from just before its session is started until the run ends.
+    #[serde(default)]
+    pub ai: Option<RunReviewer>,
+    /// The folder immediately before remediation, for including its edits in `git add`.
+    #[serde(default)]
+    pub ai_baseline: Option<Baseline>,
     pub state: RunState,
     pub actions: Vec<ActionResult>,
-    /// Set before post-actions start, so a restart cannot run them twice.
+    /// Set before git and shell actions start, so a restart cannot run them twice.
     pub actions_started: bool,
     pub notified: bool,
 }
@@ -111,6 +143,7 @@ pub struct RunView {
     pub created: u64,
     pub state: RunState,
     pub reviewers: Vec<ReviewerView>,
+    pub ai: Option<ReviewerView>,
     pub actions: Vec<ActionResult>,
 }
 
@@ -125,6 +158,20 @@ pub struct ReviewerView {
     pub error: Option<String>,
 }
 
+impl RunReviewer {
+    fn view(&self) -> ReviewerView {
+        ReviewerView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            agent: self.agent.clone(),
+            state: self.state,
+            pane: self.pane.clone(),
+            reply: self.reply.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
 impl Run {
     fn view(&self) -> RunView {
         RunView {
@@ -133,19 +180,8 @@ impl Run {
             parent_name: self.parent_name.clone(),
             created: self.created,
             state: self.state,
-            reviewers: self
-                .reviewers
-                .iter()
-                .map(|r| ReviewerView {
-                    id: r.id.clone(),
-                    name: r.name.clone(),
-                    agent: r.agent.clone(),
-                    state: r.state,
-                    pane: r.pane.clone(),
-                    reply: r.reply.clone(),
-                    error: r.error.clone(),
-                })
-                .collect(),
+            reviewers: self.reviewers.iter().map(RunReviewer::view).collect(),
+            ai: self.ai.as_ref().map(RunReviewer::view),
             actions: self
                 .actions
                 .iter()
@@ -196,23 +232,12 @@ impl Runs {
         format!("f{unix}-{}", self.saved.next)
     }
 
-    /// Keeps every running run and the newest 100 finished ones.
+    /// Keeps only runs that are still going (or whose completion has not been notified). Finished
+    /// runs are dropped the next time a run starts; there is no history to browse.
     fn prune(&mut self) {
-        if self.saved.runs.len() <= 100 {
-            return;
-        }
-        let mut active = Vec::new();
-        let mut done = Vec::new();
-        for run in self.saved.runs.drain(..) {
-            if run.state == RunState::Running || (run.actions_started && !run.notified) {
-                active.push(run);
-            } else {
-                done.push(run);
-            }
-        }
-        done.sort_by_key(|r| std::cmp::Reverse(r.created));
-        done.truncate(100);
-        self.saved.runs = active.into_iter().chain(done).collect();
+        self.saved
+            .runs
+            .retain(|r| r.state == RunState::Running || (r.actions_started && !r.notified));
     }
 
     fn active_for_parent(&self, server: &str, session_id: &str) -> bool {
@@ -244,6 +269,8 @@ struct Track {
     generation: u64,
     baseline: Option<Baseline>,
     baseline_pending: bool,
+    /// The project folder the baseline was taken in, so a change resets it.
+    cwd: Option<PathBuf>,
     /// The agent worked since it last stopped, as notifications count it.
     worked: bool,
     idle_since: Option<Instant>,
@@ -271,17 +298,31 @@ pub struct Trigger {
 pub struct Engine {
     runs: Runs,
     tracks: HashMap<String, Track>,
-    /// Runs whose post-actions are being finalized in a background task, so a scan does not
-    /// start them twice.
-    finalizing: std::collections::HashSet<String>,
+    /// Runs whose AI start or final actions are in a background task, so a scan cannot start
+    /// another one.
+    finalizing: HashSet<String>,
+    /// AI phases that were active when this process opened the saved runs. Their tmux sessions
+    /// may have kept editing while mobimux was down, so fail rather than resume or repeat them.
+    interrupted_ai: HashSet<String>,
 }
 
 impl Engine {
     pub fn open(path: &Path) -> Self {
+        let runs = Runs::open(path);
+        let interrupted_ai = runs
+            .saved
+            .runs
+            .iter()
+            .filter(|r| {
+                r.state == RunState::Running && r.ai.as_ref().is_some_and(|ai| !ai.state.done())
+            })
+            .map(|r| r.id.clone())
+            .collect();
         Engine {
-            runs: Runs::open(path),
+            runs,
             tracks: HashMap::new(),
-            finalizing: std::collections::HashSet::new(),
+            finalizing: HashSet::new(),
+            interrupted_ai,
         }
     }
 
@@ -309,24 +350,32 @@ impl Engine {
             let Some(agent) = rec.agent.as_ref() else {
                 continue;
             };
-            // Reviewer sessions are leaves: they never trigger follow-ups of their own.
+            // Reviewer and remediation sessions are leaves: they never trigger their own follow-ups.
             if rec.info.followup.is_some() {
                 continue;
             }
             live.insert(key.clone());
             let effective = rec.info.followups.effective(defaults);
-            let active = !effective.reviewers.is_empty() || effective.actions.any();
+            let active = !rec.info.followups.project_dir.trim().is_empty()
+                && (!effective.reviewers.is_empty() || effective.actions.any());
             let needs_baseline = active
                 && (rec.info.followups.files_changed
                     || effective.actions.add.as_ref().is_some_and(|a| !a.all));
+            let project = project_dir(rec);
             let track = self.tracks.entry(key.clone()).or_insert_with(|| Track {
                 state: agent.state,
                 generation: 0,
                 baseline: None,
                 baseline_pending: false,
+                cwd: None,
                 worked: agent.state == State::Working,
                 idle_since: None,
             });
+            if track.cwd.as_ref() != Some(&project) {
+                track.cwd = Some(project.clone());
+                track.baseline = None;
+                track.baseline_pending = false;
+            }
             match agent.state {
                 State::Working => {
                     if track.state != State::Working {
@@ -379,7 +428,7 @@ impl Engine {
                 track.baseline_pending = true;
                 events.push(Event::Baseline {
                     pane: key.clone(),
-                    cwd: PathBuf::from(&rec.info.path),
+                    cwd: project,
                     generation: track.generation,
                 });
             }
@@ -403,14 +452,20 @@ impl Engine {
         if !needs_baseline {
             return None;
         }
+        let cwd = cwd.to_path_buf();
         let track = self.tracks.get_mut(pane)?;
+        if track.cwd.as_ref() != Some(&cwd) {
+            track.cwd = Some(cwd.clone());
+            track.baseline = None;
+            track.baseline_pending = false;
+        }
         if track.state != State::Working || track.baseline.is_some() {
             return None;
         }
         track.baseline_pending = true;
         Some(Event::Baseline {
             pane: pane.to_string(),
-            cwd: cwd.to_path_buf(),
+            cwd,
             generation: track.generation,
         })
     }
@@ -432,6 +487,14 @@ pub async fn save_session(app: &Arc<App>, pane: &str, config: SessionFollowups) 
         actions: effective.actions.clone(),
     };
     store::validate_action_options(&check.actions)?;
+    if check
+        .actions
+        .ai
+        .as_ref()
+        .is_some_and(|a| app.plugin(&a.agent).is_none())
+    {
+        bail!("The AI remediation action names an unknown agent");
+    }
     for r in &check.reviewers {
         if r.agent.trim().is_empty() || app.plugin(&r.agent).is_none() {
             bail!("A reviewer names an unknown agent");
@@ -440,17 +503,51 @@ pub async fn save_session(app: &Arc<App>, pane: &str, config: SessionFollowups) 
             bail!("A reviewer's prompt can be at most 4000 characters");
         }
     }
+    let any_enabled = !effective.reviewers.is_empty() || effective.actions.any();
+    if config.project_dir.trim().is_empty() && any_enabled {
+        let old = &rec.info.followups;
+        if !old.project_dir.trim().is_empty() {
+            bail!("Clear reviewers and actions before clearing the project folder");
+        }
+        let enabling_reviewer = config
+            .reviewers
+            .iter()
+            .any(|(id, r)| r.enabled && !old.reviewers.get(id).is_some_and(|was| was.enabled));
+        let enabling_action = [
+            (config.actions.branch.enabled, old.actions.branch.enabled),
+            (config.actions.ai.enabled, old.actions.ai.enabled),
+            (config.actions.add.enabled, old.actions.add.enabled),
+            (config.actions.commit.enabled, old.actions.commit.enabled),
+            (config.actions.push.enabled, old.actions.push.enabled),
+            (config.actions.shell.enabled, old.actions.shell.enabled),
+        ]
+        .into_iter()
+        .any(|(now, was)| now && !was);
+        if enabling_reviewer || enabling_action {
+            bail!("Set a project folder before enabling reviewers or actions");
+        }
+    }
+    if any_enabled
+        && !config.project_dir.trim().is_empty()
+        && !resolve_project_dir(&rec, &config.project_dir).is_some_and(|p| p.is_dir())
+    {
+        bail!(
+            "Project folder does not exist: {}",
+            config.project_dir.trim()
+        );
+    }
     let value = serde_json::to_string(&config)?;
     rec.server
         .set_session_option(&rec.info.session_id, tmux::FOLLOWUPS_OPTION, &value)
         .await?;
-    let needs_baseline = (!effective.reviewers.is_empty() || effective.actions.any())
+    let needs_baseline = any_enabled
+        && !config.project_dir.trim().is_empty()
         && (config.files_changed || effective.actions.add.as_ref().is_some_and(|a| !a.all));
     let event = app
         .followups
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .note_session(pane, needs_baseline, Path::new(&rec.info.path));
+        .note_session(pane, needs_baseline, &project_dir(&rec));
     if let Some(event) = event {
         capture_baseline(app, event).await;
     }
@@ -486,7 +583,7 @@ pub async fn run_now(app: &Arc<App>, pane: &str) -> Result<()> {
         bail!("That session has no agent");
     }
     if rec.info.followup.is_some() {
-        bail!("A reviewer cannot start follow-ups");
+        bail!("A follow-up reviewer or remediation session cannot start follow-ups");
     }
     let defaults = app.store.settings().followup_defaults;
     let effective = rec.info.followups.effective(&defaults);
@@ -530,6 +627,12 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
         }
         return Ok(());
     }
+    if rec.info.followups.project_dir.trim().is_empty() {
+        if manual {
+            bail!("Set a project folder before running reviewers or actions");
+        }
+        return Ok(());
+    }
     if app
         .followups
         .lock()
@@ -539,7 +642,13 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
     {
         return Ok(());
     }
-    let cwd = PathBuf::from(&rec.info.path);
+    let cwd = project_dir(&rec);
+    if !cwd.is_dir() {
+        if manual {
+            bail!("Project folder does not exist: {}", cwd.display());
+        }
+        return Ok(());
+    }
     let current = git::snapshot(&cwd).await;
     let changed_files = trigger
         .baseline
@@ -602,6 +711,8 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
             })
             .collect(),
         post_actions: effective.actions,
+        ai: None,
+        ai_baseline: None,
         state: RunState::Running,
         actions: Vec::new(),
         actions_started: false,
@@ -640,23 +751,14 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
     Ok(())
 }
 
-async fn spawn_reviewer(
-    app: &Arc<App>,
-    run: &Run,
-    reviewer: &RunReviewer,
-    session_name: &str,
-) -> Result<String> {
-    let server = Server {
-        socket: tmux::socket_dir(app.uid).join(&run.server),
-    };
-    let cwd = run.cwd.clone();
+fn reviewer_prompt(run: &Run, reviewer: &RunReviewer) -> String {
     let mut prompt = reviewer.prompt.trim().to_string();
     if !prompt.is_empty() {
         prompt.push_str("\n\n");
     }
     prompt.push_str(&format!(
         "You are the {} reviewer in a follow-up run for {}.\nFolder: {}\n",
-        reviewer.name, run.parent_name, cwd
+        reviewer.name, run.parent_name, run.cwd
     ));
     if let Some(head) = &run.baseline.head {
         prompt.push_str(&format!("Baseline commit: {head}\n"));
@@ -673,140 +775,371 @@ async fn spawn_reviewer(
     prompt.push_str(
         "\nReview only: do not edit files, commit, push, or end the session. Report what you find with file and line references.",
     );
+    prompt
+}
+
+async fn spawn_reviewer(
+    app: &Arc<App>,
+    run: &Run,
+    reviewer: &RunReviewer,
+    session_name: &str,
+) -> Result<String> {
+    spawn_followup_session(
+        app,
+        run,
+        reviewer,
+        session_name,
+        &reviewer_prompt(run, reviewer),
+    )
+    .await
+}
+
+/// Waits until the monitor sees the new session's agent, so a long prompt can be pasted into its
+/// input rather than passed as argv. The paste itself goes through tmux's stdin buffer.
+async fn wait_for_agent(app: &Arc<App>, pane: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(rec) = app.pane(pane)
+            && rec.agent.is_some()
+        {
+            // Let the TUI draw; confirm_submit presses Enter again if the prompt is still there.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("the agent did not start");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Starts one marked reviewer or remediation session through the ordinary agent/model path. Long
+/// prompts are pasted after the agent starts, so their text never rides in argv.
+async fn spawn_followup_session(
+    app: &Arc<App>,
+    run: &Run,
+    tracked: &RunReviewer,
+    session_name: &str,
+    prompt: &str,
+) -> Result<String> {
+    let server = Server {
+        socket: tmux::socket_dir(app.uid).join(&run.server),
+    };
     let info = FollowupInfo {
         run: run.id.clone(),
-        reviewer: reviewer.id.clone(),
-        name: reviewer.name.clone(),
+        reviewer: tracked.id.clone(),
+        name: tracked.name.clone(),
         parent: run.parent_session_id.clone(),
         parent_pane: run.parent_pane.clone(),
+        cwd: run.cwd.clone(),
     };
     let info = serde_json::to_string(&info)?;
+    let (argv_prompt, paste) = if prompt.len() > MAX_ARGV_PROMPT {
+        ("", Some(prompt))
+    } else {
+        (prompt, None)
+    };
     let created = actions::create_on(
         app,
         &server,
         &Start {
-            agent: &reviewer.agent,
-            dir: &cwd,
+            agent: &tracked.agent,
+            dir: &run.cwd,
             name: session_name,
             labels: &[],
-            prompt: &prompt,
-            model: &reviewer.model,
+            prompt: argv_prompt,
+            model: &tracked.model,
         },
         &[(tmux::FOLLOWUP_OPTION, &info)],
     )
     .await?;
+    if let Some(text) = paste {
+        let sent = async {
+            wait_for_agent(app, &created.pane).await?;
+            let client = format!("followup-{}-{}", run.id, tracked.id);
+            actions::prompt(app, &created.pane, &client, 0, text).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = sent {
+            let _ = server.run(&["kill-session", "-t", session_name]).await;
+            return Err(e);
+        }
+    }
     Ok(created.pane)
 }
 
-/// Updates reviewer states from the latest scan and returns the runs ready to finalize.
+#[derive(Debug, PartialEq, Eq)]
+enum RunStep {
+    StartAi(String),
+    Finalize(String),
+}
+
+impl RunStep {
+    fn id(&self) -> &str {
+        match self {
+            RunStep::StartAi(id) | RunStep::Finalize(id) => id,
+        }
+    }
+}
+
+/// A reviewer session currently associated with a parent session, with the transcript mobimux
+/// has already resolved for its chat view.
+#[derive(Clone, Debug)]
+struct LiveReviewer {
+    name: String,
+    agent: String,
+    session: String,
+    pane: String,
+    state: Option<State>,
+    transcript: Option<PathBuf>,
+}
+
+/// The live reviewer sessions associated with the run's parent session. This is the tmux/pane
+/// association, so it includes reviewers from every run and excludes remediation sessions.
+fn live_reviewers(panes: &HashMap<String, PaneRec>, run: &Run) -> Vec<LiveReviewer> {
+    let mut reviewers: Vec<_> = panes
+        .iter()
+        .filter_map(|(pane, rec)| {
+            if rec.server.name() != run.server {
+                return None;
+            }
+            let info = rec.info.followup.as_ref()?;
+            if info.parent != run.parent_session_id || info.reviewer == "ai" {
+                return None;
+            }
+            // Reviewers belong to the project they were started in, not just the session.
+            let reviewer_cwd = if info.cwd.is_empty() {
+                rec.info.path.as_str()
+            } else {
+                info.cwd.as_str()
+            };
+            if reviewer_cwd != run.cwd {
+                return None;
+            }
+            let agent = rec.agent.as_ref();
+            Some(LiveReviewer {
+                name: info.name.clone(),
+                agent: agent
+                    .map(|a| a.plugin.id().to_string())
+                    .unwrap_or_else(|| "unknown".into()),
+                session: rec.info.session_name.clone(),
+                pane: pane.clone(),
+                state: agent.map(|a| a.state),
+                transcript: agent.and_then(|a| a.located.transcript.clone()),
+            })
+        })
+        .collect();
+    reviewers.sort_by(|a, b| (&a.name, &a.session, &a.pane).cmp(&(&b.name, &b.session, &b.pane)));
+    reviewers
+}
+
+fn state_label(state: Option<State>) -> &'static str {
+    match state {
+        Some(State::Working) => "working",
+        Some(State::Asking) => "asking",
+        Some(State::Idle) => "idle",
+        None => "unknown",
+    }
+}
+
+/// The AI phase when there is nothing to remediate: recorded as a finished no-op, with no session.
+fn skipped_ai(config: &AiAction, now: u64, reason: &str) -> RunReviewer {
+    RunReviewer {
+        id: "ai".into(),
+        name: config.name.clone(),
+        agent: config.agent.clone(),
+        model: config.model.clone(),
+        prompt: config.prompt.clone(),
+        session: String::new(),
+        pane: None,
+        state: ReviewerState::Idle,
+        reply: Some(reason.into()),
+        error: None,
+        started: now,
+        ended: Some(now),
+        seen_working: true,
+    }
+}
+
+/// Advances one reviewer or remediation agent from the monitor's latest scan. A reply is also
+/// evidence that it worked, so even a turn that starts and finishes between two scans completes.
+fn update_tracked_agent(
+    tracked: &mut RunReviewer,
+    panes: &HashMap<String, PaneRec>,
+    now: u64,
+    role: &str,
+) -> bool {
+    if tracked.state.done() {
+        return false;
+    }
+    let Some(pane) = tracked.pane.as_ref() else {
+        return false;
+    };
+    let mut changed = false;
+    match panes.get(pane) {
+        Some(rec) => match rec.agent.as_ref() {
+            Some(agent) => {
+                if agent.reply.is_some() {
+                    if tracked.reply != agent.reply {
+                        tracked.reply = agent.reply.clone();
+                        changed = true;
+                    }
+                    if !tracked.seen_working {
+                        tracked.seen_working = true;
+                        changed = true;
+                    }
+                }
+                match agent.state {
+                    State::Working => {
+                        if tracked.state != ReviewerState::Working {
+                            tracked.state = ReviewerState::Working;
+                            changed = true;
+                        }
+                        if !tracked.seen_working {
+                            tracked.seen_working = true;
+                            changed = true;
+                        }
+                    }
+                    State::Asking => {
+                        if tracked.state != ReviewerState::Asking {
+                            tracked.state = ReviewerState::Asking;
+                            changed = true;
+                        }
+                    }
+                    State::Idle => {
+                        if tracked.seen_working {
+                            tracked.state = ReviewerState::Idle;
+                            tracked.ended = Some(now);
+                            changed = true;
+                        } else if now.saturating_sub(tracked.started) > 60 {
+                            tracked.state = ReviewerState::Failed;
+                            tracked.error = Some(format!("the {role} never started working"));
+                            tracked.ended = Some(now);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            None => {
+                if now.saturating_sub(tracked.started) > 30 {
+                    tracked.state = ReviewerState::Failed;
+                    tracked.error = Some(format!("the {role}'s agent did not start"));
+                    tracked.ended = Some(now);
+                    changed = true;
+                }
+            }
+        },
+        None => {
+            // A just-created session may not be in this scan yet.
+            if now.saturating_sub(tracked.started) > 30 {
+                tracked.state = ReviewerState::Ended;
+                tracked.ended = Some(now);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Updates reviewer and AI states from the latest scan. AI starts only after every reviewer has
+/// finished idle; only a terminal AI phase lets the run proceed to its git and shell actions.
 fn update_states(
     engine: &mut Engine,
     panes: &HashMap<String, PaneRec>,
     now: u64,
-) -> (Vec<String>, bool) {
-    let mut ready = Vec::new();
+) -> (Vec<RunStep>, bool) {
+    let mut steps = Vec::new();
     let mut changed = false;
     for run in &mut engine.runs.saved.runs {
         if run.state == RunState::Done {
             if !run.notified {
-                ready.push(run.id.clone());
+                steps.push(RunStep::Finalize(run.id.clone()));
             }
             continue;
         }
         for reviewer in &mut run.reviewers {
-            if reviewer.state.done() {
-                continue;
+            changed |= update_tracked_agent(reviewer, panes, now, "reviewer");
+        }
+        if !run.reviewers.iter().all(|r| r.state.done()) {
+            continue;
+        }
+        if engine.interrupted_ai.remove(&run.id)
+            && let Some(ai) = run.ai.as_mut()
+            && !ai.state.done()
+        {
+            ai.state = ReviewerState::Failed;
+            ai.error = Some(
+                "mobimux restarted during AI remediation; the session was not rerun and later actions were skipped"
+                    .into(),
+            );
+            ai.ended = Some(now);
+            changed = true;
+        }
+        if let Some(config) = run.post_actions.ai.as_ref()
+            && run.reviewers.iter().all(|r| r.state == ReviewerState::Idle)
+            && !run.actions_started
+        {
+            // Remediation reads the live reviewer sessions associated with this session. With none
+            // (or none whose transcript mobimux could resolve), record a clear no-op instead of
+            // starting an agent with nothing to read.
+            if run.ai.is_none() {
+                let reviewers = live_reviewers(panes, run);
+                let reason = if reviewers.is_empty() {
+                    Some("Skipped: no reviewer sessions are associated with this session.")
+                } else if reviewers.iter().all(|r| r.transcript.is_none()) {
+                    Some("Skipped: reviewer transcripts are not available.")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    run.ai = Some(skipped_ai(config, now, reason));
+                    changed = true;
+                }
             }
-            let Some(pane) = reviewer.pane.as_ref() else {
-                continue;
-            };
-            match panes.get(pane) {
-                Some(rec) => match rec.agent.as_ref() {
-                    Some(agent) => {
-                        if agent.reply.is_some() {
-                            reviewer.reply = agent.reply.clone();
-                        }
-                        match agent.state {
-                            State::Working => {
-                                if reviewer.state != ReviewerState::Working {
-                                    reviewer.state = ReviewerState::Working;
-                                    changed = true;
-                                }
-                                reviewer.seen_working = true;
-                            }
-                            State::Asking => {
-                                if reviewer.state != ReviewerState::Asking {
-                                    reviewer.state = ReviewerState::Asking;
-                                    changed = true;
-                                }
-                            }
-                            State::Idle => {
-                                if reviewer.seen_working {
-                                    reviewer.state = ReviewerState::Idle;
-                                    reviewer.ended = Some(now);
-                                    changed = true;
-                                } else if now.saturating_sub(reviewer.started) > 60 {
-                                    reviewer.state = ReviewerState::Failed;
-                                    reviewer.error =
-                                        Some("the reviewer never started working".into());
-                                    reviewer.ended = Some(now);
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        if now.saturating_sub(reviewer.started) > 30 {
-                            reviewer.state = ReviewerState::Failed;
-                            reviewer.error = Some("the reviewer's agent did not start".into());
-                            reviewer.ended = Some(now);
-                            changed = true;
-                        }
-                    }
-                },
-                None => {
-                    // A just-created session may not be in this scan yet.
-                    if now.saturating_sub(reviewer.started) > 30 {
-                        reviewer.state = ReviewerState::Ended;
-                        reviewer.ended = Some(now);
-                        changed = true;
+            match run.ai.as_mut() {
+                None => steps.push(RunStep::StartAi(run.id.clone())),
+                Some(ai) => {
+                    changed |= update_tracked_agent(ai, panes, now, "AI remediation action");
+                    if ai.state.done() {
+                        steps.push(RunStep::Finalize(run.id.clone()));
                     }
                 }
             }
-        }
-        if run.reviewers.iter().all(|r| r.state.done()) {
-            run.state = RunState::Done;
-            changed = true;
-            ready.push(run.id.clone());
+        } else if run.ai.as_ref().is_none_or(|ai| ai.state.done()) {
+            steps.push(RunStep::Finalize(run.id.clone()));
         }
     }
-    (ready, changed)
+    (steps, changed)
 }
 
-/// Updates all runs from a scan and saves. Runs that are done are finalized in the background,
-/// so a long shell action never stalls the monitor.
+/// Updates all runs from a scan and saves. Starting an agent and running actions stay in
+/// background tasks, so model discovery or a long shell action never stalls the monitor.
 pub async fn update(app: &Arc<App>, panes: &HashMap<String, PaneRec>, now: u64) {
-    let (ready, changed) = {
+    let (steps, changed) = {
         let mut engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
-        let (ready, changed) = update_states(&mut engine, panes, now);
+        let (steps, changed) = update_states(&mut engine, panes, now);
         if changed && let Err(e) = engine.save() {
             tracing::warn!("saving follow-up runs: {e:#}");
         }
-        let ready = ready
+        let steps = steps
             .into_iter()
-            .filter(|id| engine.finalizing.insert(id.clone()))
+            .filter(|step| engine.finalizing.insert(step.id().to_string()))
             .collect::<Vec<_>>();
-        (ready, changed)
+        (steps, changed)
     };
-    for id in ready {
+    for step in steps {
         let app = app.clone();
         tokio::spawn(async move {
-            finalize(&app, &id).await;
+            match &step {
+                RunStep::StartAi(id) => start_ai(&app, id).await,
+                RunStep::Finalize(id) => finalize(&app, id).await,
+            }
             app.followups
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .finalizing
-                .remove(&id);
+                .remove(step.id());
             app.refresh.notify_one();
         });
     }
@@ -830,7 +1163,7 @@ async fn finalize(app: &Arc<App>, id: &str) {
     if run.notified {
         return;
     }
-    let all_ok = run.reviewers.iter().all(|r| r.state == ReviewerState::Idle);
+    let all_ok = reviews_and_ai_succeeded(&run);
     let mut results = Vec::new();
     if run.actions_started {
         results.push(ActionResult {
@@ -906,61 +1239,301 @@ fn notification_body(run: &Run, all_ok: bool, results: &[ActionResult]) -> Strin
     body
 }
 
-/// Runs the session's actions in order, stopping at the first failure. The guard checks the
-/// parent is still idle, no other agent in the folder is working, and the repository is as the
-/// reviewers saw it.
-async fn run_actions(app: &Arc<App>, run: &Run, all_ok: bool) -> Vec<ActionResult> {
-    let mut results = Vec::new();
-    if !all_ok {
-        results.push(ActionResult {
-            action: "reviewers".into(),
-            ok: false,
-            detail: "a reviewer did not finish".into(),
-        });
-        return results;
+/// The prompt for an AI remediation action: the user's own, the run's context, the live reviewer
+/// transcripts, and the instruction to edit without committing.
+fn ai_prompt(run: &Run, ai: &AiAction, reviewers: &[LiveReviewer]) -> String {
+    let mut prompt = ai.prompt.trim().to_string();
+    if !prompt.is_empty() {
+        prompt.push_str("\n\n");
     }
-    let Some(parent) = find_parent(app, run) else {
-        results.push(ActionResult {
-            action: "guard".into(),
-            ok: false,
-            detail: "the parent session is gone".into(),
-        });
-        return results;
+    prompt.push_str(&format!(
+        "You are the {} action in a follow-up run for {}.\nRun: {}\nFolder: {}\nParent session: {}\n",
+        ai.name, run.parent_name, run.id, run.cwd, run.parent_name
+    ));
+    if let Some(head) = &run.baseline.head {
+        prompt.push_str(&format!("Baseline commit: {head}\n"));
+    }
+    if !run.changed_files.is_empty() {
+        prompt.push_str("Files changed while the agent worked:\n");
+        for path in run.changed_files.iter().take(50) {
+            prompt.push_str(&format!("- {path}\n"));
+        }
+        if run.changed_files.len() > 50 {
+            prompt.push_str(&format!("- … and {} more\n", run.changed_files.len() - 50));
+        }
+    }
+    prompt.push_str("\nReviewer transcripts (live sessions associated with this session):\n");
+    if reviewers.is_empty() {
+        prompt.push_str("(none)\n");
+    }
+    for reviewer in reviewers {
+        prompt.push_str(&format!(
+            "\n## {} ({}, {})\nSession: {}\nPane: {}\n",
+            reviewer.name,
+            reviewer.agent,
+            state_label(reviewer.state),
+            reviewer.session,
+            reviewer.pane
+        ));
+        match &reviewer.transcript {
+            Some(path) => prompt.push_str(&format!("Transcript: {}\n", path.display())),
+            None => prompt.push_str("Transcript: unavailable\n"),
+        }
+    }
+    prompt.push_str(
+        "\nRead each reviewer transcript for its full findings. If a transcript is unavailable or unreadable, say so and continue with the others. Address the findings by editing files in the working folder. Do not commit, push, or end the session. Report what you changed and any findings you did not address.",
+    );
+    prompt
+}
+
+/// Records the AI phase before starting its one session, so overlapping scans and restarts cannot
+/// launch another. The monitor owns every later state transition; this task only creates it.
+async fn start_ai(app: &Arc<App>, id: &str) {
+    let (mut run, tracked, config) = {
+        let mut engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(run) = engine.runs.get_mut(id) else {
+            return;
+        };
+        if run.ai.is_some()
+            || run.actions_started
+            || run.notified
+            || !run.reviewers.iter().all(|r| r.state == ReviewerState::Idle)
+        {
+            return;
+        }
+        let Some(config) = run.post_actions.ai.clone() else {
+            return;
+        };
+        let session_name = actions::session_name(
+            &format!("{}-{}-{}", run.parent_name, config.name, run.id),
+            "",
+            Path::new(""),
+        );
+        let tracked = RunReviewer {
+            id: "ai".into(),
+            name: config.name.clone(),
+            agent: config.agent.clone(),
+            model: config.model.clone(),
+            prompt: config.prompt.clone(),
+            session: session_name,
+            pane: None,
+            state: ReviewerState::Starting,
+            reply: None,
+            error: None,
+            started: unix(),
+            ended: None,
+            seen_working: false,
+        };
+        run.ai = Some(tracked.clone());
+        let snapshot = run.clone();
+        if let Err(e) = engine.save() {
+            if let Some(ai) = engine.runs.get_mut(id).and_then(|run| run.ai.as_mut()) {
+                ai.state = ReviewerState::Failed;
+                ai.error = Some(format!(
+                    "could not save the AI start before creating it: {e:#}"
+                ));
+                ai.ended = Some(unix());
+            }
+            tracing::warn!("saving follow-up AI start: {e:#}");
+            drop(engine);
+            app.refresh.notify_one();
+            return;
+        }
+        (snapshot, tracked, config)
     };
+
+    let before = match parent_guard(app, &run) {
+        Ok(cwd) => {
+            run.cwd = cwd.to_string_lossy().into_owned();
+            if has_git_actions(&run.post_actions) {
+                let current = git::snapshot(&cwd).await;
+                if !current.repo || current.fingerprint != run.baseline.fingerprint {
+                    fail_ai(
+                        app,
+                        id,
+                        "the folder changed while the reviewers were running",
+                    );
+                    return;
+                }
+                Some(current)
+            } else {
+                None
+            }
+        }
+        Err(error) => {
+            fail_ai(app, id, &error);
+            return;
+        }
+    };
+    {
+        let mut engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = engine.runs.get_mut(id) {
+            run.ai_baseline = before;
+        }
+        if let Err(e) = engine.save() {
+            tracing::warn!("saving follow-up AI baseline: {e:#}");
+        }
+    }
+    let reviewers = {
+        let panes = app.panes();
+        live_reviewers(&panes, &run)
+    };
+    if reviewers.is_empty() || reviewers.iter().all(|r| r.transcript.is_none()) {
+        let reason = if reviewers.is_empty() {
+            "no reviewer sessions are associated with this session"
+        } else {
+            "reviewer transcripts are not available"
+        };
+        fail_ai(app, id, reason);
+        return;
+    }
+    let result = spawn_followup_session(
+        app,
+        &run,
+        &tracked,
+        &tracked.session,
+        &ai_prompt(&run, &config, &reviewers),
+    )
+    .await;
+    let mut engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ai) = engine.runs.get_mut(id).and_then(|run| run.ai.as_mut()) {
+        match result {
+            Ok(pane) => {
+                ai.pane = Some(pane);
+                ai.started = unix();
+            }
+            Err(e) => {
+                ai.state = ReviewerState::Failed;
+                ai.error = Some(format!("{e:#}"));
+                ai.ended = Some(unix());
+            }
+        }
+    }
+    if let Err(e) = engine.save() {
+        tracing::warn!("saving follow-up AI session: {e:#}");
+    }
+    app.refresh.notify_one();
+}
+
+fn fail_ai(app: &Arc<App>, id: &str, error: &str) {
+    let mut engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ai) = engine
+        .runs
+        .get_mut(id)
+        .and_then(|run| run.ai.as_mut())
+        .filter(|ai| !ai.state.done())
+    {
+        ai.state = ReviewerState::Failed;
+        ai.error = Some(error.to_string());
+        ai.ended = Some(unix());
+    }
+    if let Err(e) = engine.save() {
+        tracing::warn!("saving follow-up AI failure: {e:#}");
+    }
+    app.refresh.notify_one();
+}
+
+fn reviews_and_ai_succeeded(run: &Run) -> bool {
+    run.reviewers.iter().all(|r| r.state == ReviewerState::Idle)
+        && match (&run.post_actions.ai, &run.ai) {
+            (None, _) => true,
+            (Some(_), Some(ai)) => ai.state == ReviewerState::Idle,
+            (Some(_), None) => false,
+        }
+}
+
+fn ai_action_result(run: &Run) -> Option<ActionResult> {
+    let config = run.post_actions.ai.as_ref()?;
+    let Some(ai) = run.ai.as_ref() else {
+        return Some(ActionResult {
+            action: config.name.clone(),
+            ok: false,
+            detail: "AI remediation did not start".into(),
+        });
+    };
+    let ok = ai.state == ReviewerState::Idle;
+    let detail = if ok {
+        let summary = one_line(ai.reply.as_deref().unwrap_or(""));
+        if summary.is_empty() {
+            "finished".into()
+        } else {
+            summary
+        }
+    } else if let Some(error) = &ai.error {
+        error.clone()
+    } else if ai.state == ReviewerState::Ended {
+        "the session ended before remediation finished".into()
+    } else {
+        "remediation did not finish".into()
+    };
+    Some(ActionResult {
+        action: ai.name.clone(),
+        ok,
+        detail,
+    })
+}
+
+fn has_git_actions(actions: &FollowupActions) -> bool {
+    actions.branch.is_some()
+        || actions.add.is_some()
+        || actions.commit.is_some()
+        || actions.push.is_some()
+}
+
+/// Checks the guards shared by AI and the final actions. The separate repository check happens
+/// before AI, while its changes are still unexpected rather than the work the run asked for.
+fn parent_guard(app: &App, run: &Run) -> Result<PathBuf, String> {
+    let parent = find_parent(app, run).ok_or_else(|| "the parent session is gone".to_string())?;
     if parent
         .agent
         .as_ref()
         .is_some_and(|a| a.state != State::Idle)
     {
-        results.push(ActionResult {
-            action: "guard".into(),
-            ok: false,
-            detail: "the parent session is working again".into(),
-        });
-        return results;
+        return Err("the parent session is working again".into());
     }
-    let cwd = PathBuf::from(&parent.info.path);
+    let cwd = PathBuf::from(&run.cwd);
+    if project_dir(&parent) != cwd {
+        return Err("the session's project folder changed".into());
+    }
     let busy = app.panes().values().any(|rec| {
-        rec.info.path == parent.info.path
+        project_dir(rec) == cwd
             && rec
                 .agent
                 .as_ref()
                 .is_some_and(|a| a.state == State::Working)
     });
     if busy {
-        results.push(ActionResult {
-            action: "guard".into(),
-            ok: false,
-            detail: "another agent in the folder is working".into(),
-        });
+        return Err("another agent in the folder is working".into());
+    }
+    Ok(cwd)
+}
+
+/// Runs the git and shell actions after remediation, stopping at the first failure.
+async fn run_actions(app: &Arc<App>, run: &Run, all_ok: bool) -> Vec<ActionResult> {
+    let mut results: Vec<ActionResult> = ai_action_result(run).into_iter().collect();
+    if !all_ok {
+        if run.reviewers.iter().any(|r| r.state != ReviewerState::Idle) {
+            results.push(ActionResult {
+                action: "reviewers".into(),
+                ok: false,
+                detail: "a reviewer did not finish".into(),
+            });
+        }
         return results;
     }
+    let cwd = match parent_guard(app, run) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            results.push(ActionResult {
+                action: "guard".into(),
+                ok: false,
+                detail: error,
+            });
+            return results;
+        }
+    };
     let actions = &run.post_actions;
-    let has_git = actions.branch.is_some()
-        || actions.add.is_some()
-        || actions.commit.is_some()
-        || actions.push.is_some();
-    if has_git {
+    if actions.ai.is_none() && has_git_actions(actions) {
         let current = git::snapshot(&cwd).await;
         if !current.repo || current.fingerprint != run.baseline.fingerprint {
             results.push(ActionResult {
@@ -970,6 +1543,24 @@ async fn run_actions(app: &Arc<App>, run: &Run, all_ok: bool) -> Vec<ActionResul
             });
             return results;
         }
+    }
+    let mut files_to_add = run.changed_files.clone();
+    if run.ai.is_some()
+        && let Some(add) = &actions.add
+        && !add.all
+    {
+        let Some(before) = run.ai_baseline.as_ref() else {
+            results.push(ActionResult {
+                action: "guard".into(),
+                ok: false,
+                detail:
+                    "the folder state before AI remediation is unknown; its edits were not staged"
+                        .into(),
+            });
+            return results;
+        };
+        let after = git::snapshot(&cwd).await;
+        files_to_add.extend(before.changed_files(&after));
     }
     let branch_name = actions.branch.as_ref().map(|b| expand(&b.name, run, true));
     if actions.branch.is_some() {
@@ -991,7 +1582,9 @@ async fn run_actions(app: &Arc<App>, run: &Run, all_ok: bool) -> Vec<ActionResul
         }
     }
     if let Some(add) = &actions.add {
-        match git::add(&cwd, &run.changed_files, add.all).await {
+        files_to_add.sort();
+        files_to_add.dedup();
+        match git::add(&cwd, &files_to_add, add.all).await {
             Ok(detail) => results.push(ActionResult {
                 action: "git add".into(),
                 ok: true,
@@ -1147,6 +1740,7 @@ mod tests {
             reviewers,
             actions: SessionActions::default(),
             files_changed,
+            project_dir: "/tmp".into(),
         }
     }
 
@@ -1185,6 +1779,7 @@ mod tests {
                     name: "Code reviewer".into(),
                     parent: "$2".into(),
                     parent_pane: "default:2".into(),
+                    cwd: "/tmp".into(),
                 }),
             },
             agent: Some(AgentRec {
@@ -1209,6 +1804,78 @@ mod tests {
                 alert: None,
             }),
         }
+    }
+
+    fn tracked(id: &str, pane: Option<&str>, state: ReviewerState) -> RunReviewer {
+        RunReviewer {
+            id: id.into(),
+            name: if id == "ai" {
+                "AI remediation"
+            } else {
+                "Code reviewer"
+            }
+            .into(),
+            agent: "pi".into(),
+            model: String::new(),
+            prompt: "review".into(),
+            session: format!("api-{id}"),
+            pane: pane.map(str::to_string),
+            state,
+            reply: None,
+            error: None,
+            started: 10,
+            ended: None,
+            seen_working: state == ReviewerState::Working,
+        }
+    }
+
+    fn remediation_run() -> Run {
+        Run {
+            id: "f-test".into(),
+            parent: "default/api".into(),
+            parent_name: "api".into(),
+            parent_agent: "claude".into(),
+            parent_pane: "default:parent".into(),
+            cwd: "/tmp".into(),
+            server: "default".into(),
+            parent_session_id: "$1".into(),
+            created: 0,
+            baseline: Baseline::default(),
+            changed_files: Vec::new(),
+            reviewers: Vec::new(),
+            post_actions: FollowupActions {
+                ai: Some(AiAction::default()),
+                ..FollowupActions::default()
+            },
+            ai: None,
+            ai_baseline: None,
+            state: RunState::Running,
+            actions: Vec::new(),
+            actions_started: false,
+            notified: false,
+        }
+    }
+
+    fn agent_at(state: State, reply: Option<&str>, reviewer: bool) -> PaneRec {
+        let mut rec = pane(state, None, session(false), reviewer);
+        rec.agent.as_mut().unwrap().reply = reply.map(str::to_string);
+        rec
+    }
+
+    fn live_reviewer(
+        name: &str,
+        session_name: &str,
+        transcript: Option<&str>,
+        state: State,
+    ) -> PaneRec {
+        let mut rec = pane(state, None, SessionFollowups::default(), true);
+        rec.info.session_name = session_name.into();
+        let info = rec.info.followup.as_mut().unwrap();
+        info.name = name.into();
+        info.reviewer = name.to_lowercase().replace(' ', "-");
+        info.parent = "$1".into();
+        rec.agent.as_mut().unwrap().located.transcript = transcript.map(PathBuf::from);
+        rec
     }
 
     #[test]
@@ -1360,6 +2027,164 @@ mod tests {
     }
 
     #[test]
+    fn ai_action_uses_its_defaults_and_reviewer_field_limits() {
+        let mut config = SessionFollowups::default();
+        config.actions.ai.enabled = true;
+        let effective = config.effective(&defaults());
+        let ai = effective.actions.ai.as_ref().unwrap();
+        assert_eq!(ai.name, "AI remediation");
+        assert_eq!(ai.agent, "pi");
+        assert_eq!(ai.model, "");
+        assert_eq!(
+            ai.prompt,
+            "Address the reviewers' findings and report what you change."
+        );
+        store::validate_action_options(&effective.actions).unwrap();
+
+        let mut invalid = effective.actions.clone();
+        invalid.ai.as_mut().unwrap().name = "x".repeat(41);
+        assert!(store::validate_action_options(&invalid).is_err());
+        let mut invalid = effective.actions.clone();
+        invalid.ai.as_mut().unwrap().prompt = "x".repeat(4001);
+        assert!(store::validate_action_options(&invalid).is_err());
+    }
+
+    #[test]
+    fn finished_runs_are_dropped_when_the_next_starts() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        let mut done = remediation_run();
+        done.state = RunState::Done;
+        done.notified = true;
+        engine.runs.saved.runs.push(done);
+        engine.runs.prune();
+        assert!(engine.runs.saved.runs.is_empty());
+        engine.runs.saved.runs.push(remediation_run());
+        engine.runs.prune();
+        assert_eq!(engine.runs.saved.runs.len(), 1);
+    }
+
+    #[test]
+    fn ai_without_live_reviewers_is_skipped_without_a_session() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        engine.runs.saved.runs.push(remediation_run());
+        let (steps, changed) = update_states(&mut engine, &HashMap::new(), 11);
+        assert!(changed);
+        assert_eq!(steps, [RunStep::Finalize("f-test".into())]);
+        let run = engine.runs.get("f-test").unwrap();
+        let ai = run.ai.as_ref().unwrap();
+        assert_eq!(ai.state, ReviewerState::Idle);
+        assert!(ai.pane.is_none());
+        assert_eq!(
+            ai.reply.as_deref(),
+            Some("Skipped: no reviewer sessions are associated with this session.")
+        );
+        assert!(ai_action_result(run).unwrap().ok);
+    }
+
+    #[test]
+    fn live_reviewers_are_found_across_runs_for_the_same_session() {
+        let run = remediation_run();
+        let code = live_reviewer(
+            "Code reviewer",
+            "api-code",
+            Some("/tmp/code.jsonl"),
+            State::Idle,
+        );
+        let perf = live_reviewer(
+            "Performance reviewer",
+            "api-perf",
+            Some("/tmp/perf.jsonl"),
+            State::Working,
+        );
+        let mut other = live_reviewer(
+            "Other reviewer",
+            "api-other",
+            Some("/tmp/other.jsonl"),
+            State::Idle,
+        );
+        other.info.followup.as_mut().unwrap().parent = "$2".into();
+        let mut ai = live_reviewer(
+            "AI remediation",
+            "api-ai",
+            Some("/tmp/ai.jsonl"),
+            State::Idle,
+        );
+        ai.info.followup.as_mut().unwrap().reviewer = "ai".into();
+        let mut wrong_project = live_reviewer(
+            "Wrong project",
+            "api-wrong",
+            Some("/tmp/wrong.jsonl"),
+            State::Idle,
+        );
+        wrong_project.info.followup.as_mut().unwrap().cwd = "/tmp/other".into();
+        let panes = HashMap::from([
+            ("default:82".into(), code),
+            ("default:83".into(), perf),
+            ("default:84".into(), other),
+            ("default:85".into(), ai),
+            ("default:86".into(), wrong_project),
+        ]);
+        let reviewers = live_reviewers(&panes, &run);
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(reviewers[0].name, "Code reviewer");
+        assert_eq!(
+            reviewers[0].transcript,
+            Some(PathBuf::from("/tmp/code.jsonl"))
+        );
+        assert_eq!(reviewers[1].name, "Performance reviewer");
+        assert_eq!(reviewers[1].state, Some(State::Working));
+    }
+
+    #[test]
+    fn project_dir_defaults_to_the_session_folder_and_honours_an_override() {
+        let mut rec = pane(State::Idle, None, session(false), false);
+        rec.info.path = "/tmp/session".into();
+        rec.info.followups.project_dir = String::new();
+        assert_eq!(project_dir(&rec), PathBuf::from("/tmp/session"));
+        rec.info.followups.project_dir = "/tmp/project".into();
+        assert_eq!(project_dir(&rec), PathBuf::from("/tmp/project"));
+        rec.info.followups.project_dir = "~/project".into();
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+        assert_eq!(project_dir(&rec), home.join("project"));
+    }
+
+    #[test]
+    fn ai_starts_with_live_reviewer_transcripts() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        engine.runs.saved.runs.push(remediation_run());
+        let reviewer = live_reviewer(
+            "Code reviewer",
+            "api-code",
+            Some("/tmp/code.jsonl"),
+            State::Idle,
+        );
+        let panes = HashMap::from([("default:82".into(), reviewer)]);
+        let (steps, _) = update_states(&mut engine, &panes, 11);
+        assert_eq!(steps, [RunStep::StartAi("f-test".into())]);
+    }
+
+    #[test]
+    fn ai_prompt_lists_live_reviewer_transcripts() {
+        let run = remediation_run();
+        let reviewer = live_reviewer(
+            "Code reviewer",
+            "api-code",
+            Some("/tmp/code.jsonl"),
+            State::Idle,
+        );
+        let reviewers = live_reviewers(&HashMap::from([("default:82".into(), reviewer)]), &run);
+        let prompt = ai_prompt(&run, run.post_actions.ai.as_ref().unwrap(), &reviewers);
+        assert!(prompt.contains("Address the reviewers' findings"));
+        assert!(prompt.contains("Parent session: api"));
+        assert!(prompt.contains("Code reviewer (claude, idle)"));
+        assert!(prompt.contains("Session: api-code"));
+        assert!(prompt.contains("Pane: default:82"));
+        assert!(prompt.contains("Transcript: /tmp/code.jsonl"));
+        assert!(!prompt.contains("Parent session transcript"));
+        assert!(!prompt.contains("tmux capture-pane"));
+    }
+
+    #[test]
     fn expands_placeholders_and_sanitizes_branch_names() {
         let run = Run {
             id: "f1-2".into(),
@@ -1375,6 +2200,8 @@ mod tests {
             changed_files: Vec::new(),
             reviewers: Vec::new(),
             post_actions: FollowupActions::default(),
+            ai: None,
+            ai_baseline: None,
             state: RunState::Running,
             actions: Vec::new(),
             actions_started: false,
@@ -1388,6 +2215,179 @@ mod tests {
             expand("{recipe} for {session}", &run, false),
             "follow-up for api refactor"
         );
+    }
+
+    #[test]
+    fn ai_action_prompt_carries_run_context_and_live_transcripts() {
+        let ai = AiAction {
+            name: "Fix findings".into(),
+            agent: "pi".into(),
+            model: String::new(),
+            prompt: "Fix what the reviewers found.".into(),
+        };
+        let mut run = Run {
+            id: "f1-3".into(),
+            parent: "default/api".into(),
+            parent_name: "api".into(),
+            parent_agent: "claude".into(),
+            parent_pane: "default:1".into(),
+            cwd: "/tmp".into(),
+            server: "default".into(),
+            parent_session_id: "$1".into(),
+            created: 0,
+            baseline: Baseline::default(),
+            changed_files: vec!["src/lib.rs".into()],
+            reviewers: Vec::new(),
+            post_actions: FollowupActions::default(),
+            ai: None,
+            ai_baseline: None,
+            state: RunState::Running,
+            actions: Vec::new(),
+            actions_started: false,
+            notified: false,
+        };
+        run.baseline.head = Some("0123456789abcdef".into());
+        let reviewers = vec![
+            LiveReviewer {
+                name: "Code reviewer".into(),
+                agent: "pi".into(),
+                session: "api-review".into(),
+                pane: "default:82".into(),
+                state: Some(State::Idle),
+                transcript: Some(PathBuf::from("/tmp/reviewer.jsonl")),
+            },
+            LiveReviewer {
+                name: "Performance reviewer".into(),
+                agent: "pi".into(),
+                session: "api-performance".into(),
+                pane: "default:83".into(),
+                state: Some(State::Working),
+                transcript: None,
+            },
+        ];
+        let prompt = ai_prompt(&run, &ai, &reviewers);
+        assert!(prompt.contains("Fix what the reviewers found."));
+        assert!(prompt.contains("Run: f1-3\nFolder: /tmp"));
+        assert!(prompt.contains("Baseline commit: 0123456789abcdef"));
+        assert!(prompt.contains("Files changed while the agent worked:\n- src/lib.rs"));
+        assert!(prompt.contains("Code reviewer (pi, idle)"));
+        assert!(prompt.contains("Session: api-review"));
+        assert!(prompt.contains("Transcript: /tmp/reviewer.jsonl"));
+        assert!(prompt.contains("Performance reviewer (pi, working)"));
+        assert!(prompt.contains("Transcript: unavailable"));
+        assert!(!prompt.contains("Parent session transcript"));
+        assert!(!prompt.contains("tmux capture-pane"));
+    }
+
+    #[test]
+    fn ai_waits_for_reviewers_starts_once_and_completes() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        let mut run = remediation_run();
+        run.reviewers = vec![tracked(
+            "r0",
+            Some("default:reviewer"),
+            ReviewerState::Starting,
+        )];
+        engine.runs.saved.runs.push(run);
+        let mut working = agent_at(State::Working, None, true);
+        working.info.followup.as_mut().unwrap().parent = "$1".into();
+        working.agent.as_mut().unwrap().located.transcript =
+            Some(PathBuf::from("/tmp/reviewer.jsonl"));
+        let mut panes = HashMap::from([("default:reviewer".to_string(), working)]);
+        let (steps, _) = update_states(&mut engine, &panes, 11);
+        assert!(steps.is_empty());
+
+        let mut idle = agent_at(State::Idle, Some("fix src/lib.rs"), true);
+        idle.info.followup.as_mut().unwrap().parent = "$1".into();
+        idle.agent.as_mut().unwrap().located.transcript =
+            Some(PathBuf::from("/tmp/reviewer.jsonl"));
+        panes.insert("default:reviewer".into(), idle);
+        let (steps, _) = update_states(&mut engine, &panes, 12);
+        assert_eq!(steps, [RunStep::StartAi("f-test".into())]);
+        let run = engine.runs.get_mut("f-test").unwrap();
+        assert_eq!(run.reviewers[0].state, ReviewerState::Idle);
+        run.ai = Some(tracked("ai", Some("default:ai"), ReviewerState::Starting));
+        panes.insert("default:ai".into(), agent_at(State::Working, None, true));
+        assert!(update_states(&mut engine, &panes, 13).0.is_empty());
+        assert!(update_states(&mut engine, &panes, 14).0.is_empty());
+
+        panes.insert(
+            "default:ai".into(),
+            agent_at(State::Idle, Some("edited src/lib.rs"), true),
+        );
+        let (steps, _) = update_states(&mut engine, &panes, 15);
+        assert_eq!(steps, [RunStep::Finalize("f-test".into())]);
+        let run = engine.runs.get("f-test").unwrap();
+        assert_eq!(run.state, RunState::Running);
+        assert_eq!(run.ai.as_ref().unwrap().state, ReviewerState::Idle);
+        let result = ai_action_result(run).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.detail, "edited src/lib.rs");
+    }
+
+    #[test]
+    fn ai_completes_when_work_and_idle_fall_between_scans() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        let mut run = remediation_run();
+        run.ai = Some(tracked("ai", Some("default:ai"), ReviewerState::Starting));
+        engine.runs.saved.runs.push(run);
+        let panes = HashMap::from([(
+            "default:ai".to_string(),
+            agent_at(State::Idle, Some("done"), true),
+        )]);
+        let (steps, _) = update_states(&mut engine, &panes, 11);
+        assert_eq!(steps, [RunStep::Finalize("f-test".into())]);
+        assert_eq!(
+            engine
+                .runs
+                .get("f-test")
+                .unwrap()
+                .ai
+                .as_ref()
+                .unwrap()
+                .state,
+            ReviewerState::Idle
+        );
+    }
+
+    #[test]
+    fn ai_failure_stops_before_the_git_actions() {
+        let mut engine = Engine::open(Path::new("/unused/followups.json"));
+        let mut run = remediation_run();
+        run.ai = Some(tracked("ai", Some("default:ai"), ReviewerState::Working));
+        engine.runs.saved.runs.push(run);
+        let (steps, _) = update_states(&mut engine, &HashMap::new(), 41);
+        assert_eq!(steps, [RunStep::Finalize("f-test".into())]);
+        let run = engine.runs.get("f-test").unwrap();
+        assert_eq!(run.ai.as_ref().unwrap().state, ReviewerState::Ended);
+        assert!(!reviews_and_ai_succeeded(run));
+        assert!(!run.actions_started);
+        let result = ai_action_result(run).unwrap();
+        assert!(!result.ok);
+        assert!(result.detail.contains("ended before remediation finished"));
+    }
+
+    #[test]
+    fn restart_fails_an_active_ai_phase_without_starting_another() {
+        let dir = std::env::temp_dir().join(format!("mobimux-followups-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("followups.json");
+        let mut engine = Engine::open(&path);
+        let mut run = remediation_run();
+        run.ai = Some(tracked("ai", Some("default:ai"), ReviewerState::Working));
+        engine.runs.saved.runs.push(run);
+        engine.save().unwrap();
+        let mut engine = Engine::open(&path);
+        let panes = HashMap::from([(
+            "default:ai".to_string(),
+            agent_at(State::Working, None, true),
+        )]);
+        let (steps, _) = update_states(&mut engine, &panes, 11);
+        assert_eq!(steps, [RunStep::Finalize("f-test".into())]);
+        let ai = engine.runs.get("f-test").unwrap().ai.as_ref().unwrap();
+        assert_eq!(ai.state, ReviewerState::Failed);
+        assert!(ai.error.as_ref().unwrap().contains("was not rerun"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

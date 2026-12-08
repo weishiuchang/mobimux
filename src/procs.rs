@@ -16,9 +16,9 @@ use macos as platform;
 pub use platform::{cwd, env_var, owner};
 
 /// Walks stop after this many processes, so a fork bomb in a pane cannot stall a scan.
-const MAX_WALK_NODES: usize = 256;
+pub const MAX_WALK_NODES: usize = 256;
 /// Walks stop this many levels below the pane's process.
-const MAX_WALK_DEPTH: usize = 8;
+pub const MAX_WALK_DEPTH: usize = 8;
 /// Walks up from a process stop this many levels up.
 const MAX_ANCESTORS: usize = 64;
 
@@ -52,7 +52,7 @@ impl ProcTable {
         table
     }
 
-    fn insert(&mut self, p: Proc) {
+    pub(crate) fn insert(&mut self, p: Proc) {
         self.children.entry(p.ppid).or_default().push(p.pid);
         self.procs.insert(p.pid, p);
     }
@@ -100,6 +100,39 @@ impl ProcTable {
             }
         }
         out
+    }
+
+    /// The process and its descendants, parents immediately before their children, with each
+    /// process's depth below `root`; and whether the walk hit a bound with processes left out.
+    pub fn subtree_with_depth(&self, root: u32) -> (Vec<(&Proc, usize)>, bool) {
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((pid, depth)) = stack.pop() {
+            if out.len() >= MAX_WALK_NODES {
+                truncated = true;
+                break;
+            }
+            let Some(p) = self.procs.get(&pid) else {
+                continue;
+            };
+            out.push((p, depth));
+            let children: Vec<u32> = self
+                .children
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect();
+            if depth < MAX_WALK_DEPTH {
+                for &child in children.iter().rev() {
+                    stack.push((child, depth + 1));
+                }
+            } else if !children.is_empty() {
+                truncated = true;
+            }
+        }
+        (out, truncated)
     }
 }
 
@@ -208,6 +241,10 @@ mod tests {
         let order: Vec<u32> = t.subtree(1).iter().map(|p| p.pid).collect();
         assert_eq!(order, vec![1, 2, 4, 3]);
         assert!(t.subtree(99).is_empty());
+        let (with_depth, truncated) = t.subtree_with_depth(1);
+        let depths: Vec<(u32, usize)> = with_depth.iter().map(|(p, d)| (p.pid, *d)).collect();
+        assert_eq!(depths, vec![(1, 0), (2, 1), (3, 2), (4, 1)]);
+        assert!(!truncated);
     }
 
     #[test]
