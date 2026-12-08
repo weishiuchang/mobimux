@@ -28,10 +28,11 @@ screen; the plugin contract is in [../README.md](../README.md).
 - **Aside**: `--fork <session file> --tools read,grep,find,ls <prompt>`. The fork is a new session
   file in the folder's session directory; the receipt extension reports it like any other.
 - **Usage**: `message.usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `cost.total`) with
-  `message.provider` and `model`. Totals count each entry id once over every branch; the context
-  is the shown branch's newest reply, or unknown after its newest `compaction`. The window is
-  `contextWindow` in pi's catalog `~/.pi/agent/models-store.json` (`<provider>.models[]`), read
-  when the model changes.
+  `message.provider` and `model`. Totals count each entry id once over every branch. The model is
+  the shown branch's newest `model_change` (`provider`, `modelId`) or reply, so a selection shows
+  before the new model replies; the context is its newest reply's, or unknown after its newest
+  `compaction`. The window is `contextWindow` in pi's catalog
+  `~/.pi/agent/models-store.json` (`<provider>.models[]`), read when the model changes.
 - **Screen**: pi draws no numbered dialogs. Its input box sits between the last two horizontal
   rules (`screen::ruled_input`); the folder, branch, tokens and cost below it are the footer.
 - **Pickers** ([panel.rs](panel.rs)): `/model`, `/settings`, `/tree`, `/resume`, `/login`,

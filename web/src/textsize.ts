@@ -1,35 +1,78 @@
-// The chat's text size, per device: kept in local storage and applied as a CSS variable.
+// The app's text size, per device: chat's size in px, and the scale of everything else, as a
+// percentage of the browser's default font size. Kept in local storage and applied as CSS variables.
 
 const KEY = "mobimux.chatFont";
-export const DEFAULT_FONT = 18;
+export const DEFAULT_TEXT = 18;
 const MIN = 12;
 const MAX = 32;
 
-let size = Number(localStorage.getItem(KEY)) || DEFAULT_FONT;
+const clamp = (px: number) => Math.min(MAX, Math.max(MIN, px));
+let size = clamp(Number(localStorage.getItem(KEY)) || DEFAULT_TEXT);
 
 function apply() {
-  document.documentElement.style.setProperty("--chat-font", `${size}px`);
+  const root = document.documentElement.style;
+  root.setProperty("--chat-font", `${size}px`);
+  root.setProperty("--ui-font", `${Math.round((size / DEFAULT_TEXT) * 10000) / 100}%`);
+  window.dispatchEvent(new Event("mobimux:textsize"));
 }
 
-export function chatFont(): number {
+/** Chat's text size in px; the rest of the UI scales from it. */
+export function textPx(): number {
   return size;
 }
 
 /** Sets the size (clamped and rounded) and returns it. `save` keeps it for next time; resetting
  * to the default forgets the choice. */
-export function setChatFont(px: number, save = true): number {
-  size = Math.round(Math.min(MAX, Math.max(MIN, px)));
+export function setTextPx(px: number, save = true): number {
+  size = Math.round(clamp(px));
   apply();
   if (!save) return size;
-  if (size === DEFAULT_FONT) localStorage.removeItem(KEY);
+  if (size === DEFAULT_TEXT) localStorage.removeItem(KEY);
   else localStorage.setItem(KEY, String(size));
   return size;
 }
 
 /** Sets the size without rounding, while a pinch is under way. */
-export function previewChatFont(px: number) {
-  size = Math.min(MAX, Math.max(MIN, px));
+export function previewTextPx(px: number) {
+  size = clamp(px);
   apply();
+}
+
+/** Two-finger pinch changes the text size on every page except the terminal, chat's conversation
+ * (which has its own pinch), zoomable content and form fields. */
+export function textSizeGestures() {
+  let pinch: { d0: number; size: number } | null = null;
+  const distance = (e: TouchEvent) =>
+    Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
+  const allowed = (target: EventTarget | null) => {
+    const el = target instanceof Element ? target : null;
+    return !el?.closest(".chat, .zbox, .zoom-box, .term-box, .keybar, input, textarea, select, [contenteditable]");
+  };
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 2 || !allowed(e.target)) return;
+      pinch = { d0: distance(e), size: textPx() };
+      if (e.cancelable) e.preventDefault();
+    },
+    { passive: false },
+  );
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!pinch || e.touches.length < 2) return;
+      if (e.cancelable) e.preventDefault();
+      previewTextPx(pinch.size * (distance(e) / pinch.d0));
+    },
+    { passive: false },
+  );
+  const end = (e: TouchEvent) => {
+    if (!pinch || e.touches.length >= 2) return;
+    setTextPx(textPx());
+    pinch = null;
+  };
+  document.addEventListener("touchend", end);
+  document.addEventListener("touchcancel", end);
 }
 
 apply();

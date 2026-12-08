@@ -23,6 +23,13 @@ agents, so no test costs money or touches the user's agents.
   its activity line and running time counting by the second, one that answered while its chat was
   closed in Finished, unread until its chat is opened, an agent found idle in Idle. A transcript
   whose usage nears the window shows a red "nearly full" bar.
+- Text size, at 412 px wide: at 18 and 26 px the home rows, start/new-session sheet, labels,
+  menus, session page, settings, dialogs and lock screen all follow the same per-device size. A
+  two-finger pinch on the home page or a sheet changes it, and it is the same on every page,
+  chat included, after a reload; a pinch in a zoom box or the terminal changes only that
+  content's zoom. At 26 px no important text is clipped or overlaps, and long names still give
+  way with an ellipsis. Raising the browser's default font size scales the pages too, while chat
+  keeps its own size.
 - Started with no locale, as launchd starts it (`env -i HOME=$HOME PATH=$PATH mobimux`): the main
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
@@ -112,9 +119,9 @@ agents, so no test costs money or touches the user's agents.
   sent while offline.
 - Gestures: tables and code open at full text size with an edge fade; one-finger sideways pan inside
   them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
-  width and back; pinch outside them and the A− / A+ buttons change text size. At 18 and 26 px, in
-  the light and 8-bit themes, the agent's question card (its question and options) is at the chat's
-  size.
+  width and back; pinch outside them and the A− / A+ buttons change the device's text size, on
+  every page. At 18 and 26 px, in the light and 8-bit themes, the agent's question card (its
+  question and options) is at the chat's size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
 - Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
@@ -142,7 +149,7 @@ agents, so no test costs money or touches the user's agents.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
   says it stopped by an error.
-- The session page's Chat card: text size (A+ grows the chat's text); What to show follows the
+- The session page's Chat card: text size (A+ grows the chat's text and every other page's); What to show follows the
   defaults (thinking and footer shown, tool calls and notes hidden; with notes off, a pi
   extension's note is not in the chat and Find does not match it). Turning tool calls on there
   shows them at once, marks that switch "≠ default", turns Reset on, and says the session has its
@@ -190,11 +197,14 @@ agents, so no test costs money or touches the user's agents.
 - Context and tokens, on a test server with a stand-in pi whose replies record usage: the meter
   shows the latest reply's share of the window from pi's catalog, and changes when a prompt's reply
   arrives; its sheet shows the same share and the totals and cost summed from the session file;
-  Close returns to the chat; a stand-in Claude Code read from its screen has no meter. Unit tests:
-  Claude Code's repeated records of a reply count once, a subagent's reply in the same file counts
-  but does not size the context, a compaction's `postTokens` sizes it, and context windows by model
-  name; pi's totals count every branch once while the context follows the shown branch and is
-  unknown after a compaction.
+  Close returns to the chat; a stand-in Claude Code read from its screen has no meter. With the
+  sheet left open, a model change updates the Model row before the new model replies, and a reply
+  appended to the session updates the share, turn and totals in place; **What these mean** stays
+  open. Unit tests: Claude Code's repeated records of a reply count once, a subagent's reply in the
+  same file counts but does not size the context, a compaction's `postTokens` sizes it, and context
+  windows by model name; pi's totals count every branch once while the context follows the shown
+  branch and is unknown after a compaction; pi's model changes apply before the next reply and a
+  branch takes its model and context from their own latest records.
 - Claude Code's transcript tree (unit tests): the same prompt twice shows twice; an edited prompt
   replaces the branch it left (and a new root starts over), bumping `epoch`; calls made together
   show with all their results, without a bump; prompts sent while it works and task notices from
@@ -427,9 +437,9 @@ second card; `/settings` is a panel and adds
 
 ## Settings, status and updates
 
-- Settings: each theme, chosen on one device and not changing another's, text size reset, What
-  chats show's defaults (changed and kept after a reload; in a chat that follows them, the change
-  shows), the
+- Settings: each theme, chosen on one device and not changing another's, text size reset (both
+  sample lines follow), What chats show's defaults (changed and kept after a reload; in a chat that
+  follows them, the change shows), the
   install button; About shows the author, the server's version (as its hello names it) and the
   project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
   the servers and this server's address, without the project's. Status page figures; connected, no

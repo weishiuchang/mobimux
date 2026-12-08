@@ -65,7 +65,8 @@ It works on agents the user started by hand in plain tmux just as well as on one
    fit the screen. Terminal shows exactly what the agent drew.
 7. **Nothing typed is lost or sent twice**, even when the connection drops.
 8. **Readable without squinting.** Text opens at a size that reads comfortably on a small phone
-   screen. The user zooms out to see more, never in just to read, and can make text larger still.
+   screen, on every page. One per-device text size makes it larger still wherever there is
+   something to read; the user zooms out to see more, never in just to read.
 
 ## Concepts
 
@@ -89,6 +90,20 @@ It works on agents the user started by hand in plain tmux just as well as on one
   **instructions** for the agents started with it.
 - **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
   first prompt, started with one tap.
+
+## Text size and zoom
+
+- One text-size setting per device covers chat and every other page: the home list, labels, the
+  start/new-session sheet, session pages, settings, menus, dialogs, the lock screen, and text
+  opened full screen. Chat uses its own size (default 18 px); the rest of the UI scales from it
+  (16 px at the browser's default font size), so one choice suits the whole app and is remembered
+  on that device. Raising the browser's own default font size scales those pages too.
+- A two-finger pinch on any page changes that size, outside the terminal, zoomable wide content,
+  form fields, and chat's own conversation area, which has its own pinch. A− / A+ and **Reset**
+  in Settings, and the session page's Chat card, change the same setting. Reset returns to the
+  default.
+- Text stays laid out and wraps at the chosen size. Wide content keeps its own zoom box, and the
+  terminal keeps its own font size and pinch-to-fit behaviour.
 
 ## Main page: the agents
 
@@ -532,8 +547,11 @@ agents in tmux).
     session that continued the conversation; **Up**, how long the tmux session has existed
     (counting while open; not for agents outside tmux); **Requests**; **Written**; **Sent** with
     its cache share; **Cost** (pi records one, Claude Code does not: "Not recorded"); and the
-    **Model**, with its provider under it where the agent names one. Working, Requests and Cost
-    show, smaller, about how much a turn, once there is more than one.
+    **Model** (the latest model the agent selected or replied with on the shown branch, so a
+    selection shows before its first reply), with its provider under it where the agent names one.
+    Working, Requests and Cost show, smaller, about how much a turn, once there is more than one.
+    The sheet updates while open as new records arrive, including model changes and replies, and
+    keeps **What these mean** open if it was.
   - Token counts are short ("5.4k", "352k", "1.21M"), and short times leave out empty units ("9s").
   - **What these mean**, folded until tapped, explains the figures: each request sends the whole
     conversation again, so Sent is large and mostly cheap cache reads; how the agent's records are
@@ -571,9 +589,9 @@ unreadable size by default.
   the screen's very edge (the phone's back gesture), one in a table or code box that pans sideways
   or is zoomed (it pans the box), two fingers, and one while text is selected.
 - **Text size**: pinching on the conversation outside a box, or the A− / A+ buttons in chat
-  settings, change the text size of the whole chat, message box and the agent's questions included,
-  remembered on that device; **Reset** returns to the default, which is large enough to read
-  comfortably on a phone. The same control is on the settings page.
+  settings, change the device's text size for the whole app: chat, message box, the agent's
+  questions, and every other page, remembered on that device; **Reset** returns to the default,
+  which is large enough to read comfortably on a phone. The same control is on the settings page.
 
 ### Turns
 
@@ -634,7 +652,8 @@ stays as it was underneath. A swipe right on the page, its ‹, or the back gest
 chat. It keeps itself up to date while open. Its cards, in this order, each shown where it
 applies:
 
-- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset; **What to show**:
+- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset (the same
+  per-device text size as every page); **What to show**:
   the session's own switches for what chats show (see What chats show), and **Hands-free** (where
   the browser can both speak and listen; see Talking to the agent).
 - **Actions**, each an icon and its name, set to the left, in this order: **Find in the
@@ -894,7 +913,9 @@ An aside asks about one reply without steering the main conversation.
   and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
   for "working"; text stays large, dark navy and plain). Chosen for this device only: each phone or
   computer keeps its own.
-- **Default chat text size** for this device, with Reset and a sample line in that size.
+- **Text size** for this device, with Reset and sample lines for other pages and chat. A− / A+,
+  a two-finger pinch on any page (outside the terminal, zoom boxes, form fields and chat's
+  conversation), or the session page's Chat card change the same setting.
 - **What chats show** (see What chats show): the four switches, this device's default for every
   session. Under them, **Sessions with their own settings**, newest change first: each with what
   it shows and **Reset to default**.

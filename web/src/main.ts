@@ -27,7 +27,7 @@ import { shareView } from "./share";
 import { statusView } from "./status";
 import "./style.css";
 import "./theme-8bit.css";
-import "./textsize";
+import { textSizeGestures } from "./textsize";
 import "./theme";
 import { treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
@@ -139,6 +139,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") void syncBadge();
 });
 conn.watchWake();
+textSizeGestures();
 route();
 
 if ("serviceWorker" in navigator && window.isSecureContext) {

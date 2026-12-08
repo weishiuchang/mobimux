@@ -152,7 +152,7 @@ impl Tokens {
 /// estimate, since the agent's own background requests (titles, summaries) may not be recorded.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Usage {
-    /// The model of the latest reply.
+    /// The model in use on the shown branch: its latest model change or reply.
     pub model: Option<String>,
     /// How full the model's context is: the latest reply's tokens, None just after a compaction
     /// until the next reply says.

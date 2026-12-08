@@ -270,11 +270,13 @@ trait Transcript: Send {
 ```
 
 `Usage` is `{model, context, window, requests, total: {input, cache_read, cache_write, output},
-cost, provider, compactions, turns, working_secs, turn, previous_turn}`. `context` is the latest
-reply's input, cache and output tokens summed (what the next request starts from), None after a
-compaction until a reply says; each plugin counts `compactions` as it reads one (pi once per entry,
-on any branch). `turns`, `working_secs`, `turn` and `previous_turn` come from `Turns`
-(`agents/events.rs`), which each plugin feeds every record's time (its top-level `timestamp`, read
+cost, provider, compactions, turns, working_secs, turn, previous_turn}`. `model` and `provider` are
+the shown branch's latest model change or reply's (pi applies a `model_change` at once, before the
+new model replies). `context` is the latest reply's input, cache and output tokens summed (what
+the next request starts from), None after a compaction until a reply says; each plugin counts
+`compactions` as it reads one (pi once per entry, on any branch). `turns`, `working_secs`, `turn`
+and `previous_turn` come from `Turns` (`agents/events.rs`), which each plugin feeds every record's
+time (its top-level `timestamp`, read
 by `utc_millis`, a dependency-free RFC 3339 UTC parser, or None) and the events it added, with the
 usage after it (after the record's reply has set the context); pi and Claude Code feed each record
 once, whatever branch it is on. A new `User` event (a prompt; not an `Answer`, the user's answers
@@ -337,7 +339,7 @@ agent also carries its process as `(pid, start time)`. State: a dialog on screen
 nothing queues.
 
 **Context, times and unread** (for the home page): the preview's tail parse also gives the
-latest reply's context tokens over the model's window (`Transcript::usage`), as a whole percent
+latest reply's context tokens over the current model's window (`Transcript::usage`), as a whole percent
 (`AgentRec.context`; none when the tail holds no reply, or after a compaction). `Clock` keeps, per
 agent key, the state and when it began (`since`) and a hash of the preview line and when it last
 changed (`active_since`), whole seconds since the epoch, in memory only: tmux and the transcripts
@@ -896,10 +898,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `justify-content: flex-start`), Asides, Labels and instructions. Its own swipe right (same rules,
   no `.zbox` exception) goes back. **Reload harness** sends `queue_add {pane, text}` with
   `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
-- **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter.
-  Up is `chat.meta.created` by `conn.serverNow`, re-texted every second until the sheet leaves the
-  DOM. `row(label, value, sub)` puts the sub-line under the value. The finished turn is
-  `Usage.turn` when the chat is idle, else `previous_turn`, and while the agent works `turn` shows
+- **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter,
+  returns `update(usage, meta)` for the open sheet. The chat calls it on every `chat.usage` and
+  when the agent's state changes, so a model change, reply or turn boundary appears without
+  reopening; it re-renders the sheet's `.usage-body`, keeps **What these mean** open, and returns
+  false once the sheet has closed. Up is `chat.meta.created` by `conn.serverNow`, re-texted every
+  second until the sheet leaves the DOM. `row(label, value, sub)` puts the sub-line under the
+  value. The finished turn is `Usage.turn` when the chat is idle, else `previous_turn`, and while
+  the agent works `turn` shows
   as This turn, so far; `turnRows` gives a turn's time, requests, context change (`context_to -
   context_from`, or `context_to` alone when there was none before), `output` written, sent (`input
   + cache_read + cache_write`, `sentSub` giving each part's share) and cost. `room` divides the
@@ -1051,8 +1057,17 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
     terminal's scrollback. In full screen and the terminal, content taller than the box pans freely.
   - Two fingers: zoom around their midpoint and pan; the page never sees them.
   - Double tap: readable scale ↔ whole width. A 3 px accent bar at an edge (`more-left`, `more-right`) shows content beyond it; no fade, which hid the text under it.
-  - Text size in chat is the `--chat-font` custom property, set by pinch, A−/A+, or Reset
-    (`textsize.ts`): the conversation, the message box, and the agent's question below it.
+  - Text size is one per-device setting (`textsize.ts`, kept under the existing `mobimux.chatFont`
+    key): `--chat-font` (12–32 px, default 18) for chat, and `--ui-font` (a percentage of the
+    browser's default font size, 100% at the default) for the rest of the UI, set from the same size. CSS type is `rem`-based, so home rows, sheets,
+    menus, settings, dialogs and the lock screen scale with it; icon pictograms stay as they are.
+    `textSizeGestures()` on `document` handles a two-finger pinch outside
+    `.chat` (its own pinch), `.zbox`/`.zoom-box`, form fields, `.term-box` and `.keybar`:
+    `touchstart` takes the size, `touchmove` previews it, and the end saves it. Applying a size
+    dispatches `mobimux:textsize`, which an open chat hears to refit its message box and update the
+    Chat card's readout, and Settings to update its own; zoom boxes re-measure through their
+    `ResizeObserver`. A−/A+/Reset in Settings and the session page's Chat card change the same
+    setting.
   - The viewport meta tag disables browser page zoom, since mobimux handles every pinch itself.
 - **App icons**: `public/mobimux.svg` (the favicon and the page's own logo); the manifest lists
   PNGs only, as Android installs them most reliably: `mobimux-192.png` and `mobimux-512.png`, the

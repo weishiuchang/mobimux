@@ -28,8 +28,9 @@ view of agents running outside of tmuxes.
   started yourself; nothing to wrap or relaunch. Agents outside tmux show read only.
 - **A real chat, not a scraped terminal.** Conversations come from the agent's own transcript:
   bubbles, folded tool calls, diffs. When there is no transcript, it shows the agent's screen.
-- **Made for small screens and tired eyes.** Big text by default; pinch to zoom the conversation;
-  wide tables and code zoom and pan on their own, or go full screen.
+- **Made for small screens and tired eyes.** Big text by default; pinch any page to change the
+  text size, or use A− / A+ in Settings; wide tables and code zoom and pan on their own, or go
+  full screen.
 - **Answer without opening a chat.** An agent's question shows on the home page with its answers
   as buttons, and a permission prompt's notification has Yes and No.
 - **Queue the next prompt** to send when the agent finishes its turn.

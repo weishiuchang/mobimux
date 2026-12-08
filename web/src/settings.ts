@@ -8,7 +8,7 @@ import { blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessi
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
-import { chatFont, DEFAULT_FONT, setChatFont } from "./textsize";
+import { DEFAULT_TEXT, setTextPx, textPx } from "./textsize";
 import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
@@ -139,17 +139,18 @@ export function settingsView(root: HTMLElement): () => void {
     h(
       "section",
       { class: "card" },
-      h("h3", null, "Default chat text size"),
-      h("p", { class: "hint" }, "This device only. You can also pinch the conversation."),
+      h("h3", null, "Text size"),
+      h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
       h(
         "div",
         { class: "fontbar inline" },
-        h("button", { title: "Smaller text", onclick: () => showFont(setChatFont(chatFont() - 1)) }, "A−"),
+        h("button", { title: "Smaller text", onclick: () => showFont(setTextPx(textPx() - 1)) }, "A−"),
         fontLabel,
-        h("button", { title: "Larger text", onclick: () => showFont(setChatFont(chatFont() + 1)) }, "A+"),
-        h("button", { title: "Default size", onclick: () => showFont(setChatFont(DEFAULT_FONT, true)) }, "Reset"),
+        h("button", { title: "Larger text", onclick: () => showFont(setTextPx(textPx() + 1)) }, "A+"),
+        h("button", { title: "Default size", onclick: () => showFont(setTextPx(DEFAULT_TEXT, true)) }, "Reset"),
       ),
-      h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "The quick brown fox jumps over the lazy dog."),
+      h("p", { class: "sample", style: "font-size: var(--ui-font)" }, "Other pages: The quick brown fox jumps over the lazy dog."),
+      h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "Chat: The quick brown fox jumps over the lazy dog."),
     ),
     viewCard,
     notifyCard,
@@ -170,7 +171,9 @@ export function settingsView(root: HTMLElement): () => void {
   function showFont(px: number) {
     fontLabel.textContent = `${px}px`;
   }
-  showFont(chatFont());
+  showFont(textPx());
+  const onTextSize = () => showFont(textPx());
+  window.addEventListener("mobimux:textsize", onTextSize);
 
   /** What chats show by default on this device, and the sessions with their own. */
   function renderView() {
@@ -519,5 +522,6 @@ export function settingsView(root: HTMLElement): () => void {
   });
   return () => {
     off();
+    window.removeEventListener("mobimux:textsize", onTextSize);
   };
 }

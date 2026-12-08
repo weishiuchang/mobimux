@@ -16,7 +16,7 @@ import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
 import { renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet } from "./sheet";
-import { chatFont, DEFAULT_FONT, previewChatFont, setChatFont } from "./textsize";
+import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
 import { agentIcon, currentTree, renameSession, sessionOf } from "./tree";
 import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
@@ -326,9 +326,21 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const titles = h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && !readOnly && renameSession(pane, meta.session) }, title, subtitle);
   // How full the agent's context is; a tap shows the tokens used.
   let usage: Usage | null = null;
+  let usageSheet: ReturnType<typeof showUsage> | null = null;
   const ctxText = h("span", { class: "ctx-text" });
   const ctxFill = h("span", { class: "ctx-fill" });
-  const ctxBtn = h("button", { class: "ctx-btn", hidden: true, onclick: () => usage && showUsage(usage, meta) }, ctxText, h("span", { class: "ctx-bar" }, ctxFill));
+  const ctxBtn = h(
+    "button",
+    {
+      class: "ctx-btn",
+      hidden: true,
+      onclick: () => {
+        if (usage) usageSheet = showUsage(usage, meta);
+      },
+    },
+    ctxText,
+    h("span", { class: "ctx-bar" }, ctxFill),
+  );
   const header = h(
     "header",
     null,
@@ -972,9 +984,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** How this chat shows on this phone: the session page's Chat card. */
   function chatControls(): Node[] {
-    const size = h("span", { class: "font-size" }, `${chatFont()}px`);
+    const size = h("span", { class: "font-size", "data-text-size": "" }, `${textPx()}px`);
     const setSize = (px: number) => {
-      size.textContent = `${setChatFont(px)}px`;
+      size.textContent = `${setTextPx(px)}px`;
       grow();
     };
     refreshView();
@@ -983,11 +995,12 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       h(
         "div",
         { class: "fontbar inline" },
-        h("button", { title: "Smaller text", onclick: () => setSize(chatFont() - 1) }, "A−"),
+        h("button", { title: "Smaller text", onclick: () => setSize(textPx() - 1) }, "A−"),
         size,
-        h("button", { title: "Larger text", onclick: () => setSize(chatFont() + 1) }, "A+"),
-        h("button", { title: `Default size (${DEFAULT_FONT}px)`, onclick: () => setSize(DEFAULT_FONT) }, "Reset"),
+        h("button", { title: "Larger text", onclick: () => setSize(textPx() + 1) }, "A+"),
+        h("button", { title: `Default size (${DEFAULT_TEXT}px)`, onclick: () => setSize(DEFAULT_TEXT) }, "Reset"),
       ),
+      h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
       h("h3", { class: "sheet-sub" }, "What to show"),
       viewBox,
       readOnly
@@ -1312,7 +1325,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     expireDelivered(m);
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
+    const stateChanged = meta?.state !== m.state;
     meta = m;
+    if (stateChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {
       viewKey = m.session_key;
       refreshView();
@@ -1742,6 +1757,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     input.style.height = `${Math.min(input.scrollHeight + borders, parseFloat(getComputedStyle(input).maxHeight) || Infinity)}px`;
     renderQuick();
   };
+  const textSizeChanged = () => {
+    grow();
+    for (const el of document.querySelectorAll<HTMLElement>("[data-text-size]")) el.textContent = `${textPx()}px`;
+  };
+  window.addEventListener("mobimux:textsize", textSizeChanged);
 
   // ---- saved prompts: one tap sends, a long press puts it in the composer to change first ----
   let quickKey = "";
@@ -1996,18 +2016,18 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
   scroller.addEventListener("touchstart", (e) => {
     if (e.touches.length === 2 && !(e.target as Element).closest(".zbox")) {
-      fontPinch = { d0: dist(e), f0: chatFont() };
+      fontPinch = { d0: dist(e), f0: textPx() };
     }
   }, { passive: true });
   scroller.addEventListener("touchmove", (e) => {
     if (!fontPinch || e.touches.length < 2) return;
     if (e.cancelable) e.preventDefault();
-    previewChatFont(fontPinch.f0 * (dist(e) / fontPinch.d0));
+    previewTextPx(fontPinch.f0 * (dist(e) / fontPinch.d0));
     grow();
   }, { passive: false });
   scroller.addEventListener("touchend", (e) => {
     if (fontPinch && e.touches.length < 2) {
-      setChatFont(chatFont());
+      setTextPx(textPx());
       fontPinch = null;
     }
   });
@@ -2126,6 +2146,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "chat.usage":
         usage = m.usage;
         renderUsage();
+        if (usageSheet && !usageSheet.update(usage, meta)) usageSheet = null;
         page.changed();
         break;
       case "chat.screen":
@@ -2187,6 +2208,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     page.remove();
     stopGlide();
     if (reading) stopSpeaking();
+    window.removeEventListener("mobimux:textsize", textSizeChanged);
     conn.open(null);
   };
 }

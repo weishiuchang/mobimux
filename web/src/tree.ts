@@ -819,6 +819,7 @@ export function treeView(root: HTMLElement): () => void {
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
         h("p", null, "Swipe an agent to start another like it, pin, rename or end it, or to reply. Hold one to select several."),
+        h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
   }

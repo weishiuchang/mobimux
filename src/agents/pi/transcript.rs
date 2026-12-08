@@ -26,6 +26,11 @@ enum Mark {
         provider: String,
         model: String,
     },
+    /// A model change: the context still comes from the latest reply.
+    Model {
+        provider: String,
+        model: String,
+    },
     Compacted,
 }
 
@@ -74,7 +79,11 @@ impl Transcript for PiTranscript {
                 provider,
                 model,
             }),
-            None => (str_field(&v, "type") == Some("compaction")).then_some(Mark::Compacted),
+            None => match str_field(&v, "type") {
+                Some("compaction") => Some(Mark::Compacted),
+                Some("model_change") => model_change(&v),
+                _ => None,
+            },
         };
         if new && matches!(mark, Some(Mark::Compacted)) {
             self.usage.compactions += 1;
@@ -139,10 +148,55 @@ impl PiTranscript {
             .flat_map(|id| self.entries[id].events.iter().cloned())
             .collect();
         self.epoch += 1;
-        // The context is the shown branch's: its newest reply or compaction.
-        self.usage.context = None;
-        if let Some(m) = chain.iter().find_map(|id| self.entries[id].mark.clone()) {
-            self.mark(&m);
+        // The context is the shown branch's newest reply or compaction's; the model is its
+        // newest reply's or model change's. They can be different records.
+        let mut context: Option<Option<u64>> = None;
+        let mut model: Option<(String, String)> = None;
+        for id in &chain {
+            let Some(mark) = &self.entries[id].mark else {
+                continue;
+            };
+            match mark {
+                Mark::Reply {
+                    context: c,
+                    provider,
+                    model: m,
+                } => {
+                    if context.is_none() {
+                        context = Some(Some(*c));
+                    }
+                    if model.is_none() {
+                        model = Some((provider.clone(), m.clone()));
+                    }
+                }
+                Mark::Model { provider, model: m } => {
+                    if model.is_none() {
+                        model = Some((provider.clone(), m.clone()));
+                    }
+                }
+                Mark::Compacted => {
+                    if context.is_none() {
+                        context = Some(None);
+                    }
+                }
+            }
+            if context.is_some() && model.is_some() {
+                break;
+            }
+        }
+        self.usage.context = context.flatten();
+        if let Some((provider, model)) = model {
+            self.set_model(&provider, &model);
+        }
+    }
+
+    fn set_model(&mut self, provider: &str, model: &str) {
+        if self.usage.model.as_deref() != Some(model)
+            || self.usage.provider.as_deref() != Some(provider)
+        {
+            self.usage.window = window(provider, model);
+            self.usage.model = Some(model.to_string());
+            self.usage.provider = Some(provider.to_string());
         }
     }
 
@@ -154,17 +208,20 @@ impl PiTranscript {
                 model,
             } => {
                 self.usage.context = Some(*context);
-                if self.usage.model.as_ref() != Some(model)
-                    || self.usage.provider.as_ref() != Some(provider)
-                {
-                    self.usage.window = window(provider, model);
-                    self.usage.model = Some(model.clone());
-                    self.usage.provider = Some(provider.clone());
-                }
+                self.set_model(provider, model);
             }
+            Mark::Model { provider, model } => self.set_model(provider, model),
             Mark::Compacted => self.usage.context = None,
         }
     }
+}
+
+/// A `model_change` record: the model pi switched to, before it has replied.
+fn model_change(v: &Value) -> Option<Mark> {
+    Some(Mark::Model {
+        provider: str_field(v, "provider")?.to_string(),
+        model: str_field(v, "modelId")?.to_string(),
+    })
 }
 
 /// A reply's tokens, cost, provider and model, as pi recorded them.
@@ -454,6 +511,37 @@ mod tests {
                 text: "Two rules kept.".into()
             }]
         );
+    }
+
+    #[test]
+    fn a_model_change_shows_at_once_and_follows_the_branch() {
+        let mut t = PiTranscript::default();
+        t.feed(r#"{"type":"session","version":3,"id":"s","cwd":"/x"}"#);
+        t.feed(&msg("a", None, "user", "first"));
+        t.feed(&reply("b", "a", 100, 10, 0.5));
+        assert_eq!(t.usage().model.as_deref(), Some("m1"));
+        // Selected, but Ergo has not replied yet: the model changes, the context stays.
+        t.feed(r#"{"type":"model_change","id":"c","parentId":"b","provider":"p2","modelId":"m2"}"#);
+        assert_eq!(t.usage().model.as_deref(), Some("m2"));
+        assert_eq!(t.usage().provider.as_deref(), Some("p2"));
+        assert_eq!(t.usage().context, Some(110));
+        assert_eq!(t.usage().requests, 1);
+        assert_eq!(
+            t.events().last(),
+            Some(&Ev::Status {
+                text: "Model: m2".into()
+            })
+        );
+        // A reply on a branch from before the change has its own model.
+        t.feed(&reply("x", "a", 50, 5, 0.25));
+        assert_eq!(t.usage().model.as_deref(), Some("m1"));
+        assert_eq!(t.usage().context, Some(55));
+        // Back to a descendant of the model change: the model and the latest reply's context
+        // are read from different records.
+        t.feed(&msg("d", Some("c"), "user", "after the switch"));
+        assert_eq!(t.usage().model.as_deref(), Some("m2"));
+        assert_eq!(t.usage().provider.as_deref(), Some("p2"));
+        assert_eq!(t.usage().context, Some(110));
     }
 
     #[test]
