@@ -72,6 +72,8 @@ pub struct App {
     pub stuck: Mutex<crate::stuck::Detector>,
     /// Sequence numbers for corrective prompts mobimux sends itself.
     pub auto_fix_seq: AtomicU64,
+    /// Follow-up runs and the per-session trigger state.
+    pub followups: Mutex<crate::followups::Engine>,
     /// Pane keys whose terminal views should clear their local scrollback now.
     pub terminal_clears: tokio::sync::broadcast::Sender<String>,
     /// Passkeys and logins.
@@ -109,6 +111,8 @@ impl App {
         let plugins = agents::registry();
         let (tree, _) = watch::channel(Arc::new(Tree::empty(&hostname, &plugins, &store)));
         let bell_hooks = crate::bell::Hooks::open(&store);
+        let followups =
+            crate::followups::Engine::open(&store.path().with_file_name("followups.json"));
         let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
         Arc::new(App {
             uid,
@@ -140,6 +144,7 @@ impl App {
             bell_hooks: tokio::sync::Mutex::new(bell_hooks),
             stuck: Mutex::default(),
             auto_fix_seq: AtomicU64::new(1),
+            followups: Mutex::new(followups),
             terminal_clears,
             auth,
             devices,

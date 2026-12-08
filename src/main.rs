@@ -9,6 +9,8 @@ mod channel;
 mod complete;
 mod devices;
 mod files;
+mod followups;
+mod git;
 mod monitor;
 mod notify;
 mod printed;

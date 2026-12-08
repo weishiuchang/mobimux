@@ -7,13 +7,14 @@ import { h, toast } from "./dom";
 import { bellIcon, bellOffIcon } from "./icons";
 import type { PushPrefs } from "./types";
 
-export const DEFAULT_PREFS: PushPrefs = { asking: true, replies: false, stopped: false, bell: true };
+export const DEFAULT_PREFS: PushPrefs = { asking: true, replies: false, stopped: false, bell: true, followups: true };
 
 /** The agent notifications: their switch's label and hint. */
 export const PREF_ROWS: [keyof PushPrefs, string, string][] = [
   ["asking", "When an agent needs you", "A question or a permission prompt waits."],
   ["replies", "Every reply", "Each message an agent writes, even while it works on."],
   ["stopped", "When an agent stops", "It finished working, with its last message."],
+  ["followups", "When follow-up reviews finish", "Every reviewer switched on for the session is done."],
 ];
 
 /** The shell-only notification. Kept apart from the agent rows: an agent session's ⚙ does not
@@ -32,6 +33,7 @@ export function prefsSummary(p: PushPrefs, kind: "agent" | "shell" | "all" = "al
     kind !== "shell" && p.replies ? "every reply" : "",
     kind !== "shell" && p.stopped ? "stops" : "",
     kind !== "agent" && p.bell ? "bell" : "",
+    kind !== "shell" && p.followups ? "follow-ups" : "",
   ].filter(Boolean);
   return on.length ? on.join(", ") : "none";
 }

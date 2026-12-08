@@ -1,0 +1,894 @@
+// Follow-ups: the global defaults (reviewer prompts and action options), the per-session sheet
+// that switches reviewers and actions on and overrides them, and a run's page.
+
+import { conn } from "./conn";
+import { clearable, h, switchRow, toast } from "./dom";
+import { gearIcon } from "./icons";
+import { renderSharedMarkdown } from "./markdown";
+import { pathCompletion } from "./pathcomplete";
+import { openSheet, openSheetClass } from "./sheet";
+import { currentTree } from "./tree";
+import type {
+  FollowupActions,
+  FollowupConfig,
+  FollowupReviewer,
+  Pane,
+  ServerMsg,
+  Session,
+  SessionFollowups,
+} from "./types";
+
+type OptionsFor = {
+  branch: { name: string };
+  add: { all: boolean };
+  commit: { message: string };
+  push: { force: boolean };
+  shell: { command: string; timeout_secs: number };
+};
+type ActionKey = keyof OptionsFor;
+
+const ACTION_KEYS: ActionKey[] = ["branch", "add", "commit", "push", "shell"];
+const ACTION_LABEL: Record<ActionKey, string> = {
+  branch: "git branch",
+  add: "git add",
+  commit: "git commit",
+  push: "git push",
+  shell: "Shell command",
+};
+const emptyActions = (): FollowupActions => ({ branch: null, add: null, commit: null, push: null, shell: null });
+function defaultOptions<K extends ActionKey>(key: K): OptionsFor[K] {
+  switch (key) {
+    case "branch":
+      return { name: "{session}-{date}" } as OptionsFor[K];
+    case "add":
+      return { all: false } as OptionsFor[K];
+    case "commit":
+      return { message: "mobimux: follow-up for {session}" } as OptionsFor[K];
+    case "push":
+      return { force: false } as OptionsFor[K];
+    case "shell":
+      return { command: "", timeout_secs: 600 } as OptionsFor[K];
+  }
+}
+
+function normalize(s?: SessionFollowups | null): SessionFollowups {
+  const a = s?.actions;
+  return {
+    reviewers: { ...(s?.reviewers ?? {}) },
+    files_changed: s?.files_changed ?? true,
+    actions: {
+      branch: { enabled: a?.branch?.enabled ?? false, options: a?.branch?.options ?? null },
+      add: { enabled: a?.add?.enabled ?? false, options: a?.add?.options ?? null },
+      commit: { enabled: a?.commit?.enabled ?? false, options: a?.commit?.options ?? null },
+      push: { enabled: a?.push?.enabled ?? false, options: a?.push?.options ?? null },
+      shell: { enabled: a?.shell?.enabled ?? false, options: a?.shell?.options ?? null },
+    },
+  };
+}
+
+function defaults(): FollowupConfig {
+  return currentTree()?.settings.followup_defaults ?? { reviewers: [], actions: emptyActions() };
+}
+
+/** pi when the server offers it, else the first agent it can start. */
+function preferredAgent(): string {
+  const agents = currentTree()?.agents ?? [];
+  return agents.includes("pi") ? "pi" : agents[0] ?? "pi";
+}
+
+function sameAction<K extends ActionKey>(key: K, a: OptionsFor[K], b: OptionsFor[K]): boolean {
+  switch (key) {
+    case "branch":
+      return (a as OptionsFor["branch"]).name === (b as OptionsFor["branch"]).name;
+    case "add":
+      return (a as OptionsFor["add"]).all === (b as OptionsFor["add"]).all;
+    case "commit":
+      return (a as OptionsFor["commit"]).message === (b as OptionsFor["commit"]).message;
+    case "push":
+      return (a as OptionsFor["push"]).force === (b as OptionsFor["push"]).force;
+    case "shell":
+      return (
+        (a as OptionsFor["shell"]).command === (b as OptionsFor["shell"]).command &&
+        (a as OptionsFor["shell"]).timeout_secs === (b as OptionsFor["shell"]).timeout_secs
+      );
+  }
+}
+
+function effectiveAction<K extends ActionKey>(
+  key: K,
+  config: SessionFollowups,
+  defaults: FollowupConfig,
+): { enabled: boolean; options: OptionsFor[K]; overridden: boolean } {
+  const toggle = config.actions[key];
+  const fallback = (defaults.actions[key] ?? defaultOptions(key)) as OptionsFor[K];
+  const options = (toggle?.options ?? fallback) as OptionsFor[K];
+  return {
+    enabled: toggle?.enabled ?? false,
+    options,
+    overridden: toggle?.options != null && !sameAction(key, options, fallback),
+  };
+}
+
+function effectiveReviewers(config: SessionFollowups, defaults: FollowupConfig) {
+  return defaults.reviewers.map((r) => {
+    const over = config.reviewers[r.id];
+    const agent = over?.agent ?? r.agent;
+    const model = over?.model ?? r.model;
+    const prompt = over?.prompt ?? r.prompt;
+    return {
+      def: r,
+      enabled: over?.enabled ?? false,
+      agent,
+      model,
+      prompt,
+      overridden: agent !== r.agent || model !== r.model || prompt !== r.prompt,
+    };
+  });
+}
+
+/** A model picker for a reviewer: the agent's own list, with its current model kept even when it
+ * is no longer offered. */
+function modelPicker(agent: string, current: string, changed: (model: string) => void) {
+  const select = h("select", { "aria-label": "Model" }) as HTMLSelectElement;
+  let req = 0;
+  let wanted = current;
+  const load = (a: string) => {
+    const mine = ++req;
+    select.disabled = true;
+    select.replaceChildren(h("option", { value: "" }, "Default (loading…)"));
+    conn.send({ t: "models", agent: a, req: mine });
+  };
+  const off = conn.on((m: ServerMsg) => {
+    if (m.t !== "models" || m.req !== req) return;
+    select.replaceChildren(
+      h("option", { value: "" }, "Default"),
+      ...m.models.map((model) => h("option", { value: model }, model)),
+    );
+    if (wanted && !m.models.includes(wanted)) select.append(h("option", { value: wanted }, `${wanted} (not available)`));
+    select.value = wanted;
+    select.disabled = false;
+  });
+  select.addEventListener("change", () => changed(select.value));
+  load(agent);
+  return {
+    el: select,
+    value: () => select.value,
+    setAgent: (a: string) => {
+      wanted = "";
+      load(a);
+    },
+    stop: off,
+  };
+}
+
+function saveDefaults(config: FollowupConfig) {
+  conn.send({ t: "followup_defaults_save", config });
+}
+
+/** An options sheet just shorter than the sheet it opens from; 78dvh when opened from Settings. */
+function openOptions(...children: (Node | string | null | undefined | false)[]) {
+  const sheets = document.querySelectorAll<HTMLElement>(".sheet-backdrop .sheet");
+  const parent = sheets[sheets.length - 1];
+  const close = openSheetClass("options-sheet", ...children);
+  if (parent) {
+    const open = document.querySelectorAll<HTMLElement>(".sheet-backdrop .sheet");
+    const mine = open[open.length - 1];
+    if (mine) mine.style.height = `${Math.max(240, parent.getBoundingClientRect().height - 24)}px`;
+  }
+  return close;
+}
+
+/** The Settings card: the defaults every session starts from. Reviewers and actions are listed
+ * inline; each has a cog for its settings, and there are no on/off switches here. */
+export function renderFollowupSettings(card: HTMLElement) {
+  const config = defaults();
+  const draft: FollowupConfig = JSON.parse(JSON.stringify(config));
+  draft.actions = { ...emptyActions(), ...draft.actions };
+  const reviewersBox = h("div", { class: "server-list" });
+  const actionsBox = h("div", { class: "server-list" });
+  const draw = () => {
+    reviewersBox.replaceChildren(
+      ...draft.reviewers.map((r, i) =>
+        h(
+          "div",
+          { class: "server-entry" },
+          h("span", { class: "server-names" }, h("div", null, r.name), h("div", { class: "hint" }, `${r.agent}${r.model ? ` · ${r.model}` : ""}`)),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${r.name} settings`,
+              "aria-label": `${r.name} settings`,
+              onclick: () => editDefaultReviewer(draft, i, draw),
+            },
+            gearIcon(),
+          ),
+        ),
+      ),
+      ...(draft.reviewers.length < 4
+        ? [
+            h(
+              "button",
+              {
+                class: "wide",
+                onclick: () => {
+                  const id = `r${Date.now().toString(16)}`;
+                  draft.reviewers.push({
+                    id,
+                    name: "Reviewer",
+                    agent: preferredAgent(),
+                    model: "",
+                    prompt: "",
+                  });
+                  editDefaultReviewer(draft, draft.reviewers.length - 1, draw);
+                },
+              },
+              "Add a reviewer",
+            ),
+          ]
+        : []),
+    );
+    actionsBox.replaceChildren(
+      ...ACTION_KEYS.map((key) =>
+        h(
+          "div",
+          { class: "server-entry" },
+          h(
+            "span",
+            { class: "server-names" },
+            h("div", null, ACTION_LABEL[key]),
+            h("div", { class: "hint" }, draft.actions[key] ? actionSummary(key, draft.actions[key]!) : "Not in the defaults"),
+          ),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${ACTION_LABEL[key]} settings`,
+              "aria-label": `${ACTION_LABEL[key]} settings`,
+              onclick: () => editDefaultAction(key, draft, draw),
+            },
+            gearIcon(),
+          ),
+        ),
+      ),
+    );
+  };
+  draw();
+  card.replaceChildren(
+    h("h3", null, "Follow-ups"),
+    h(
+      "p",
+      { class: "hint" },
+      "Defaults for every session: reviewer prompts and action options. Swipe an agent right to switch its reviewers and actions on, or override them for that session.",
+    ),
+    h("h4", null, "Reviewers"),
+    reviewersBox,
+    h("h4", null, "Actions after successful reviews"),
+    actionsBox,
+  );
+}
+
+function actionSummary<K extends ActionKey>(key: K, options: OptionsFor[K]): string {
+  switch (key) {
+    case "branch":
+      return `Branch ${(options as OptionsFor["branch"]).name}`;
+    case "add":
+      return (options as OptionsFor["add"]).all ? "Stage all changes (-A)" : "Stage the files changed while it worked";
+    case "commit":
+      return `Commit: ${(options as OptionsFor["commit"]).message}`;
+    case "push":
+      return (options as OptionsFor["push"]).force ? "Push the current branch (force with lease)" : "Push the current branch";
+    case "shell":
+      return `Run: ${(options as OptionsFor["shell"]).command}`;
+  }
+}
+
+function editDefaultReviewer(draft: FollowupConfig, index: number, done: () => void) {
+  const r = draft.reviewers[index];
+  if (!r) return;
+  const name = h("input", { type: "text", maxlength: 40, value: r.name }) as HTMLInputElement;
+  const agentSel = h(
+    "select",
+    { "aria-label": "Agent" },
+    ...(currentTree()?.agents ?? []).map((a) => h("option", { value: a }, a)),
+  ) as HTMLSelectElement;
+  agentSel.value = r.agent;
+  let model = r.model;
+  const models = modelPicker(r.agent, r.model, (m) => {
+    model = m;
+    update();
+  });
+  const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
+  prompt.value = r.prompt;
+  function update() {
+    draft.reviewers[index] = {
+      ...r,
+      name: name.value.trim(),
+      agent: agentSel.value,
+      model,
+      prompt: prompt.value,
+    };
+    saveDefaults(draft);
+    done();
+  }
+  name.addEventListener("input", update);
+  agentSel.addEventListener("change", () => {
+    model = "";
+    models.setAgent(agentSel.value);
+    update();
+  });
+  prompt.addEventListener("input", update);
+  const close = openOptions(
+    h("h2", null, "Reviewer"),
+    h("label", null, "Name", clearable(name)),
+    h("label", null, "Agent", agentSel),
+    h("label", null, "Model", models.el),
+    h("label", null, "Prompt", clearable(prompt)),
+    h(
+      "div",
+      { class: "sheet-actions" },
+      h(
+        "button",
+        {
+          class: "danger",
+          disabled: draft.reviewers.length <= 1,
+          onclick: () => {
+            draft.reviewers.splice(index, 1);
+            saveDefaults(draft);
+            done();
+            void close();
+          },
+        },
+        "Delete",
+      ),
+    ),
+  );
+  void close.done.then(() => models.stop());
+}
+
+/** A sheet for one action's options. Every change is saved as it is made. */
+function editActionOptions<K extends ActionKey>(
+  key: K,
+  initial: OptionsFor[K],
+  change: (options: OptionsFor[K]) => void,
+) {
+  const opts: OptionsFor[K] = { ...initial };
+  const emit = () => change({ ...opts });
+  const body: (Node | string)[] = [h("h2", null, `${ACTION_LABEL[key]} options`)];
+  let stopCompletion: (() => void) | null = null;
+  if (key === "branch") {
+    const input = h("input", { type: "text", value: (opts as OptionsFor["branch"]).name }) as HTMLInputElement;
+    body.push(
+      h("label", null, "Branch name", clearable(input)),
+      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder}. The branch must not exist yet."),
+    );
+    input.addEventListener("input", () => {
+      (opts as OptionsFor["branch"]).name = input.value;
+      emit();
+    });
+  } else if (key === "add") {
+    const all = h("input", { type: "checkbox" }) as HTMLInputElement;
+    all.checked = (opts as OptionsFor["add"]).all;
+    all.addEventListener("change", () => {
+      (opts as OptionsFor["add"]).all = all.checked;
+      emit();
+    });
+    body.push(h("label", { class: "check" }, all, " -A (all changes), including files changed before this run"));
+  } else if (key === "commit") {
+    const input = h("input", { type: "text", value: (opts as OptionsFor["commit"]).message }) as HTMLInputElement;
+    body.push(
+      h("label", null, "Commit message", clearable(input)),
+      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder}."),
+    );
+    input.addEventListener("input", () => {
+      (opts as OptionsFor["commit"]).message = input.value;
+      emit();
+    });
+  } else if (key === "push") {
+    const force = h("input", { type: "checkbox" }) as HTMLInputElement;
+    force.checked = (opts as OptionsFor["push"]).force;
+    force.addEventListener("change", () => {
+      (opts as OptionsFor["push"]).force = force.checked;
+      emit();
+    });
+    body.push(
+      h("label", { class: "check" }, force, " Force push (with lease)"),
+      h("p", { class: "hint" }, "Only the current branch is pushed, never all branches."),
+    );
+  } else {
+    const command = h("input", {
+      type: "text",
+      value: (opts as OptionsFor["shell"]).command,
+      autocapitalize: "off",
+      autocorrect: "off",
+      spellcheck: "false",
+    }) as HTMLInputElement;
+    const timeout = h("input", {
+      type: "number",
+      min: 1,
+      max: 3600,
+      value: (opts as OptionsFor["shell"]).timeout_secs,
+    }) as HTMLInputElement;
+    const completion = pathCompletion(command, { rooted: true }, () => {});
+    stopCompletion = completion.stop;
+    body.push(
+      h("label", null, "Command", clearable(command)),
+      completion.box,
+      h("label", null, "Timeout (seconds)", timeout),
+      h("p", { class: "hint" }, "Runs in the session's folder after the git steps, without a terminal."),
+    );
+    command.addEventListener("input", () => {
+      (opts as OptionsFor["shell"]).command = command.value;
+      emit();
+    });
+    timeout.addEventListener("input", () => {
+      (opts as OptionsFor["shell"]).timeout_secs = Number(timeout.value);
+      emit();
+    });
+  }
+  const close = openOptions(...body);
+  void close.done.then(() => stopCompletion?.());
+}
+
+function editDefaultAction<K extends ActionKey>(key: K, draft: FollowupConfig, done: () => void) {
+  const current = (draft.actions[key] ?? defaultOptions(key)) as OptionsFor[K];
+  editActionOptions(key, current, (options) => {
+    (draft.actions as unknown as Record<string, unknown>)[key] = options;
+    saveDefaults(draft);
+    done();
+  });
+}
+
+/** The swipe-right sheet: every reviewer and action, with a switch and a cog for this session. */
+export function openFollowups(pane: Pane, session: Session) {
+  const config = normalize(session.followups);
+  const list = h("div", { class: "server-list" });
+  openSheet(
+    h("h2", null, "Follow-ups"),
+    h("p", { class: "hint" }, `${session.name}: switch on reviewers and actions for this session. The cog overrides a default just here.`),
+    list,
+  );
+  const save = () => conn.send({ t: "followup_session_save", pane: pane.key, config });
+  const draw = () => {
+    const defs = defaults();
+    const reviewers = effectiveReviewers(config, defs);
+    list.replaceChildren(
+      h(
+        "div",
+        { class: "switch-list" },
+        switchRow(
+          "Only when files changed",
+          "Review when agent has stopped AND there are file changes",
+          config.files_changed,
+          false,
+          (on) => {
+            config.files_changed = on;
+            save();
+            draw();
+          },
+        ),
+      ),
+      h("h3", { class: "sheet-sub" }, "Reviewers"),
+      ...reviewers.map((r) =>
+        h(
+          "div",
+          { class: "switch-gear" },
+          switchRow(
+            r.def.name,
+            `${r.agent}${r.model ? ` · ${r.model}` : ""}`,
+            r.enabled,
+            false,
+            (on) => {
+              const over = config.reviewers[r.def.id] ?? { enabled: false, agent: null, model: null, prompt: null };
+              config.reviewers[r.def.id] = { ...over, enabled: on };
+              save();
+              draw();
+            },
+            r.overridden,
+            () => {
+              const over = config.reviewers[r.def.id];
+              if (!over) return;
+              config.reviewers[r.def.id] = {
+                enabled: over.enabled,
+                agent: null,
+                model: null,
+                prompt: null,
+              };
+              save();
+              draw();
+            },
+          ),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${r.def.name} settings for this session`,
+              "aria-label": `${r.def.name} settings for this session`,
+              onclick: () => editSessionReviewer(r.def.id, r, config, save, draw),
+            },
+            gearIcon(),
+          ),
+        ),
+      ),
+      h("h3", { class: "sheet-sub" }, "Actions after successful reviews"),
+      ...ACTION_KEYS.map((key) => {
+        const a = effectiveAction(key, config, defs);
+        return h(
+          "div",
+          { class: "switch-gear" },
+          switchRow(
+            ACTION_LABEL[key],
+            actionSummary(key, a.options),
+            a.enabled,
+            false,
+            (on) => {
+              (config.actions as unknown as Record<string, { enabled: boolean; options: unknown }>)[key] = {
+                ...config.actions[key],
+                enabled: on,
+              };
+              save();
+              draw();
+            },
+            a.overridden,
+            () => {
+              (config.actions as unknown as Record<string, { enabled: boolean; options: unknown }>)[key] = {
+                enabled: config.actions[key].enabled,
+                options: null,
+              };
+              save();
+              draw();
+            },
+          ),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${ACTION_LABEL[key]} settings for this session`,
+              "aria-label": `${ACTION_LABEL[key]} settings for this session`,
+              onclick: () => editSessionAction(key, config, defs, save, draw),
+            },
+            gearIcon(),
+          ),
+        );
+      }),
+      h("h3", { class: "sheet-sub" }, "Runs"),
+      ...((currentTree()?.followups ?? [])
+        .filter((r) => r.parent === session.key)
+        .map((r) =>
+          h(
+            "a",
+            { class: "server-entry", href: `#/followups/${r.id}` },
+            h(
+              "span",
+              { class: "server-names" },
+              h("div", null, "Follow-up"),
+              h(
+                "div",
+                { class: "hint" },
+                r.state === "running"
+                  ? `${r.reviewers.filter((x) => x.state === "idle" || x.state === "ended" || x.state === "failed").length}/${r.reviewers.length} reviewers done`
+                  : "finished",
+              ),
+            ),
+          ),
+        )),
+      h(
+        "button",
+        {
+          class: "wide",
+          onclick: () => {
+            conn.send({ t: "followup_run", pane: pane.key });
+            toast("Starting follow-up");
+          },
+        },
+        "Run enabled reviewers & actions now",
+      ),
+    );
+  };
+  draw();
+}
+
+function reviewerEditor(
+  title: string,
+  initial: { agent: string; model: string; prompt: string },
+  save: (agent: string, model: string, prompt: string) => void,
+) {
+  const agentSel = h(
+    "select",
+    { "aria-label": "Agent" },
+    ...(currentTree()?.agents ?? []).map((a) => h("option", { value: a }, a)),
+  ) as HTMLSelectElement;
+  agentSel.value = initial.agent;
+  let model = initial.model;
+  const models = modelPicker(initial.agent, initial.model, (m) => {
+    model = m;
+    update();
+  });
+  const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
+  prompt.value = initial.prompt;
+  function update() {
+    save(agentSel.value, model, prompt.value);
+  }
+  agentSel.addEventListener("change", () => {
+    model = "";
+    models.setAgent(agentSel.value);
+    update();
+  });
+  prompt.addEventListener("input", update);
+  const close = openOptions(
+    h("h2", null, title),
+    h("label", null, "Agent", agentSel),
+    h("label", null, "Model", models.el),
+    h("label", null, "Prompt", clearable(prompt)),
+  );
+  void close.done.then(() => models.stop());
+}
+
+function editSessionReviewer(
+  id: string,
+  effective: { agent: string; model: string; prompt: string },
+  config: SessionFollowups,
+  save: () => void,
+  done: () => void,
+) {
+  reviewerEditor("Reviewer for this session", effective, (agent, model, prompt) => {
+    config.reviewers[id] = {
+      enabled: config.reviewers[id]?.enabled ?? false,
+      agent,
+      model,
+      prompt,
+    };
+    save();
+    done();
+  });
+}
+
+function editSessionAction<K extends ActionKey>(
+  key: K,
+  config: SessionFollowups,
+  defs: FollowupConfig,
+  save: () => void,
+  done: () => void,
+) {
+  const effective = effectiveAction(key, config, defs);
+  editActionOptions(key, effective.options, (options) => {
+    (config.actions as unknown as Record<string, unknown>)[key] = {
+      enabled: effective.enabled,
+      options,
+    };
+    save();
+    done();
+  });
+}
+
+function editBulkReviewer(
+  reviewer: FollowupReviewer,
+  configs: SessionFollowups[],
+  save: () => void,
+  done: () => void,
+) {
+  reviewerEditor(`Reviewer for ${configs.length} sessions`, reviewer, (agent, model, prompt) => {
+    for (const config of configs) {
+      config.reviewers[reviewer.id] = {
+        enabled: config.reviewers[reviewer.id]?.enabled ?? false,
+        agent,
+        model,
+        prompt,
+      };
+    }
+    save();
+    done();
+  });
+}
+
+function editBulkAction<K extends ActionKey>(
+  key: K,
+  defs: FollowupConfig,
+  configs: SessionFollowups[],
+  save: () => void,
+  done: () => void,
+) {
+  const initial = (defs.actions[key] ?? defaultOptions(key)) as OptionsFor[K];
+  editActionOptions(key, initial, (options) => {
+    for (const config of configs) {
+      (config.actions as unknown as Record<string, unknown>)[key] = {
+        enabled: config.actions[key].enabled,
+        options,
+      };
+    }
+    save();
+    done();
+  });
+}
+
+/** Follow-ups for several selected sessions at once: switches apply to every one of them. */
+export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
+  const configs = new Map<string, SessionFollowups>();
+  for (const t of targets) configs.set(t.pane.key, normalize(t.session.followups));
+  const list = h("div", { class: "server-list" });
+  const saveAll = () => {
+    for (const t of targets) {
+      const config = configs.get(t.pane.key);
+      if (config) conn.send({ t: "followup_session_save", pane: t.pane.key, config });
+    }
+  };
+  const draw = () => {
+    const defs = defaults();
+    const values = targets.map((t) => configs.get(t.pane.key)!);
+    const count = (on: (c: SessionFollowups) => boolean) => values.filter(on).length;
+    const reviewerOn = (id: string) => count((c) => c.reviewers[id]?.enabled ?? false);
+    const actionOn = (key: ActionKey) => count((c) => c.actions[key].enabled);
+    const filesOn = count((c) => c.files_changed);
+    list.replaceChildren(
+      h(
+        "p",
+        { class: "hint" },
+        `${targets.length} sessions: every switch and cog applies to all of them, replacing their own choices.`,
+      ),
+      h(
+        "div",
+        { class: "switch-list" },
+        switchRow(
+          "Only when files changed",
+          `${filesOn} of ${targets.length} on`,
+          filesOn === targets.length,
+          false,
+          (on) => {
+            for (const c of values) c.files_changed = on;
+            saveAll();
+            draw();
+          },
+        ),
+      ),
+      h("h3", { class: "sheet-sub" }, "Reviewers"),
+      ...defs.reviewers.map((r) => {
+        const on = reviewerOn(r.id);
+        return h(
+          "div",
+          { class: "switch-gear" },
+          switchRow(r.name, `${on} of ${targets.length} on`, on === targets.length, false, (enabled) => {
+            for (const c of values) {
+              const over = c.reviewers[r.id] ?? { enabled: false, agent: null, model: null, prompt: null };
+              c.reviewers[r.id] = { ...over, enabled };
+            }
+            saveAll();
+            draw();
+          }),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${r.name} settings for all selected sessions`,
+              "aria-label": `${r.name} settings for all selected sessions`,
+              onclick: () => editBulkReviewer(r, values, saveAll, draw),
+            },
+            gearIcon(),
+          ),
+        );
+      }),
+      h("h3", { class: "sheet-sub" }, "Actions after successful reviews"),
+      ...ACTION_KEYS.map((key) => {
+        const on = actionOn(key);
+        return h(
+          "div",
+          { class: "switch-gear" },
+          switchRow(
+            ACTION_LABEL[key],
+            `${on} of ${targets.length} on`,
+            on === targets.length,
+            false,
+            (enabled) => {
+              for (const c of values) {
+                (c.actions as unknown as Record<string, { enabled: boolean; options: unknown }>)[key] = {
+                  ...c.actions[key],
+                  enabled,
+                };
+              }
+              saveAll();
+              draw();
+            },
+          ),
+          h(
+            "button",
+            {
+              class: "icon gear-btn",
+              title: `${ACTION_LABEL[key]} settings for all selected sessions`,
+              "aria-label": `${ACTION_LABEL[key]} settings for all selected sessions`,
+              onclick: () => editBulkAction(key, defs, values, saveAll, draw),
+            },
+            gearIcon(),
+          ),
+        );
+      }),
+    );
+  };
+  draw();
+  openSheet(
+    h("h2", null, `Follow-ups · ${targets.length} sessions`),
+    list,
+  );
+}
+
+/** A run's page: each reviewer's state and final reply, and the post-action results. */
+export function followupsView(root: HTMLElement, id: string): () => void {
+  const header = h(
+    "header",
+    null,
+    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
+    h("div", { class: "titles" }, h("div", { class: "title" }, "Follow-up run")),
+  );
+  const body = h("div", { class: "page" });
+  root.append(header, body);
+  const render = () => {
+    const run = (currentTree()?.followups ?? []).find((r) => r.id === id);
+    if (!run) {
+      body.replaceChildren(h("p", { class: "hint" }, "This run is no longer known."));
+      return;
+    }
+    body.replaceChildren(
+      h(
+        "section",
+        { class: "card" },
+        h("h3", null, "Follow-up"),
+        h("p", { class: "hint" }, `${run.parent_name} · ${new Date(run.created * 1000).toLocaleString()}`),
+      ),
+      h(
+        "section",
+        { class: "card" },
+        h("h3", null, "Reviewers"),
+        ...(run.reviewers.length
+          ? run.reviewers.map((r) =>
+              h(
+                "div",
+                { class: "run-reviewer" },
+                h(
+                  "div",
+                  { class: "run-reviewer-head" },
+                  h("span", { class: "row-title" }, r.name),
+                  h(
+                    "span",
+                    {
+                      class: `state ${
+                        r.state === "idle"
+                          ? "idle"
+                          : r.state === "failed" || r.state === "ended"
+                            ? "alert"
+                            : "working"
+                      }`,
+                    },
+                    r.state,
+                  ),
+                ),
+                h("div", { class: "hint" }, r.agent),
+                r.error ? h("p", { class: "hint" }, r.error) : null,
+                r.reply ? renderSharedMarkdown(r.reply) : null,
+                r.pane ? h("a", { class: "button", href: `#/chat/${r.pane}` }, "Open chat") : null,
+              ),
+            )
+          : [h("p", { class: "hint" }, "No reviewers; this run only performs actions.")]),
+      ),
+      ...(run.actions.length
+        ? [
+            h(
+              "section",
+              { class: "card" },
+              h("h3", null, "After the reviews"),
+              ...run.actions.map((a) =>
+                h(
+                  "div",
+                  { class: "run-action" },
+                  h("span", { class: a.ok ? "ok" : "bad" }, a.ok ? "✓" : "✕"),
+                  h("span", null, ` ${a.action}: ${a.detail}`),
+                ),
+              ),
+            ),
+          ]
+        : []),
+    );
+  };
+  render();
+  const off = conn.on((m: ServerMsg) => {
+    if (m.t === "tree") render();
+  });
+  return off;
+}

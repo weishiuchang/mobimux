@@ -212,13 +212,13 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .swipe-act.new { background: var(--ok); color: var(--on-ok); }
 .swipe-act.pin { background: #8a6d3b; color: #fff; }
 .swipe-act.end { background: var(--bad); color: var(--on-bad); }
-.swipe-reply {
+.swipe-right {
   position: absolute; top: 0; bottom: 0; left: 0; width: 120px; display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 4px; font-size: 0.8125rem; color: var(--on-ok); background: var(--ok);
   visibility: hidden;
 }
-.swipe.right .swipe-reply { visibility: visible; }
-.swipe.reply-ready .swipe-reply { font-weight: 700; }
+.swipe.right .swipe-right { visibility: visible; }
+.swipe.right-ready .swipe-right { font-weight: 700; }
 .swipe.held > .row { box-shadow: 0 0 0 2px var(--accent); }
 .swipe.dragging > .row { opacity: .35; }
 .drag-ghost {
@@ -378,8 +378,11 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
   padding-bottom: max(16px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 12px;
 }
 .sheet { max-height: 85dvh; overflow-y: auto; }
+/* Reviewer/action options: nearly as tall as the Follow-ups sheet, which is usually full. */
+.sheet.options-sheet { height: 78dvh; }
 .sheet h2 { margin: 0 0 4px; font-size: 1.1875rem; display: flex; align-items: center; }
 .sheet-form { display: flex; flex-direction: column; gap: 12px; }
+.sheet textarea.prompt-edit { min-height: 30dvh; resize: vertical; }
 .sheet textarea {
   font: 1.0625rem/1.4 system-ui, sans-serif; padding: 10px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--text); resize: vertical;
@@ -482,7 +485,8 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .switch-text { flex: 1; min-width: 0; }
 .switch-text .differs {
   display: inline-block; margin-left: 8px; padding: 1px 7px; border-radius: 9px; vertical-align: 2px;
-  font-size: 0.75rem; font-weight: 600; color: var(--on-accent); background: var(--accent); white-space: nowrap;
+  font: inherit; font-size: 0.75rem; font-weight: 600; color: var(--on-accent); background: var(--accent);
+  white-space: nowrap; border: 0; cursor: pointer;
 }
 .switch {
   appearance: none; flex: none; width: 52px; height: 30px; border-radius: 15px; margin: 0; position: relative;
@@ -1043,3 +1047,18 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .clearable > .clear-field:active { background: var(--panel2); }
 .clearable:has(> .clearable-field:placeholder-shown, > .clearable-field:read-only, > .clearable-field:disabled) > .clear-field { display: none; }
 input[type="search"]::-webkit-search-cancel-button { display: none; }
+
+/* Follow-up reviewers nest under the agent that started them. */
+.reviewer-nest { margin-left: 22px; border-left: 2px solid var(--line); padding-left: 6px; }
+.reviewer-session + .reviewer-session { margin-top: 4px; }
+.reviewer-edit {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px; margin-bottom: 10px;
+  border: 1px solid var(--line); border-radius: 10px;
+}
+.reviewer-head { display: flex; align-items: center; gap: 8px; }
+.reviewer-head input { flex: 1; min-width: 0; }
+.run-reviewer { padding: 10px 0; border-top: 1px solid var(--line); }
+.run-reviewer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.run-action { display: flex; gap: 6px; padding: 4px 0; overflow-wrap: anywhere; }
+.run-action .ok { color: var(--ok); }
+.run-action .bad { color: var(--bad); }

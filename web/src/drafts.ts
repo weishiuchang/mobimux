@@ -11,7 +11,6 @@ const EDIT = "mobimux.draftEdit.";
 /** The pane whose draft an aside just filled, so its chat asks the user to review it. */
 const FILLED = "mobimux.draftFilled";
 /** The pane the user swiped to reply to from the home page, so its chat opens ready to type. */
-const REPLY = "mobimux.reply";
 
 export function getDraft(pane: string): string {
   return localStorage.getItem(PREFIX + pane) ?? "";
@@ -33,19 +32,6 @@ export function fillDraft(pane: string, text: string) {
 export function takeFilled(pane: string): boolean {
   if (sessionStorage.getItem(FILLED) !== pane) return false;
   sessionStorage.removeItem(FILLED);
-  return true;
-}
-
-/** Opens a pane's chat ready to type a reply. */
-export function replyTo(pane: string) {
-  sessionStorage.setItem(REPLY, pane);
-  location.hash = `#/chat/${pane}`;
-}
-
-/** Whether the chat of this pane was opened to reply; asking clears it. */
-export function takeReply(pane: string): boolean {
-  if (sessionStorage.getItem(REPLY) !== pane) return false;
-  sessionStorage.removeItem(REPLY);
   return true;
 }
 

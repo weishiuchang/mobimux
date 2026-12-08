@@ -6,12 +6,12 @@
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { replyTo } from "./drafts";
-import { archiveIcon, asideIcon, crossIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { pathCompletion } from "./pathcomplete";
 import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
+import { openFollowups, openFollowupsFor } from "./followups";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
@@ -217,7 +217,7 @@ export function continueOnComputer(paneKey: string) {
 
 /** Whether a session shows under the chosen label. */
 function shown(session: Session, label: string | null): boolean {
-  if (session.aside) return false;
+  if (session.aside || session.parent) return false;
   if (label === null) return true;
   if (label === UNLABELLED) return session.labels.length === 0;
   return session.labels.includes(label);
@@ -244,7 +244,7 @@ function listed(t: Tree, label: string | null, sort: Sort): Listed[] {
   const out: Listed[] = [];
   for (const server of t.servers) {
     for (const session of server.sessions) {
-      if (session.archived) continue;
+      if (session.archived || session.parent) continue;
       for (const win of session.windows) {
         for (const pane of win.panes) {
           const agent = pane.agent;
@@ -379,7 +379,6 @@ export function treeView(root: HTMLElement): () => void {
     return { el: h("button", { class: `select-act${cls ? ` ${cls}` : ""}`, onclick: run }, icon, text), text };
   };
   const pinAct = selAct(pinIcon(), "Pin", () => toggleSelected("pin"));
-  const archiveAct = selAct(archiveIcon(), "Archive", () => toggleSelected("archive"));
   const selBar = h(
     "header",
     { class: "select-bar", hidden: true },
@@ -387,7 +386,7 @@ export function treeView(root: HTMLElement): () => void {
     selCount,
     selAct(tagIcon(), "Label", () => labelSelected()).el,
     pinAct.el,
-    archiveAct.el,
+    selAct(followupsIcon(), "Follow-up", () => followupsSelected()).el,
     selAct(crossIcon(), "End", () => endSelected(), "end").el,
     h("button", { class: "icon", title: "More", "aria-label": "More", onclick: () => selectMenu() }, "⋯"),
   );
@@ -411,7 +410,7 @@ export function treeView(root: HTMLElement): () => void {
     host.textContent = label === null ? t.host : `${t.host} · ${label === UNLABELLED ? "no label" : label}`;
     renderBar(t, label);
     const open = openGroups();
-    const servers = t.servers.filter((s) => s.sessions.some((x) => !x.aside));
+    const servers = t.servers.filter((s) => s.sessions.some((x) => !x.aside && !x.parent));
     const manyServers = servers.length > 1;
     const others: HTMLElement[] = [];
     // Archived sessions' rows, and whether one of their agents needs the user.
@@ -423,6 +422,7 @@ export function treeView(root: HTMLElement): () => void {
         for (const win of session.windows) {
           for (const pane of win.panes) {
             keys.add(pane.key);
+            if (session.parent) continue;
             if (pane.agent && !session.aside) agentsInTmux++;
             if (!shown(session, label)) continue;
             const name = paneLabel(session, win.index, pane);
@@ -573,7 +573,6 @@ export function treeView(root: HTMLElement): () => void {
       selCount.textContent = String(c.length);
       selCount.setAttribute("aria-label", `${c.length} selected`);
       pinAct.text.textContent = c.every((x) => x.session.pinned) ? "Unpin" : "Pin";
-      archiveAct.text.textContent = c.every((x) => x.session.archived) ? "Unarchive" : "Archive";
     }
   }
 
@@ -710,6 +709,18 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
+  /** Follow-ups for every selected agent session: the same reviewer/action switches for all of
+   * them at once. */
+  function followupsSelected() {
+    const targets = chosen().flatMap(({ session }) => {
+      if (session.reviewer) return [];
+      const pane = session.windows.flatMap((w) => w.panes).find((p) => p.agent);
+      return pane ? [{ pane, session }] : [];
+    });
+    if (!targets.length) return toast("None of the selected sessions runs an agent", "error");
+    openFollowupsFor(targets);
+  }
+
   /** The selection bar's other actions: select every row shown, act on the selected agents, and
    * for one session, what its menu offers besides labels, pins, archiving and ending. */
   function selectMenu() {
@@ -723,6 +734,10 @@ export function treeView(root: HTMLElement): () => void {
           for (const w of body.querySelectorAll<HTMLElement>(".swipe[data-key]")) selected?.add(w.dataset.key ?? "");
           showSelection();
         },
+      },
+      {
+        label: c.every((x) => x.session.archived) ? "Unarchive" : "Archive",
+        run: () => toggleSelected("archive"),
       },
       ...(agents.length
         ? [
@@ -845,7 +860,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe an agent to start another like it, pin, rename or end it, or to reply. Hold one to select several."),
+        h("p", null, "Swipe an agent left to start another like it, pin, rename or end it, or right for follow-ups. Hold one to select several."),
         h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
@@ -859,7 +874,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe a session left to start another like it, pin, rename or end it, or right to reply. Hold one to select several",
+        "Swipe an agent left to start another like it, pin, rename or end it, or right for follow-ups. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -951,6 +966,9 @@ export function treeView(root: HTMLElement): () => void {
       { label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) },
       { label: "Rename session", run: () => renameSession(pane.key, session.name) },
       { label: "Labels…", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) },
+      ...(pane.agent && !session.reviewer
+        ? [{ label: "Follow-ups…", run: () => openFollowups(pane, session) }]
+        : []),
       { label: "Copy folder path", run: () => copyText(pane.cwd, "Folder path copied") },
       { label: "Continue on the computer", run: () => continueOnComputer(pane.key) },
       { label: "End session", danger: true, run: () => endSessions([{ pane, session }]) },
@@ -965,9 +983,9 @@ export function treeView(root: HTMLElement): () => void {
     openNew(undefined, { agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "", model: modelFor(agent) });
   }
 
-  /** A session's row with its gestures: swipe for its actions or a reply, hold to select it,
-   * drag onto a label chip. */
-  function gestures(row: HTMLElement, pane: Pane, session: Session, reply: boolean): HTMLElement {
+  /** A session's row with its gestures: swipe left for its actions, right for follow-ups, hold
+   * to select it, drag onto a label chip. */
+  function gestures(row: HTMLElement, pane: Pane, session: Session, followups: boolean): HTMLElement {
     return swipeRow(pane.key, row, {
       name: session.name,
       actions: [
@@ -981,7 +999,7 @@ export function treeView(root: HTMLElement): () => void {
         { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
         { label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) },
       ],
-      reply: reply ? () => replyTo(pane.key) : null,
+      right: followups ? { label: "Follow-ups", icon: followupsIcon(), run: () => openFollowups(pane, session) } : null,
       menu: () => rowMenu(pane, session),
       selecting: () => selected !== null,
       select: () => select(pane.key),
@@ -1057,7 +1075,14 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
-  function agentRow(pane: Pane, agent: Agent, label: string, session: Session, server: string | null): HTMLElement {
+  function agentRow(
+    pane: Pane,
+    agent: Agent,
+    label: string,
+    session: Session,
+    server: string | null,
+    nested = false,
+  ): HTMLElement {
     const open = openGroups();
     const running = agent.subagents.filter((s) => !s.done);
     const finished = agent.subagents.filter((s) => s.done);
@@ -1078,7 +1103,7 @@ export function treeView(root: HTMLElement): () => void {
           "span",
           { class: "row-label" },
           // The agent's own name for the conversation, when it has one of its own.
-          [agent.title && agent.title !== session.name ? agent.title : "", server ? `tmux: ${server}` : "", session.owned ? "mobimux" : "", agent.source === "screen" ? "screen" : ""]
+          [agent.title && agent.title !== session.name ? agent.title : "", server ? `tmux: ${server}` : "", session.owned ? "mobimux" : "", session.reviewer ? `review: ${session.reviewer.name}` : "", agent.source === "screen" ? "screen" : ""]
             .filter(Boolean)
             .join(" · "),
         ),
@@ -1117,12 +1142,13 @@ export function treeView(root: HTMLElement): () => void {
         h("span", { class: "kind" }, s.kind),
         h("span", { class: "row-title" }, s.description),
       );
-    return h(
+    const group = h(
       "div",
       { class: `agent-group ${agent.state}` },
-      gestures(main, pane, session, true),
+      gestures(main, pane, session, !session.reviewer),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
+      ...reviewersOf(session, pane).map((r) => reviewerRows(r, server)),
       ...running.map(subRow),
       ...tasksRunning.map((t) => taskRow(pane.key, t, true)),
       ...(pane.asides ?? []).map(asideRow),
@@ -1143,6 +1169,32 @@ export function treeView(root: HTMLElement): () => void {
         : null,
       ...(open.has(tasksId) ? tasksEnded.map((t) => taskRow(pane.key, t, true)) : []),
     );
+    return nested ? h("div", { class: "reviewer-nest" }, group) : group;
+  }
+
+  /** The reviewer sessions that belong under this pane: their parent pane, or the session's first
+   * agent pane when that pane is gone. */
+  function reviewersOf(session: Session, pane: Pane): Session[] {
+    const all = (latest?.servers ?? [])
+      .flatMap((s) => s.sessions)
+      .filter((s) => s.parent === session.key);
+    if (!all.length) return [];
+    const paneKeys = new Set(session.windows.flatMap((w) => w.panes.map((p) => p.key)));
+    const first = session.windows.flatMap((w) => w.panes).find((p) => p.agent)?.key;
+    const mine = all.filter((s) => s.parent_pane === pane.key);
+    // A reviewer whose parent pane is gone shows under the session's first agent pane.
+    const orphans = pane.key === first ? all.filter((s) => !s.parent_pane || !paneKeys.has(s.parent_pane)) : [];
+    return [...mine, ...orphans];
+  }
+
+  /** A reviewer session, nested under the agent that started it. */
+  function reviewerRows(session: Session, server: string | null): HTMLElement {
+    const rows = session.windows.flatMap((w) =>
+      w.panes
+        .filter((p) => p.agent)
+        .map((p) => agentRow(p, p.agent!, paneLabel(session, w.index, p), session, server, true)),
+    );
+    return h("div", { class: "reviewer-session" }, ...rows);
   }
 
   /** A background task under its agent: what it is, how long it has run or how it ended, what it

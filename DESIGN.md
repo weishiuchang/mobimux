@@ -38,7 +38,8 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   settings, which tmux cannot hold across reboots; see Store), mobimux writes only the passkey
   logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
   subscribers, the last 10 connections (`devices.json`), queued prompts (`queues.json`), uploads,
-  and the suggestion runs' empty folder. Per-device choices (text size, zoom, the label filter, the
+  the suggestion runs' empty folder, and follow-up runs (`followups.json`, with their reviewer
+  states and post-action results). Per-device choices (text size, zoom, the label filter, the
   theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
 ## Backend
@@ -127,6 +128,8 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `bell.rs` | shell terminal bells: the tmux `alert-bell[mobimux]` hook, its remembered sessions and private socket, and the note it makes |
 | `printed.rs` | what a command sent from a chat prints on the agent's screen and the agent keeps nowhere |
 | `queue.rs` | prompts queued for when an agent finishes its turn |
+| `followups.rs` | follow-up defaults, per-session choices, triggers, reviewer sessions, runs, post-actions and their notification |
+| `git.rs` | the git and shell steps of a follow-up: snapshots, branch, add, commit, one-branch push, shell |
 | `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
 | `stuck.rs` | stuck/loop detection: transcript progress and repeated tool cycles, the alert, and the corrective prompt |
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
@@ -429,11 +432,12 @@ through a temporary file and a rename on every change, and rolled back in memory
 It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
 after the session ends, so a session started again under the same name gets them back), each label's
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
-the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts
-(and which defaults are switched off), suggested prompts (on or off, and each agent's command when
-changed), auto-fix for stuck/loop warnings (`auto_fix`: `off`, `prompt`, `auto`), and the start templates
-(`{name, agent, dir, session, labels, prompt, model}`, at most 20, replaced by name; their labels follow
-label renames and deletions, and saving one creates its labels), and `seen`: the mark of the latest
+the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
+suggested prompts (on or off, and each agent's command when changed), auto-fix for stuck/loop
+warnings (`auto_fix`: `off`, `prompt`, `auto`), the start templates (`{name, agent, dir, session,
+labels, prompt, model}`, at most 20, replaced by name; their labels follow label renames and
+deletions, and saving one creates its labels), and the follow-up defaults (`followup_defaults`:
+reviewer prompts and action options), and `seen`: the mark of the latest
 reply the user saw, by transcript path (at most 200; past that, those of conversations not open are
 dropped). A change that leaves the data as it was writes nothing. Renaming a session from mobimux
 moves its key. The tree carries all of it, so a change is a store write plus a monitor refresh, and
@@ -460,7 +464,7 @@ every page sees it.
   Its public half goes to pages in `hello.push_key`; browsers subscribe against it, so a new key
   ends every subscription (pages notice the key changed and treat notifications as off).
 - **Subscribers**: `<state folder>/push.json` (`0600`), each `{endpoint, p256dh, auth, prefs,
-  sessions}` with `prefs {asking, replies, stopped, bell}` the defaults (`bell`, the shell
+  sessions}` with `prefs {asking, replies, stopped, bell, followups}` the defaults (`bell`, the shell
   terminal bell, defaults on; an old subscription with no such field gets it, an explicit off is
   kept) and `sessions` the sessions with
   their own, by session key (`store::session_key`, `<server>/<session>`, as labels), at most 200
@@ -486,6 +490,8 @@ every page sees it.
   `repeats_reply` marks a stop whose reply was already sent, which subscribers to replies skip.
   A stuck/loop alert, while auto-fix is Prompt, is sent as a `Kind::Asking` note (the needs-you
   setting) with no dialog; a change of alert signature is a new note, and clearing it resets.
+  A follow-up run's completion is a `Kind::Followup` note (`followups` preference, on by default),
+  with the run page as its `url`.
 - **Shell bells** (`bell.rs`): tmux's session-local `alert-bell[mobimux]` hook runs
   `<mobimux> bell` with the tmux socket, session id and active pane; `mobimux bell` leaves the
   event on `<state folder>/bell.sock` (a Unix datagram socket, `0600`), which the server reads and
@@ -564,6 +570,67 @@ answers `queue.failed {pane, text, error}`, and the page puts the text back in t
 typed), `queue_send {pane, id}` (types it now; refused if the agent changed; a failure returns
 the text in `queue.failed`), `queue_resume {pane}` (refused if the agent changed). `chat.meta`
 carries `queue: {items: [{id, text}], held} | null`.
+
+### Follow-ups
+
+`followups.rs` holds an `Engine` in `App`: the saved runs (`followups.json`, every running run and
+the newest 100 finished ones) and a per-pane trigger track. `Store` holds one
+`followup_defaults: FollowupConfig`: the reviewer list (id, name, agent, model, prompt; at most
+four, starting with Code, Performance and Document reviewers) and the action options
+(`FollowupActions`, each absent until configured). A session's choices are a `SessionFollowups` in
+its `@mobimux-followups` tmux option: per-reviewer `{enabled, agent, model, prompt}` overrides, per
+action `{enabled, options}` overrides, and `files_changed`. `SessionFollowups::effective` fills in
+the defaults: a reviewer is on only when its override says so, and an action is on only when its
+toggle says so; an action's options are its override, else the default, else the built-in default.
+
+**Trigger.** `Engine::observe` runs after each scan with `settings.followup_defaults`. For each
+non-reviewer pane it computes the session's effective reviewers/actions. A session with any on is
+active; a baseline is needed when its files-changed condition is on or an enabled `git add` is not
+`-A`. The stop is the same as `notify::Watch`'s: after the agent worked, once it has been Idle for
+`notify::STOP_QUIET` (4 s). Working sets worked, Asking clears it, and an agent first seen Idle is
+not news; a stop after a failure or interruption still counts. A transition into Working asks the
+monitor for a baseline (`Event::Baseline`; `followups::capture_baseline` runs `git::snapshot`);
+switching a baseline-needing choice on mid-work takes one then (`Engine::note_session`). At the
+stop, an active session with its files condition met (or off) produces a `Trigger`. `start_run`
+checks no run is active for the session, snapshots the folder again for the run's baseline, and
+creates the enabled reviewers with `actions::create_on` on the parent's tmux server, with no
+labels, the chosen agent/model/prompt, a prompt containing the parent, baseline and changed files,
+and the `@mobimux-followup` option (`FollowupInfo`: run, reviewer id/name, parent session id and
+pane). The run stores the effective `post_actions`, so later default or session changes do not
+alter it. A run is one per session at a time; a trigger while one is active is skipped.
+
+**Run state.** `followups::update` runs after the tree's panes are set: it matches each reviewer's
+pane to the scan (starting, working, asking, idle after working, ended, failed), saves changes, and
+marks a run done when every reviewer is terminal. Done runs are finalized in a background task, so
+a long shell action never stalls the monitor; an in-memory `finalizing` set keeps one task per
+run. `Run.actions_started` is saved before post-actions, so a restart cannot run them twice: a run
+found with it set and no notification reports that mobimux restarted during the actions instead.
+
+**Post-actions** (`git.rs`): `git::snapshot` records HEAD, `git status --porcelain -z`, a content
+hash per changed path (the diff's per-file sections, and untracked files' sizes and mtimes), and a
+fingerprint of them; `Baseline::changed_files` compares two snapshots, so a turn's files are told
+from files already dirty before this run. `git::branch` validates and runs `switch -c`; `git::add` stages the run's
+changed paths or `-A`; `git::commit` is a no-op when nothing is staged and otherwise runs
+`commit -m`; `git::push` always names one refspec: the current branch to its upstream, or, with a
+branch action, the new branch to `origin` with `-u`; force is `--force-with-lease`. `git::shell`
+runs `$SHELL -c` in the folder with no TTY, a timeout and 64 KiB of output. Before any action,
+`run_actions` checks every reviewer is idle (vacuously true for an actions-only run), the parent is
+idle, no agent in the folder is working, and (for git actions) the snapshot still matches the run's
+baseline; a failure skips the actions and is reported. Each result is saved on the run, and the
+completion note (`Kind::Followup`, `followups` preference, `url` `#/followups/<id>`) names the
+session and opens the run page.
+
+**Tree and page.** A reviewer session's `FollowupInfo` gives its parent session id and pane;
+`build_tree` resolves the parent key and marks the session `parent`, `parent_pane`, `reviewer`, so
+the page nests it under the parent agent's row (or at the top level, marked, when the parent is
+gone). `Tree.followups` carries the newest runs as `RunView`; `followups.ts` renders the run
+page, the Settings defaults card (reviewer names and action names with a ⚙ each, no on/off
+switches), and the swipe-right per-session sheet (every reviewer and action with a switch and a
+⚙, plus the files-changed switch and Run enabled reviewers & actions now). Option sheets have no Save or reset buttons:
+changes are saved as they are made, and a reviewer/action whose effective values differ from the
+defaults gets the same "≠ default" mark as notification switches, as a button that restores the
+defaults. Reviewer model pickers use the same `models` request as the start sheet.
+`followup_defaults_save`, `followup_session_save` and `followup_run` are the page's messages.
 
 ### Agents outside tmux (view only)
 
@@ -745,7 +812,9 @@ is unread.
   `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key,
   now, locked}` (the handshake's answer; `version` is the crate's, for Settings' About), `unlocked`,
   `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with each session's key, labels,
-  settings including the saved prompts, and each agent's `dialog` and `reload` command), `chat.meta`, `chat.reset`,
+  settings including the saved prompts and follow-up defaults, and each agent's `dialog` and
+  `reload` command), `followup_defaults_save`, `followup_session_save`, `followup_run`,
+  `chat.meta`, `chat.reset`,
   `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
   `chat.suggest {items}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`,
   `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,
@@ -908,19 +977,21 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   across redraws), right past 96 px replies; a hold selects; a drag drops on the element
   under the finger with `data-drop-label` (`elementFromPoint`, the ghost being
   `pointer-events: none`), and scrolls the chips near their ends. The click after any of these is
-  swallowed. Replying sets `mobimux.reply` in sessionStorage, which the chat takes to focus its
-  composer. While the page is selecting (`selecting()`), a tap selects instead and a sideways
-  press scrolls.
+  swallowed. A swipe right opens the session's follow-ups. While the page is selecting
+  (`selecting()`), a tap selects instead and a sideways press scrolls.
 - **Selection mode** (`tree.ts`): the selected rows' pane keys, null when not selecting; each row
   wrapper carries its key (`data-key`), so selecting re-styles the rows in place, without a
   redraw (one in the middle of a gesture would wait). Entering pushes a history entry
   (`{select: true}`), so the back gesture leaves; leaving otherwise takes it back, and resolves on
   its `popstate`, so a sheet opened next is not closed by it. Session actions (label, pin,
-  archive, end) resolve the keys against the latest tree to sessions, each once; agent actions
-  (`selectedAgents`) to the selected panes that run an agent. Send a prompt sends `queue_add` or
-  `conn.prompt` per agent; Reload harness sends `queue_add` with each tree agent's `reload` (its
-  plugin's `reload_command`). The home page toasts `queue.failed`, naming the pane's session. Keys
-  whose panes are gone drop out at each redraw.
+  archive in ⋯, end) resolve the keys against the latest tree to sessions, each once; agent
+  actions (`selectedAgents`) to the selected panes that run an agent. The Follow-up button opens
+  `openFollowupsFor` for the selected agent sessions (reviewer sessions left out): every reviewer
+  and action switch and ⚙ applies to all of them, saved per session as `followup_session_save`;
+  a ⚙ replaces their individual overrides with one set. Send a
+  prompt sends `queue_add` or `conn.prompt` per agent; Reload harness sends `queue_add` with each
+  tree agent's `reload` (its plugin's `reload_command`). The home page toasts `queue.failed`,
+  naming the pane's session. Keys whose panes are gone drop out at each redraw.
 - **Saved prompts** (`chat.ts`, `settings.ts`): `settings.prompts` from the tree, as chips above
   the composer while it is empty; a tap is `conn.prompt` (the outbox, as for typed prompts), a long
   press fills the composer. The store's list is the user's own prompts first, without repeats,
@@ -1079,7 +1150,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   navigates. Only a tap that starts on the backdrop closes a sheet, and a click inside one counts
   only after a press started inside it (keyboard clicks, `detail` 0, always count): with touch,
   lifting the finger after the long press that opened a sheet makes a click under it, which would
-  otherwise choose what is there.
+  otherwise choose what is there. Sheets stack: only the top one answers the back gesture, so a
+  gear sheet over a Follow-ups sheet closes back to it; a hash navigation closes every sheet.
+  Reviewer and action options use `openSheetClass("options-sheet")`, sized 24px shorter than the
+  sheet that opened them (78dvh when opened from Settings, where there is no sheet).
 - **Long press** (`dom.ts`): 500 ms without moving 10 px; it suppresses the browser's own menu and
   the click that follows. Session rows use `rowgestures.ts` instead.
 - **Clearing a text box** (`dom.ts` `clearable`): every text field goes into the page wrapped, in
@@ -1277,7 +1351,8 @@ web/                 frontend (Vite)
                      textsize.ts, chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
                      text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
-                     sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels), edits.ts
+                     sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),
+                     followups.ts (defaults card, per-session sheet and run page), edits.ts
                      (an edited prompt's note), usage.ts (context and tokens), zoom.ts
                      (gestures), markdown.ts, diff.ts, dom.ts, types.ts, style.css,
                      theme-8bit.css

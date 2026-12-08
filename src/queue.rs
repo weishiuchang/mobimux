@@ -108,6 +108,7 @@ fn held_note(pane: &str, q: &PaneQueue, body: String) -> Note {
         agent: q.agent.clone(),
         repeats_reply: false,
         dialog: None,
+        url: None,
     }
 }
 
@@ -537,6 +538,8 @@ mod tests {
                 aside: None,
                 activity: 0,
                 pane_tty: String::new(),
+                followups: crate::store::SessionFollowups::default(),
+                followup: None,
             },
             agent: Some(AgentRec {
                 plugin: agents::registry()[0].clone(),

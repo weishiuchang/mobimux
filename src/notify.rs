@@ -20,8 +20,8 @@ pub fn session_of(panes: &HashMap<String, PaneRec>, pane: &str) -> Option<String
 }
 
 /// How long an agent must stay idle after working before it counts as stopped, so a pause
-/// between tool calls does not.
-const STOP_QUIET: Duration = Duration::from_secs(4);
+/// between tool calls does not. Shared with follow-ups, which use the same stop.
+pub(crate) const STOP_QUIET: Duration = Duration::from_secs(4);
 
 /// What was last seen of one agent pane.
 struct Seen {
@@ -123,6 +123,7 @@ impl Watch {
                 agent: snap.agent.to_string(),
                 repeats_reply,
                 dialog: None,
+                url: None,
             };
             let latest = || snap.reply.or(snap.preview).unwrap_or_default().to_string();
 

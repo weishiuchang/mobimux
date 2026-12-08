@@ -9,8 +9,16 @@ type Child = Node | string | null | undefined | false;
  * sheet's history entry is gone, so what follows may navigate. */
 type Close = (() => Promise<void>) & { done: Promise<void> };
 
+/// The open sheets, bottom first: only the top one answers the back gesture.
+const stack: (() => void)[] = [];
+
 export function openSheet(...children: Child[]): Close {
-  const sheet = h("div", { class: "sheet" }, ...children);
+  return openSheetClass("", ...children);
+}
+
+/** `openSheet` with an extra class on the sheet, for a taller options sheet. */
+export function openSheetClass(className: string, ...children: Child[]): Close {
+  const sheet = h("div", { class: `sheet${className ? ` ${className}` : ""}` }, ...children);
   const backdrop = h("div", { class: "sheet-backdrop" }, sheet);
   let open = true;
   let closed: () => void = () => {};
@@ -19,10 +27,18 @@ export function openSheet(...children: Child[]): Close {
     if (!open) return;
     open = false;
     backdrop.remove();
-    window.removeEventListener("popstate", remove);
-    window.removeEventListener("hashchange", remove);
+    window.removeEventListener("popstate", onPop);
+    window.removeEventListener("hashchange", onHash);
+    const at = stack.indexOf(remove);
+    if (at >= 0) stack.splice(at, 1);
     closed();
   };
+  // Back closes only the top sheet, leaving the one under it open. A hash navigation closes every
+  // sheet, as it always has.
+  const onPop = () => {
+    if (stack[stack.length - 1] === remove) remove();
+  };
+  const onHash = () => remove();
   const close = (() => {
     if (open) history.back();
     return gone;
@@ -52,9 +68,10 @@ export function openSheet(...children: Child[]): Close {
   );
   document.body.append(backdrop);
   history.pushState({ sheet: true }, "");
-  window.addEventListener("popstate", remove);
+  stack.push(remove);
+  window.addEventListener("popstate", onPop);
   // Navigating away (a link in the sheet) closes it too.
-  window.addEventListener("hashchange", remove);
+  window.addEventListener("hashchange", onHash);
   sheet.querySelector<HTMLElement>("[autofocus]")?.focus();
   return close;
 }

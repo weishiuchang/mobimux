@@ -1,8 +1,9 @@
-// Gestures on a home page row: swipe it left to show its actions, swipe it right to reply, hold it
-// to select it (and then tap others), and hold it then drag it onto a label chip to label it.
+// Gestures on a home page row: swipe it left to show its actions, swipe it right for its own
+// action (follow-ups), hold it to select it (and then tap others), and hold it then drag it onto
+// a label chip to label it.
 
 import { h } from "./dom";
-import { replyIcon, tagIcon } from "./icons";
+import { tagIcon } from "./icons";
 
 export interface RowAction {
   label: string;
@@ -17,8 +18,8 @@ interface Options {
   name: string;
   /** Shown under the row when it is swiped left. */
   actions: RowAction[];
-  /** What a swipe to the right does; null when the row has nothing to reply to. */
-  reply: (() => void) | null;
+  /** What a swipe to the right offers (follow-ups); null when the row has none. */
+  right: { label: string; icon: Node; run: () => void } | null;
   /** The row's menu, for a right click. */
   menu: () => void;
   /** Whether the page is in selection mode: a tap then selects, and rows do not swipe. */
@@ -28,7 +29,7 @@ interface Options {
   select: () => void;
   /** Gives the row's session the label it was dropped on (an element with `data-drop-label`). */
   drop: (label: string) => void;
-  /** The user swiped a row open or replied with a swipe. */
+  /** The user swiped a row open or used its right-hand action. */
   swiped: () => void;
 }
 
@@ -36,8 +37,8 @@ interface Options {
 const HOLD_MS = 450;
 /** How far a finger moves before it counts as a swipe, a scroll or a drag. */
 const SLOP = 10;
-/** A swipe to the right past this far replies. */
-const REPLY_AT = 96;
+/** A swipe to the right past this far runs its action. */
+const RIGHT_AT = 96;
 /** Each action button's width. */
 const ACTION_W = 76;
 /** How far above the finger a dragged row's name rides, so the chip under the finger shows. */
@@ -92,8 +93,10 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
       ),
     ),
   );
-  const replyBg = o.reply ? h("div", { class: "swipe-reply", "aria-hidden": "true" }, replyIcon(), h("span", null, "Reply")) : null;
-  const wrap = h("div", { class: "swipe", "data-key": key }, replyBg, actions, row);
+  const rightBg = o.right
+    ? h("div", { class: "swipe-right", "aria-hidden": "true" }, o.right.icon, h("span", null, o.right.label))
+    : null;
+  const wrap = h("div", { class: "swipe", "data-key": key }, rightBg, actions, row);
   const width = ACTION_W * o.actions.length;
   let x = 0;
 
@@ -103,7 +106,7 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     row.style.transform = v ? `translateX(${v}px)` : "";
     wrap.classList.toggle("left", v < 0);
     wrap.classList.toggle("right", v > 0);
-    wrap.classList.toggle("reply-ready", v >= REPLY_AT);
+    wrap.classList.toggle("right-ready", v >= RIGHT_AT);
   };
   function close(animate: boolean) {
     place(0, animate);
@@ -185,7 +188,7 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
       startDrag(e);
     }
     if (g.mode === "swipe") {
-      const most = o.reply ? REPLY_AT + 40 : 0;
+      const most = o.right ? RIGHT_AT + 40 : 0;
       place(Math.max(-width - 24, Math.min(most, g.base + dx)), false);
     } else if (g.mode === "drag") moveDrag(e);
   };
@@ -205,10 +208,10 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
       if (!cancelled && x <= -width / 2) {
         open();
         o.swiped();
-      } else if (!cancelled && x >= REPLY_AT && o.reply) {
+      } else if (!cancelled && x >= RIGHT_AT && o.right) {
         close(true);
         o.swiped();
-        o.reply();
+        o.right.run();
       } else close(true);
     } else if (mode === "held" && !cancelled) o.select();
     else if (mode === "drag") endDrag(!cancelled);

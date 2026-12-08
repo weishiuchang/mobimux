@@ -119,6 +119,8 @@ interface Pushed {
   sig?: unknown;
   at?: unknown;
   answers?: unknown;
+  /** Where a tap goes when it is not the pane's chat (a follow-up run). */
+  url?: unknown;
 }
 
 async function showMessage(m: Pushed) {
@@ -141,7 +143,14 @@ async function showMessage(m: Pushed) {
     renotify: true,
     timestamp: typeof m.at === "number" ? m.at : Date.now(),
     data: {
-      url: pane ? (agent === "shell" ? `/#/term/${pane}` : `/#/chat/${pane}`) : "/",
+      url:
+        typeof m.url === "string" && m.url
+          ? m.url
+          : pane
+            ? agent === "shell"
+              ? `/#/term/${pane}`
+              : `/#/chat/${pane}`
+            : "/",
       pane,
       sig: typeof m.sig === "string" ? m.sig : "",
     },

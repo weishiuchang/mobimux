@@ -9,11 +9,13 @@
 //   #/labels               every label, to create or edit one
 //   #/label[/<name>]       the label editor: a new label, or the one named
 //   #/share                what another app shared, to send to an agent (see share.ts)
+//   #/followups/<id>       a follow-up run's reviewers and post-actions
 //   #/servers=<list>       another mobimux handing over the phone's server list (see servers.ts)
 
 import { newAsideView } from "./aside";
 import { chatView } from "./chat";
 import { devicesView } from "./devices";
+import { followupsView } from "./followups";
 import { pruneDrafts } from "./drafts";
 import { conn } from "./conn";
 import { h, toast } from "./dom";
@@ -69,6 +71,9 @@ function route() {
   } else if (mode === "share") {
     app.className = "view-page";
     cleanup = shareView(app);
+  } else if (mode === "followups" && pane) {
+    app.className = "view-page";
+    cleanup = followupsView(app, decodeURIComponent(pane));
   } else if (mode === "settings") {
     app.className = "view-page";
     cleanup = settingsView(app);

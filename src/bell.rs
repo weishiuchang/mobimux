@@ -147,6 +147,7 @@ fn deliver(app: &Arc<App>, event: BellEvent) {
             agent: "shell".into(),
             repeats_reply: false,
             dialog: None,
+            url: None,
         },
         Some(&session),
     );

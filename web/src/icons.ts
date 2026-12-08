@@ -80,7 +80,7 @@ export const pencilIcon = () => icon(["M4 20h4L19 9l-4 -4L4 16z"]);
 export const crossIcon = () => icon(["M6 6l12 12M18 6L6 18"]);
 
 /** A curved arrow back: reply. */
-export const replyIcon = () => icon(["M9 14L4 9l5 -5", "M4 9h10a6 6 0 0 1 6 6v5"]);
+export const followupsIcon = () => icon(["M4 6h16", "M4 12h10", "M4 18h7", "M17 15l3 3-3 3"]);
 
 /** A push pin: pin a session to the top of the home page. */
 /** A laptop: continue on the computer. */

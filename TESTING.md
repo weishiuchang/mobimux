@@ -95,9 +95,35 @@ agents, so no test costs money or touches the user's agents.
   it; a tap starts it with its prompt; a hold deletes it after a confirmation. The store's tests
   cover replacing by name, the limit, and labels following renames and deletions.
 - Continue on the computer: the row menu copies `tmux -L <test server> attach -t alpha`.
+- Follow-ups, on a test server with stand-in agents: Settings → Follow-ups lists the default
+  reviewers (Code, Performance, Document) and actions with a ⚙ each and no on/off switches; a
+  session's swipe-right sheet lists every reviewer and action with switches and ⚙ overrides, and
+  **Run enabled reviewers & actions now**; there is no Done button, so it closes by a tap outside
+  or Back. A ⚙ opens its options over the sheet, nearly as tall as Follow-ups, with the reviewer
+  prompt field filling it; changes apply as they are made, a value changed from the default is
+  marked "≠ default", and there are no Save or Use defaults buttons; tapping outside closes only
+  that options sheet and leaves Follow-ups open. Tapping a "≠ default" mark restores that reviewer
+  or action's defaults without toggling its switch. Switching on two reviewers starts them after
+  the stand-in's stop, four quiet seconds after it worked; a stop after a failure or interruption
+  starts them the same way, a question does not, and a session with Only when files changed starts none when the folder is unchanged. A session can switch on an action with no reviewers and run
+  it after the stop. Reviewer sessions nest under the parent agent's row (and a reviewer whose
+  parent ended stays visible at the top level, marked). The run page shows each reviewer's state
+  and reply; the completion notification opens it. Post-action tests use a temporary git
+  repository: branch creation, staging only the files changed while it worked, commit, and push of
+  only the current branch to a local bare remote (never `--all`); `-A`, force-with-lease, the shell
+  command and its timeout are covered. A guard test changes the folder while reviewers run and
+  checks that git/shell actions are skipped and the notification says why. Unit tests: a stop
+  triggers once with its baseline after the quiet period, a failed stop triggers too, a question
+  and a reviewer do not trigger, a session can switch on actions only, placeholders are expanded
+  and branch names sanitized, a repository baseline changes with files and stages them, and the
+  default prompts mention security, secrets and responsiveness.
 - Gestures, with touches sent through CDP: a swipe left shows the actions and stays open across a
-  tree update, a tap elsewhere closes them; a swipe right opens the chat with the composer
-  focused; a hold and drag onto a chip lights it, does not scroll the page, and gives the label.
+  tree update, a tap elsewhere closes them; a swipe right opens the session's Follow-ups sheet (a
+  reviewer session has none); a hold and drag onto a chip lights it, does not scroll the page, and
+  gives the label. In selection mode the bar has Label, Pin, Follow-up, End and ⋯; Archive is
+  under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides apply to every
+  selected agent session, reviewer sessions left out, and saves each one, replacing its own
+  overrides.
 - Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
   the back gesture leaves it, staying on the home page; a tap selects another without opening it;
   Label for two half-ticks a label one of them has and gives it to both; dragging a selected row

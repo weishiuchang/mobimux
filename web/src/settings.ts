@@ -10,6 +10,7 @@ import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, setTextPx, textPx } from "./textsize";
 import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
+import { renderFollowupSettings } from "./followups";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { gearIcon } from "./icons";
@@ -131,6 +132,7 @@ export function settingsView(root: HTMLElement): () => void {
   const promptsCard = h("section", { class: "card" });
   const suggestCard = h("section", { class: "card" });
   const stuckCard = h("section", { class: "card" });
+  const followupsCard = h("section", { class: "card" });
   const versionText = h("span", { class: "v" }, conn.version ?? "—");
 
   const page = h(
@@ -157,6 +159,7 @@ export function settingsView(root: HTMLElement): () => void {
     notifyCard,
     suggestCard,
     stuckCard,
+    followupsCard,
     promptsCard,
     lockCard,
     h(
@@ -557,6 +560,7 @@ export function settingsView(root: HTMLElement): () => void {
   renderPrompts();
   renderSuggest();
   renderStuck();
+  renderFollowupSettings(followupsCard);
   conn.send({ t: "auth_keys" });
   void load();
   const off = conn.on((m: ServerMsg) => {
@@ -564,6 +568,7 @@ export function settingsView(root: HTMLElement): () => void {
       renderPrompts();
       renderSuggest();
       renderStuck();
+      renderFollowupSettings(followupsCard);
     }
     if (m.t === "hello") {
       versionText.textContent = m.version;

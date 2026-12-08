@@ -452,9 +452,28 @@ pub struct Start<'a> {
     pub model: &'a str,
 }
 
+/// A session `create_on` started: its first pane's key.
+pub struct Created {
+    pub pane: String,
+}
+
 /// Starts an agent (or a shell) in a new session on the user's default tmux server, with its
 /// labels. Returns the new pane's key.
 pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
+    let server = Server {
+        socket: tmux::socket_dir(app.uid).join("default"),
+    };
+    Ok(create_on(app, &server, s, &[]).await?.pane)
+}
+
+/// Starts an agent (or a shell) on `server`, with extra tmux session options. Returns the new
+/// session and its first pane.
+pub async fn create_on(
+    app: &Arc<App>,
+    server: &Server,
+    s: &Start<'_>,
+    options: &[(&str, &str)],
+) -> Result<Created> {
     // `~/…` and relative folders are taken from the home folder, as the start sheet completes them.
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base = home.clone().unwrap_or_else(|| PathBuf::from("/"));
@@ -491,16 +510,17 @@ pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
         argv
     };
     let name = session_name(s.name, s.agent, &dir);
-    let server = Server {
-        socket: tmux::socket_dir(app.uid).join("default"),
-    };
-    let pane_id = server.new_owned_session(&name, &dir, &argv, &[]).await?;
+    let new = server
+        .new_owned_session(&name, &dir, &argv, options)
+        .await?;
     if !s.labels.is_empty() {
         app.store
             .set_session_labels(&session_key(&server.name(), &name), s.labels)?;
     }
     app.refresh.notify_one();
-    Ok(pane_key(&server, &pane_id))
+    Ok(Created {
+        pane: pane_key(server, &new.pane),
+    })
 }
 
 /// Archives the session holding the pane (off the home page's list until unarchived), or
@@ -652,7 +672,7 @@ pub async fn aside(
     );
     let at = at.to_string();
     let of = transcript.to_string_lossy();
-    let pane_id = rec
+    let new = rec
         .server
         .new_owned_session(
             &name,
@@ -666,7 +686,7 @@ pub async fn aside(
         )
         .await?;
     app.refresh.notify_one();
-    Ok(pane_key(&rec.server, &pane_id))
+    Ok(pane_key(&rec.server, &new.pane))
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -756,7 +776,7 @@ fn stamp() -> u64 {
 
 /// A tmux session name from the user's choice, or `<agent>-<folder>`, with only safe characters
 /// and a suffix that keeps it unique enough.
-fn session_name(wanted: &str, agent: &str, dir: &Path) -> String {
+pub(crate) fn session_name(wanted: &str, agent: &str, dir: &Path) -> String {
     let clean = |s: &str| clean_name(s, 32);
     let wanted = clean(wanted.trim());
     if !wanted.trim_matches('-').is_empty() {

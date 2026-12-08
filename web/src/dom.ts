@@ -4,15 +4,41 @@ type Child = Node | string | null | undefined | false;
 type Attrs = Record<string, string | boolean | number | ((e: Event) => void) | undefined>;
 
 /** A labelled on/off switch, the whole row tappable. `differs` marks a session's switch that is
- * not at the default from Settings. */
-export function switchRow(label: string, hint: string, on: boolean, disabled: boolean, change: (on: boolean) => void, differs = false): HTMLElement {
+ * not at the default from Settings; with `reset`, the mark is a button that puts it back. */
+export function switchRow(
+  label: string,
+  hint: string,
+  on: boolean,
+  disabled: boolean,
+  change: (on: boolean) => void,
+  differs = false,
+  reset?: () => void,
+): HTMLElement {
+  const mark = differs
+    ? reset
+      ? h(
+          "button",
+          {
+            type: "button",
+            class: "differs",
+            title: "Reset to the default from Settings",
+            onclick: (e: Event) => {
+              e.preventDefault();
+              e.stopPropagation();
+              reset();
+            },
+          },
+          "≠ default",
+        )
+      : h("span", { class: "differs", title: "Not the default from Settings" }, "≠ default")
+    : null;
   return h(
     "label",
     { class: `switch-row${disabled ? " off" : ""}` },
     h(
       "span",
       { class: "switch-text" },
-      h("div", null, label, differs ? h("span", { class: "differs", title: "Not the default from Settings" }, "≠ default") : null),
+      h("div", null, label, mark),
       hint ? h("div", { class: "hint" }, hint) : null,
     ),
     h("input", {

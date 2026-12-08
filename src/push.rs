@@ -42,8 +42,12 @@ const BODY_MAX: usize = 300;
 /// Who sends these pushes, for push services that want a contact (RFC 8292 `sub`).
 const CONTACT: &str = "https://github.com/weishiuchang/mobimux";
 
-/// The shell bell default for subscriptions written before the setting existed.
+/// Defaults for subscriptions written before the setting existed.
 fn default_bell() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -60,6 +64,10 @@ pub struct Prefs {
     /// existed get the default (on); an explicit off is kept.
     #[serde(default = "default_bell")]
     pub bell: bool,
+    /// A follow-up run's reviewers all finished. Subscriptions written before the setting existed
+    /// get the default (on); an explicit off is kept.
+    #[serde(default = "default_true")]
+    pub followups: bool,
 }
 
 impl Default for Prefs {
@@ -69,6 +77,7 @@ impl Default for Prefs {
             replies: false,
             stopped: false,
             bell: true,
+            followups: true,
         }
     }
 }
@@ -123,6 +132,8 @@ pub enum Kind {
     Bell,
     /// Queued prompts held back, or given up.
     Held,
+    /// A follow-up run's reviewers all finished.
+    Followup,
     Test,
 }
 
@@ -142,6 +153,8 @@ pub struct Note {
     /// For `Asking`: the prompt on screen, whose first and last options become the
     /// notification's buttons.
     pub dialog: Option<Dialog>,
+    /// Where a tap goes when it is not the pane's chat (a follow-up run).
+    pub url: Option<String>,
 }
 
 impl Note {
@@ -152,6 +165,7 @@ impl Note {
             Kind::Reply => p.replies,
             Kind::Stopped => p.stopped && !(self.repeats_reply && p.replies),
             Kind::Bell => p.bell,
+            Kind::Followup => p.followups,
             Kind::Test => true,
         }
     }
@@ -169,6 +183,7 @@ impl Note {
             "at": at,
             "answers": self.dialog.as_ref().map(answers),
             "sig": self.dialog.as_ref().map(|d| d.sig.as_str()),
+            "url": self.url,
         })
         .to_string()
     }
@@ -492,6 +507,7 @@ impl Push {
             agent: String::new(),
             repeats_reply: false,
             dialog: None,
+            url: None,
         };
         self.deliver(&sub, &note).await
     }
@@ -670,12 +686,14 @@ mod tests {
             replies: false,
             stopped: false,
             bell: false,
+            followups: false,
         };
         let chatty = Prefs {
             asking: true,
             replies: true,
             stopped: true,
             bell: true,
+            followups: true,
         };
         push.set_session_prefs(&end, "default/work", Some(quiet))
             .unwrap();
@@ -688,6 +706,7 @@ mod tests {
                 agent: "claude".into(),
                 repeats_reply: false,
                 dialog: None,
+                url: None,
             };
             let subs = push.lock();
             subs[0].wants(&note, session)
@@ -742,6 +761,7 @@ mod tests {
             agent: "claude".into(),
             repeats_reply: false,
             dialog: None,
+            url: None,
         };
         let request = web_push_native::WebPushBuilder::new(
             sub.endpoint.parse().unwrap(),
@@ -835,12 +855,14 @@ mod tests {
             agent: String::new(),
             repeats_reply,
             dialog: None,
+            url: None,
         };
         let all = Prefs {
             asking: true,
             replies: true,
             stopped: true,
             bell: true,
+            followups: true,
         };
         assert!(note(Kind::Asking, false).wanted_by(&Prefs::default()));
         assert!(!note(Kind::Reply, false).wanted_by(&Prefs::default()));
@@ -872,6 +894,7 @@ mod tests {
                 replies: false,
                 stopped: true,
                 bell: true,
+                followups: true,
             }
         );
         // An explicit off is not overwritten.

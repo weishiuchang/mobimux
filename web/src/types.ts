@@ -82,6 +82,83 @@ interface Win {
   panes: Pane[];
 }
 
+export interface FollowupReviewer {
+  id: string;
+  name: string;
+  agent: string;
+  /** Empty for the agent's own model. */
+  model: string;
+  prompt: string;
+}
+
+export interface FollowupActions {
+  branch: { name: string } | null;
+  add: { all: boolean } | null;
+  commit: { message: string } | null;
+  push: { force: boolean } | null;
+  shell: { command: string; timeout_secs: number } | null;
+}
+
+export interface FollowupReviewerView {
+  id: string;
+  name: string;
+  agent: string;
+  state: "starting" | "working" | "asking" | "idle" | "ended" | "failed";
+  pane: string | null;
+  reply: string | null;
+  error: string | null;
+}
+
+export interface FollowupActionResult {
+  action: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface FollowupConfig {
+  /** The reviewer prompts every session starts from. */
+  reviewers: FollowupReviewer[];
+  /** The action options every session starts from. */
+  actions: FollowupActions;
+}
+
+export interface ReviewerOverride {
+  enabled: boolean;
+  agent: string | null;
+  model: string | null;
+  prompt: string | null;
+}
+
+export interface ActionToggle<T> {
+  enabled: boolean;
+  options: T | null;
+}
+
+export interface SessionActions {
+  branch: ActionToggle<{ name: string }>;
+  add: ActionToggle<{ all: boolean }>;
+  commit: ActionToggle<{ message: string }>;
+  push: ActionToggle<{ force: boolean }>;
+  shell: ActionToggle<{ command: string; timeout_secs: number }>;
+}
+
+/** A session's own follow-up choices: on/off and overrides of the defaults. */
+export interface SessionFollowups {
+  reviewers: Record<string, ReviewerOverride>;
+  actions: SessionActions;
+  files_changed: boolean;
+}
+
+export interface FollowupRun {
+  id: string;
+  parent: string;
+  parent_name: string;
+  created: number;
+  state: "running" | "done";
+  reviewers: FollowupReviewerView[];
+  actions: FollowupActionResult[];
+}
+
 export interface Session {
   name: string;
   /** The key its labels, pins and per-device settings are kept under (`server/session`). */
@@ -96,6 +173,14 @@ export interface Session {
   archived: boolean;
   /** When its tmux session was created, in seconds since the epoch by the server's clock. */
   created: number;
+  /** For a reviewer: the parent session's key, when it is still running. */
+  parent: string | null;
+  /** For a reviewer: the parent pane it belongs under. */
+  parent_pane: string | null;
+  /** For a reviewer: its run and reviewer name. */
+  reviewer: { run: string; name: string } | null;
+  /** This session's follow-up choices: reviewers and actions on, and their overrides. */
+  followups: SessionFollowups;
   windows: Win[];
 }
 
@@ -121,6 +206,8 @@ export interface Tree {
   settings: Settings;
   /** Agents outside tmux, which another application runs: mobimux only reads them. */
   outside: OutsideAgent[];
+  /** Follow-up runs, newest first. */
+  followups: FollowupRun[];
 }
 
 export interface OutsideAgent {
@@ -144,6 +231,8 @@ export interface Settings {
   auto_fix: AutoFix;
   /** What the user starts often, each with one tap. */
   templates: Template[];
+  /** Follow-up defaults: reviewer prompts and action options for every session. */
+  followup_defaults: FollowupConfig;
 }
 
 /** A start the user saved. `session`, `prompt` and `model` are empty for none. */
@@ -470,4 +559,6 @@ export interface PushPrefs {
   stopped: boolean;
   /** A shell session's terminal rang the bell. */
   bell: boolean;
+  /** A follow-up run's reviewers all finished. */
+  followups: boolean;
 }

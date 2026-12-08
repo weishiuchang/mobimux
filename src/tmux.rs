@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -32,6 +33,10 @@ pub const ASIDE_SEEN_OPTION: &str = "@mobimux-aside-seen";
 /// The session user option that marks a session the user archived: off the home page's list
 /// until unarchived, and forgotten when the session ends.
 pub const ARCHIVED_OPTION: &str = "@mobimux-archived";
+/// The session user option holding this session's follow-up choices.
+pub const FOLLOWUPS_OPTION: &str = "@mobimux-followups";
+/// The session user option that marks a reviewer session and links it to its run and parent.
+pub const FOLLOWUP_OPTION: &str = "@mobimux-followup";
 /// The session hook slot that reports a terminal bell to mobimux. An array slot, so the user's
 /// own `alert-bell` hooks stay as they are.
 pub const BELL_HOOK: &str = "alert-bell[mobimux]";
@@ -40,6 +45,12 @@ pub const BELL_HOOK: &str = "alert-bell[mobimux]";
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Server {
     pub socket: PathBuf,
+}
+
+/// A session `new_owned_session` created: its first pane's id.
+#[derive(Clone, Debug)]
+pub struct NewSession {
+    pub pane: String,
 }
 
 /// One pane, with what `list-panes` reports about it.
@@ -69,6 +80,21 @@ pub struct PaneInfo {
     /// When the pane's window last had output, in whole seconds since the Unix epoch; `u64::MAX`
     /// when tmux did not say.
     pub activity: u64,
+    /// This session's follow-up choices: reviewers and actions on, and their overrides.
+    pub followups: crate::store::SessionFollowups,
+    /// Set when this is a reviewer session started by a follow-up run.
+    pub followup: Option<FollowupInfo>,
+}
+
+/// What a reviewer session's option says: the run, the reviewer, and the parent session/pane it
+/// belongs under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowupInfo {
+    pub run: String,
+    pub reviewer: String,
+    pub name: String,
+    pub parent: String,
+    pub parent_pane: String,
 }
 
 /// What an aside session's options say about it.
@@ -105,6 +131,8 @@ const PANE_FORMAT: &[&str] = &[
     "#{session_created}",
     "#{@mobimux-fit}",
     "#{pane_tty}",
+    "#{@mobimux-followups}",
+    "#{@mobimux-followup}",
 ];
 
 /// tmux's program file, found on `PATH` once rather than on every one of the many calls.
@@ -318,14 +346,14 @@ impl Server {
 
     /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with the
     /// session `options` given. Its window is sized by tmux until a page fits it to its screen
-    /// (`fit_window`). Returns the new pane's id.
+    /// (`fit_window`). Returns the new session's id and pane id.
     pub async fn new_owned_session(
         &self,
         name: &str,
         dir: &Path,
         argv: &[String],
         options: &[(&str, &str)],
-    ) -> Result<String> {
+    ) -> Result<NewSession> {
         let dir = dir.to_string_lossy();
         let mut args = vec![
             "new-session",
@@ -349,7 +377,9 @@ impl Server {
         for (option, value) in options {
             self.set_session_option(session, option, value).await?;
         }
-        Ok(pane.to_string())
+        Ok(NewSession {
+            pane: pane.to_string(),
+        })
     }
 
     /// Sets a session user option. Control characters become spaces, so the value reads back on
@@ -616,6 +646,8 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
         created: f[17].parse().unwrap_or(0),
         fitted: !f[18].is_empty(),
         pane_tty: f[19].to_string(),
+        followups: serde_json::from_str(f[20]).unwrap_or_default(),
+        followup: serde_json::from_str(f[21]).ok(),
     })
 }
 
@@ -656,6 +688,8 @@ mod tests {
             "1796420000",
             "",
             "/dev/ttys001",
+            "",
+            "",
         ]
         .join(&SEP.to_string());
         let p = parse_pane_line(&line).unwrap();

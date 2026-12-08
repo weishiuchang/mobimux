@@ -771,6 +771,19 @@ enum In {
     TemplateSave {
         template: crate::store::Template,
     },
+    /// Saves the follow-up defaults every session starts from.
+    FollowupDefaultsSave {
+        config: crate::store::FollowupConfig,
+    },
+    /// Saves a session's follow-up choices in its tmux options.
+    FollowupSessionSave {
+        pane: String,
+        config: crate::store::SessionFollowups,
+    },
+    /// Starts a session's follow-up now.
+    FollowupRun {
+        pane: String,
+    },
     TemplateDelete {
         name: String,
     },
@@ -1609,6 +1622,28 @@ async fn handle(
             stored(app, out, r).await
         }
         In::TemplateDelete { name } => stored(app, out, app.store.delete_template(&name)).await,
+        In::FollowupDefaultsSave { config } => {
+            let r = if config
+                .reviewers
+                .iter()
+                .any(|r| app.plugin(&r.agent).is_none())
+            {
+                Err(anyhow::anyhow!("A reviewer names an unknown agent"))
+            } else {
+                app.store.save_followup_defaults(&config)
+            };
+            stored(app, out, r).await
+        }
+        In::FollowupSessionSave { pane, config } => {
+            if let Err(e) = crate::followups::save_session(app, &pane, config).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::FollowupRun { pane } => {
+            if let Err(e) = crate::followups::run_now(app, &pane).await {
+                reply(failed(e)).await;
+            }
+        }
         In::Suggest { on } => stored(app, out, app.store.set_suggest(on)).await,
         In::SuggestCommand { agent, command } => {
             let r = if app.plugins.iter().any(|p| p.id() == agent) {

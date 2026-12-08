@@ -5,7 +5,7 @@ import { dialogView } from "./dialog";
 import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
-import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled, takeReply } from "./drafts";
+import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
 import { clearNotifications, PREF_ROWS, subscription, unsupported } from "./notifications";
@@ -2221,7 +2221,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (input.value) requestAnimationFrame(grow);
     if (takeFilled(pane)) toast("Review the text, then send it");
     // Opened to reply from the home page: the keyboard comes up at once.
-    if (takeReply(pane)) input.focus();
     // Shared from another app: its text after what was typed, its files attached.
     const shared = takeShared(pane);
     if (shared) {

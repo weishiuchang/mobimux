@@ -49,6 +49,282 @@ pub enum AutoFix {
     Auto,
 }
 
+/// The follow-up defaults every session starts from: reviewer prompts and action options.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FollowupConfig {
+    #[serde(default)]
+    pub reviewers: Vec<Reviewer>,
+    #[serde(default)]
+    pub actions: FollowupActions,
+}
+
+/// One reviewer a follow-up can start: its name, agent, model (empty for the agent's own), and
+/// prompt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reviewer {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub agent: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt: String,
+}
+
+/// What a follow-up does after all its reviewers finish. Each is absent until switched on for a
+/// session.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FollowupActions {
+    #[serde(default)]
+    pub branch: Option<BranchAction>,
+    #[serde(default)]
+    pub add: Option<AddAction>,
+    #[serde(default)]
+    pub commit: Option<CommitAction>,
+    #[serde(default)]
+    pub push: Option<PushAction>,
+    #[serde(default)]
+    pub shell: Option<ShellAction>,
+}
+
+impl FollowupActions {
+    pub fn any(&self) -> bool {
+        self.branch.is_some()
+            || self.add.is_some()
+            || self.commit.is_some()
+            || self.push.is_some()
+            || self.shell.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BranchAction {
+    #[serde(default = "default_branch_name")]
+    pub name: String,
+}
+
+impl Default for BranchAction {
+    fn default() -> Self {
+        BranchAction {
+            name: default_branch_name(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddAction {
+    /// `git add -A`, rather than only the files changed while the agent worked.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommitAction {
+    #[serde(default = "default_commit_message")]
+    pub message: String,
+}
+
+impl Default for CommitAction {
+    fn default() -> Self {
+        CommitAction {
+            message: default_commit_message(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PushAction {
+    /// Force with a lease, refusing when the remote moved.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShellAction {
+    pub command: String,
+    #[serde(default = "default_shell_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for ShellAction {
+    fn default() -> Self {
+        ShellAction {
+            command: String::new(),
+            timeout_secs: default_shell_timeout(),
+        }
+    }
+}
+
+/// A session's own follow-up choices: which reviewers and actions are on, and any settings that
+/// override the defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionFollowups {
+    #[serde(default)]
+    pub reviewers: BTreeMap<String, ReviewerOverride>,
+    #[serde(default)]
+    pub actions: SessionActions,
+    #[serde(default = "default_true")]
+    pub files_changed: bool,
+}
+
+impl Default for SessionFollowups {
+    fn default() -> Self {
+        SessionFollowups {
+            reviewers: BTreeMap::new(),
+            actions: SessionActions::default(),
+            files_changed: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewerOverride {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionActions {
+    #[serde(default)]
+    pub branch: ActionToggle<BranchAction>,
+    #[serde(default)]
+    pub add: ActionToggle<AddAction>,
+    #[serde(default)]
+    pub commit: ActionToggle<CommitAction>,
+    #[serde(default)]
+    pub push: ActionToggle<PushAction>,
+    #[serde(default)]
+    pub shell: ActionToggle<ShellAction>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionToggle<T> {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub options: Option<T>,
+}
+
+impl<T> Default for ActionToggle<T> {
+    fn default() -> Self {
+        ActionToggle {
+            enabled: false,
+            options: None,
+        }
+    }
+}
+
+/// The reviewers and actions a session's choices amount to, with the defaults filled in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EffectiveFollowups {
+    pub reviewers: Vec<Reviewer>,
+    pub actions: FollowupActions,
+    pub files_changed: bool,
+}
+
+impl SessionFollowups {
+    pub fn effective(&self, defaults: &FollowupConfig) -> EffectiveFollowups {
+        let reviewers = defaults
+            .reviewers
+            .iter()
+            .filter_map(|r| {
+                let over = self.reviewers.get(&r.id)?;
+                if !over.enabled {
+                    return None;
+                }
+                let mut reviewer = r.clone();
+                if let Some(agent) = &over.agent {
+                    reviewer.agent = agent.clone();
+                }
+                if let Some(model) = &over.model {
+                    reviewer.model = model.clone();
+                }
+                if let Some(prompt) = &over.prompt {
+                    reviewer.prompt = prompt.clone();
+                }
+                Some(reviewer)
+            })
+            .collect();
+        fn action<T: Clone + Default>(toggle: &ActionToggle<T>, default: &Option<T>) -> Option<T> {
+            if !toggle.enabled {
+                None
+            } else {
+                Some(
+                    toggle
+                        .options
+                        .clone()
+                        .or_else(|| default.clone())
+                        .unwrap_or_default(),
+                )
+            }
+        }
+        EffectiveFollowups {
+            reviewers,
+            actions: FollowupActions {
+                branch: action(&self.actions.branch, &defaults.actions.branch),
+                add: action(&self.actions.add, &defaults.actions.add),
+                commit: action(&self.actions.commit, &defaults.actions.commit),
+                push: action(&self.actions.push, &defaults.actions.push),
+                shell: action(&self.actions.shell, &defaults.actions.shell),
+            },
+            files_changed: self.files_changed,
+        }
+    }
+}
+
+fn default_branch_name() -> String {
+    "{session}-{date}".to_string()
+}
+
+fn default_commit_message() -> String {
+    "mobimux: follow-up for {session}".to_string()
+}
+
+fn default_shell_timeout() -> u64 {
+    600
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The reviewers and action options every session starts from.
+pub fn default_followups() -> FollowupConfig {
+    FollowupConfig {
+        reviewers: vec![
+            Reviewer {
+                id: "r0".into(),
+                name: "Code reviewer".into(),
+                agent: "pi".into(),
+                model: String::new(),
+                prompt: "Review the changes for correctness, regressions, security, and missing tests. Check for tokens, passwords, or other secrets that might be committed or are already checked in. Report findings with file and line references.".into(),
+            },
+            Reviewer {
+                id: "r1".into(),
+                name: "Performance reviewer".into(),
+                agent: "pi".into(),
+                model: String::new(),
+                prompt: "Review the changes for performance and responsiveness, including latency, unnecessary work, and scalability. Report findings with file and line references.".into(),
+            },
+            Reviewer {
+                id: "r2".into(),
+                name: "Document reviewer".into(),
+                agent: "pi".into(),
+                model: String::new(),
+                prompt: "Review the changes for documentation, comments, and user-facing text that should be updated. Report findings with file and line references.".into(),
+            },
+        ],
+        actions: FollowupActions::default(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// The user's own saved prompts; the defaults are merged in on read.
@@ -66,6 +342,9 @@ pub struct Settings {
     /// What the user starts often, each started with one tap.
     #[serde(default)]
     pub templates: Vec<Template>,
+    /// Follow-up defaults: reviewer prompts and action options for every session.
+    #[serde(default = "default_followups")]
+    pub followup_defaults: FollowupConfig,
 }
 
 impl Default for Settings {
@@ -76,6 +355,7 @@ impl Default for Settings {
             suggest: Suggest::default(),
             auto_fix: AutoFix::Prompt,
             templates: Vec::new(),
+            followup_defaults: default_followups(),
         }
     }
 }
@@ -136,6 +416,51 @@ fn merge_prompts(saved: &[String], off: &[String]) -> Vec<String> {
         }
     }
     prompts
+}
+
+/// Checks a follow-up configuration: reviewer names, agents, prompts and action options.
+pub fn validate_followups(config: &FollowupConfig) -> Result<()> {
+    if config.reviewers.is_empty() || config.reviewers.len() > 4 {
+        bail!("Follow-ups need 1 to 4 reviewers");
+    }
+    let mut ids = BTreeSet::new();
+    for r in &config.reviewers {
+        if r.name.trim().is_empty() || r.name.chars().count() > 40 {
+            bail!("Each reviewer needs a name of 1 to 40 characters");
+        }
+        if r.agent.trim().is_empty() {
+            bail!("Each reviewer needs an agent");
+        }
+        if r.prompt.chars().count() > 4000 {
+            bail!("A reviewer's prompt can be at most 4000 characters");
+        }
+        if !r.id.is_empty() && !ids.insert(r.id.clone()) {
+            bail!("Two reviewers have the same id");
+        }
+    }
+    validate_action_options(&config.actions)
+}
+
+/// Checks the options of the actions a session switched on.
+pub fn validate_action_options(actions: &FollowupActions) -> Result<()> {
+    if let Some(a) = &actions.branch
+        && (a.name.trim().is_empty() || a.name.chars().count() > 200)
+    {
+        bail!("A branch name needs 1 to 200 characters");
+    }
+    if let Some(a) = &actions.commit
+        && (a.message.trim().is_empty() || a.message.chars().count() > 500)
+    {
+        bail!("A commit message needs 1 to 500 characters");
+    }
+    if let Some(a) = &actions.shell
+        && (a.command.trim().is_empty()
+            || a.command.chars().count() > 4000
+            || !(1..=3600).contains(&a.timeout_secs))
+    {
+        bail!("A shell command needs 1 to 4000 characters and a timeout of 1 to 3600 seconds");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -558,6 +883,25 @@ impl Store {
         })
     }
 
+    /// Saves the follow-up defaults every session starts from.
+    pub fn save_followup_defaults(&self, config: &FollowupConfig) -> Result<()> {
+        validate_followups(config)?;
+        let mut config = config.clone();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for (i, r) in config.reviewers.iter_mut().enumerate() {
+            if r.id.is_empty() {
+                r.id = format!("r{nanos:x}{i}");
+            }
+            r.name = r.name.trim().to_string();
+        }
+        self.change(|d| {
+            d.settings.followup_defaults = config;
+            Ok(())
+        })
+    }
+
     pub fn set_suggest(&self, on: bool) -> Result<()> {
         self.change(|d| {
             d.settings.suggest.on = on;
@@ -721,7 +1065,7 @@ mod tests {
         let (s, dir) = store();
         let t = |name: &str, labels: &[&str]| Template {
             name: name.into(),
-            agent: "claude".into(),
+            agent: "pi".into(),
             dir: "/src/api ".into(),
             session: String::new(),
             labels: labels.iter().map(|l| l.to_string()).collect(),

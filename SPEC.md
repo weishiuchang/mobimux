@@ -90,6 +90,9 @@ It works on agents the user started by hand in plain tmux just as well as on one
   **instructions** for the agents started with it.
 - **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
   first prompt, started with one tap.
+- **Follow-up defaults**: the reviewer prompts and action options every session starts from.
+- **Follow-up run**: one execution of a session's enabled reviewers and actions: its reviewer
+  sessions, their states and replies, and the post-action results.
 
 ## Text size and zoom
 
@@ -213,7 +216,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     behind the row. **New** opens the start sheet filled in like it: its agent (or a shell, for
     another pane), its folder and its labels; a tap on one does it (End after a confirmation), a tap
     anywhere else closes them. The row stays open when the page updates.
-  - **Swipe right** (agents only): opens its chat with the keyboard up, to reply.
+  - **Swipe right** (agents only): opens its **Follow-ups** sheet (see Follow-ups). Reviewer
+    sessions have no swipe-right action.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
     rename the session, pick its labels, copy the folder path, **Continue on the computer** (as on
@@ -228,16 +232,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   a tap selects or unselects a row instead of opening it, and rows do not swipe. A bar takes the
   header's place, and the + button hides: ✕ (leave), how many sessions are selected, then each
   action as its icon over its name: **Label**, **Pin** (**Unpin** when all are pinned),
-  **Archive** (**Unarchive** when all are archived), **End**, and ⋯.
+  **Follow-up**, **End**, and ⋯.
   - **Label** picks labels for all of them: a label some have and others not starts half-ticked
     and, left so, stays as it is on each.
-  - **Pin** and **Archive** pin or archive every selected session (or, when all already are, take
-    it away).
+  - **Pin** pins or unpins every selected session (when all already are, it takes the pin away).
+  - **Follow-up** opens a sheet for every selected agent session: every reviewer and action has a
+    switch and a ⚙, and each applies to all of them (the hint says how many are on). The ⚙
+    replaces those sessions' own reviewer or action settings with the same values. Reviewer
+    sessions are left out. Changes are saved to each session as they are made. The sheet stays
+    open until dismissed; selection mode stays as it was.
   - **End** ends them all after one confirmation that names them (and those mobimux did not
     start).
-  - ⋯ offers **Select all shown**; for selected agents, **Send a prompt…** and **Reload
-    harness…**; and for one session, **Rename session**, **Copy folder path** and **Continue on
-    the computer**.
+  - ⋯ offers **Select all shown**, **Archive** (**Unarchive** when all are archived); for
+    selected agents, **Send a prompt…** and **Reload harness…**; and for one session, **Rename
+    session**, **Copy folder path** and **Continue on the computer**.
   - **Send a prompt…** opens a box for any prompt or command (such as `/compact`), with the saved
     prompts as chips under it that fill the box, to send as is or change. It names the agents it
     goes to, and sends to each: **When each finishes** (the default) queues it, as holding ➤ does,
@@ -247,9 +255,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     which run no agent that can reload), queues each agent's reload command, as the session page's
     Reload harness does.
   - A queue that refuses a prompt (it is full, or its agent changed) says so, naming the session.
-  - Selection mode ends after any of these actions or a drop, when the last row is unselected or
-    its sessions end, and on ✕ or the phone's back gesture. Two rows of one session count as that
-    session once; agent actions reach every selected agent row.
+  - Selection mode ends after Label, Pin, Archive, End or a drop, when the last row is
+    unselected or its sessions end, and on ✕ or the phone's back gesture. Two rows of one session
+    count as that session once; agent actions reach every selected agent row.
 - **A long press on an aside's row** offers to open it or delete it (ending its session), after a
   confirmation.
 - A large **+** button at the bottom right opens the start sheet, filled in with the program and
@@ -368,6 +376,77 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - The user can end any session from mobimux, after a confirmation. For a session mobimux did not
   start, the confirmation says so and that everything running in it stops. mobimux never ends a
   session on its own.
+
+## Follow-ups
+
+- **Follow-up defaults** live in Settings → **Follow-ups**, a card on the Settings page (not a
+  separate editor). It lists the reviewer prompts and the action options every session starts
+  from. There are no on/off switches here. A new setup has three reviewers:
+  - **Code reviewer**, whose prompt covers correctness, regressions, security, missing tests, and
+    tokens, passwords or other secrets that might be committed or are already checked in.
+  - **Performance reviewer**, whose prompt covers performance and responsiveness, including
+    latency, unnecessary work and scalability.
+  - **Document reviewer**, whose prompt covers documentation, comments and user-facing text.
+  Each reviewer's ⚙ changes its name, agent, model and prompt; a reviewer can be added or removed
+  (1–4). Each action's ⚙ changes its options, or removes it from the defaults. The defaults are
+  one list, not a set of recipes.
+- **Every agent session** has the same reviewers and actions available. Swipe right on a session
+  (reviewer sessions excepted) to open its **Follow-ups** sheet:
+  - **Only when files changed** (on by default): Review when agent has stopped AND there are file
+    changes.
+  - Every reviewer has a switch (off until the session switches it on) and a ⚙ to override its
+    agent, model or prompt for this session. Changes apply as they are made, and a value that
+    differs from the default is marked "≠ default"; tapping the mark puts the default back.
+  - Every action has a switch (off until the session switches it on) and a ⚙ to override its
+    options for this session, with the same immediate changes and "≠ default" mark, tappable to
+    put the default back.
+  - **Run enabled reviewers & actions now** starts the session's enabled reviewers and actions at once.
+  - The session's runs are listed, and open their pages.
+  Choices are kept in the tmux session, so they end with it; a new session starts with everything
+  off and the defaults unchanged. A reviewer or action switched on while the agent works takes
+  its files-changed baseline then.
+- **When it runs**: the same stop as a **When an agent stops** notification: after the agent has
+  worked, once it has been idle for 4 seconds, so a pause between tool calls does not count. A
+  question resets that, as it does for the notification; a stop after a failure or interruption
+  counts, and an agent already idle when mobimux starts does not until it works. With **Only when
+  files changed** on, the folder's git state must differ from when the agent started working
+  (HEAD, staged and unstaged changes, and untracked files); outside a git repository that condition
+  cannot be met. A run needs at least one reviewer or action switched on. A trigger while a run is already
+  active for the session is skipped, and each stop starts at most one run. Actions can run without
+  reviewers.
+- **Reviewers** are ordinary owned tmux sessions in the parent's folder, started with the agent,
+  model and prompt chosen for the session, plus the parent session, baseline commit and
+  changed-file list. They get no labels or label instructions from the parent. They are told to
+  review only: not to edit, commit, push or end their session. They are visible and interactive
+  like any other session, and they never trigger follow-ups themselves. On the home page they
+  nest under the agent that started them, in the same tree as subagents and background tasks; if
+  that parent session is gone, they remain at the top level marked as reviewers.
+- A **run** tracks each reviewer: starting, working, needs you, idle, ended, or failed. A reviewer
+  is done when it is idle after working, its session ends, or it fails. A reviewer's question still
+  raises the usual **Needs you** notification, and the run waits for it. When every reviewer is
+  done, mobimux runs the session's actions and sends one notification; the run page lists each
+  reviewer, its final reply, and the action results. Ending the parent session does not end its
+  reviewers, and the run still finishes and notifies.
+- **Post-actions**, in order, each optional: **git branch**, **git add**, **git commit**,
+  **git push**, then a **shell command**, then the notification. A failed step stops the later
+  ones. Each action's ⚙ offers its options:
+  - **git branch**: create and switch to the named branch first. The name may use `{session}`,
+    `{run}`, `{date}` and `{folder}`; it must be valid and unused.
+  - **git add**: stage the files changed while the agent worked. **-A** stages every change in the
+    folder, including changes from before this run. Staging a file also stages earlier unstaged
+    edits in that same file.
+  - **git commit**: commit what is staged with the configured message (the same placeholders).
+    Nothing staged is a no-op. Hooks and signing run as configured; mobimux never bypasses them.
+  - **git push**: push **only the current branch**, never all branches. Without a branch action it
+    uses the existing upstream. With one, it pushes the new branch to `origin` and sets its
+    upstream. **Force push (with lease)** is off by default and refuses when the remote moved.
+  - **Shell command**: run in the session's folder without a terminal, with path completion in
+    its editor and a timeout (default 10 minutes, 1–3600 seconds). Output is kept on the run page.
+- Post-actions are guarded: they run only when every reviewer finished idle, the parent is idle,
+  no other agent in the folder is working, and the repository is unchanged since the reviewers
+  started. A failed guard skips the actions and says why. Shell-only follow-ups do not need a git
+  repository, but still need the parent idle and the folder free of other working agents. A
+  mobimux restart never runs a follow-up's actions twice.
 
 ## Attaching to agents the user started
 
@@ -985,6 +1064,9 @@ An aside asks about one reply without steering the main conversation.
 - **What chats show** (see What chats show): the four switches, this device's default for every
   session. Under them, **Sessions with their own settings**, newest change first: each with what
   it shows and **Reset to default**.
+- **Follow-ups** (see Follow-ups): the defaults card, with each reviewer's name and ⚙ and each
+  action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
+  sheet.
 - **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
   hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
   commands**: each agent's command line, to change (Save) or put back (**Reset to default**),
@@ -997,16 +1079,16 @@ An aside asks about one reply without steering the main conversation.
   device.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
-- **Notifications**, on this phone: **Enable notifications?**, and under it four switches, the
+- **Notifications**, on this phone: **Enable notifications?**, and under it five switches, the
   defaults for the sessions they apply to: **When an agent needs you** (on by default), **Every
-  reply** (off), **When an agent stops** (off), and **When a shell rings the bell** (on), plus
-  **Send a test notification**. Under them, **Sessions with
+  reply** (off), **When an agent stops** (off), **When a shell rings the bell** (on), and **When
+  follow-up reviews finish** (on), plus **Send a test notification**. Under them, **Sessions with
   their own settings**: each with what it gets and **Reset to default**. Turning notifications on
   asks the phone's permission. Paused from the home page's bell, the switch is off and says so, and
   turning it on resumes them with the same settings. If notifications are blocked for the site, the
   card says where to allow them.
 - **A session's own notifications**, on its session page (not for subagents or agents outside
-  tmux): the same three switches, showing the defaults while it follows them ("This session
+  tmux): the same four switches, showing the defaults while it follows them ("This session
   follows the default from Settings"). Changing one gives the session its own settings, which
   stay when the defaults change; each switch that differs from the default is marked "≠ default".
   Settings lists the sessions with their own settings and can reset them. Per
@@ -1044,6 +1126,8 @@ An aside asks about one reply without steering the main conversation.
   attention. tmux reports the bell, so there is no shell integration and no command to name: the
   notification says the session rang, not which command or why. It is for shell sessions only,
   never an agent's terminal. The bell's notification opens that terminal.
+- **When follow-up reviews finish**: a follow-up run's reviewers are all done. It names the
+  session and opens the run page, with the reviewers' replies and the post-action results.
 - They arrive with the phone locked and mobimux closed, and without the private network: they go
   through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
   read them. Opening one needs the private network, as usual.
@@ -1312,9 +1396,10 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 ## Non-goals
 
-- Running agents on its own beyond the one corrective prompt Auto fix sends: re-prompting idle
-  agents, scheduled runs, autonomous loops, or orchestrating several agents. mobimux shows and
-  relays; the user drives.
+- Running agents on its own beyond the one corrective prompt Auto fix sends and the follow-up
+  runs a user switches on with their configured post-actions: re-prompting idle agents, scheduled
+  runs, autonomous loops, or orchestrating several agents. mobimux shows and relays; the user
+  drives.
 - Accounts for several people.
 - A file browser or editor.
 - Replacing tmux: no layouts, splitting, or window management beyond starting and ending

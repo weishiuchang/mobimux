@@ -157,12 +157,34 @@ pub async fn run(app: Arc<App>) {
                     .undo(&fix.key, fix.signature);
             }
         }
+        let followup_defaults = app.store.settings().followup_defaults;
+        let events = app
+            .followups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(&panes, &followup_defaults, Instant::now());
+        for event in events {
+            match event {
+                crate::followups::Event::Baseline { .. } => {
+                    crate::followups::capture_baseline(&app, event).await;
+                }
+                crate::followups::Event::Trigger { .. } => {
+                    if let crate::followups::Event::Trigger { pane, baseline } = event {
+                        let trigger = crate::followups::Trigger { pane, baseline };
+                        if let Err(e) = crate::followups::start_trigger(&app, trigger).await {
+                            tracing::warn!("starting follow-up: {e:#}");
+                        }
+                    }
+                }
+            }
+        }
         watch.observe(&app, &panes);
         crate::queue::run(&app, &panes);
         let tree = build_tree(&app, &panes, &outside);
         app.release_unviewed(&panes);
         app.forget_printed(&panes);
         app.set_panes(panes, outside);
+        crate::followups::update(&app, &app.panes(), unix_secs()).await;
         crate::bell::sync_hooks(&app).await;
         app.tree.send_if_modified(|current| {
             let changed = **current != tree;
@@ -729,6 +751,8 @@ pub struct Tree {
     settings: Settings,
     /// Agents outside tmux, to read only, oldest first.
     outside: Vec<TreeOutside>,
+    /// Follow-up runs, newest first.
+    followups: Vec<crate::followups::RunView>,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -742,6 +766,20 @@ struct TreeSession {
     name: String,
     /// The key its labels, pins and per-device settings are kept under (`store::session_key`).
     key: String,
+    /// tmux's session id, for matching reviewer sessions to their parent; not sent to the page.
+    #[serde(skip)]
+    id: String,
+    /// Set for a reviewer session: the parent session's key, when that session is still here.
+    parent: Option<String>,
+    /// The parent session id from the reviewer's option, used to resolve `parent`.
+    #[serde(skip)]
+    parent_id: Option<String>,
+    /// The parent pane the reviewer belongs under.
+    parent_pane: Option<String>,
+    /// Set for a reviewer session: its run and reviewer name.
+    reviewer: Option<ReviewerTag>,
+    /// This session's follow-up choices.
+    followups: crate::store::SessionFollowups,
     owned: bool,
     /// An aside nested under the conversation it was forked from (which is open), rather than
     /// shown on its own.
@@ -754,6 +792,12 @@ struct TreeSession {
     /// When the tmux session was created, in seconds since the epoch.
     created: u64,
     windows: Vec<TreeWindow>,
+}
+
+#[derive(Serialize, PartialEq)]
+struct ReviewerTag {
+    run: String,
+    name: String,
 }
 
 #[derive(Serialize, PartialEq)]
@@ -900,6 +944,7 @@ impl Tree {
             instructions: store.instructions(),
             settings: store.settings(),
             outside: Vec::new(),
+            followups: Vec::new(),
         }
     }
 }
@@ -943,6 +988,15 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
             let skey = session_key(&name, &rec.info.session_name);
             sessions.push(TreeSession {
                 name: rec.info.session_name.clone(),
+                id: rec.info.session_id.clone(),
+                parent: None,
+                parent_id: rec.info.followup.as_ref().map(|f| f.parent.clone()),
+                parent_pane: rec.info.followup.as_ref().map(|f| f.parent_pane.clone()),
+                reviewer: rec.info.followup.as_ref().map(|f| ReviewerTag {
+                    run: f.run.clone(),
+                    name: f.name.clone(),
+                }),
+                followups: rec.info.followups.clone(),
                 owned: rec.info.owned,
                 aside: rec
                     .info
@@ -990,6 +1044,25 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                 },
             });
     }
+    // Reviewers nest under the session that started them, by tmux session id (a rename keeps
+    // it). A reviewer whose parent is gone stays at the top level, marked, rather than vanishing.
+    let session_keys: std::collections::HashMap<(String, String), String> = servers
+        .iter()
+        .flat_map(|s| {
+            s.sessions
+                .iter()
+                .map(move |session| ((s.name.clone(), session.id.clone()), session.key.clone()))
+        })
+        .collect();
+    for server in &mut servers {
+        for session in &mut server.sessions {
+            if let Some(parent_id) = &session.parent_id {
+                session.parent = session_keys
+                    .get(&(server.name.clone(), parent_id.clone()))
+                    .cloned();
+            }
+        }
+    }
     let mut folders: Vec<String> = panes
         .values()
         .filter(|p| p.agent.is_some())
@@ -1030,6 +1103,11 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                 })
                 .collect()
         },
+        followups: app
+            .followups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view(),
     }
 }
 
@@ -1053,7 +1131,121 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Times, output_since};
+    use super::{State, Times, build_tree, output_since};
+    use crate::agents::Located;
+    use crate::app::{App, Net};
+    use crate::auth::Auth;
+    use crate::devices::Devices;
+    use crate::secure::Identity;
+    use crate::store::Store;
+    use crate::tmux::{FollowupInfo, PaneInfo, Server};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn reviewer_sessions_nest_under_the_agent_that_started_them() {
+        let dir = std::env::temp_dir().join(format!("mobimux-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: None,
+                relay: None,
+                identity: Identity::open(&dir).unwrap(),
+            },
+            Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(Auth::open(&dir)),
+            Devices::open(&dir),
+        );
+        let server = Server {
+            socket: crate::tmux::socket_dir(app.uid).join("default"),
+        };
+        let agent = |pane: &str, session: &str, followup: Option<FollowupInfo>| {
+            let rec = crate::monitor::PaneRec {
+                server: server.clone(),
+                info: PaneInfo {
+                    session_name: session.into(),
+                    session_id: if session == "api" {
+                        "$1".into()
+                    } else {
+                        "$2".into()
+                    },
+                    owned: true,
+                    window_index: 0,
+                    window_name: "w".into(),
+                    pane_index: 0,
+                    pane_id: pane.into(),
+                    pane_pid: 1,
+                    command: "claude".into(),
+                    path: "/tmp".into(),
+                    dead: false,
+                    archived: false,
+                    created: 0,
+                    fitted: false,
+                    pane_tty: String::new(),
+                    aside: None,
+                    activity: 0,
+                    followups: crate::store::SessionFollowups::default(),
+                    followup,
+                },
+                agent: Some(crate::monitor::AgentRec {
+                    plugin: app.plugins[0].clone(),
+                    process: (1, 1),
+                    located: Located::default(),
+                    state: State::Idle,
+                    dialog: None,
+                    preview: None,
+                    reply: None,
+                    failed: None,
+                    footer: Vec::new(),
+                    panel: None,
+                    cwd: Some("/tmp".into()),
+                    context: None,
+                    since: 0,
+                    active_since: 0,
+                    unread: false,
+                    progress: 0,
+                    looped: None,
+                    alert: None,
+                }),
+            };
+            (format!("default:{}", pane.trim_start_matches('%')), rec)
+        };
+        let (parent_key, parent) = agent("%1", "api", None);
+        let (reviewer_key, reviewer) = agent(
+            "%2",
+            "api-review",
+            Some(FollowupInfo {
+                run: "f1-1".into(),
+                reviewer: "r0".into(),
+                name: "Code reviewer".into(),
+                parent: "$1".into(),
+                parent_pane: parent_key.clone(),
+            }),
+        );
+        let panes = HashMap::from([(parent_key, parent), (reviewer_key, reviewer)]);
+        let tree = build_tree(&app, &panes, &HashMap::new());
+        assert_eq!(tree.settings.followup_defaults.reviewers.len(), 3);
+        let json = serde_json::to_value(&tree).unwrap();
+        assert_eq!(
+            json["settings"]["followup_defaults"]["reviewers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let sessions = &tree.servers[0].sessions;
+        let reviewer = sessions.iter().find(|s| s.name == "api-review").unwrap();
+        assert_eq!(reviewer.parent.as_deref(), Some("default/api"));
+        assert_eq!(reviewer.parent_pane.as_deref(), Some("default:1"));
+        assert_eq!(reviewer.reviewer.as_ref().unwrap().name, "Code reviewer");
+        let parent = sessions.iter().find(|s| s.name == "api").unwrap();
+        assert!(parent.parent.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn times(state: State, since: u64) -> Times {
         Times {
