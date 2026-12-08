@@ -105,7 +105,7 @@ pub struct Run {
     pub parent_name: String,
     pub parent_agent: String,
     pub parent_pane: String,
-    /// The folder the reviewers run in.
+    /// The session's project folder, where the reviewers and actions run.
     #[serde(default)]
     pub cwd: String,
     /// tmux server name and session id, stable across a rename.
@@ -684,7 +684,7 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
         parent_name: rec.info.session_name.clone(),
         parent_agent: agent.plugin.id().to_string(),
         parent_pane: trigger.pane.clone(),
-        cwd: rec.info.path.clone(),
+        cwd: cwd.to_string_lossy().into_owned(),
         server: rec.server.name(),
         parent_session_id: rec.info.session_id.clone(),
         created: now,
@@ -2133,6 +2133,73 @@ mod tests {
         );
         assert_eq!(reviewers[1].name, "Performance reviewer");
         assert_eq!(reviewers[1].state, Some(State::Working));
+    }
+
+    #[tokio::test]
+    async fn start_run_persists_the_project_folder_for_actions_and_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "mobimux-followups-start-run-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        let project = root.join("project");
+        let session_folder = root.join("session");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&session_folder).unwrap();
+        let app = App::new(
+            crate::app::Net {
+                allowed_hosts: Vec::new(),
+                allow_funnel: false,
+                listen: None,
+                relay: None,
+                identity: crate::secure::Identity::open(&state).unwrap(),
+            },
+            crate::store::Store::open(&state.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&state)),
+            crate::devices::Devices::open(&state),
+        );
+        let mut followups = SessionFollowups {
+            files_changed: false,
+            project_dir: project.to_string_lossy().into_owned(),
+            ..SessionFollowups::default()
+        };
+        followups.actions.shell.enabled = true;
+        followups.actions.shell.options = Some(store::ShellAction {
+            command: "pwd".into(),
+            timeout_secs: 1,
+        });
+        let mut rec = pane(State::Idle, None, followups, false);
+        rec.info.path = session_folder.to_string_lossy().into_owned();
+        app.set_panes(
+            HashMap::from([("default:1".to_string(), rec)]),
+            HashMap::new(),
+        );
+
+        start_run(
+            &app,
+            Trigger {
+                pane: "default:1".into(),
+                baseline: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let saved = Runs::open(&state.join("followups.json"));
+        assert_eq!(saved.saved.runs.len(), 1);
+        let run = &saved.saved.runs[0];
+        assert_eq!(run.cwd, project.to_string_lossy().as_ref());
+        assert_eq!(expand("{folder}", run, false), run.cwd);
+        assert_eq!(parent_guard(&app, run), Ok(project.clone()));
+        let results = run_actions(&app, run, true).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok, "{}", results[0].detail);
+        let actual_project = std::fs::canonicalize(&project).unwrap();
+        assert_eq!(results[0].detail, actual_project.to_string_lossy().as_ref());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

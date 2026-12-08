@@ -139,7 +139,11 @@ agents, so no test costs money or touches the user's agents.
   reviewer/action switches and **Run enabled reviewers & actions now**; `~/…` and absolute paths
   work, a missing folder is refused when enabling/running), then every reviewer and action with switches and ⚙
   overrides. Starting reviewers uses the project folder; baselines, changed-file lists, prompts
-  and git actions use it too. Clearing the folder switches the enabled reviewers/actions off. There is no Done button, so it closes by a tap outside or Back. A ⚙ opens its options over the sheet, nearly as tall as Follow-ups, with the reviewer
+  and git actions use it too. A run started where the project folder differs from the session's
+  own folder saves the project folder as its cwd, so its reviewers and AI remediation start there,
+  shell commands run there, branch and commit-message `{folder}` placeholders expand to it, and
+  the AI guard does not report a changed folder. Clearing the folder switches the enabled
+  reviewers/actions off. There is no Done button, so it closes by a tap outside or Back. A ⚙ opens its options over the sheet, nearly as tall as Follow-ups, with the reviewer
   prompt field filling it; changes apply as they are made, a value changed from the default is
   marked "≠ default", and there are no Save or Use defaults buttons; tapping outside closes only
   that options sheet and leaves Follow-ups open. Tapping a "≠ default" mark restores that reviewer

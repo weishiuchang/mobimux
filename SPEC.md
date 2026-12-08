@@ -463,9 +463,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   a session, overriding that session's folder, and the label editor's **Apply to sessions** button
   pushes it to every live session with the label. Users can override the session's folder
   afterward; later label edits do not. The folder is used for baselines, changed-file lists,
-  reviewer/remediation working folders and prompts, git actions, and the "folder free of other
-  working agents" guard. Reviewer sessions are tagged with their project folder, so remediation
-  only uses reviewers from the same project.
+  reviewer/remediation working folders and prompts, git actions, shell commands, `{folder}`
+  expansion, and the "folder free of other working agents" guard. Reviewer sessions are tagged
+  with their project folder, so remediation only uses reviewers from the same project.
 - **When it runs**: the same stop as a **When an agent stops** notification: after the agent has
   worked, once it has been idle for 4 seconds, so a pause between tool calls does not count. A
   question resets that, as it does for the notification; a stop after a failure or interruption
@@ -515,8 +515,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - **git push**: push **only the current branch**, never all branches. Without a branch action it
     uses the existing upstream. With one, it pushes the new branch to `origin` and sets its
     upstream. **Force push (with lease)** is off by default and refuses when the remote moved.
-  - **Shell command**: run in the session's folder without a terminal, with path completion in
-    its editor and a timeout (default 10 minutes, 1–3600 seconds). Output is kept on the run page.
+  - **Shell command**: run in the session's project folder without a terminal, with path completion
+    in its editor and a timeout (default 10 minutes, 1–3600 seconds). Output is kept on the run page.
 - Post-actions are guarded: they run only when every reviewer finished idle, the parent is idle,
   and no other agent in the folder is working. The repository must also be unchanged since the
   reviewers started before AI (or before the git steps without AI); its later changes are the

@@ -399,7 +399,7 @@ function editActionOptions<K extends ActionKey>(
     const input = h("input", { type: "text", value: (opts as OptionsFor["branch"]).name }) as HTMLInputElement;
     body.push(
       h("label", null, "Branch name", clearable(input)),
-      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder}. The branch must not exist yet."),
+      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder} (the session's project folder). The branch must not exist yet."),
     );
     input.addEventListener("input", () => {
       (opts as OptionsFor["branch"]).name = input.value;
@@ -417,7 +417,7 @@ function editActionOptions<K extends ActionKey>(
     const input = h("input", { type: "text", value: (opts as OptionsFor["commit"]).message }) as HTMLInputElement;
     body.push(
       h("label", null, "Commit message", clearable(input)),
-      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder}."),
+      h("p", { class: "hint" }, "Placeholders: {session}, {run}, {date}, {folder} (the session's project folder)."),
     );
     input.addEventListener("input", () => {
       (opts as OptionsFor["commit"]).message = input.value;
@@ -454,7 +454,7 @@ function editActionOptions<K extends ActionKey>(
       h("label", null, "Command", clearable(command)),
       completion.box,
       h("label", null, "Timeout (seconds)", timeout),
-      h("p", { class: "hint" }, "Runs in the session's folder after the git steps, without a terminal."),
+      h("p", { class: "hint" }, "Runs in the session's project folder after the git steps, without a terminal."),
     );
     command.addEventListener("input", () => {
       (opts as OptionsFor["shell"]).command = command.value;
