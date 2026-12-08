@@ -978,7 +978,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         { class: "switch-list" },
         ...VIEW_ROWS.filter((r) => !r.typed || !readOnly).map((r) => switchRow(r.label, r.hint, view[r.key], false, set(r.key), !!key && view[r.key] !== defaults[r.key])),
       ),
-      ...(key ? [h("button", { class: "wide own-reset", disabled: !own, onclick: () => (setSessionView(key, null), refreshView()) }, "Reset to default")] : []),
     );
   }
 
@@ -1053,11 +1052,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       head,
       h("p", { class: "hint" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
       h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k), shown[k] !== prefs[k]))),
-      h(
-        "button",
-        { class: "wide own-reset", disabled: !own, onclick: () => conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
-        "Reset to default",
-      ),
     );
   }
 

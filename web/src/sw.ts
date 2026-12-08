@@ -114,6 +114,8 @@ interface Pushed {
   title?: unknown;
   body?: unknown;
   pane?: unknown;
+  /** The agent's plugin id, or `shell` for a terminal bell: where a tap goes. */
+  agent?: unknown;
   sig?: unknown;
   at?: unknown;
   answers?: unknown;
@@ -122,6 +124,7 @@ interface Pushed {
 async function showMessage(m: Pushed) {
   const title = typeof m.title === "string" && m.title ? m.title : "mobimux";
   const pane = typeof m.pane === "string" ? m.pane : "";
+  const agent = typeof m.agent === "string" ? m.agent : "";
   // Someone with that session's chat or terminal on screen sees the message already.
   if (pane && (await onScreen(pane))) return;
   // A prompt's first and last options as buttons, answered without opening mobimux.
@@ -137,7 +140,11 @@ async function showMessage(m: Pushed) {
     tag: pane || "mobimux",
     renotify: true,
     timestamp: typeof m.at === "number" ? m.at : Date.now(),
-    data: { url: pane ? `/#/chat/${pane}` : "/", pane, sig: typeof m.sig === "string" ? m.sig : "" },
+    data: {
+      url: pane ? (agent === "shell" ? `/#/term/${pane}` : `/#/chat/${pane}`) : "/",
+      pane,
+      sig: typeof m.sig === "string" ? m.sig : "",
+    },
   } as NotificationOptions);
   await syncBadge();
 }

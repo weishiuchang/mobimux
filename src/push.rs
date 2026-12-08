@@ -42,6 +42,11 @@ const BODY_MAX: usize = 300;
 /// Who sends these pushes, for push services that want a contact (RFC 8292 `sub`).
 const CONTACT: &str = "https://github.com/weishiuchang/mobimux";
 
+/// The shell bell default for subscriptions written before the setting existed.
+fn default_bell() -> bool {
+    true
+}
+
 /// What a subscribed browser wants to be told about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
@@ -51,6 +56,10 @@ pub struct Prefs {
     pub replies: bool,
     /// An agent stopped working.
     pub stopped: bool,
+    /// A shell session's terminal rang the bell. Subscriptions written before the setting
+    /// existed get the default (on); an explicit off is kept.
+    #[serde(default = "default_bell")]
+    pub bell: bool,
 }
 
 impl Default for Prefs {
@@ -59,6 +68,7 @@ impl Default for Prefs {
             asking: true,
             replies: false,
             stopped: false,
+            bell: true,
         }
     }
 }
@@ -109,6 +119,8 @@ pub enum Kind {
     Asking,
     Reply,
     Stopped,
+    /// A shell session's terminal rang the bell.
+    Bell,
     /// Queued prompts held back, or given up.
     Held,
     Test,
@@ -139,6 +151,7 @@ impl Note {
             Kind::Asking | Kind::Held => p.asking,
             Kind::Reply => p.replies,
             Kind::Stopped => p.stopped && !(self.repeats_reply && p.replies),
+            Kind::Bell => p.bell,
             Kind::Test => true,
         }
     }
@@ -428,6 +441,14 @@ impl Push {
             })
     }
 
+    /// Whether any browser wants a shell bell from this session (`store::session_key`), unless
+    /// its notifications are paused. Tells the monitor to keep that session's bell hook.
+    pub fn wants_bell(&self, session: &str) -> bool {
+        self.lock()
+            .iter()
+            .any(|s| !s.paused && s.prefs_for(Some(session)).bell)
+    }
+
     /// Sends a note to every browser that wants it from its session (`store::session_key`), in
     /// the background.
     pub fn notify(self: &Arc<Self>, note: Note, session: Option<&str>) {
@@ -648,11 +669,13 @@ mod tests {
             asking: false,
             replies: false,
             stopped: false,
+            bell: false,
         };
         let chatty = Prefs {
             asking: true,
             replies: true,
             stopped: true,
+            bell: true,
         };
         push.set_session_prefs(&end, "default/work", Some(quiet))
             .unwrap();
@@ -817,6 +840,7 @@ mod tests {
             asking: true,
             replies: true,
             stopped: true,
+            bell: true,
         };
         assert!(note(Kind::Asking, false).wanted_by(&Prefs::default()));
         assert!(!note(Kind::Reply, false).wanted_by(&Prefs::default()));
@@ -828,6 +852,33 @@ mod tests {
         assert!(note(Kind::Stopped, true).wanted_by(&stops));
         assert!(!note(Kind::Stopped, true).wanted_by(&all));
         assert!(note(Kind::Stopped, false).wanted_by(&all));
+        assert!(note(Kind::Bell, false).wanted_by(&Prefs::default()));
+        assert!(note(Kind::Bell, false).wanted_by(&all));
+        assert!(note(Kind::Bell, false).wanted_by(&Prefs {
+            bell: true,
+            ..Prefs::default()
+        }));
+    }
+
+    #[test]
+    fn old_subscriptions_default_to_the_bell() {
+        // A push.json written before the bell setting existed: the default is on.
+        let prefs: Prefs =
+            serde_json::from_str(r#"{"asking":true,"replies":false,"stopped":true}"#).unwrap();
+        assert_eq!(
+            prefs,
+            Prefs {
+                asking: true,
+                replies: false,
+                stopped: true,
+                bell: true,
+            }
+        );
+        // An explicit off is not overwritten.
+        let off: Prefs =
+            serde_json::from_str(r#"{"asking":true,"replies":false,"stopped":true,"bell":false}"#)
+                .unwrap();
+        assert!(!off.bell);
     }
 
     #[test]

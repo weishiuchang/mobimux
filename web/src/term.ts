@@ -7,6 +7,9 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { conn } from "./conn";
 import { h, toast } from "./dom";
+import { gearIcon } from "./icons";
+import { clearNotifications } from "./notifications";
+import { openShellSettings, type ShellSize } from "./shellpage";
 import { renameSession, sessionOf } from "./tree";
 import type { ServerMsg, TermFrame, TermMeta } from "./types";
 import { Zoomer } from "./zoom";
@@ -37,15 +40,39 @@ export function termView(root: HTMLElement, pane: string): () => void {
 
   const title = h("div", { class: "title" }, "…");
   const subtitle = h("div", { class: "subtitle" }, "terminal");
+  /** The window's current size, for the shell settings' live X/Y. */
+  let termSize: ShellSize | null = null;
+  /** A size set by hand in the shell settings: a resize (the keyboard, rotation) does not fit over
+   * it. A pinch, Fit, or reopening the terminal returns to automatic fitting. */
+  let manualSize = false;
   /** Shown while the window is not this screen's size (another device set it): a tap takes it
    * back. */
   const fitBtn = h("button", { class: "icon fit-btn", hidden: true, title: "Fit the window to this screen", onclick: () => fitToScreen() }, "⤡ Fit");
+  const settingsBtn = h(
+    "button",
+    {
+      class: "icon settings-btn",
+      hidden: true,
+      title: "Shell session settings",
+      "aria-label": "Shell session settings",
+      onclick: () =>
+        openShellSettings(
+          pane,
+          () => termSize,
+          (cols, rows) => fitTo({ cols, rows }, true),
+          resetSize,
+          () => screenFit(FONT_SIZE),
+        ),
+    },
+    gearIcon(),
+  );
   const header = h(
     "header",
     null,
     h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = meta?.agent ? `#/chat/${pane}` : "#/") }, "‹"),
     h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && renameSession(pane, meta.session) }, title, subtitle),
     fitBtn,
+    settingsBtn,
     h("a", { class: "icon chat-link", hidden: true, title: "Chat", href: `#/chat/${pane}` }, "💬"),
   );
   const inner = h("div", { class: "term-inner" });
@@ -116,18 +143,37 @@ export function termView(root: HTMLElement, pane: string): () => void {
     })(),
   });
 
-  function cellSize() {
+  /** A cell's size in CSS pixels at font size `px`, measured as xterm measures it. */
+  function cellSizeFor(px: number) {
     const screen = inner.querySelector<HTMLElement>(".xterm-screen");
     if (!screen || term.cols === 0) return null;
     // A cell is as wide as the font's characters, measured as xterm does, over a run of them: the
     // screen's width is rounded to the pixel, so a width from it changes with the columns.
-    probe.style.fontSize = `${term.options.fontSize}px`;
-    return { w: probe.getBoundingClientRect().width / zoomer.scale / PROBE_CHARS, h: screen.offsetHeight / term.rows };
+    probe.style.fontSize = `${px}px`;
+    const w = probe.getBoundingClientRect().width / zoomer.scale / PROBE_CHARS;
+    if (px === (term.options.fontSize ?? FONT_SIZE)) {
+      return { w, h: screen.offsetHeight / term.rows };
+    }
+    // Another size: xterm's own character measurement, with the same class and font.
+    const measure = document.createElement("span");
+    measure.className = "xterm-char-measure-element";
+    measure.style.fontFamily = FONT_FAMILY;
+    measure.style.fontSize = `${px}px`;
+    measure.textContent = "W";
+    inner.append(measure);
+    const h = measure.getBoundingClientRect().height / zoomer.scale;
+    measure.remove();
+    return { w, h };
+  }
+
+  function cellSize() {
+    return cellSizeFor(term.options.fontSize ?? FONT_SIZE);
   }
 
   /** A pinch: the text size by the pinch's scale, then the window fitted to the screen at that
    * size. */
   function resizeText(scale: number) {
+    manualSize = false;
     const px = Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(fittedFont() * scale)));
     localStorage.setItem(FONT_KEY, String(px));
     term.options.fontSize = px;
@@ -140,24 +186,27 @@ export function termView(root: HTMLElement, pane: string): () => void {
     });
   }
 
-  /** The window size that fills this screen at its text size. */
-  function screenFit(): { cols: number; rows: number } | null {
-    const cell = cellSize();
+  /** The window size that fills this screen at text size `px` (the current size by default). */
+  function screenFit(px = term.options.fontSize ?? FONT_SIZE): { cols: number; rows: number } | null {
+    const cell = cellSizeFor(px);
     if (!cell || !meta) return null;
     // The room inside the terminal's own padding.
     const xterm = inner.querySelector<HTMLElement>(".xterm");
     const screen = inner.querySelector<HTMLElement>(".xterm-screen");
-    const padX = xterm && screen ? xterm.offsetWidth - screen.offsetWidth : 0;
-    const padY = xterm && screen ? xterm.offsetHeight - screen.offsetHeight : 0;
+    // A manually sized window can be larger than its box: then there is no padding, not negative
+    // padding (which would make the fit the size it already is).
+    const padX = xterm && screen ? Math.max(0, xterm.offsetWidth - screen.offsetWidth) : 0;
+    const padY = xterm && screen ? Math.max(0, xterm.offsetHeight - screen.offsetHeight) : 0;
     const cols = Math.floor((box.clientWidth - padX) / cell.w);
     const rows = Math.floor((box.clientHeight - padY) / cell.h);
     return cols > 0 && rows > 0 ? { cols, rows } : null;
   }
 
-  /** Asks for the pane's window to be resized to fill this screen at its text size. */
-  function fitToScreen() {
-    const fit = screenFit();
+  /** Asks for the pane's window to be resized to `fit`; `manual` keeps a resize from fitting over
+   * it until a pinch, Fit or reopening. */
+  function fitTo(fit: { cols: number; rows: number } | null, manual: boolean) {
     if (!fit) return;
+    manualSize = manual;
     conn.send({ t: "fit", pane, ...fit });
     // Judged again once the resize has had time to land, so Fit does not flash up meanwhile.
     fitBtn.hidden = true;
@@ -166,6 +215,28 @@ export function termView(root: HTMLElement, pane: string): () => void {
       settleTimer = 0;
       showFit();
     }, FIT_SETTLE_MS);
+  }
+
+  /** Asks for the pane's window to be resized to fill this screen at its text size. */
+  function fitToScreen() {
+    fitTo(screenFit(), false);
+  }
+
+  /** Puts back the default text size and the X/Y this screen fits at it, as before a pinch. */
+  function resetSize() {
+    manualSize = false;
+    localStorage.setItem(FONT_KEY, String(FONT_SIZE));
+    zoomer.opts.minScale = MIN_FONT / FONT_SIZE;
+    zoomer.reset();
+    if ((term.options.fontSize ?? FONT_SIZE) === FONT_SIZE) {
+      fitToScreen();
+      return;
+    }
+    term.options.fontSize = FONT_SIZE;
+    const drawn = term.onRender(() => {
+      drawn.dispose();
+      requestAnimationFrame(fitToScreen);
+    });
   }
 
   /** Offers Fit only while the window is not this screen's size. */
@@ -179,15 +250,20 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let fitTimer = 0;
   const onResize = () => {
     clearTimeout(fitTimer);
-    fitTimer = window.setTimeout(fitToScreen, 300);
+    fitTimer = window.setTimeout(() => {
+      if (manualSize) showFit();
+      else fitToScreen();
+    }, 300);
   };
   window.addEventListener("resize", onResize);
 
   function showMeta(m: TermMeta) {
     meta = m;
+    manualSize = false;
     title.textContent = m.agent?.title || m.session;
     subtitle.textContent = `${m.session} · terminal`;
     fitBtn.hidden = true;
+    settingsBtn.hidden = !!m.agent;
     term.options.fontSize = fittedFont();
     // Fitted again at the size a pinch ends on, so it can make the text smaller than fits now.
     zoomer.opts.minScale = MIN_FONT / fittedFont();
@@ -214,6 +290,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let cursorX = 0;
   let cursorY = 0;
   function showFrame(f: TermFrame) {
+    termSize = { cols: f.w, rows: f.h };
     const resized = f.w !== term.cols || f.h !== term.rows;
     if (resized) {
       term.resize(f.w, f.h);
@@ -247,12 +324,19 @@ export function termView(root: HTMLElement, pane: string): () => void {
       }
     }
     else if (m.t === "term.frame") showFrame(m);
+    else if (m.t === "term.clear" && m.pane === pane) {
+      // The server cleared tmux; clear this view's own screen and scrollback too.
+      term.reset();
+      term.clear();
+    }
     else if (m.t === "gone" && m.pane === pane) {
       toast("That pane has closed", "error");
       location.hash = "#/";
     }
   });
   conn.open({ t: "term", pane });
+  // Opening the terminal reads its bells, as opening a chat reads its messages.
+  clearNotifications(pane);
 
   return () => {
     off();

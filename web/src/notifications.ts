@@ -7,18 +7,32 @@ import { h, toast } from "./dom";
 import { bellIcon, bellOffIcon } from "./icons";
 import type { PushPrefs } from "./types";
 
-export const DEFAULT_PREFS: PushPrefs = { asking: true, replies: false, stopped: false };
+export const DEFAULT_PREFS: PushPrefs = { asking: true, replies: false, stopped: false, bell: true };
 
-/** The three kinds of notification: their switch's label and hint. */
+/** The agent notifications: their switch's label and hint. */
 export const PREF_ROWS: [keyof PushPrefs, string, string][] = [
   ["asking", "When an agent needs you", "A question or a permission prompt waits."],
   ["replies", "Every reply", "Each message an agent writes, even while it works on."],
   ["stopped", "When an agent stops", "It finished working, with its last message."],
 ];
 
-/** What a set of switches says, in a few words. */
-export function prefsSummary(p: PushPrefs): string {
-  const on = [p.asking ? "needs you" : "", p.replies ? "every reply" : "", p.stopped ? "stops" : ""].filter(Boolean);
+/** The shell-only notification. Kept apart from the agent rows: an agent session's ⚙ does not
+ * offer it, and a shell's does not offer the agent rows. */
+export const BELL_PREF_ROW: [keyof PushPrefs, string, string] = [
+  "bell",
+  "When a shell rings the bell",
+  "A shell session's terminal sent a bell (BEL).",
+];
+
+/** What a set of switches says, in a few words. A shell session only has the bell; an agent
+ * session only the agent rows. */
+export function prefsSummary(p: PushPrefs, kind: "agent" | "shell" | "all" = "all"): string {
+  const on = [
+    kind !== "shell" && p.asking ? "needs you" : "",
+    kind !== "shell" && p.replies ? "every reply" : "",
+    kind !== "shell" && p.stopped ? "stops" : "",
+    kind !== "agent" && p.bell ? "bell" : "",
+  ].filter(Boolean);
   return on.length ? on.join(", ") : "none";
 }
 

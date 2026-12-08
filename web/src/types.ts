@@ -57,6 +57,8 @@ export interface Pane {
   index: number;
   cmd: string;
   cwd: string;
+  /** A shell waiting at its prompt: Reset can reach it. */
+  at_prompt: boolean;
   agent?: Agent;
   /** Asides forked from this pane's conversation. */
   asides?: AsideRef[];
@@ -389,6 +391,8 @@ export type ServerMsg =
   | Status
   | TermMeta
   | TermFrame
+  /** Clear this terminal view's local screen and scrollback (a shell's Clear). */
+  | { t: "term.clear"; pane: string }
   | { t: "ack"; client: string; seq: number; ok: boolean; error: string | null }
   /** A prompt taken back; `typed` when it had reached the agent already. */
   | { t: "withdrawn"; client: string; seq: number; typed: boolean }
@@ -446,4 +450,6 @@ export interface PushPrefs {
   replies: boolean;
   /** An agent stopped working. */
   stopped: boolean;
+  /** A shell session's terminal rang the bell. */
+  bell: boolean;
 }

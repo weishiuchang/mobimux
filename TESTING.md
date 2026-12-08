@@ -175,10 +175,10 @@ agents, so no test costs money or touches the user's agents.
 - The session page's Chat card: text size (A+ grows the chat's text and every other page's); What to show follows the
   defaults (thinking and footer shown, tool calls and notes hidden; with notes off, a pi
   extension's note is not in the chat and Find does not match it). Turning tool calls on there
-  shows them at once, marks that switch "≠ default", turns Reset on, and says the session has its
-  own settings; after a reload it is still so, and another session's chat still hides them.
+  shows them at once, marks that switch "≠ default", and says the session has its own settings,
+  with no reset button; after a reload it is still so, and another session's chat still hides them.
   Changing the defaults in Settings leaves that session as it was; Settings lists it, newest
-  first, with what it shows; Reset (on either page) has it follow the defaults again. Renamed from
+  first, with what it shows, and its Reset has it follow the defaults again. Renamed from
   its menu, the session keeps its own. A subagent's chat follows its session's. A session's own
   notifications mark each switch that differs from the default the same way. Unit test: a pi `custom_message` shown is a note
   under its `customType`; one not shown is left out. Find, first of the actions, closes the page and
@@ -438,7 +438,19 @@ second card; `/settings` is a panel and adds
   phone (44×41, fewer columns than tmux's 80, `window-size` manual) with the screen inside the box;
   pinching in makes the text 9 px, remembered, and fits 74×74; leaving the page unsets
   `window-size`, and a terminal attached at 120×35 then gets 120×34; opened again it fits 74×74 at
-  the remembered size, and on leaving the attached terminal's size is back.
+  the remembered size, and on leaving the attached terminal's size is back. The shell's ⚙ shows
+  the same live size after a pinch; editing X or Y and Apply sets the window to those columns and
+  rows (clamped to 20–500 × 5–300), and the fields follow the next fit once they are no longer
+  being edited. The sheet shows the Default X/Y for this screen at the default text size; Reset
+  restores that text size and its X/Y. The ⚙ is absent from an agent's terminal.
+- Shell labels, through the UI: the shell ⚙'s Labels card lists the session's labels and Pick
+  labels opens the same picker as an agent's; a label added there appears on the home row and in
+  the label editor, and its instructions are not injected into the shell.
+- Shell actions, on a test tmux server: Clear empties the visible screen and the pane's history,
+  and the browser's own scrollback, and leaves a background `sleep` running; a shell running
+  `cat` sees no `^L`. There is no confirmation. Reset runs `reset` at the shell's prompt, with no
+  confirmation, and is disabled while a foreground `sleep` runs; the server also refuses a reset
+  sent while busy. A shell with a background job still allows Reset.
 - Fitting any terminal, on the test's own tmux servers: a shell mobimux did not start (100×40)
   opens fitted to a 412 px phone (44×41, `window-size` manual, marked `- -`); pinched apart, the
   text is 30 px (not a picture zoom) and the window 22×21; leaving gives it back (no mark, no own
@@ -514,12 +526,24 @@ second card; `/settings` is a panel and adds
   wrapped to record its calls in the page and the worker: a test notification sets 1, a second
   session's sets 2, opening the first's chat sets 1, closing the last clears it.
 - A session's own notifications, through the real push service: with the defaults on for stops,
-  the stand-in pi's chat menu shows them as followed with Reset off; turning off its stops gives
-  it its own settings (Reset on) and its next stop is not sent; Settings lists it with "needs
-  you" and Reset; after the reset the list is empty, its next stop is sent, and its menu follows
-  the defaults again. Unit test: a session's own settings over the defaults, kept when the
+  the stand-in pi's chat menu shows them as followed; turning off its stops gives it its own
+  settings, marked "≠ default", and its next stop is not sent; there is no reset button in that
+  menu. Settings lists it with "needs you" and Reset; after the reset the list is empty, its next
+  stop is sent, and its menu follows the defaults again. Unit test: a session's own settings over the defaults, kept when the
   defaults change, on subscribing again, over a restart and through a rename; reset; an empty
   session key refused.
+- Shell bells, on a test server with its own tmux socket directory and a private state folder:
+  Settings' fourth default, **When a shell rings the bell**, is on for a new subscription. It
+  installs the session's `alert-bell[mobimux]` hook (visible in `tmux show-hooks`) and records it
+  in `bell-hooks.json` (0600); `mobimux bell` sends the event to `bell.sock`, and a shell's BEL
+  reaches the subscribed browser as a notification whose tap opens `#/term/<pane>`. A device
+  showing that terminal gets none. The shell ⚙ follows the global default until changed and marks
+  a per-session difference, with no reset button; Settings lists and resets sessions with their
+  own settings. A per-session off removes the hook only when no browser wants bells. Pausing
+  notifications removes the hooks, and resuming restores them. An agent
+  session has no bell row and never gets the hook. Unit tests: an old `push.json` without the
+  field means bell on, an explicit off stays off; the hook command quotes paths and tmux formats;
+  the hook file is 0600 and removes itself when empty; events round-trip.
 
 ## Access and security
 

@@ -124,6 +124,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
 | `notify.rs` | which agent changes make a notification |
+| `bell.rs` | shell terminal bells: the tmux `alert-bell[mobimux]` hook, its remembered sessions and private socket, and the note it makes |
 | `printed.rs` | what a command sent from a chat prints on the agent's screen and the agent keeps nowhere |
 | `queue.rs` | prompts queued for when an agent finishes its turn |
 | `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
@@ -432,7 +433,9 @@ every page sees it.
   Its public half goes to pages in `hello.push_key`; browsers subscribe against it, so a new key
   ends every subscription (pages notice the key changed and treat notifications as off).
 - **Subscribers**: `<state folder>/push.json` (`0600`), each `{endpoint, p256dh, auth, prefs,
-  sessions}` with `prefs {asking, replies, stopped}` the defaults and `sessions` the sessions with
+  sessions}` with `prefs {asking, replies, stopped, bell}` the defaults (`bell`, the shell
+  terminal bell, defaults on; an old subscription with no such field gets it, an explicit off is
+  kept) and `sessions` the sessions with
   their own, by session key (`store::session_key`, `<server>/<session>`, as labels), at most 200
   (keys up to 300 bytes); at most 20 subscribers. A note is sent to each subscriber that is not
   `paused` (the home page's bell; settings kept) and whose settings for its session
@@ -454,10 +457,22 @@ every page sees it.
   baseline. Then: asking after not asking; a new last-reply hash (a reply); working, then idle for
   4 s (a stop), with the reply if it changed since the work began, otherwise the preview line;
   `repeats_reply` marks a stop whose reply was already sent, which subscribers to replies skip.
+- **Shell bells** (`bell.rs`): tmux's session-local `alert-bell[mobimux]` hook runs
+  `<mobimux> bell` with the tmux socket, session id and active pane; `mobimux bell` leaves the
+  event on `<state folder>/bell.sock` (a Unix datagram socket, `0600`), which the server reads and
+  turns into a `Kind::Bell` note for that session. `Push::wants_bell` decides whether any browser
+  wants it, so a hook exists only for a terminal session with no supported agent that a browser
+  wants bells from, unless notifications are paused; the monitor reconciles hooks after each scan
+  and after push setting changes. Hooks are remembered in `<state folder>/bell-hooks.json`
+  (`0600`, removed when empty) so they can be updated or removed after a restart. The hook is in
+  its own tmux array slot, leaving the user's other `alert-bell` hooks alone. Bell notes carry
+  `agent: "shell"`, so the worker opens the terminal rather than a chat, and `pane`, so a device
+  already showing that terminal skips it.
 - **Service worker**: `push` shows the notification with `tag` = pane and `renotify`, an avatar
   drawn on an `OffscreenCanvas` (the title's first letter on a colour from its hash, as a data
   URL), `badge-96.png` (white bubble on clear, for the status bar), and skips it when a visible
-  window shows that pane's chat, a subagent's, or its terminal. It asks each visible window its
+  window shows that pane's chat, a subagent's, or its terminal. A tap goes to `#/chat/<pane>`, or
+  to `#/term/<pane>` for a shell bell (`agent: "shell"`). It asks each visible window its
   route (`{t: "route"}` with a `MessageChannel` port; the page answers `location.hash`), since
   Chrome keeps a client's `url` at the page's first URL through hash changes; no answer in 500 ms
   falls back to that url. `notificationclick` focuses an open window and posts it `{t: "open",
@@ -1017,7 +1032,7 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   moves to the new key (`tree.ts`).
 - **Chat card and session actions** (`chat.ts`, `sessionpage.ts`): `chatControls` builds the Chat
   card's text size and switches once per opening of the page; the view switches redraw themselves
-  on each change, for their "≠ default" marks and Reset. `chat.meta.commands {clear, reload}`
+  on each change, for their "≠ default" marks. `chat.meta.commands {clear, reload}`
   comes from the plugin (`clear_command`, `reload_command`); the session page types clear with the
   ordinary prompt path and queues reload. **Find** walks the
   loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
@@ -1069,7 +1084,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   the whole width) before the zoom resets and the window is fitted once xterm has drawn at the new
   size. ⤡ Fit shows when a frame's size differs from the fit, judged once drawn and never within 1 s
   of asking for a fit (so it does not flash while one lands). Each frame shows the screen at scale
-  1 around the cursor, which matters only while the window is larger than the fit.
+  1 around the cursor, which matters only while the window is larger than the fit. The shell ⚙
+  shows the current X/Y and the default: the fit at the default 15 px, measured with xterm's own
+  character-measure element. Reset puts `mobimux.termFont` back to 15 and fits at that size once
+  xterm has drawn it. Clear
+  (`actions::clear_terminal`) clears tmux's history and writes ED2/ED3 to the pane's tty as output
+  (not input, so a running program sees no `^L`), then asks a shell at its prompt to redraw with
+  `C-l`; a broadcast (`App::terminal_clears`) tells every view of the pane to reset and clear its
+  own xterm scrollback.
   `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
 - **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
@@ -1221,7 +1243,8 @@ web/                 frontend (Vite)
                      textsize.ts, chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
                      text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
-                     sessionpage.ts, edits.ts (an edited prompt's note), usage.ts (context and tokens), zoom.ts
+                     sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels), edits.ts
+                     (an edited prompt's note), usage.ts (context and tokens), zoom.ts
                      (gestures), markdown.ts, diff.ts, dom.ts, types.ts, style.css,
                      theme-8bit.css
 ```

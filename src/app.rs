@@ -66,6 +66,10 @@ pub struct App {
     pub started: Instant,
     /// Notifications on the user's phones, unless their key could not be set up.
     pub push: Option<Arc<Push>>,
+    /// The tmux bell hooks mobimux has set, so they can be removed again.
+    pub bell_hooks: tokio::sync::Mutex<crate::bell::Hooks>,
+    /// Pane keys whose terminal views should clear their local scrollback now.
+    pub terminal_clears: tokio::sync::broadcast::Sender<String>,
     /// Passkeys and logins.
     pub auth: Arc<Auth>,
     /// Connections open now, and the last few that ended.
@@ -100,6 +104,8 @@ impl App {
         let hostname = hostname().unwrap_or_else(|| "localhost".into());
         let plugins = agents::registry();
         let (tree, _) = watch::channel(Arc::new(Tree::empty(&hostname, &plugins, &store)));
+        let bell_hooks = crate::bell::Hooks::open(&store);
+        let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
         Arc::new(App {
             uid,
             hostname,
@@ -127,6 +133,8 @@ impl App {
             identity,
             started: Instant::now(),
             push: push.map(Arc::new),
+            bell_hooks: tokio::sync::Mutex::new(bell_hooks),
+            terminal_clears,
             auth,
             devices,
         })

@@ -651,6 +651,14 @@ enum In {
         pane: String,
         data: String,
     },
+    /// A shell session's Clear: screen and scrollback, nothing running is touched.
+    ShellClear {
+        pane: String,
+    },
+    /// A shell session's Reset: the `reset` command at its prompt.
+    ShellReset {
+        pane: String,
+    },
     /// Interrupts the agent's turn (the chat's stop button).
     Interrupt {
         pane: String,
@@ -1275,10 +1283,12 @@ async fn handle(
                 })
             });
             push_reply(app, &reply, &endpoint, r).await;
+            app.refresh.notify_one();
         }
         In::PushPrefs { endpoint, prefs } => {
             let r = with_push(app).and_then(|p| p.set_prefs(&endpoint, prefs));
             push_reply(app, &reply, &endpoint, r).await;
+            app.refresh.notify_one();
         }
         In::PushSession {
             endpoint,
@@ -1287,14 +1297,17 @@ async fn handle(
         } => {
             let r = with_push(app).and_then(|p| p.set_session_prefs(&endpoint, &session, prefs));
             push_reply(app, &reply, &endpoint, r).await;
+            app.refresh.notify_one();
         }
         In::PushPause { endpoint, paused } => {
             let r = with_push(app).and_then(|p| p.set_paused(&endpoint, paused));
             push_reply(app, &reply, &endpoint, r).await;
+            app.refresh.notify_one();
         }
         In::PushUnsubscribe { endpoint } => {
             let r = with_push(app).and_then(|p| p.unsubscribe(&endpoint));
             push_reply(app, &reply, &endpoint, r).await;
+            app.refresh.notify_one();
         }
         In::PushGet { endpoint } => push_reply(app, &reply, &endpoint, Ok(())).await,
         // Handled by the page's channel itself.
@@ -1382,6 +1395,16 @@ async fn handle(
         }
         In::Keys { pane, data } => {
             if let Err(e) = actions::keys(app, &pane, &data).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::ShellClear { pane } => {
+            if let Err(e) = actions::clear_terminal(app, &pane).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::ShellReset { pane } => {
+            if let Err(e) = actions::reset_terminal(app, &pane).await {
                 reply(failed(e)).await;
             }
         }

@@ -536,6 +536,7 @@ mod tests {
                 fitted: false,
                 aside: None,
                 activity: 0,
+                pane_tty: String::new(),
             },
             agent: Some(AgentRec {
                 plugin: agents::registry()[0].clone(),

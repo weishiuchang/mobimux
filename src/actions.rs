@@ -363,6 +363,43 @@ pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {
         .await
 }
 
+/// Clears a terminal's visible screen and scrollback, leaving its shell and processes running.
+/// The clear sequences are written to the pane's terminal, not typed into it, so a running
+/// program does not echo a `^L`; a shell at its prompt is then asked to redraw it.
+pub async fn clear_terminal(app: &Arc<App>, key: &str) -> Result<()> {
+    use std::io::Write;
+    let rec = pane(app, key)?;
+    rec.server.clear_history(&rec.info.pane_id).await?;
+    if rec.info.pane_tty.starts_with("/dev/")
+        && let Ok(mut tty) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&rec.info.pane_tty)
+    {
+        let _ = tty.write_all(b"\x1b[H\x1b[2J\x1b[3J");
+    }
+    if rec.agent.is_none() && tmux::at_shell_prompt(&rec.info) {
+        rec.server.send_keys(&rec.info.pane_id, &["C-l"]).await?;
+    }
+    let _ = app
+        .terminal_clears
+        .send(pane_key(&rec.server, &rec.info.pane_id));
+    Ok(())
+}
+
+/// Runs `reset` at a shell's prompt, after cancelling whatever was typed there. Refuses while a
+/// command is in front, so the text goes to the shell and not to a running program.
+pub async fn reset_terminal(app: &Arc<App>, key: &str) -> Result<()> {
+    let rec = pane(app, key)?;
+    if rec.agent.is_some() || !tmux::at_shell_prompt(&rec.info) {
+        bail!("The shell is busy");
+    }
+    rec.server.send_keys(&rec.info.pane_id, &["C-c"]).await?;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rec.server.send_literal(&rec.info.pane_id, "reset").await?;
+    rec.server.send_keys(&rec.info.pane_id, &["Enter"]).await?;
+    Ok(())
+}
+
 /// Fits the pane's window to the browser's terminal size.
 pub async fn fit(app: &Arc<App>, key: &str, cols: u32, rows: u32) -> Result<()> {
     let rec = pane(app, key)?;

@@ -4,6 +4,7 @@ mod actions;
 mod agents;
 mod app;
 mod auth;
+mod bell;
 mod channel;
 mod complete;
 mod devices;
@@ -80,11 +81,43 @@ enum Command {
     /// Prints the public half of mobimux's relay key (made on first use), for the relay's
     /// HOST_KEY secret.
     RelayKey,
+    /// Internal: a tmux bell hook's message to the running mobimux.
+    #[command(hide = true)]
+    Bell {
+        /// The running server's bell socket.
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        /// The tmux server's socket path.
+        #[arg(long)]
+        server: String,
+        /// The tmux session id.
+        #[arg(long)]
+        session: String,
+        /// The pane that was active when the bell rang.
+        #[arg(long)]
+        pane: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    // A tmux hook: no logging, no state, and nothing to say if mobimux is not running.
+    if let Some(Command::Bell {
+        socket,
+        server,
+        session,
+        pane,
+    }) = &args.command
+    {
+        let event = bell::BellEvent {
+            server: server.into(),
+            session: session.clone(),
+            pane: pane.clone(),
+        };
+        let _ = bell::send(socket, &event);
+        return Ok(());
+    }
     // Before logging starts: the key alone on standard output, to pipe into `wrangler secret put`.
     if let Some(Command::RelayKey) = args.command {
         let state = store::Store::open_default();
@@ -111,7 +144,7 @@ async fn main() -> Result<()> {
         .context("the state file has no folder")?;
     match args.command {
         Some(Command::Enroll { url }) => return auth::enroll(&state_dir, url.as_deref()),
-        Some(Command::RelayKey) | None => {}
+        Some(Command::RelayKey) | Some(Command::Bell { .. }) | None => {}
     }
     if !args.bind.is_loopback() && !args.allow_plain_http {
         bail!(
@@ -152,7 +185,7 @@ async fn main() -> Result<()> {
     let devices = devices::Devices::open(&state_dir);
     tokio::spawn(auth::serve_control(
         auth.clone(),
-        state_dir,
+        state_dir.clone(),
         identity.public_text(),
         urls,
     ));
@@ -170,6 +203,7 @@ async fn main() -> Result<()> {
         auth.clone(),
         devices,
     );
+    tokio::spawn(bell::serve(app.clone(), state_dir));
     tokio::spawn(monitor::run(app.clone()));
     if let Some((r, key)) = relay {
         tokio::spawn(relay::run(app.clone(), r, key));

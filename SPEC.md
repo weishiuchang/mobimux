@@ -406,7 +406,8 @@ The real terminal of the pane, in the browser.
   held upright (the bar scrolls sideways only on a screen too narrow for that).
 - The header: back (‹), which returns to the agent's chat (or the home page, for a pane with no
   agent); the session's name, which a tap renames; **⤡ Fit** (see Fitting the terminal to the
-  screen); and 💬 to the agent's chat.
+  screen); ⚙ for a shell session (see Shell session settings); and 💬 to the agent's chat (for an
+  agent).
 - Several devices can view and type into the same pane at once.
 
 ### Fitting the terminal to the screen
@@ -427,6 +428,25 @@ Every terminal, an agent's or a shell's, whoever started its session, is fitted 
   gets its whole size back; with none, it keeps its size), its own `window-size` setting is back,
   and a pane mobimux zoomed is unzoomed. A window mobimux could not give back (it stopped while a
   page showed the terminal) is given back once it runs again.
+
+### Shell session settings
+
+A terminal with no supported agent is a shell session, and its ⚙ opens a sheet with:
+
+- **Terminal size**: the window's current columns × rows, kept up to date as pinching or fitting
+  changes it, with **Columns (X)** and **Rows (Y)** fields and **Apply size**. The fields follow the
+  current size until edited. Applying resizes the window to those columns and rows (20–500 by
+  5–300), as a temporary fit: a later pinch or reopen may fit it again, and leaving gives the
+  window back as above. The sheet also shows the **Default** X/Y: what this screen fits at the
+  default text size, before a pinch. **Reset** restores both that text size and its X/Y.
+- **Actions**: **Clear** empties the visible screen and its scrollback, including the browser's,
+  without typing into the shell, and leaves the shell and its processes running. **Reset** runs
+  the standard `reset` command at the shell's prompt, to restore a garbled terminal. It is
+  unavailable while the shell is busy with a command. Neither asks for confirmation.
+- **Notifications**: this device's **When a shell rings the bell** (see Notifications), following
+  the default from Settings until changed here.
+- **Labels**: the session's labels, with **Pick labels**. Labels group it with other sessions;
+  their instructions apply to agents, not shells.
 
 ## Chat mode
 
@@ -651,8 +671,8 @@ parts leave the chat at once and come back when shown.
 - **A session's own**, on its session page's Chat card: the same switches, showing the defaults
   while the session follows them ("This session follows the default from Settings"). Changing one
   gives the session its own settings (all four), which stay when the defaults change; each switch
-  that differs from the default is marked "≠ default", and **Reset to default** has the session
-  follow the defaults again. A subagent's chat follows its session's. Kept on that device only,
+  that differs from the default is marked "≠ default". Settings lists the sessions with their own
+  settings and can reset them. A subagent's chat follows its session's. Kept on that device only,
   for at most 200 sessions (past that, the one changed longest ago follows the defaults again);
   kept when the session is renamed from mobimux on that device. An agent outside tmux has no
   session: its Chat card's switches change the defaults, and say so.
@@ -948,9 +968,10 @@ An aside asks about one reply without steering the main conversation.
   nothing). Kept on the server, for every device.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
-- **Notifications**, on this phone: **Enable notifications?**, and under it three switches, the
-  default for every session: **When an agent needs you** (on by default), **Every reply** (off), and
-  **When an agent stops** (off), plus **Send a test notification**. Under them, **Sessions with
+- **Notifications**, on this phone: **Enable notifications?**, and under it four switches, the
+  defaults for the sessions they apply to: **When an agent needs you** (on by default), **Every
+  reply** (off), **When an agent stops** (off), and **When a shell rings the bell** (on), plus
+  **Send a test notification**. Under them, **Sessions with
   their own settings**: each with what it gets and **Reset to default**. Turning notifications on
   asks the phone's permission. Paused from the home page's bell, the switch is off and says so, and
   turning it on resumes them with the same settings. If notifications are blocked for the site, the
@@ -958,11 +979,13 @@ An aside asks about one reply without steering the main conversation.
 - **A session's own notifications**, on its session page (not for subagents or agents outside
   tmux): the same three switches, showing the defaults while it follows them ("This session
   follows the default from Settings"). Changing one gives the session its own settings, which
-  stay when the defaults change; each switch that differs from the default is marked "≠ default",
-  and **Reset to default** has it follow the defaults again. Per
+  stay when the defaults change; each switch that differs from the default is marked "≠ default".
+  Settings lists the sessions with their own settings and can reset them. Per
   phone, like the defaults; kept when the session is renamed and when notifications are turned on
   again on the same phone. With notifications off on the phone, the section says so and links to
   Settings.
+- **A shell session's own notifications**, on its ⚙ sheet: one switch, **When a shell rings the
+  bell**, with the same defaults, own-settings and per-phone behaviour.
 - **Passkey lock** (see Access and security): when to ask for the fingerprint again (**Once a
   day**, the default; **After 15 minutes away**; **Every time you open mobimux**), the passkeys,
   each named after the kind of device that made it ("Android phone", "Mac", "Windows computer",
@@ -986,13 +1009,17 @@ An aside asks about one reply without steering the main conversation.
 - **When an agent stops**: when an agent stays idle for a few seconds after working, with the
   turn's last reply, or what it did last if it wrote none. Whoever also gets every reply does not
   get the same reply twice.
+- **When a shell rings the bell**: a shell session's terminal sent a BEL, as terminals do for
+  attention. tmux reports the bell, so there is no shell integration and no command to name: the
+  notification says the session rang, not which command or why. It is for shell sessions only,
+  never an agent's terminal. The bell's notification opens that terminal.
 - They arrive with the phone locked and mobimux closed, and without the private network: they go
   through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
   read them. Opening one needs the private network, as usual.
 - Each session has one notification at a time: a newer message replaces it and alerts again.
-  Tapping it opens that chat; opening the chat clears it. None is shown on a device that has that
-  session's chat (or one of its subagents'), or its terminal, open on screen; other devices still
-  get it.
+  Tapping it opens that chat, or a shell bell's terminal; opening the chat or terminal clears it.
+  None is shown on a device that has that session's chat (or one of its subagents'), or its
+  terminal, open on screen; other devices still get it.
 - What mobimux finds when it starts is not news: only changes after that notify.
 - **Badge**: the installed app's icon shows how many mobimux notifications are on the device's
   screen, where the system shows such numbers (Windows, macOS, ChromeOS, iOS); it goes down as

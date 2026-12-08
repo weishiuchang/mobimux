@@ -128,6 +128,7 @@ pub async fn run(app: Arc<App>) {
         app.release_unviewed(&panes);
         app.forget_printed(&panes);
         app.set_panes(panes, outside);
+        crate::bell::sync_hooks(&app).await;
         app.tree.send_if_modified(|current| {
             let changed = **current != tree;
             if changed {
@@ -705,6 +706,8 @@ struct TreePane {
     index: u32,
     cmd: String,
     cwd: String,
+    /// The pane is a shell waiting at its prompt: the shell settings' Reset can reach it.
+    at_prompt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<TreeAgent>,
     /// Asides forked from this pane's conversation, shown nested under it.
@@ -907,6 +910,7 @@ fn build_tree(app: &App, panes: &HashMap<String, PaneRec>, outside: &Outside) ->
                 index: rec.info.pane_index,
                 cmd: rec.info.command.clone(),
                 cwd: rec.info.path.clone(),
+                at_prompt: rec.agent.is_none() && crate::tmux::at_shell_prompt(&rec.info),
                 agent: rec.agent.as_ref().map(TreeAgent::of),
                 asides: match (&rec.info.aside, rec.agent.as_ref()) {
                     (None, Some(a)) => a

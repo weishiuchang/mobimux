@@ -32,6 +32,9 @@ pub const ASIDE_SEEN_OPTION: &str = "@mobimux-aside-seen";
 /// The session user option that marks a session the user archived: off the home page's list
 /// until unarchived, and forgotten when the session ends.
 pub const ARCHIVED_OPTION: &str = "@mobimux-archived";
+/// The session hook slot that reports a terminal bell to mobimux. An array slot, so the user's
+/// own `alert-bell` hooks stay as they are.
+pub const BELL_HOOK: &str = "alert-bell[mobimux]";
 
 /// One tmux server, named by its socket.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -59,6 +62,8 @@ pub struct PaneInfo {
     pub created: u64,
     /// mobimux fitted the pane's window to a page's screen and has not given it back yet.
     pub fitted: bool,
+    /// The pane's terminal device, for asking which process group is in front.
+    pub pane_tty: String,
     /// Set when the session is an aside mobimux started.
     pub aside: Option<AsideInfo>,
     /// When the pane's window last had output, in whole seconds since the Unix epoch; `u64::MAX`
@@ -99,6 +104,7 @@ const PANE_FORMAT: &[&str] = &[
     "#{@mobimux-archived}",
     "#{session_created}",
     "#{@mobimux-fit}",
+    "#{pane_tty}",
 ];
 
 /// tmux's program file, found on `PATH` once rather than on every one of the many calls.
@@ -275,6 +281,11 @@ impl Server {
         Ok(())
     }
 
+    /// Clears the pane's scrollback history. The visible screen is left to the caller.
+    pub async fn clear_history(&self, pane: &str) -> Result<()> {
+        self.run(&["clear-history", "-t", pane]).await.map(drop)
+    }
+
     /// Sends named keys (tmux key names such as `Enter`, `Escape`, `BTab`, `C-c`).
     pub async fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<()> {
         let mut args = vec!["send-keys", "-t", pane];
@@ -356,6 +367,22 @@ impl Server {
     /// Takes a session user option away.
     pub async fn unset_session_option(&self, session: &str, option: &str) -> Result<()> {
         self.run(&["set-option", "-u", "-t", session, option])
+            .await
+            .map(drop)
+    }
+
+    /// Sets mobimux's bell hook on a session, leaving the user's other hooks alone. The hook runs
+    /// `shell_command` in the background; tmux stores the command as one argument.
+    pub async fn set_bell_hook(&self, session_id: &str, shell_command: &str) -> Result<()> {
+        let command = format!("run-shell -b \"{shell_command}\"");
+        self.run(&["set-hook", "-t", session_id, BELL_HOOK, &command])
+            .await
+            .map(drop)
+    }
+
+    /// Removes mobimux's bell hook from a session.
+    pub async fn unset_bell_hook(&self, session_id: &str) -> Result<()> {
+        self.run(&["set-hook", "-u", "-t", session_id, BELL_HOOK])
             .await
             .map(drop)
     }
@@ -488,6 +515,78 @@ pub struct Frame {
     pub cursor_visible: bool,
 }
 
+/// A shell's program name, as tmux reports it. A login shell's leading dash is ignored.
+pub fn is_shell_command(command: &str) -> bool {
+    let name = command
+        .trim()
+        .trim_start_matches('-')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "pdksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "xonsh"
+            | "elvish"
+            | "yash"
+            | "posh"
+            | "oil"
+            | "osh"
+            | "pwsh"
+            | "powershell"
+    )
+}
+
+/// Whether the pane's shell is the terminal's foreground process: a prompt rather than a command
+/// it started. Background jobs do not matter, because they are not the foreground group.
+pub fn at_shell_prompt(info: &PaneInfo) -> bool {
+    if !is_shell_command(&info.command) || info.pane_pid == 0 {
+        return false;
+    }
+    let Ok(pid) = i32::try_from(info.pane_pid).map(rustix::process::Pid::from_raw) else {
+        return false;
+    };
+    let Some(pid) = pid else {
+        return false;
+    };
+    let Ok(pgid) = rustix::process::getpgid(Some(pid)) else {
+        return false;
+    };
+    foreground_group(&info.pane_tty).is_some_and(|foreground| foreground == pgid.as_raw_pid())
+}
+
+/// The terminal's foreground process group, as `ps` reports it for the tty. `tcgetpgrp` on a
+/// freshly opened pty slave is refused on macOS (ENOTTY), while `ps` reads the same kernel value.
+fn foreground_group(tty: &str) -> Option<i32> {
+    let name = tty.strip_prefix("/dev/").unwrap_or(tty);
+    if name.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-t", name, "-o", "tpgid="])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn parse_pane_line(line: &str) -> Option<PaneInfo> {
     let f: Vec<&str> = line.split(SEP).collect();
     if f.len() != PANE_FORMAT.len() {
@@ -516,6 +615,7 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
         archived: f[16] == "1",
         created: f[17].parse().unwrap_or(0),
         fitted: !f[18].is_empty(),
+        pane_tty: f[19].to_string(),
     })
 }
 
@@ -555,6 +655,7 @@ mod tests {
             "1",
             "1796420000",
             "",
+            "/dev/ttys001",
         ]
         .join(&SEP.to_string());
         let p = parse_pane_line(&line).unwrap();
@@ -568,6 +669,17 @@ mod tests {
         assert!(p.archived);
         assert_eq!(p.created, 1_796_420_000);
         assert!(!p.fitted);
+        assert_eq!(p.pane_tty, "/dev/ttys001");
+    }
+
+    #[test]
+    fn recognises_shell_programs() {
+        for name in ["bash", "-zsh", "/opt/homebrew/bin/fish", "ksh", "pwsh"] {
+            assert!(is_shell_command(name), "{name}");
+        }
+        for name in ["vim", "node", "ssh", "tmux", ""] {
+            assert!(!is_shell_command(name), "{name}");
+        }
     }
 
     #[test]
@@ -585,6 +697,48 @@ mod tests {
         assert_eq!(mark.to_string(), "- largest");
         assert_eq!(FitMark::parse("- largest"), Some(mark));
         assert_eq!(FitMark::parse(""), None);
+    }
+
+    #[test]
+    fn a_shell_prompt_is_when_the_shell_is_the_foreground_process() {
+        struct KillServer(String);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["-L", &self.0, "kill-server"])
+                    .output();
+            }
+        }
+        let sock = format!("mobimux-test-{}", std::process::id());
+        let _ = std::process::Command::new("tmux")
+            .args(["-L", &sock, "kill-server"])
+            .output();
+        let server_guard = KillServer(sock.clone());
+        let ok = std::process::Command::new("tmux")
+            .args(["-L", &sock, "new-session", "-d", "-s", "probe", "sh"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let server = Server {
+            socket: socket_dir(rustix::process::getuid().as_raw()).join(&sock),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pane = rt.block_on(server.panes()).unwrap().remove(0);
+        assert!(at_shell_prompt(&pane), "at a prompt: {pane:?}");
+        rt.block_on(server.send_literal(&pane.pane_id, "sleep 20"))
+            .unwrap();
+        rt.block_on(server.send_keys(&pane.pane_id, &["Enter"]))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pane = rt.block_on(server.panes()).unwrap().remove(0);
+        assert!(!at_shell_prompt(&pane), "running sleep: {pane:?}");
+        rt.block_on(server.send_keys(&pane.pane_id, &["C-c"]))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let pane = rt.block_on(server.panes()).unwrap().remove(0);
+        assert!(at_shell_prompt(&pane), "back at a prompt: {pane:?}");
+        drop(server_guard);
     }
 
     #[test]

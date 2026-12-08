@@ -391,6 +391,7 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
     }
     let mut last: Option<crate::tmux::Frame> = None;
     let mut failures = 0;
+    let mut clears = app.terminal_clears.subscribe();
     loop {
         match rec.server.screen_frame(&rec.info.pane_id).await {
             Ok(frame) => {
@@ -413,7 +414,28 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
                 }
             }
         }
-        tokio::time::sleep(TERM_INTERVAL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(TERM_INTERVAL) => {}
+            cleared = clears.recv() => {
+                match cleared {
+                    Ok(k) if k == key => {
+                        // The page clears xterm; the next frame is a whole one, so its screen
+                        // comes back (with the shell's prompt redrawn, if it is at one).
+                        last = None;
+                        if out
+                            .send(json!({"t": "term.clear", "pane": key}).to_string())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 import { conn } from "./conn";
 import { shortKey } from "./devices";
 import { clearable, copyText, h, switchRow, toast } from "./dom";
-import { blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
+import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
@@ -338,6 +338,15 @@ export function settingsView(root: HTMLElement): () => void {
   let note = "";
   let busy = false;
 
+  /** Whether a session key is a terminal session with no supported agent (a shell). */
+  function isShell(key: string): boolean {
+    for (const server of currentTree()?.servers ?? []) {
+      const session = server.sessions.find((s) => s.key === key);
+      if (session) return session.windows.every((w) => w.panes.every((p) => !p.agent));
+    }
+    return false;
+  }
+
   function renderNotify() {
     const why = unsupported();
     const on = !!prefs && !paused;
@@ -364,8 +373,8 @@ export function settingsView(root: HTMLElement): () => void {
             h(
               "div",
               { class: "switch-sub" },
-              h("p", { class: "hint" }, "The default for every session. A session can have its own, in its ⚙ menu."),
-              ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
+              h("p", { class: "hint" }, "The defaults for the sessions they apply to. A session can have its own, in its ⚙ menu."),
+              ...[...PREF_ROWS, BELL_PREF_ROW].map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
             ),
             on && Object.keys(sessions).length
               ? h(
@@ -376,7 +385,12 @@ export function settingsView(root: HTMLElement): () => void {
                     h(
                       "div",
                       { class: "own-session" },
-                      h("span", { class: "own-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, prefsSummary(own))),
+                      h(
+                        "span",
+                        { class: "own-session-text" },
+                        h("div", null, sessionLabel(key)),
+                        h("div", { class: "hint" }, prefsSummary(own, isShell(key) ? "shell" : "agent")),
+                      ),
                       h(
                         "button",
                         { class: "own-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
