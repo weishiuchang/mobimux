@@ -13,6 +13,7 @@ import { openShellSettings, type ShellSize } from "./shellpage";
 import { renameSession, sessionOf } from "./tree";
 import type { ServerMsg, TermFrame, TermMeta } from "./types";
 import { Zoomer } from "./zoom";
+import { zoomLocked } from "./zoomlock";
 
 const FONT_SIZE = 15;
 const FONT_FAMILY = "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace";
@@ -173,6 +174,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
   /** A pinch: the text size by the pinch's scale, then the window fitted to the screen at that
    * size. */
   function resizeText(scale: number) {
+    if (zoomLocked()) return;
     manualSize = false;
     const px = Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(fittedFont() * scale)));
     localStorage.setItem(FONT_KEY, String(px));
@@ -224,6 +226,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
 
   /** Puts back the default text size and the X/Y this screen fits at it, as before a pinch. */
   function resetSize() {
+    if (zoomLocked()) return;
     manualSize = false;
     localStorage.setItem(FONT_KEY, String(FONT_SIZE));
     zoomer.opts.minScale = MIN_FONT / FONT_SIZE;

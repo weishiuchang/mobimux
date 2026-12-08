@@ -8,6 +8,7 @@
 // whole width. On a desktop, ctrl + wheel (a trackpad pinch) zooms and a sideways wheel pans.
 
 import { h } from "./dom";
+import { zoomLocked } from "./zoomlock";
 
 const MAX_SCALE = 5;
 const DOUBLE_TAP_MS = 300;
@@ -110,6 +111,7 @@ export class Zoomer {
   }
 
   private doubleTap(at: Point) {
+    if (zoomLocked()) return;
     const from = { scale: this.scale, x: this.x, y: this.y };
     const readable = this.readable();
     // At the readable scale: show the whole width. Anywhere else: back to readable, at the tap.
@@ -176,6 +178,11 @@ export class Zoomer {
       "touchstart",
       (e) => {
         if (e.touches.length >= 2) {
+          if (zoomLocked()) {
+            pinch = null;
+            single = null;
+            return;
+          }
           const { d, m } = two(e);
           pinch = { d0: d, m0: m, s0: this.scale, x0: this.x, y0: this.y };
           single = null;
@@ -192,6 +199,10 @@ export class Zoomer {
       "touchmove",
       (e) => {
         if (pinch && e.touches.length >= 2) {
+          if (zoomLocked()) {
+            pinch = null;
+            return;
+          }
           if (e.cancelable) e.preventDefault();
           const { d, m } = two(e);
           this.chosen = true;
@@ -230,7 +241,7 @@ export class Zoomer {
     this.box.addEventListener("touchend", (e) => {
       if (pinch && e.touches.length < 2) {
         pinch = null;
-        this.opts.onZoomEnd?.(this.scale);
+        if (!zoomLocked()) this.opts.onZoomEnd?.(this.scale);
       }
       if (e.touches.length === 0 && single && !single.moved && Date.now() - single.time < 250) {
         const now = Date.now();
@@ -249,6 +260,7 @@ export class Zoomer {
       "wheel",
       (e) => {
         if (e.ctrlKey) {
+          if (zoomLocked()) return;
           e.preventDefault();
           const at = this.local(e);
           const from = { scale: this.scale, x: this.x, y: this.y };

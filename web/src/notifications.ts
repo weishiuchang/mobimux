@@ -110,15 +110,17 @@ export async function disable(): Promise<void> {
 export function notifyBell(): { el: HTMLElement; stop: () => void } {
   const el = h("button", { class: "icon bell", hidden: true }) as HTMLButtonElement;
   let endpoint: string | null = null;
-  let state: "off" | "on" | "paused" = "off";
+  let state: "off" | "on" | "paused" | "unknown" = "unknown";
   let busy = false;
+  let lookSeq = 0;
   const LABELS = {
     on: "Notifications on: tap to pause them on this device",
     paused: "Notifications paused on this device: tap to resume",
     off: "Notifications off on this device: tap to turn them on",
+    unknown: "Checking this device's notifications",
   };
   function draw() {
-    el.hidden = conn.pushKey === undefined || unsupported() !== null;
+    el.hidden = state === "unknown" || conn.pushKey === undefined || unsupported() !== null;
     el.replaceChildren(state === "on" ? bellIcon() : bellOffIcon());
     el.title = LABELS[state];
     el.setAttribute("aria-label", LABELS[state]);
@@ -128,7 +130,12 @@ export function notifyBell(): { el: HTMLElement; stop: () => void } {
   }
   /** Finds this browser's subscription and asks the server what it gets. */
   async function look() {
-    endpoint = (await subscription().catch(() => null))?.endpoint ?? null;
+    const seq = ++lookSeq;
+    const sub = await subscription().catch(() => null);
+    if (seq !== lookSeq) return;
+    // hello has not arrived yet: wait for it rather than calling the bell off.
+    if (conn.pushKey === undefined) return;
+    endpoint = sub?.endpoint ?? null;
     if (endpoint) conn.send({ t: "push_get", endpoint });
     else state = "off";
     draw();
@@ -157,8 +164,12 @@ export function notifyBell(): { el: HTMLElement; stop: () => void } {
       state = !m.prefs ? "off" : m.paused ? "paused" : "on";
       draw();
     }
+    // hello's push key is stored before listeners run, so this lookup uses the new server.
+    if (m.t === "hello") void look();
   });
-  const offStatus = conn.onStatus(() => void look());
+  const offStatus = conn.onStatus((online) => {
+    if (online) void look();
+  });
   void look();
   return {
     el,

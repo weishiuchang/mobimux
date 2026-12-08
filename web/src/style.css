@@ -130,11 +130,26 @@ button.titles:active { background: var(--panel2); }
 ::highlight(find-now) { background-color: #ff9f1c; color: #000; }
 .menu-item:disabled { opacity: .45; }
 .fontbar {
-  flex: none; display: flex; align-items: center; justify-content: center; gap: 14px; padding: 6px;
+  flex: none; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 8px 14px; padding: 6px;
   background: var(--panel); border-bottom: 1px solid var(--line);
 }
 .fontbar button { min-width: 56px; min-height: 40px; padding: 4px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); font-size: 1.0625rem; font-weight: 600; }
+.fontbar button:disabled { opacity: .45; }
+.fontbar .lock-toggle { display: inline-flex; align-items: center; gap: 6px; }
+.fontbar .lock-toggle.on { border-color: var(--accent); color: var(--accent); }
 .font-size { min-width: 48px; text-align: center; color: var(--dim); font-size: 0.875rem; }
+/* Settings search: a field above the scrolling cards, then only the matching controls. */
+.settings-search {
+  flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.settings-search .ico { width: 20px; height: 20px; color: var(--dim); flex: none; }
+.settings-search input {
+  flex: 1; min-width: 0; min-height: 40px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit;
+}
+.settings-no-matches { margin: 4px 2px; }
+.search-stack, .search-section { display: flex; flex-direction: column; gap: 10px; }
 /* The update bar: across the top of every page, over anything open; the page moves down for it. */
 .update-banner {
   position: fixed; left: 0; right: 0; top: 0; z-index: 45; min-height: 44px;
@@ -145,7 +160,7 @@ button.titles:active { background: var(--panel2); }
 body.has-update #app, body.has-update .session-page, body.has-update .fullscreen { top: var(--update-h, 0px); }
 /* The bar takes the status bar's inset, so the header below it need not. */
 body.has-update header { padding-top: 6px; }
-.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); margin: 0 6px; }
+.dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--bad); margin: 0 6px; }
 .dot.online { background: var(--ok); }
 
 .state { font-size: 0.75rem; padding: 1px 7px; border-radius: 99px; background: var(--panel2); color: var(--dim); white-space: nowrap; }
@@ -166,8 +181,18 @@ body.has-update header { padding-top: 6px; }
 .group { margin-bottom: 14px; }
 .group.all { margin-top: 4px; }
 /* The sort in use, small, above the list. */
-.sort-line { display: flex; justify-content: flex-end; margin: 2px 0 -4px; }
-.sort-btn { min-height: 36px; padding: 0 10px; border: 0; border-radius: 18px; background: none; color: var(--dim); font-size: 0.875rem; font-weight: 600; cursor: pointer; }
+.sort-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 4px 8px 0; }
+.session-search { flex: 0 1 150px; width: 150px; min-width: 0; display: flex; }
+.session-search input {
+  flex: 1; min-width: 0; height: 36px; padding: 6px 10px; border-radius: 18px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.875rem;
+}
+.session-search input.searching {
+  border-color: var(--bad); color: var(--bad); font-weight: 700;
+  outline: 2px solid var(--bad); outline-offset: 1px;
+}
+.session-search input.searching::placeholder { color: var(--bad); opacity: .75; }
+.sort-btn { flex: none; min-height: 36px; padding: 0 10px; border: 0; border-radius: 18px; background: none; color: var(--dim); font-size: 0.875rem; font-weight: 600; cursor: pointer; }
 .sort-btn:active { background: var(--panel2); }
 .group-name {
   display: flex; align-items: center; gap: 8px; font-size: 0.8125rem; font-weight: 700; text-transform: uppercase;
@@ -456,6 +481,11 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .drawer-icon { width: 22px; text-align: center; flex: none; }
 .drawer-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer-count { color: var(--dim); font-size: 0.875rem; }
+.drawer-badge {
+  flex: none; min-width: 1.75em; padding: 2px 8px; border-radius: 999px; text-align: center;
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel2)); color: var(--text); font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+}
 .drawer-rule { border-top: 1px solid var(--line); margin: 8px 0; }
 
 /* ---- pages: status and settings ---- */
@@ -510,6 +540,28 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
   font: 1rem var(--mono); padding: 10px; border-radius: 10px; border: 1px solid var(--line);
   background: var(--bg); color: var(--text);
 }
+/* A model picker: the trigger opens a popup with a search field and the delivered models. */
+.model-picker { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.model-picker-button {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;
+  min-height: 44px; padding: 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font: 1rem var(--mono); text-align: left; cursor: pointer;
+}
+.model-picker-button:disabled { opacity: .45; }
+.model-picker-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-picker-chevron { flex: none; color: var(--dim); }
+.model-search-status { font-size: 0.75rem; color: var(--dim); }
+.model-list { display: flex; flex-direction: column; gap: 4px; max-height: 45dvh; overflow-y: auto; }
+.model-option {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); color: var(--text); text-align: left; cursor: pointer;
+}
+.model-option.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.model-option-name { font-family: var(--mono); overflow-wrap: anywhere; }
+.model-option-note { font-size: 0.75rem; color: var(--dim); }
+.model-picker-error { margin: 0; color: var(--bad); font-size: 0.875rem; }
+.model-picker-error:empty { display: none; }
 .size-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .notify-box, .labels-box { display: flex; flex-direction: column; gap: 10px; }
 .sheet-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
@@ -795,6 +847,12 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 /* The agent is working: three dots, like someone typing a reply. */
 .msg.typing { align-items: center; gap: 8px; }
 .msg.typing .bubble { width: auto; display: inline-flex; gap: 6px; padding: 12px 16px; }
+.msg.typing .typing-toggle { max-width: 100%; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.typing-dots { display: inline-flex; align-items: center; gap: 6px; }
+.typing-thinking {
+  min-width: 0; max-height: 40dvh; overflow-y: auto; white-space: pre-wrap;
+  font-family: var(--mono); font-size: 0.875rem;
+}
 .msg.typing .stop {
   flex: none; width: 38px; height: 38px; border-radius: 50%; border: 0; font-size: 14px; color: #fff; background: var(--bad);
 }

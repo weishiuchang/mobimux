@@ -125,11 +125,13 @@ class Conn {
         this.setIdentityChanged(false);
         sock.onClose(() => this.dropped(sock));
         const h = JSON.parse(new TextDecoder().decode(hello)) as ServerMsg & { t: "hello" };
-        this.setOnline(true);
         this.keepAlive();
+        // hello carries push_key: let listeners see it before connection-status listeners
+        // start asking about this browser's subscription.
         this.received(h);
         if (h.locked) this.lockOut();
         else this.entered(first.length > 0);
+        this.setOnline(true);
         // What came after the handshake, in order, once it has been dealt with.
         sock.listen((kind, body) => {
           if (kind === JSON_KIND) this.received(JSON.parse(new TextDecoder().decode(body)) as ServerMsg);

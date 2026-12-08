@@ -5,6 +5,7 @@
 import { conn } from "./conn";
 import { clearable, h, shortPath, toast } from "./dom";
 import { editLabel, leaveLabelEditor } from "./labels";
+import { pathCompletion } from "./pathcomplete";
 import { confirmSheet } from "./sheet";
 import { agentIcon, currentTree } from "./tree";
 import type { Pane, ServerMsg, Session, Tree } from "./types";
@@ -108,6 +109,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
   let built = false;
   let sessionList: HTMLElement | null = null;
   let filter: HTMLInputElement | null = null;
+  let stopCompletion: (() => void) | null = null;
 
   function build(t: Tree) {
     if (label !== null && !t.labels.includes(label)) {
@@ -119,6 +121,10 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     const text = h("textarea", { class: "instructions", rows: 8, maxlength: INSTRUCTIONS_MAX, placeholder: PLACEHOLDER }, label === null ? "" : (t.instructions[label] ?? ""));
     const count = h("span", { class: "hint count" });
     const counted = () => (count.textContent = `${text.value.length} / ${INSTRUCTIONS_MAX}`);
+    // A label can reach agents in different folders, so only paths that name a place on their own
+    // complete here, as in Send a prompt… to several agents.
+    const completion = pathCompletion(text, { rooted: true }, counted);
+    stopCompletion = completion.stop;
     text.addEventListener("input", counted);
     counted();
     filter = h("input", { type: "search", placeholder: "Find a session", autocapitalize: "off", spellcheck: "false", oninput: () => drawSessions(currentTree() ?? t) });
@@ -141,6 +147,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
           { class: "field" },
           h("span", { class: "field-head" }, "Instructions", count),
           clearable(text),
+          completion.box,
         ),
         h(
           "p",
@@ -260,5 +267,8 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     if (m.t === "tree") render();
   });
   render();
-  return off;
+  return () => {
+    off();
+    stopCompletion?.();
+  };
 }

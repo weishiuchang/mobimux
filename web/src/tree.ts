@@ -6,16 +6,19 @@
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
 import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
+import { connectionDot } from "./statusdot";
 import { openFollowups, openFollowupsFor } from "./followups";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
+import { matchesQuery } from "./textsearch";
 import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
 
 const OPEN_KEY = "mobimux.openGroups";
@@ -29,6 +32,7 @@ const SORT_KEY = "mobimux.sort";
 const LAST_START_KEY = "mobimux.lastStart";
 /** The model of the last session this device created for each agent; empty means the agent's own. */
 const MODELS_KEY = "mobimux.models";
+
 /** The group of agents outside tmux, collapsed until opened. */
 const OUTSIDE_GROUP = "outside";
 /** The group of panes that run no agent, collapsed until opened. */
@@ -346,7 +350,8 @@ function timed(tag: "span", cls: string, kind: string, since: number): HTMLEleme
 }
 
 export function treeView(root: HTMLElement): () => void {
-  const dot = h("span", { class: "dot" });
+  const connection = connectionDot();
+  const dot = connection.el;
   const bell = notifyBell();
   const host = h("div", { class: "subtitle host" });
   const header = h(
@@ -364,6 +369,24 @@ export function treeView(root: HTMLElement): () => void {
     h("a", { class: "icon", href: "#/settings", title: "Settings" }, "⚙"),
   );
   const bar = h("nav", { class: "label-bar", "aria-label": "Labels", hidden: true });
+  // Search and sort sit above the scrolling list, so typing does not rebuild the search field.
+  const searchInput = h("input", {
+    type: "search",
+    placeholder: "Search",
+    "aria-label": "Search sessions",
+    autocapitalize: "off",
+    spellcheck: "false",
+  }) as HTMLInputElement;
+  const sortBtn = h("button", { class: "sort-btn" });
+  const controls = h("div", { class: "sort-line", hidden: true }, h("div", { class: "session-search" }, clearable(searchInput)), sortBtn);
+  let sessionQuery = "";
+  const showSearchState = () => searchInput.classList.toggle("searching", sessionQuery.trim().length > 0);
+  searchInput.addEventListener("input", () => {
+    sessionQuery = searchInput.value;
+    showSearchState();
+    render();
+  });
+  showSearchState();
   const body = h("div", { class: "tree" });
   // The start sheet, filled in with what this device started last.
   const fab = h("button", { class: "fab", title: "Start an agent", "aria-label": "Start an agent", onclick: () => openNew() }, "+");
@@ -390,13 +413,20 @@ export function treeView(root: HTMLElement): () => void {
     selAct(crossIcon(), "End", () => endSelected(), "end").el,
     h("button", { class: "icon", title: "More", "aria-label": "More", onclick: () => selectMenu() }, "⋯"),
   );
-  root.append(header, selBar, bar, body, fab);
+  root.append(header, selBar, bar, controls, body, fab);
   /** A tree arrived while a finger was on a row: drawn once it lifts. */
   let waiting = false;
+
+  /** The text a session's card shows for the search's three fields. */
+  const cardText = (name: string, created: number, preview: string | null) =>
+    `${name}\n${created ? createdText(created, conn.serverNow()) : ""}\n${preview ?? ""}`;
+  const matchesCard = (name: string, created: number, preview: string | null) =>
+    matchesQuery(cardText(name, created, preview), sessionQuery);
 
   function render() {
     const t = latest;
     if (!t) {
+      controls.hidden = true;
       body.replaceChildren(h("div", { class: "empty" }, "Connecting…"));
       return;
     }
@@ -407,6 +437,9 @@ export function treeView(root: HTMLElement): () => void {
     waiting = false;
     const keys = new Set<string>();
     const label = chosenLabel(t.labels);
+    const anySessions =
+      t.servers.some((s) => s.sessions.some((session) => session.windows.some((w) => w.panes.length > 0))) ||
+      t.outside.length > 0;
     host.textContent = label === null ? t.host : `${t.host} · ${label === UNLABELLED ? "no label" : label}`;
     renderBar(t, label);
     const open = openGroups();
@@ -426,6 +459,7 @@ export function treeView(root: HTMLElement): () => void {
             if (pane.agent && !session.aside) agentsInTmux++;
             if (!shown(session, label)) continue;
             const name = paneLabel(session, win.index, pane);
+            if (!matchesCard(name, session.created, pane.agent?.preview ?? null)) continue;
             const where = manyServers ? server.name : null;
             if (session.archived) {
               if (pane.agent?.state === "asking") archivedAsking++;
@@ -436,16 +470,24 @@ export function treeView(root: HTMLElement): () => void {
       }
     }
     const sort = sortChoice();
-    const agents = listed(t, label, sort);
+    const agents = listed(t, label, sort).filter((l) => matchesCard(l.name, l.session.created, l.pane.agent.preview));
+    const outside = t.outside.filter((o) => matchesCard(o.name, 0, o.agent.preview));
     const row = (l: Listed) =>
       l.session.aside && l.pane.agent.dialog
         ? asideAsking(l.pane, l.pane.agent.dialog, l.name)
         : agentRow(l.pane, l.pane.agent, l.name, l.session, manyServers ? l.server : null);
     body.replaceChildren();
+    for (const o of t.outside) keys.add(o.key);
     const empty = !agentsInTmux && label === null && !t.outside.length;
+    updateSort(sort, anySessions);
+    const searching = sessionQuery.trim().length > 0;
+    if (searching && !agents.length && !others.length && !archived.length && !outside.length) {
+      body.append(h("div", { class: "empty" }, `No sessions match “${sessionQuery.trim()}”.`));
+      showSelection();
+      return;
+    }
     if (empty) body.append(welcome(t));
-    if ((agents.length || others.length) && !empty && !localStorage.getItem(TIP_KEY)) body.append(rowTip(t.labels.length > 0));
-    if (agents.length) body.append(sortLine(sort));
+    if (!searching && (agents.length || others.length) && !empty && !localStorage.getItem(TIP_KEY)) body.append(rowTip(t.labels.length > 0));
     // One list (by name, latest change or creation); or a section per group, by what needs the
     // user or by label.
     const section = (cls: string, name: string, rows: Listed[]) =>
@@ -501,7 +543,7 @@ export function treeView(root: HTMLElement): () => void {
       );
     }
     // Agents another application runs, outside tmux: listed last, collapsed, and never labelled.
-    if (label === null && t.outside.length) {
+    if (label === null && outside.length) {
       const outsideOpen = open.has(OUTSIDE_GROUP);
       body.append(
         h(
@@ -510,9 +552,9 @@ export function treeView(root: HTMLElement): () => void {
           h(
             "button",
             { class: "others-toggle outside-toggle", "aria-expanded": `${outsideOpen}`, onclick: () => (toggleGroup(OUTSIDE_GROUP), render()) },
-            `${outsideOpen ? "▾" : "▸"} Outside tmux (view only): ${t.outside.length}`,
+            `${outsideOpen ? "▾" : "▸"} Outside tmux (view only): ${outside.length}`,
           ),
-          ...(outsideOpen ? t.outside.map(outsideRow) : []),
+          ...(outsideOpen ? outside.map(outsideRow) : []),
         ),
       );
     }
@@ -755,9 +797,13 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
-  /** The sort in use, which a tap changes. */
-  function sortLine(sort: Sort): HTMLElement {
-    const choose = () =>
+  /** The sort in use, which a tap changes, and whether the search/sort row is needed. */
+  function updateSort(sort: Sort, show: boolean) {
+    controls.hidden = !show;
+    const name = SORTS.find((s) => s.id === sort)!.name;
+    sortBtn.textContent = `Sort: ${name} ▾`;
+    sortBtn.setAttribute("aria-label", `Sort: ${name}. Change`);
+    sortBtn.onclick = () =>
       menuSheet(
         "Sort agents by",
         SORTS.map((s) => ({
@@ -769,11 +815,6 @@ export function treeView(root: HTMLElement): () => void {
           },
         })),
       );
-    return h(
-      "div",
-      { class: "sort-line" },
-      h("button", { class: "sort-btn", "aria-label": `Sort: ${SORTS.find((s) => s.id === sort)!.name}. Change`, onclick: choose }, `Sort: ${SORTS.find((s) => s.id === sort)!.name} ▾`),
-    );
   }
 
   /** The label chips under the header: tap one to show only its sessions, hold one to rename
@@ -860,7 +901,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe an agent left to start another like it, pin, rename or end it, or right for follow-ups. Hold one to select several."),
+        h("p", null, "Swipe an agent left to rename or end it, or right for follow-ups. Hold one to select several."),
         h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
@@ -874,7 +915,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe an agent left to start another like it, pin, rename or end it, or right for follow-ups. Hold one to select several",
+        "Swipe an agent left to rename or end it, or right for follow-ups. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -975,27 +1016,12 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
-  /** Opens the start sheet filled in like a row's session: its agent (or a shell), in its folder,
-   * with its labels. */
-  function startLike(pane: Pane, session: Session) {
-    const agent = pane.agent?.kind ?? "shell";
-    if (agent !== "shell" && !latest?.agents.includes(agent)) return toast(`mobimux cannot start ${agent}`, "error");
-    openNew(undefined, { agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "", model: modelFor(agent) });
-  }
-
-  /** A session's row with its gestures: swipe left for its actions, right for follow-ups, hold
+  /** A session's row with its gestures: swipe left for rename and end, right for follow-ups, hold
    * to select it, drag onto a label chip. */
   function gestures(row: HTMLElement, pane: Pane, session: Session, followups: boolean): HTMLElement {
     return swipeRow(pane.key, row, {
       name: session.name,
       actions: [
-        { label: "New", icon: plusIcon(), kind: "new", run: () => startLike(pane, session) },
-        {
-          label: session.pinned ? "Unpin" : "Pin",
-          icon: pinIcon(),
-          kind: "pin",
-          run: () => conn.send({ t: "pin", pane: pane.key, on: !session.pinned }),
-        },
         { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
         { label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) },
       ],
@@ -1340,13 +1366,12 @@ export function treeView(root: HTMLElement): () => void {
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
     // The model depends on the agent: each harness offers its own, and the last one chosen for it.
-    const modelSel = h("select", { "aria-label": "Model" });
-    const modelRow = h("label", null, "Model", modelSel);
+    let modelTouched = false;
+    const models = modelSelect(() => (modelTouched = true));
+    const modelRow = h("label", null, "Model", models.el);
     let modelReq = 0;
     let modelWanted = "";
     let modelsReady = false;
-    let modelTouched = false;
-    modelSel.addEventListener("change", () => (modelTouched = true));
     function showInstructions() {
       const told = isShell() ? "" : instructionsOf(labels());
       instructionsNote.hidden = !told;
@@ -1364,24 +1389,19 @@ export function treeView(root: HTMLElement): () => void {
       modelWanted = first && from ? (from.model ?? "") : modelFor(agentSel.value);
       modelRow.hidden = shell;
       if (shell) {
-        modelSel.replaceChildren();
+        models.setModels([], "", { resetSearch: true });
+        models.setDisabled(true);
         return;
       }
-      modelSel.disabled = true;
-      modelSel.replaceChildren(h("option", { value: "" }, "Default (loading…)"));
+      models.setModels([], "", { defaultLabel: "Default (loading…)", resetSearch: true });
+      models.setDisabled(true);
       conn.send({ t: "models", agent: agentSel.value, req });
     }
     const offModels = conn.on((m: ServerMsg) => {
       if (m.t !== "models" || m.req !== modelReq || m.agent !== agentSel.value) return;
-      const wanted = modelTouched ? modelSel.value : modelWanted;
-      modelSel.replaceChildren(
-        h("option", { value: "" }, "Default"),
-        ...m.models.map((model) => h("option", { value: model }, model)),
-      );
-      // A template's model may have gone: keep it visible, so starting says why it cannot.
-      if (wanted && !m.models.includes(wanted)) modelSel.append(h("option", { value: wanted }, `${wanted} (not available)`));
-      modelSel.value = wanted;
-      modelSel.disabled = false;
+      const wanted = modelTouched ? models.value() : modelWanted;
+      models.setModels(m.models, wanted);
+      models.setDisabled(false);
       modelsReady = true;
     });
     function drawLabels() {
@@ -1416,7 +1436,7 @@ export function treeView(root: HTMLElement): () => void {
       session: name.value.trim(),
       labels: labels(),
       prompt: isShell() ? "" : prompt.value.trim(),
-      model: isShell() ? "" : modelsReady ? modelSel.value : modelWanted,
+      model: isShell() ? "" : modelsReady ? models.value() : modelWanted,
     });
     const saveTemplate = () => {
       const r = req();
@@ -1485,7 +1505,6 @@ export function treeView(root: HTMLElement): () => void {
   const offSettled = onRowSettled(() => {
     if (waiting) render();
   });
-  const offStatus = conn.onStatus((online) => dot.classList.toggle("online", online));
   // Times on the page count on between trees.
   const ticker = window.setInterval(() => {
     for (const el of body.querySelectorAll<HTMLElement>("[data-since]")) {
@@ -1496,7 +1515,7 @@ export function treeView(root: HTMLElement): () => void {
   return () => {
     off();
     offSettled();
-    offStatus();
+    connection.stop();
     bell.stop();
     clearInterval(ticker);
     window.removeEventListener("popstate", onPop);

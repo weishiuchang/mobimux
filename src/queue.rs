@@ -548,6 +548,7 @@ mod tests {
                 state,
                 dialog: None,
                 preview: None,
+                thinking: None,
                 reply: None,
                 failed: failed.map(str::to_string),
                 footer: Vec::new(),

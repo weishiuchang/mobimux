@@ -25,6 +25,7 @@ import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
 import { zoomBox } from "./zoom";
+import { zoomControl, zoomLocked } from "./zoomlock";
 
 /** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
  * stop. */
@@ -376,6 +377,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // The agent is working: its typing dots, with its interrupt beside them. mobimux presses the
   // agent's Esc once, so the button rests until the agent stops (or mobimux gives up waiting).
   let stopTimer = 0;
+  /** The latest thinking in the loaded conversation, for the typing bubble's expansion. */
+  let latestThinking: string | null = null;
+  let typingOpen = false;
   const stopReady = () => {
     clearTimeout(stopTimer);
     stopBtn.disabled = false;
@@ -394,12 +398,52 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     },
     "■",
   );
+  const typingDots = h(
+    "span",
+    { class: "typing-dots" },
+    h("span", { class: "tdot" }),
+    h("span", { class: "tdot" }),
+    h("span", { class: "tdot" }),
+  );
+  const typingText = h("span", { class: "typing-thinking", hidden: true });
+  const typingToggle = h(
+    "button",
+    {
+      type: "button",
+      class: "bubble typing-toggle",
+      "aria-expanded": "false",
+      onclick: (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        typingOpen = !typingOpen;
+        renderTyping();
+      },
+    },
+    typingDots,
+    typingText,
+  );
   const typing = h(
     "div",
     { class: "msg agent typing", hidden: true, "aria-label": "The agent is working" },
-    h("div", { class: "bubble" }, h("span", { class: "tdot" }), h("span", { class: "tdot" }), h("span", { class: "tdot" })),
+    typingToggle,
     readOnly ? "" : stopBtn,
   );
+  /** The latest thinking for this chat: loaded events for a subagent, else those or the monitor's
+   * excerpt for the main conversation. */
+  function thinkingNow(): string | null {
+    if (sub) return latestThinking;
+    return latestThinking ?? meta?.agent?.thinking ?? null;
+  }
+  function renderTyping() {
+    typingToggle.setAttribute("aria-expanded", String(typingOpen));
+    const label = typingOpen ? "Hide latest thinking" : "Show latest thinking";
+    typingToggle.title = label;
+    typingToggle.setAttribute("aria-label", label);
+    typingDots.hidden = typingOpen;
+    typingText.hidden = !typingOpen;
+    if (typingOpen) typingText.textContent = thinkingNow() ?? "No thinking yet.";
+  }
+  renderTyping();
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
   const queueBox = h("div", { class: "pending queue", hidden: true });
   const scroller = h("div", { class: "chat" }, earlier, emptyNote, list, screenBox, pendingBox, typing, queueBox);
@@ -995,10 +1039,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       h(
         "div",
         { class: "fontbar inline" },
-        h("button", { title: "Smaller text", onclick: () => setSize(textPx() - 1) }, "A−"),
+        zoomControl(h("button", { title: "Smaller text", onclick: () => setSize(textPx() - 1) }, "A−")),
         size,
-        h("button", { title: "Larger text", onclick: () => setSize(textPx() + 1) }, "A+"),
-        h("button", { title: `Default size (${DEFAULT_TEXT}px)`, onclick: () => setSize(DEFAULT_TEXT) }, "Reset"),
+        zoomControl(h("button", { title: "Larger text", onclick: () => setSize(textPx() + 1) }, "A+")),
+        zoomControl(h("button", { title: `Default size (${DEFAULT_TEXT}px)`, onclick: () => setSize(DEFAULT_TEXT) }, "Reset")),
       ),
       h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
       h("h3", { class: "sheet-sub" }, "What to show"),
@@ -1166,11 +1210,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (ev.k === "user") said.set(index, ev.text);
     else if (ev.k === "answer") said.set(index, ev.answers.flatMap((a) => [a.answer, a.note ?? ""]).join("\n"));
   };
+  /** The last non-empty thinking in `events`. */
+  function noteThinking(events: Ev[]) {
+    for (const ev of events) if (ev.k === "thinking" && ev.text.trim()) latestThinking = ev.text;
+  }
   /** Where a prompt sent now will show up: at the conversation's next index or later. Unknown
    * before the conversation has loaded, and in a subagent's (whose indices are its own). */
   const sentAfter = () => (loaded && !sub ? next : undefined);
 
   function reset(start: number, events: Ev[], lead: { index: number; text: string } | null) {
+    latestThinking = null;
+    noteThinking(events);
     list.replaceChildren();
     cards.clear();
     orphanResults.clear();
@@ -1198,11 +1248,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderPrinted();
     showEmpty();
     showEnd(false);
+    renderTyping();
     if (!readOnly) markSeen();
   }
 
   function append(events: Ev[]) {
     const stick = following();
+    noteThinking(events);
     for (const ev of events) {
       hear(ev, next);
       tail.add(ev, next++);
@@ -1215,11 +1267,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderPrinted();
     showEmpty();
     if (tail.turn && !readOnly) renderFoot(tail.turn);
+    renderTyping();
     if (stick) showEnd(true);
     else showJumps();
   }
 
   function prepend(start: number, events: Ev[]) {
+    // Older pages only fill in thinking when the loaded newer events had none.
+    if (latestThinking === null) noteThinking(events);
     const holder = h("div");
     const r = new Renderer(holder, true);
     events.forEach((ev, i) => {
@@ -1357,8 +1412,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         showEnd(true);
       }
       typing.hidden = true;
+      typingOpen = false;
       stopReady();
     }
+    renderTyping();
     setScreenMode(m.source === "screen");
     if (subagentsChanged) for (const [id, card] of cards) card.setSubagent(pane, subagentFor(id));
     if (tasksChanged) for (const [id, card] of cards) card.setTask(pane, taskFor(id), readOnly);
@@ -2060,11 +2117,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const dist = (e: TouchEvent) =>
     Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
   scroller.addEventListener("touchstart", (e) => {
+    if (zoomLocked()) return;
     if (e.touches.length === 2 && !(e.target as Element).closest(".zbox")) {
       fontPinch = { d0: dist(e), f0: textPx() };
     }
   }, { passive: true });
   scroller.addEventListener("touchmove", (e) => {
+    if (zoomLocked()) {
+      fontPinch = null;
+      return;
+    }
     if (!fontPinch || e.touches.length < 2) return;
     if (e.cancelable) e.preventDefault();
     previewTextPx(fontPinch.f0 * (dist(e) / fontPinch.d0));

@@ -5,7 +5,9 @@ import { conn } from "./conn";
 import { clearable, h, switchRow, toast } from "./dom";
 import { gearIcon } from "./icons";
 import { renderSharedMarkdown } from "./markdown";
+import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
+import { searchGroup, searchItem } from "./settingssearch";
 import { openSheet, openSheetClass } from "./sheet";
 import { currentTree } from "./tree";
 import type {
@@ -127,32 +129,26 @@ function effectiveReviewers(config: SessionFollowups, defaults: FollowupConfig) 
 }
 
 /** A model picker for a reviewer: the agent's own list, with its current model kept even when it
- * is no longer offered. */
+ * is no longer offered. The search field filters the list on this device only. */
 function modelPicker(agent: string, current: string, changed: (model: string) => void) {
-  const select = h("select", { "aria-label": "Model" }) as HTMLSelectElement;
+  const models = modelSelect(changed);
   let req = 0;
   let wanted = current;
   const load = (a: string) => {
     const mine = ++req;
-    select.disabled = true;
-    select.replaceChildren(h("option", { value: "" }, "Default (loading…)"));
+    models.setModels([], "", { defaultLabel: "Default (loading…)", resetSearch: true });
+    models.setDisabled(true);
     conn.send({ t: "models", agent: a, req: mine });
   };
   const off = conn.on((m: ServerMsg) => {
     if (m.t !== "models" || m.req !== req) return;
-    select.replaceChildren(
-      h("option", { value: "" }, "Default"),
-      ...m.models.map((model) => h("option", { value: model }, model)),
-    );
-    if (wanted && !m.models.includes(wanted)) select.append(h("option", { value: wanted }, `${wanted} (not available)`));
-    select.value = wanted;
-    select.disabled = false;
+    models.setModels(m.models, wanted);
+    models.setDisabled(false);
   });
-  select.addEventListener("change", () => changed(select.value));
   load(agent);
   return {
-    el: select,
-    value: () => select.value,
+    el: models.el,
+    value: models.value,
     setAgent: (a: string) => {
       wanted = "";
       load(a);
@@ -180,49 +176,56 @@ function openOptions(...children: (Node | string | null | undefined | false)[]) 
 
 /** The Settings card: the defaults every session starts from. Reviewers and actions are listed
  * inline; each has a cog for its settings, and there are no on/off switches here. */
-export function renderFollowupSettings(card: HTMLElement) {
+export function renderFollowupSettings(card: HTMLElement, rendered?: () => void) {
   const config = defaults();
   const draft: FollowupConfig = JSON.parse(JSON.stringify(config));
   draft.actions = { ...emptyActions(), ...draft.actions };
   const reviewersBox = h("div", { class: "server-list" });
   const actionsBox = h("div", { class: "server-list" });
+  let mounted = false;
   const draw = () => {
     reviewersBox.replaceChildren(
       ...draft.reviewers.map((r, i) =>
-        h(
-          "div",
-          { class: "server-entry" },
-          h("span", { class: "server-names" }, h("div", null, r.name), h("div", { class: "hint" }, `${r.agent}${r.model ? ` · ${r.model}` : ""}`)),
+        searchItem(
           h(
-            "button",
-            {
-              class: "icon gear-btn",
-              title: `${r.name} settings`,
-              "aria-label": `${r.name} settings`,
-              onclick: () => editDefaultReviewer(draft, i, draw),
-            },
-            gearIcon(),
+            "div",
+            { class: "server-entry" },
+            h("span", { class: "server-names" }, h("div", null, r.name), h("div", { class: "hint" }, `${r.agent}${r.model ? ` · ${r.model}` : ""}`)),
+            h(
+              "button",
+              {
+                class: "icon gear-btn",
+                title: `${r.name} settings`,
+                "aria-label": `${r.name} settings`,
+                onclick: () => editDefaultReviewer(draft, i, draw),
+              },
+              gearIcon(),
+            ),
           ),
+          `Reviewer ${r.name} ${r.agent} ${r.model} ${r.prompt}`,
         ),
       ),
       ...(draft.reviewers.length < 4
         ? [
-            h(
-              "button",
-              {
-                class: "wide",
-                onclick: () => {
-                  const id = `r${Date.now().toString(16)}`;
-                  draft.reviewers.push({
-                    id,
-                    name: "Reviewer",
-                    agent: preferredAgent(),
-                    model: "",
-                    prompt: "",
-                  });
-                  editDefaultReviewer(draft, draft.reviewers.length - 1, draw);
+            searchItem(
+              h(
+                "button",
+                {
+                  class: "wide",
+                  onclick: () => {
+                    const id = `r${Date.now().toString(16)}`;
+                    draft.reviewers.push({
+                      id,
+                      name: "Reviewer",
+                      agent: preferredAgent(),
+                      model: "",
+                      prompt: "",
+                    });
+                    editDefaultReviewer(draft, draft.reviewers.length - 1, draw);
+                  },
                 },
-              },
+                "Add a reviewer",
+              ),
               "Add a reviewer",
             ),
           ]
@@ -230,28 +233,32 @@ export function renderFollowupSettings(card: HTMLElement) {
     );
     actionsBox.replaceChildren(
       ...ACTION_KEYS.map((key) =>
-        h(
-          "div",
-          { class: "server-entry" },
+        searchItem(
           h(
-            "span",
-            { class: "server-names" },
-            h("div", null, ACTION_LABEL[key]),
-            h("div", { class: "hint" }, draft.actions[key] ? actionSummary(key, draft.actions[key]!) : "Not in the defaults"),
+            "div",
+            { class: "server-entry" },
+            h(
+              "span",
+              { class: "server-names" },
+              h("div", null, ACTION_LABEL[key]),
+              h("div", { class: "hint" }, draft.actions[key] ? actionSummary(key, draft.actions[key]!) : "Not in the defaults"),
+            ),
+            h(
+              "button",
+              {
+                class: "icon gear-btn",
+                title: `${ACTION_LABEL[key]} settings`,
+                "aria-label": `${ACTION_LABEL[key]} settings`,
+                onclick: () => editDefaultAction(key, draft, draw),
+              },
+              gearIcon(),
+            ),
           ),
-          h(
-            "button",
-            {
-              class: "icon gear-btn",
-              title: `${ACTION_LABEL[key]} settings`,
-              "aria-label": `${ACTION_LABEL[key]} settings`,
-              onclick: () => editDefaultAction(key, draft, draw),
-            },
-            gearIcon(),
-          ),
+          `Action ${ACTION_LABEL[key]} ${draft.actions[key] ? actionSummary(key, draft.actions[key]!) : "Not in the defaults"} ${JSON.stringify(draft.actions[key] ?? {})}`,
         ),
       ),
     );
+    if (mounted) rendered?.();
   };
   draw();
   card.replaceChildren(
@@ -261,11 +268,18 @@ export function renderFollowupSettings(card: HTMLElement) {
       { class: "hint" },
       "Defaults for every session: reviewer prompts and action options. Swipe an agent right to switch its reviewers and actions on, or override them for that session.",
     ),
-    h("h4", null, "Reviewers"),
-    reviewersBox,
-    h("h4", null, "Actions after successful reviews"),
-    actionsBox,
+    searchGroup(h("div", { class: "search-section" }, h("h4", null, "Reviewers"), reviewersBox)),
+    searchGroup(
+      h(
+        "div",
+        { class: "search-section" },
+        h("h4", null, "Actions after successful reviews"),
+        actionsBox,
+      ),
+    ),
   );
+  mounted = true;
+  rendered?.();
 }
 
 function actionSummary<K extends ActionKey>(key: K, options: OptionsFor[K]): string {

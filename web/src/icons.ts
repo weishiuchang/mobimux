@@ -34,6 +34,8 @@ export const chevronsUpIcon = () => icon(["M5 12l7-7 7 7", "M5 19l7-7 7 7"]);
 
 /** A padlock: lock mobimux. */
 export const lockIcon = () => icon(["M6 11h12v10H6z", "M8.5 11V7.5a3.5 3.5 0 0 1 7 0V11", "M12 15v2.5"]);
+/** An open padlock: text size and zoom are unlocked. */
+export const unlockIcon = () => icon(["M6 11h12v10H6z", "M8.5 11V7.5a3.5 3.5 0 0 1 6.8-1.2", "M12 15v2.5"]);
 /** A microphone: speak a prompt. */
 export const micIcon = () => icon(["M12 3a3 3 0 0 0 -3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0 -3 -3z", "M5.5 11a6.5 6.5 0 0 0 13 0", "M12 17.5V21", "M8.5 21h7"]);
 

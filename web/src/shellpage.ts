@@ -8,6 +8,7 @@ import { pickLabels } from "./labels";
 import { BELL_PREF_ROW, subscription, unsupported } from "./notifications";
 import { openSheet } from "./sheet";
 import { currentTree, sessionOf } from "./tree";
+import { zoomControl } from "./zoomlock";
 import type { PushPrefs } from "./types";
 
 export interface ShellSize {
@@ -108,22 +109,24 @@ export function openShellSettings(
       "div",
       { class: "sheet-actions" },
       h("button", { type: "submit", class: "primary" }, "Apply size"),
-      h(
-        "button",
-        {
-          type: "button",
-          onclick: () => {
-            dirty = false;
-            const d = defaultSize();
-            if (d) {
-              x.value = String(d.cols);
-              y.value = String(d.rows);
-            }
-            current.textContent = "Resetting to the default size…";
-            resetSize();
+      zoomControl(
+        h(
+          "button",
+          {
+            type: "button",
+            onclick: () => {
+              dirty = false;
+              const d = defaultSize();
+              if (d) {
+                x.value = String(d.cols);
+                y.value = String(d.rows);
+              }
+              current.textContent = "Resetting to the default size…";
+              resetSize();
+            },
           },
-        },
-        "Reset",
+          "Reset",
+        ),
       ),
     ),
     h(

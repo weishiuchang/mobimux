@@ -344,8 +344,12 @@ server and no `capture-pane`. Each agent with a transcript gets a preview line: 
 last 64 KiB of the transcript run through a fresh parser, re-read only when the file's length
 changed (one cached entry per live transcript), and the full text of the last reply found there
 (up to 4000 characters), for notifications, and whether the transcript ends in a failed turn: its
-last event other than thinking and notes is an error or an interruption (`AgentRec.failed`). Each
-agent also carries its process as `(pid, start time)`. State: a dialog on screen or a reported asking state is
+last event other than thinking and notes is an error or an interruption (`AgentRec.failed`). The
+same parse keeps `AgentRec.thinking`: the newest non-empty `Ev::Thinking` (its first line),
+serialized to the page as `thinking` for the chat's typing bubble; `TreeAgent` carries it, so a
+change publishes a new tree. Each agent also carries its process as `(pid, start time)`. State: a
+dialog
+on screen or a reported asking state is
 **asking**; otherwise the reported state; otherwise **working** if the screen changed in the last
 3 s, else **idle**. The tree is published on a `watch` channel, so every page gets the latest and
 nothing queues.
@@ -523,7 +527,10 @@ every page sees it.
   browser's endpoint to show its switches. The home page's bell (`notifyBell`) asks the same, and
   sends `push_pause` or, with no subscription, subscribes with the default settings. While
   notifications are on, the bell is filled green; paused or off it is the struck-through icon,
-  dimmed.
+  dimmed. `Conn.start()` processes `hello` (which sets `pushKey`) before announcing `online`, and
+  the bell also refreshes on `hello`; until the server answers, its state is unknown and hidden
+  rather than off. A reconnect keeps the last confirmed on/paused/off state until the new
+  `push_state` arrives, so the bell does not need Settings opened to recover.
 
 ### Suggested prompts
 
@@ -629,7 +636,15 @@ switches), and the swipe-right per-session sheet (every reviewer and action with
 ⚙, plus the files-changed switch and Run enabled reviewers & actions now). Option sheets have no Save or reset buttons:
 changes are saved as they are made, and a reviewer/action whose effective values differ from the
 defaults gets the same "≠ default" mark as notification switches, as a button that restores the
-defaults. Reviewer model pickers use the same `models` request as the start sheet.
+defaults. Reviewer model pickers use the same `models` request and the same `modelselect.ts`
+control as the start sheet. The control is a button showing the current choice; it opens an
+`openSheet` popup with a search field and the already-delivered models. `modelsearch.ts` filters
+them by every whitespace-separated term, case-insensitively, with no request while typing.
+**Default** is a row when the search is empty or matches it; a selected model stays visible when
+the filter excludes it. The list
+renders at most 200 matches at a time with a count, so a narrower search reaches the rest. **Add**
+commits the choice and closes; with no row chosen it shows "Select a model first." and stays
+open; **Cancel** changes nothing. `modelsearch.test.ts` covers the filter.
 `followup_defaults_save`, `followup_session_save` and `followup_run` are the page's messages.
 
 ### Agents outside tmux (view only)
@@ -918,7 +933,8 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   scoped to its `data-theme`; it adds no font or image, so nothing new is fetched.
 - **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
   `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
-  file), `{rooted}` (Send a prompt to several agents: no pane, and only words starting `~` or `/x/`)
+  file), `{rooted}` (Send a prompt to several agents and a label's instructions: no one folder,
+  and only words starting `~` or `/x/`)
   or `{folder}` (the start sheet). 120 ms after typing pauses, the word at the cursor goes as
   `complete {pane, text, folders}`; the server reads the folder it points into (relative to the
   agent's working folder, else the pane's, else, with no pane, `$HOME`; `~/` from `$HOME`) in a
@@ -938,6 +954,12 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   signature back within `REDRAW_MS` (3 s) of leaving is a redraw (an agent clearing its screen
   between scans): not re-rendered, so not flashed and its tapped buttons stay disabled; later, it
   is a new question.
+- **Typing dots** (`chat.ts`): the dots are a button in the working bubble. A tap toggles
+  `typingOpen` and swaps the dots for the latest thinking in the same bubble; another tap restores
+  the dots. `latestThinking` is tracked from `reset`/`append`, and from `prepend` only when newer
+  events had none; the main chat falls back to `chat.meta`'s `agent.thinking`, while a subagent
+  uses its own loaded events. `renderTyping` updates the text as new thinking arrives and when the
+  state changes; leaving working collapses it again. Tool calls and replies are not shown.
 - **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
@@ -961,14 +983,34 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   in first) `mobimux.lastStart` (`{agent, dir}`). The model last chosen for each agent is
   `mobimux.models` (`{agent: model}`; empty for the agent's own), written from the `created`
   reply to a session this device started, so a failed start changes nothing. + opens the start sheet
-  (`openNew()`); a row's New opens it with a fill of that row's agent, folder, labels and model
-  (`openNew(undefined, fill)`). The start sheet asks `models` for the chosen agent's list (Claude
+  (`openNew()`). The start sheet asks `models` for the chosen agent's list (Claude
   Code's aliases; pi runs `pi --list-models` in the home folder, cached for 10 minutes) and sends
   `create` with the ticked labels, the prompt and the model, shows `instructionsOf` the labels
   (`labels.ts`, from the tree's `instructions`), and saves templates with `template_save`.
   `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
   server other than `default`, the pane label as target, quoted for the shell when needed);
-  `continueOnComputer` copies it.
+  `continueOnComputer` copies it. A persistent search/sort row sits above the scrolling list:
+  `clearable` gives the field its ✕, and typing re-renders only the rows, never the field itself.
+  A non-empty query adds the `searching` class, for a red outline and bold red text that stay while
+the filter is active, including after the field loses focus. `textsearch.ts`
+  matches every whitespace-separated term, ignoring case, over the session name,
+  `createdText(session.created, conn.serverNow())` and the card's `agent.preview`; the same filter
+  applies to agents, archived sessions, other panes and agents outside tmux (name and preview).
+  Group counts follow the filter, and a no-match line replaces the list. Nothing is sent.
+- **Settings search** (`settingssearch.ts`): a search input above the Settings page's scrolling
+  cards. Controls carry `data-settings-search` text (`switchRow` gets its label and hint
+  automatically; `searchItem` adds values and prompts, including reviewer/action prompts from the
+  follow-up defaults and text that only appears in sub-sheets). Optional `searchGroup` wrappers
+  hide a heading with no matching control. Filtering is client-side, top-level controls only, with
+  the card title added to each match; cards and groups with nothing left hide, and a no-matches
+  line shows. Each dynamic render reapplies the current query, and clearing it restores every
+  control. No message is sent.
+- **Drawer** (`labels.ts`, `statusdot.ts`): the Create/edit labels badge counts `tree.labels`;
+  the Connected devices badge uses the `devices` message's `live.length`, requested on open and
+  every 3 s while it is open, the same number as the page's Connected now count. Both use a neutral
+  accent pill, not the error colour. The Connection status item uses the header's shared
+  `connectionDot()`, which subscribes to `conn.onStatus`; its subscription and the drawer's
+  devices listener/timer end on `close.done`.
 - **Row gestures** (`rowgestures.ts`): pointer events, with window listeners for the rest of a
   press. A press past 10 px sideways (1.2 × more than down, not within 24 px of the screen's side)
   is a swipe, otherwise past 10 px a scroll left to the browser (rows are `touch-action: pan-y`);
@@ -977,7 +1019,8 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   across redraws), right past 96 px replies; a hold selects; a drag drops on the element
   under the finger with `data-drop-label` (`elementFromPoint`, the ghost being
   `pointer-events: none`), and scrolls the chips near their ends. The click after any of these is
-  swallowed. A swipe right opens the session's follow-ups. While the page is selecting
+  swallowed. A swipe right opens the session's follow-ups. The left actions are Rename and End
+  only; pin/unpin stay in the row menu and selection bar. While the page is selecting
   (`selecting()`), a tap selects instead and a sideways press scrolls.
 - **Selection mode** (`tree.ts`): the selected rows' pane keys, null when not selecting; each row
   wrapper carries its key (`data-key`), so selecting re-styles the rows in place, without a
@@ -1221,6 +1264,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
     Chat card's readout, and Settings to update its own; zoom boxes re-measure through their
     `ResizeObserver`. A−/A+/Reset in Settings and the session page's Chat card change the same
     setting.
+  - A per-device lock (`zoomlock.ts`, `mobimux.zoomLock`, off unless `"1"`) gates every
+    user-controlled text-size and zoom change: `setTextPx`/`previewTextPx`, page and chat pinches,
+    the Zoomer's pinch, double-tap and ctrl-wheel zoom, terminal pinch resizing, and the Reset
+    that restores the terminal's font. A−/A+/Reset in Settings and the session Chat card, and the
+    shell's size Reset, carry `data-zoom-control` and are disabled while it is on; the lock's own
+    button never is. Scrolling, one-finger panning, programmatic `Zoomer.view`/`reset`, and
+    automatic terminal fitting carry on. A `mobimux:zoomlock` event (and the `storage` event in
+    other tabs) updates open controls.
   - The viewport meta tag disables browser page zoom, since mobimux handles every pinch itself.
 - **App icons**: `public/mobimux.svg` (the favicon and the page's own logo); the manifest lists
   PNGs only, as Android installs them most reliably: `mobimux-192.png` and `mobimux-512.png`, the
@@ -1354,8 +1405,11 @@ web/                 frontend (Vite)
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),
                      followups.ts (defaults card, per-session sheet and run page), edits.ts
                      (an edited prompt's note), usage.ts (context and tokens), zoom.ts
-                     (gestures), markdown.ts, diff.ts, dom.ts, types.ts, style.css,
-                     theme-8bit.css
+                     (gestures), zoomlock.ts (the zoom/text-size lock), statusdot.ts (the shared connection
+                     dot), settingssearch.ts (client-side Settings search), modelselect.ts and
+                     modelsearch.ts (the searchable model picker and its filter), textsearch.ts
+                     (shared client-side term matching), markdown.ts, diff.ts, dom.ts, types.ts,
+                     style.css, theme-8bit.css
 ```
 
 ## CI

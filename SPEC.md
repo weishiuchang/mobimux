@@ -107,6 +107,13 @@ It works on agents the user started by hand in plain tmux just as well as on one
   default.
 - Text stays laid out and wraps at the chosen size. Wide content keeps its own zoom box, and the
   terminal keeps its own font size and pinch-to-fit behaviour.
+- **Lock**: the Settings page's **Text size** section has a **Lock** button with a lock icon
+  immediately to the right of **Reset**. It is off by default on each device, and the same button
+  unlocks it. While locked, every user-controlled text-size and zoom change in mobimux is off:
+  A− / A+, Reset, page and chat pinches, wide-content and full-screen zoom and double-tap, and
+  terminal pinch/font scaling. Scrolling and one-finger panning still work, and automatic fitting
+  still lays the screen out. The lock is remembered on that device. It does not control the
+  browser's or operating system's own font and zoom settings.
 
 ## Text boxes
 
@@ -165,6 +172,13 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     each.
   Agents waiting on a question show their question and answers under their row in every sort.
   Other panes and agents outside tmux stay folded at the end whichever is chosen.
+- **Search**: a field at the left of the row, with **Sort** at its right, filters the session
+  cards on this device as the user types, by the name shown, the creation date shown, and the
+  last message shown in the card.
+  Every whitespace-separated term must match, ignoring case. The ✕ clears it. The filter applies
+  to agents, other panes, archived sessions and agents outside tmux, and group counts follow it;
+  label counts do not change. While the field holds text, a strong red outline rings it and its
+  text is red and bold. No search request goes to the server. When nothing matches, the page says so.
 - **Groups** (sorting by what needs you), in this order, each with its count, hidden when empty:
   - **Needs you**: agents waiting on a question or permission prompt (on any server, whatever
     label is chosen), each with the question and one button per choice under its row, answered
@@ -212,10 +226,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: shows **New**, **Pin** (**Unpin** for a pinned session), **Rename** and **End**
-    behind the row. **New** opens the start sheet filled in like it: its agent (or a shell, for
-    another pane), its folder and its labels; a tap on one does it (End after a confirmation), a tap
-    anywhere else closes them. The row stays open when the page updates.
+  - **Swipe left**: shows **Rename** and **End** behind the row. A tap on one does it (End after a
+    confirmation), a tap anywhere else closes them. The row stays open when the page updates.
+    Pinning and unpinning are not swipe actions; they stay in the row's menu and the selection bar.
   - **Swipe right** (agents only): opens its **Follow-ups** sheet (see Follow-ups). Reviewer
     sessions have no swipe-right action.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
@@ -272,11 +285,18 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   connection dot, and settings (⚙). The bell, where the browser can have notifications, turns them
   on, pauses them and resumes them with one tap each, without asking (the browser asks its
   permission the first time): on, the bell is filled green and a tap pauses them on this device
-  only, keeping every setting; paused or off, it is dimmed and struck through. Below the labels
+  only, keeping every setting; paused or off, it is dimmed and struck through. After a server
+  restart or a reconnect, the bell takes its state from the server's answer for this browser's
+  subscription as soon as the new connection is ready: it does not show off merely because that
+  answer has not arrived, and it does not need Settings opened to become correct. Below the labels
   (see Labels), the drawer links to the connection status page, the connected devices page and
   settings, and, while mobimux is open in the browser rather than as an installed app, **Install
   as app**: Chrome's install prompt when Chrome offers one, otherwise a note on where Chrome's
-  own menu item is. Tapping the name opens the
+  own menu item is. The drawer's **Create/edit labels** item has a badge with the number of labels,
+  and **Connected devices** one with the same current number of active devices as the connected
+  devices page's **Connected now** count, refreshed while the drawer is open. Both badges use a
+  neutral or accent colour, never red. The **Connection status** item uses the same live
+  connection dot as the header. Tapping the name opens the
   **mobimux sheet**:
   - **Servers**: the mobimux servers the user has added, this one marked; tapping another opens it.
     The user can add a server by its address and forget one. The list is the phone's alone: no
@@ -358,6 +378,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   extensions. A shell has no model. The model of the last session this device created with an
   agent is remembered for it and filled in first on that device; a template fills in its own, as
   for its agent and folder.
+- **Model picker**: every model choice, in the start sheet and in reviewer editors, is a button
+  showing the current model (or **Default**) that opens a popup. The popup has a search field and
+  a list: typing narrows it on this device to models whose names contain every
+  whitespace-separated term, ignoring case, and sends no request. **Default** is a choice when the
+  search is empty or matches it. Long lists show the first 200 with a count, so a narrower search
+  reaches the rest. **Add**
+  confirms the choice and closes the popup; with nothing chosen it says to select a model first
+  and stays open. **Cancel** leaves the model as it was. A selected model stays selected while the
+  filter hides it, and clearing the search restores the whole list.
 - **The start sheet's folder completes as it is typed**: focused, it lists the folders of running
   agents and the home folder; typing narrows them and adds the folders on the computer that match,
   read from the home folder for `~/…` or a relative path, and from the root for `/…`. Files are not
@@ -678,11 +707,14 @@ agents in tmux).
     and subagents' work, may be missing.
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
-  less motion). Beside the dots, a stop button interrupts the agent's turn, as Esc does in the
-  agent; chats that are view only show the dots alone. It interrupts once however often it is
-  tapped (the button rests, dimmed, until the agent stops), never presses anything while the agent
-  is not working, and works the same in a vim-style input box (Claude Code's vim mode, pi with
-  the pi-vim-editor extension), which it leaves INSERT mode for and puts back in after.
+  less motion). A tap on the dots expands the same bubble to the latest thinking in the
+  conversation, updating as newer thinking arrives; another tap collapses it back to the dots.
+  It shows only thinking, not tool calls or replies, and says so when there is none. Beside the
+  dots, a stop button interrupts the agent's turn, as Esc does in the agent; chats that are view
+  only show the dots alone. It interrupts once however often it is tapped (the button rests,
+  dimmed, until the agent stops), never presses anything while the agent is not working, and works
+  the same in a vim-style input box (Claude Code's vim mode, pi with the pi-vim-editor extension),
+  which it leaves INSERT mode for and puts back in after.
 - **History**: the whole conversation is available by scrolling up, loaded as the user goes.
 - **Branches**: when the user goes back and edits an earlier prompt (pi and Claude Code both allow
   it), chat shows the conversation the agent is now on, not the abandoned one; the same prompt sent
@@ -912,7 +944,8 @@ An aside asks about one reply without steering the main conversation.
   the agent's question (in the chat and in its home page row, with the list under the box). In
   **Send a prompt…** to several agents, which have no one folder, only a word that names a place on
   its own completes: `~/…`, or a path from the root once it has a second "/" (so a command such as
-  `/compact` lists nothing).
+  `/compact` lists nothing). A label's instructions complete the same way, since a label can reach
+  agents in different folders.
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
   text) turns what the user says into text in the composer, after anything already typed, live while
   they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If the
@@ -1051,6 +1084,11 @@ An aside asks about one reply without steering the main conversation.
 
 ## Settings
 
+- **Search**: a field at the top of Settings narrows the page on this device to the individual
+  controls that match what is typed, by their labels, hints, values or prompts. Reviewer and action
+  prompts count even though they are edited in their own sheets. Only cards with a matching
+  control stay, and clearing the field shows every setting again. The search uses only what the
+  page already has: no search request goes to the server.
 - **Theme**: System (follows the phone's dark or light mode), Dark, Light, High contrast (black and
   white, brighter secondary text, heavier type), or 8 bit (pastels on baby blue: a soft sky dotted
   with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle

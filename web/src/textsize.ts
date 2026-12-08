@@ -1,6 +1,8 @@
 // The app's text size, per device: chat's size in px, and the scale of everything else, as a
 // percentage of the browser's default font size. Kept in local storage and applied as CSS variables.
 
+import { zoomLocked } from "./zoomlock";
+
 const KEY = "mobimux.chatFont";
 export const DEFAULT_TEXT = 18;
 const MIN = 12;
@@ -24,6 +26,7 @@ export function textPx(): number {
 /** Sets the size (clamped and rounded) and returns it. `save` keeps it for next time; resetting
  * to the default forgets the choice. */
 export function setTextPx(px: number, save = true): number {
+  if (zoomLocked()) return size;
   size = Math.round(clamp(px));
   apply();
   if (!save) return size;
@@ -34,6 +37,7 @@ export function setTextPx(px: number, save = true): number {
 
 /** Sets the size without rounding, while a pinch is under way. */
 export function previewTextPx(px: number) {
+  if (zoomLocked()) return;
   size = clamp(px);
   apply();
 }
@@ -51,7 +55,7 @@ export function textSizeGestures() {
   document.addEventListener(
     "touchstart",
     (e) => {
-      if (e.touches.length !== 2 || !allowed(e.target)) return;
+      if (zoomLocked() || e.touches.length !== 2 || !allowed(e.target)) return;
       pinch = { d0: distance(e), size: textPx() };
       if (e.cancelable) e.preventDefault();
     },
@@ -60,6 +64,10 @@ export function textSizeGestures() {
   document.addEventListener(
     "touchmove",
     (e) => {
+      if (zoomLocked()) {
+        pinch = null;
+        return;
+      }
       if (!pinch || e.touches.length < 2) return;
       if (e.cancelable) e.preventDefault();
       previewTextPx(pinch.size * (distance(e) / pinch.d0));

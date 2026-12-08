@@ -13,7 +13,9 @@ import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults,
 import { renderFollowupSettings } from "./followups";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
-import { gearIcon } from "./icons";
+import { gearIcon, lockIcon, searchIcon, unlockIcon } from "./icons";
+import { filterSettings, searchGroup, searchItem } from "./settingssearch";
+import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
 import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
 
 const PROJECT_URL = "https://github.com/weishiuchang/mobimux";
@@ -124,8 +126,39 @@ export function settingsView(root: HTMLElement): () => void {
     h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, "Settings")),
   );
-  const themeBox = h("div", { class: "choice-list" });
-  const fontLabel = h("span", { class: "font-size" });
+  const themeBox = searchGroup(h("div", { class: "choice-list" }));
+  const fontLabel = searchItem(h("span", { class: "font-size" }), "Current text size");
+  const fontMinus = searchItem(
+    zoomControl(h("button", { title: "Smaller text", onclick: () => showFont(setTextPx(textPx() - 1)) }, "A−")),
+    "Smaller text A−",
+  );
+  const fontPlus = searchItem(
+    zoomControl(h("button", { title: "Larger text", onclick: () => showFont(setTextPx(textPx() + 1)) }, "A+")),
+    "Larger text A+",
+  );
+  const fontReset = searchItem(
+    zoomControl(h("button", { title: "Default size", onclick: () => showFont(setTextPx(DEFAULT_TEXT, true)) }, "Reset")),
+    "Reset default text size",
+  );
+  const lockButton = searchItem(
+    h("button", {
+      type: "button",
+      class: "lock-toggle",
+      onclick: () => setZoomLocked(!zoomLocked()),
+    }),
+    "Lock Unlock text size zoom",
+  );
+  const fontBar = searchGroup(
+    h(
+      "div",
+      { class: "fontbar inline" },
+      fontMinus,
+      fontLabel,
+      fontPlus,
+      fontReset,
+      lockButton,
+    ),
+  );
   const viewCard = h("section", { class: "card" });
   const notifyCard = h("section", { class: "card" });
   const lockCard = h("section", { class: "card" });
@@ -134,26 +167,40 @@ export function settingsView(root: HTMLElement): () => void {
   const stuckCard = h("section", { class: "card" });
   const followupsCard = h("section", { class: "card" });
   const versionText = h("span", { class: "v" }, conn.version ?? "—");
+  const versionRow = searchItem(
+    h("div", { class: "kv" }, h("span", { class: "k" }, "Version"), versionText),
+    `Version ${conn.version ?? ""}`,
+  );
+  const searchInput = h("input", {
+    type: "search",
+    placeholder: "Search settings",
+    "aria-label": "Search settings",
+    autocapitalize: "off",
+    spellcheck: "false",
+  }) as HTMLInputElement;
+  const searchBar = h("div", { class: "settings-search" }, searchIcon(), searchInput);
+  const noMatches = h("p", { class: "hint settings-no-matches", hidden: true }, "No settings match.");
+  let query = "";
 
   const page = h(
     "div",
     { class: "page" },
-    h("section", { class: "card" }, h("h3", null, "Theme"), h("p", { class: "hint" }, "For this device only."), themeBox),
+    noMatches,
+    h(
+      "section",
+      { class: "card" },
+      h("h3", null, "Theme"),
+      h("p", { class: "hint" }, "For this device only."),
+      themeBox,
+    ),
     h(
       "section",
       { class: "card" },
       h("h3", null, "Text size"),
-      h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
-      h(
-        "div",
-        { class: "fontbar inline" },
-        h("button", { title: "Smaller text", onclick: () => showFont(setTextPx(textPx() - 1)) }, "A−"),
-        fontLabel,
-        h("button", { title: "Larger text", onclick: () => showFont(setTextPx(textPx() + 1)) }, "A+"),
-        h("button", { title: "Default size", onclick: () => showFont(setTextPx(DEFAULT_TEXT, true)) }, "Reset"),
-      ),
-      h("p", { class: "sample", style: "font-size: var(--ui-font)" }, "Other pages: The quick brown fox jumps over the lazy dog."),
-      h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "Chat: The quick brown fox jumps over the lazy dog."),
+      h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch. Lock stops every text-size and zoom control in mobimux."),
+      fontBar,
+      searchItem(h("p", { class: "sample", style: "font-size: var(--ui-font)" }, "Other pages: The quick brown fox jumps over the lazy dog."), "Other pages sample text size"),
+      searchItem(h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "Chat: The quick brown fox jumps over the lazy dog."), "Chat sample text size"),
     ),
     viewCard,
     notifyCard,
@@ -166,15 +213,36 @@ export function settingsView(root: HTMLElement): () => void {
       "section",
       { class: "card" },
       h("h3", null, "About"),
-      h("div", { class: "kv" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, AUTHOR)),
-      h("div", { class: "kv" }, h("span", { class: "k" }, "Version"), versionText),
-      copyField("Project", PROJECT_URL, true),
+      searchItem(h("div", { class: "kv" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, AUTHOR)), `Author ${AUTHOR}`),
+      versionRow,
+      searchItem(copyField("Project", PROJECT_URL, true), `Project ${PROJECT_URL}`),
     ),
   );
-  root.append(header, page);
+  root.append(header, searchBar, page);
+
+  function applySearch() {
+    const shown = filterSettings(page, query);
+    noMatches.hidden = !query.trim() || shown > 0;
+  }
+  searchInput.addEventListener("input", () => {
+    query = searchInput.value;
+    applySearch();
+  });
+
+  function renderLockButton() {
+    const on = zoomLocked();
+    lockButton.replaceChildren(on ? lockIcon() : unlockIcon(), h("span", null, on ? "Unlock" : "Lock"));
+    lockButton.title = on ? "Unlock text size and zoom" : "Lock text size and zoom";
+    lockButton.setAttribute("aria-label", lockButton.title);
+    lockButton.setAttribute("aria-pressed", String(on));
+    lockButton.classList.toggle("on", on);
+  }
+  renderLockButton();
+  const offZoomLock = onZoomLock(renderLockButton);
 
   function showFont(px: number) {
     fontLabel.textContent = `${px}px`;
+    fontLabel.dataset.settingsSearch = `Current text size ${px}px`;
   }
   showFont(textPx());
   const onTextSize = () => showFont(textPx());
@@ -187,34 +255,42 @@ export function settingsView(root: HTMLElement): () => void {
     viewCard.replaceChildren(
       h("h3", null, "What chats show"),
       h("p", { class: "hint" }, "The default for every session, on this device. A session can have its own, in its ⚙ menu."),
-      h(
-        "div",
-        { class: "switch-list" },
-        ...VIEW_ROWS.map((r) =>
-          switchRow(r.label, r.hint, defaults[r.key], false, (v) => {
-            setViewDefaults({ ...viewDefaults(), [r.key]: v });
-            renderView();
-          }),
+      searchGroup(
+        h(
+          "div",
+          { class: "switch-list" },
+          ...VIEW_ROWS.map((r) =>
+            switchRow(r.label, r.hint, defaults[r.key], false, (v) => {
+              setViewDefaults({ ...viewDefaults(), [r.key]: v });
+              renderView();
+            }),
+          ),
         ),
       ),
       ...(own.length
         ? [
-            h(
-              "div",
-              { class: "own-sessions" },
-              h("h4", null, "Sessions with their own settings"),
-              ...own.reverse().map(([key, view]) =>
-                h(
-                  "div",
-                  { class: "own-session" },
-                  h("span", { class: "own-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, viewSummary(view))),
-                  h("button", { class: "own-reset", onclick: () => (setSessionView(key, null), renderView()) }, "Reset to default"),
+            searchGroup(
+              h(
+                "div",
+                { class: "own-sessions" },
+                h("h4", null, "Sessions with their own settings"),
+                ...own.reverse().map(([key, view]) =>
+                  searchItem(
+                    h(
+                      "div",
+                      { class: "own-session" },
+                      h("span", { class: "own-session-text" }, h("div", null, sessionLabel(key)), h("div", { class: "hint" }, viewSummary(view))),
+                      h("button", { class: "own-reset", onclick: () => (setSessionView(key, null), renderView()) }, "Reset to default"),
+                    ),
+                    `What chats show ${sessionLabel(key)} ${viewSummary(view)}`,
+                  ),
                 ),
               ),
             ),
           ]
         : []),
     );
+    applySearch();
   }
 
   /** Saved prompts: the user's own first, then each default with its own on/off switch. Kept on
@@ -232,35 +308,46 @@ export function settingsView(root: HTMLElement): () => void {
         { class: "hint" },
         "Shown above the message box: a tap sends one, a long press puts it in the box to change first. For all your devices. Your prompts come first; each default can be switched on or off.",
       ),
-      h(
-        "div",
-        { class: "server-list" },
-        ...ownPrompts.map((p, i) =>
-          h(
-            "div",
-            { class: "server-entry" },
-            h(
-              "button",
-              { class: "server-pick", onclick: () => askText("Change saved prompt", "Prompt", p, (text) => saveOwn(ownPrompts.map((x, j) => (j === i ? text : x)))) },
-              h("span", { class: "server-names" }, p),
+      searchGroup(
+        h(
+          "div",
+          { class: "server-list" },
+          ...ownPrompts.map((p, i) =>
+            searchItem(
+              h(
+                "div",
+                { class: "server-entry" },
+                h(
+                  "button",
+                  { class: "server-pick", onclick: () => askText("Change saved prompt", "Prompt", p, (text) => saveOwn(ownPrompts.map((x, j) => (j === i ? text : x)))) },
+                  h("span", { class: "server-names" }, p),
+                ),
+                h("button", { class: "server-remove", title: `Remove "${p}"`, "aria-label": `Remove "${p}"`, onclick: () => saveOwn(ownPrompts.filter((_, j) => j !== i)) }, "✕"),
+              ),
+              `Saved prompt ${p}`,
             ),
-            h("button", { class: "server-remove", title: `Remove "${p}"`, "aria-label": `Remove "${p}"`, onclick: () => saveOwn(ownPrompts.filter((_, j) => j !== i)) }, "✕"),
           ),
         ),
       ),
-      h(
-        "div",
-        { class: "switch-list" },
-        ...defaults.map((p) =>
-          switchRow(p, off.includes(p) ? "Not included" : "Included", !off.includes(p), false, (on) =>
-            conn.send({ t: "prompt_default", name: p, on }),
+      searchGroup(
+        h(
+          "div",
+          { class: "switch-list" },
+          ...defaults.map((p) =>
+            switchRow(p, off.includes(p) ? "Not included" : "Included", !off.includes(p), false, (on) =>
+              conn.send({ t: "prompt_default", name: p, on }),
+            ),
           ),
         ),
       ),
       ownPrompts.length >= 12
-        ? h("p", { class: "hint" }, "That is 12 of your own: remove one to add another.")
-        : h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => saveOwn([...ownPrompts, text]), "Add") }, "Add a prompt"),
+        ? searchItem(h("p", { class: "hint" }, "That is 12 of your own: remove one to add another."), "Saved prompt limit 12")
+        : searchItem(
+            h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => saveOwn([...ownPrompts, text]), "Add") }, "Add a prompt"),
+            "Add a saved prompt",
+          ),
     );
+    applySearch();
   }
 
   /** Stuck and loop detection: what auto-fix does when an agent stops making progress. */
@@ -290,29 +377,46 @@ export function settingsView(root: HTMLElement): () => void {
         { class: "hint" },
         "For agents with transcripts, while they work: stuck means no transcript progress for 10 minutes; a loop is the same tool calls with the same results three times, still there 30 seconds later.",
       ),
-      h("label", { class: "pick-row" }, h("span", null, "Auto fix"), select),
-      h("p", { class: "hint" }, note),
+      searchItem(
+        h(
+          "div",
+          { class: "search-stack" },
+          h("label", { class: "pick-row" }, h("span", null, "Auto fix"), select),
+          h("p", { class: "hint" }, note),
+        ),
+        `Stuck loop detection Auto fix ${mode} ${note}`,
+      ),
     );
+    applySearch();
   }
 
   /** Suggested next prompts: on or off, and, behind the gear, each agent's command. */
   function renderSuggest() {
-    const s = currentTree()?.settings.suggest ?? { on: true, commands: {} };
+    const tree = currentTree();
+    const s = tree?.settings.suggest ?? { on: true, commands: {} };
+    const commandText = [
+      ...Object.values(s.commands),
+      ...Object.values(tree?.suggest_defaults ?? {}),
+    ].join(" ");
     suggestCard.replaceChildren(
       h("h3", null, "Suggested prompts"),
-      h(
-        "div",
-        { class: "switch-gear" },
-        switchRow(
-          "Suggest next prompts",
-          "After each turn of a chat you have open, the agent's own program asks a small model for 3 likely next prompts, shown before your saved prompts. This costs extra tokens on every turn.",
-          s.on,
-          false,
-          (v) => conn.send({ t: "suggest", on: v }),
+      searchItem(
+        h(
+          "div",
+          { class: "switch-gear" },
+          switchRow(
+            "Suggest next prompts",
+            "After each turn of a chat you have open, the agent's own program asks a small model for 3 likely next prompts, shown before your saved prompts. This costs extra tokens on every turn.",
+            s.on,
+            false,
+            (v) => conn.send({ t: "suggest", on: v }),
+          ),
+          h("button", { class: "icon gear-btn", title: "Suggestion commands", "aria-label": "Suggestion commands", onclick: () => editCommands() }, gearIcon()),
         ),
-        h("button", { class: "icon gear-btn", title: "Suggestion commands", "aria-label": "Suggestion commands", onclick: () => editCommands() }, gearIcon()),
+        `Suggest next prompts Suggestion commands small model tokens ${commandText}`,
       ),
     );
+    applySearch();
   }
 
   /** Each agent's suggestion command, to change or reset. */
@@ -366,18 +470,21 @@ export function settingsView(root: HTMLElement): () => void {
     const now = currentTheme();
     themeBox.replaceChildren(
       ...THEMES.map((t) =>
-        h(
-          "button",
-          { class: `choice${t.id === now ? " on" : ""}`, onclick: () => {
-            setTheme(t.id);
-            renderThemes();
-          },
-        },
-          h("span", { class: "choice-mark" }, t.id === now ? "●" : "○"),
-          h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
+        searchItem(
+          h(
+            "button",
+            { class: `choice${t.id === now ? " on" : ""}`, onclick: () => {
+              setTheme(t.id);
+              renderThemes();
+            } },
+            h("span", { class: "choice-mark" }, t.id === now ? "●" : "○"),
+            h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
+          ),
+          `Theme ${t.name} ${t.note}`,
         ),
       ),
     );
+    applySearch();
   }
 
   // ---- notifications ----
@@ -411,7 +518,7 @@ export function settingsView(root: HTMLElement): () => void {
     const parts: (HTMLElement | null)[] = [
       h("h3", null, "Notifications"),
       why
-        ? h("p", { class: "hint" }, why)
+        ? searchItem(h("p", { class: "hint" }, why), why)
         : h(
             "div",
             { class: "switch-list" },
@@ -424,48 +531,64 @@ export function settingsView(root: HTMLElement): () => void {
               busy || prefs === undefined,
               (v) => void turn(v),
             ),
-            h(
-              "div",
-              { class: "switch-sub" },
-              h("p", { class: "hint" }, "The defaults for the sessions they apply to. A session can have its own, in its ⚙ menu."),
-              ...[...PREF_ROWS, BELL_PREF_ROW].map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
+            searchGroup(
+              h(
+                "div",
+                { class: "switch-sub" },
+                h("p", { class: "hint" }, "The defaults for the sessions they apply to. A session can have its own, in its ⚙ menu."),
+                ...[...PREF_ROWS, BELL_PREF_ROW].map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
+              ),
             ),
             on && Object.keys(sessions).length
-              ? h(
-                  "div",
-                  { class: "own-sessions" },
-                  h("h4", null, "Sessions with their own settings"),
-                  ...Object.entries(sessions).map(([key, own]) =>
-                    h(
-                      "div",
-                      { class: "own-session" },
-                      h(
-                        "span",
-                        { class: "own-session-text" },
-                        h("div", null, sessionLabel(key)),
-                        h("div", { class: "hint" }, prefsSummary(own, isShell(key) ? "shell" : "agent")),
-                      ),
-                      h(
-                        "button",
-                        { class: "own-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
-                        "Reset to default",
+              ? searchGroup(
+                  h(
+                    "div",
+                    { class: "own-sessions" },
+                    h("h4", null, "Sessions with their own settings"),
+                    ...Object.entries(sessions).map(([key, own]) =>
+                      searchItem(
+                        h(
+                          "div",
+                          { class: "own-session" },
+                          h(
+                            "span",
+                            { class: "own-session-text" },
+                            h("div", null, sessionLabel(key)),
+                            h("div", { class: "hint" }, prefsSummary(own, isShell(key) ? "shell" : "agent")),
+                          ),
+                          h(
+                            "button",
+                            { class: "own-reset", disabled: busy, onclick: () => endpoint && conn.send({ t: "push_session", endpoint, session: key, prefs: null }) },
+                            "Reset to default",
+                          ),
+                        ),
+                        `Notifications ${sessionLabel(key)} ${prefsSummary(own, isShell(key) ? "shell" : "agent")}`,
                       ),
                     ),
                   ),
                 )
               : null,
-            on ? h("button", { class: "wide", onclick: () => endpoint && conn.send({ t: "push_test", endpoint }) }, "Send a test notification") : null,
+            on
+              ? searchItem(
+                  h("button", { class: "wide", onclick: () => endpoint && conn.send({ t: "push_test", endpoint }) }, "Send a test notification"),
+                  "Send a test notification",
+                )
+              : null,
           ),
       blocked()
-        ? h(
-            "p",
-            { class: "hint" },
-            "Notifications are blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Notifications. For the installed app: long-press its icon, App info, Notifications.",
+        ? searchItem(
+            h(
+              "p",
+              { class: "hint" },
+              "Notifications are blocked for this site. In Chrome, tap the icon left of the address, then Permissions, then Notifications. For the installed app: long-press its icon, App info, Notifications.",
+            ),
+            "Notifications blocked browser permission",
           )
         : null,
-      note ? h("p", { class: "hint" }, note) : null,
+      note ? searchItem(h("p", { class: "hint" }, note), note) : null,
     ];
     notifyCard.replaceChildren(...parts.filter((x) => x !== null));
+    applySearch();
   }
 
   async function turn(v: boolean) {
@@ -507,6 +630,7 @@ export function settingsView(root: HTMLElement): () => void {
     const head = h("h3", null, "Passkey lock");
     if (keys === null) {
       lockCard.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
+      applySearch();
       return;
     }
     const only = keys.length === 1;
@@ -514,35 +638,55 @@ export function settingsView(root: HTMLElement): () => void {
     lockCard.replaceChildren(
       head,
       h("p", { class: "hint" }, "Ask for the fingerprint again:"),
-      h(
-        "div",
-        { class: "choice-list" },
-        ...LOCK_RULES.map((r) =>
-          h(
-            "button",
-            { class: `choice${r.id === rule ? " on" : ""}`, onclick: () => conn.send({ t: "auth_rule", rule: r.id }) },
-            h("span", { class: "choice-mark" }, r.id === rule ? "●" : "○"),
-            h("span", null, h("div", null, r.name), h("div", { class: "hint" }, r.note)),
+      searchGroup(
+        h(
+          "div",
+          { class: "choice-list" },
+          ...LOCK_RULES.map((r) =>
+            searchItem(
+              h(
+                "button",
+                { class: `choice${r.id === rule ? " on" : ""}`, onclick: () => conn.send({ t: "auth_rule", rule: r.id }) },
+                h("span", { class: "choice-mark" }, r.id === rule ? "●" : "○"),
+                h("span", null, h("div", null, r.name), h("div", { class: "hint" }, r.note)),
+              ),
+              `Passkey lock ${r.name} ${r.note}`,
+            ),
           ),
         ),
       ),
-      h("h3", { class: "sheet-sub" }, "Passkeys"),
-      h(
-        "div",
-        { class: "server-list" },
-        ...keys.map((k) =>
+      searchGroup(
+        h(
+          "div",
+          { class: "search-stack" },
+          h("h3", { class: "sheet-sub" }, "Passkeys"),
           h(
             "div",
-            { class: "server-entry" },
-            h("span", { class: "server-names" }, h("div", null, k.name), h("div", { class: "hint" }, `${k.this ? "This device · " : ""}${shortKey(k.id)} · added ${date(k.created)} · last used ${date(k.last_used)}`)),
-            only ? null : h("button", { class: "server-remove", title: `Remove ${k.name}`, "aria-label": `Remove ${k.name}`, onclick: () => removeKey(k) }, "✕"),
+            { class: "server-list" },
+            ...keys.map((k) =>
+              searchItem(
+                h(
+                  "div",
+                  { class: "server-entry" },
+                  h("span", { class: "server-names" }, h("div", null, k.name), h("div", { class: "hint" }, `${k.this ? "This device · " : ""}${shortKey(k.id)} · added ${date(k.created)} · last used ${date(k.last_used)}`)),
+                  only ? null : h("button", { class: "server-remove", title: `Remove ${k.name}`, "aria-label": `Remove ${k.name}`, onclick: () => removeKey(k) }, "✕"),
+                ),
+                `Passkey ${k.name} ${shortKey(k.id)} ${k.this ? "this device" : ""}`,
+              ),
+            ),
+          ),
+          only
+            ? searchItem(h("p", { class: "hint" }, "To remove this passkey, add another device first: mobimux always needs one."), "Only passkey remove another device")
+            : "",
+          searchItem(
+            h("button", { class: "wide", onclick: () => conn.send({ t: "auth_code" }) }, "Add another device"),
+            "Add another device passkey",
           ),
         ),
       ),
-      only ? h("p", { class: "hint" }, "To remove this passkey, add another device first: mobimux always needs one.") : "",
-      h("button", { class: "wide", onclick: () => conn.send({ t: "auth_code" }) }, "Add another device"),
-      h("button", { class: "wide", onclick: () => lockNow() }, "Lock now"),
+      searchItem(h("button", { class: "wide", onclick: () => lockNow() }, "Lock now"), "Lock now passkey"),
     );
+    applySearch();
   }
 
   function removeKey(k: PasskeyInfo) {
@@ -560,18 +704,21 @@ export function settingsView(root: HTMLElement): () => void {
   renderPrompts();
   renderSuggest();
   renderStuck();
-  renderFollowupSettings(followupsCard);
+  renderFollowupSettings(followupsCard, applySearch);
   conn.send({ t: "auth_keys" });
   void load();
+  applySearch();
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
       renderPrompts();
       renderSuggest();
       renderStuck();
-      renderFollowupSettings(followupsCard);
+      renderFollowupSettings(followupsCard, applySearch);
     }
     if (m.t === "hello") {
       versionText.textContent = m.version;
+      versionRow.dataset.settingsSearch = `Version ${m.version}`;
+      applySearch();
       void load();
       conn.send({ t: "auth_keys" });
     }
@@ -594,6 +741,7 @@ export function settingsView(root: HTMLElement): () => void {
   });
   return () => {
     off();
+    offZoomLock();
     window.removeEventListener("mobimux:textsize", onTextSize);
   };
 }

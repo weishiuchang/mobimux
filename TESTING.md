@@ -31,7 +31,11 @@ agents, so no test costs money or touches the user's agents.
   chat included, after a reload; a pinch in a zoom box or the terminal changes only that
   content's zoom. At 26 px no important text is clipped or overlaps, and long names still give
   way with an ellipsis. Raising the browser's default font size scales the pages too, while chat
-  keeps its own size.
+  keeps its own size. Lock sits immediately right of Reset in Settings, is off by default and is
+  remembered on the device: on, A− / A+, Reset, page and chat pinches, zoom-box and full-screen
+  pinch/double-tap, and terminal pinch/font scaling do nothing, and the Settings/Chat card
+  controls are disabled; scrolling, one-finger panning and automatic fitting still work; the Lock
+  button itself unlocks. Browser/OS font and zoom settings are not changed.
 - Start sheet models, on a test server on a private tmux socket whose `PATH` starts with a
   stand-in `pi` (it answers `--list-models` from the real pi, and otherwise records its arguments
   and sleeps): the model row follows the agent (no row for a shell), with Default and the
@@ -40,8 +44,15 @@ agents, so no test costs money or touches the user's agents.
   was. A template saves its model and starts with it; a template whose model is gone says so in
   the list, and starting it says the harness has no such
   model. Starting pi with a model records `--model <provider/model>` as its first arguments.
-  Unit tests: pi's `--list-models` table read as `provider/model`, and each plugin's model list
-  and start arguments.
+  With a stand-in whose `pi --list-models` prints 1,200 models, the start sheet's model button
+  opens a popup: Default plus the first 200 models and the count, a search field that narrows by
+  provider and model terms as they are typed (and hides Default when it does not match), a
+  no-match line, and a selected model kept when a filter hides it. Add with nothing chosen says "Select a model first." and stays open; choosing
+  a model and Add closes the popup and shows it on the button; Default can be chosen explicitly;
+  Cancel changes nothing. Typing makes no additional model-list request. The same popup works in
+  a reviewer's ⚙ in Settings → Follow-ups. Unit tests: pi's `--list-models` table read as
+  `provider/model`, and each plugin's model list and start arguments; `modelsearch.test.ts` covers
+  empty, case-insensitive, multi-term and no-match filtering.
 - Text boxes, at 412 px wide by touch, in the light and 8-bit themes: the setup code, the message
   box, find, the start sheet, the label editor and a saved prompt's box show no ✕ while empty
   (the start sheet's filled-in folder shows one); typed into, ✕ sits inside the box at the right
@@ -51,14 +62,21 @@ agents, so no test costs money or touches the user's agents.
 - Started with no locale, as launchd starts it (`env -i HOME=$HOME PATH=$PATH mobimux`): the main
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
-  Recent change is one list; the choice is kept after a reload.
+  Recent change is one list; the choice is kept after a reload. The search field sits at the left
+  of the row with Sort at the right, and filters as you type by session name, the creation date
+  shown and the last message shown in
+  the card; every term must match, group counts follow, the ✕ clears it and restores every card,
+  and a query with no matches says so. A non-empty query gives the field a strong red outline and
+  bold red text, still there after the field loses focus; clearing it restores the normal style.
+  Typing sends no search request.
+- Text search: `textsearch.test.ts` covers empty queries and case-insensitive terms across the
+  name, creation date and preview text.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
-  until Start; a row's swipe shows New, Pin, Rename, End, and New opens the sheet filled in with its
-  agent, folder and labels, starting nothing until Start.
+  until Start; a row's swipe shows only Rename and End, with no New, Pin or Unpin.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
 - Labels: filter by them in the chips and the drawer (which has no All sessions or No label
@@ -73,10 +91,10 @@ agents, so no test costs money or touches the user's agents.
   save renaming, setting instructions and giving and taking sessions, and refusing a taken name.
 - Created: every session row (agent or other program) shows when its session was created and how
   long ago, in the light and 8 bit themes; a long name keeps its room and the date is cut first.
-- Pin and archive: pinning from the row menu, or Pin in the swipe actions, puts the session first
-  with its pin left of its icon and an accent stripe on its left edge (in the light and 8 bit
-  themes, where it sits beside the state's stripe), and the store keeps it (Unpin in the swipe
-  actions of a pinned row); Archive in the row menu moves it under Archived · 1, sets the tmux
+- Pin and archive: pinning from the row menu or selection bar puts the session first with its pin
+  left of its icon and an accent stripe on its left edge (in the light and 8 bit themes, where it
+  sits beside the state's stripe), and the store keeps it (Unpin in the same menus); Archive in
+  the row menu moves it under Archived · 1, sets the tmux
   option, and the fold opens to show it; an archived asking agent makes the fold say "1 needs you";
   Unarchive brings it back and takes the option away. The store's tests cover pins following a
   rename.
@@ -117,8 +135,9 @@ agents, so no test costs money or touches the user's agents.
   and a reviewer do not trigger, a session can switch on actions only, placeholders are expanded
   and branch names sanitized, a repository baseline changes with files and stages them, and the
   default prompts mention security, secrets and responsiveness.
-- Gestures, with touches sent through CDP: a swipe left shows the actions and stays open across a
-  tree update, a tap elsewhere closes them; a swipe right opens the session's Follow-ups sheet (a
+- Gestures, with touches sent through CDP: a swipe left shows Rename and End only and stays open
+  across a tree update, a tap elsewhere closes them; a swipe right opens the session's Follow-ups
+  sheet (a
   reviewer session has none); a hold and drag onto a chip lights it, does not scroll the page, and
   gives the label. In selection mode the bar has Label, Pin, Follow-up, End and ⋯; Archive is
   under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides apply to every
@@ -168,6 +187,10 @@ agents, so no test costs money or touches the user's agents.
   question and options) is at the chat's size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
+- Typing dots, by touch: the dots expand the same bubble to the latest thinking and a second tap
+  collapses them back to dots. A transcript that gains a tool call then thinking shows only the
+  thinking, not the tool call or reply; new thinking updates the open bubble, and with none it
+  says so. The stop button beside it still interrupts rather than toggling the bubble.
 - Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
   foreground loop: five taps 120 ms apart interrupt it once ("Interrupted"), the button is dimmed
   meanwhile, and no Rewind menu opens; in vim mode's INSERT the same, and INSERT is back after; in
@@ -320,7 +343,8 @@ agents, so no test costs money or touches the user's agents.
   with "Type something." completes a file of its folder in the home page row, and a tap stays on
   the home page; a new aside's question completes `~/projects/ga`; in Send a prompt… to two
   agents, `/comp` and `read proj` list nothing, `read ~/pro` lists `~/projects/` and a tap lists
-  inside it, and an absolute path completes.
+  inside it, and an absolute path completes. In a label's instructions, `~/…` and an absolute path
+  complete the same way, while a command-like `/comp` lists nothing.
 - Attach two files from the picker and paste a screenshot; they upload, stay with the draft after
   leaving the chat, and arrive in one prompt on a stand-in, saved privately; the sent prompt shows
   its files; a long press puts it back in the composer with them. An upload from another origin, or
@@ -524,7 +548,10 @@ second card; `/settings` is a panel and adds
   follows them, the change shows), the
   install button; About shows the author, the server's version (as its hello names it) and the
   project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
-  the servers and this server's address, without the project's. Status page figures; connected, no
+  the servers and this server's address, without the project's. Search filters individual
+  controls: a word in a reviewer's prompt leaves that reviewer under Follow-ups and hides
+  unrelated controls and cards; a label/hint/value matches its own control; clearing restores
+  every setting; no search request reaches the server. Status page figures; connected, no
   Open Tailscale button and, without a tailnet login (a direct connection), no Tailnet login line;
   and the page opening with the server unreachable, with Open Tailscale and Try again now.
 - Edit and send again, on a stand-in pi: holding the user's prompt and choosing it puts the text
@@ -541,7 +568,10 @@ second card; `/settings` is a panel and adds
   the only passkey's button is disabled; a tablet set up with a second passkey shows with its own
   id; removing it from its row asks first, naming the id, then marks it removed; the tablet hits the
   lock screen within 30 s; the log says that passkey was removed; the phone still works; no page
-  errors. The `devices.rs` tests cover merging a device back soon (and not
+  errors. The drawer's Create/edit labels badge equals the number of labels, and its Connected
+  devices badge equals the page's Connected now count, changing when the second browser connects
+  and leaves; neither badge is red. The Connection status item's dot is the header's live dot
+  (online/offline). The `devices.rs` tests cover merging a device back soon (and not
   across another device or an hour), keeping 10, and saving the history.
 - Rebuild and restart mobimux with a chat open and in use: the update bar offers to reload, and
   reloading clears it. In a browser test, with the socket routed so that after a dropped connection
@@ -564,8 +594,10 @@ second card; `/settings` is a panel and adds
   incognito-like contexts): off, dimmed and struck through at first; a tap subscribes
   ("Notifications on for this device") and fills the bell green; a tap pauses (dimmed, struck
   through), and Settings shows the switch off with the pause explained and the defaults kept;
-  paused on another page and after a reload; a tap resumes. Unit test: a paused subscriber gets
-  nothing whatever its settings, and as before once resumed.
+  paused on another page and after a reload; a tap resumes. With notifications on, and again
+  paused, restart the backend: the bell returns to the same state without Settings being opened,
+  and does not flash off while the new connection's answer is pending. Unit test: a paused
+  subscriber gets nothing whatever its settings, and as before once resumed.
 - Badge, in desktop headless Chrome (which has the Badging API), with `navigator.setAppBadge`
   wrapped to record its calls in the page and the worker: a test notification sets 1, a second
   session's sets 2, opening the first's chat sets 1, closing the last clears it.

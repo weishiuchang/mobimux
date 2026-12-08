@@ -1,0 +1,177 @@
+// A model picker: the current choice on a button, opening a popup with a client-side search field
+// and the model list already delivered by the server. Nothing here asks the server for more.
+
+import { clearable, h } from "./dom";
+import { matchingModels } from "./modelsearch";
+import { openSheet } from "./sheet";
+
+/** How many matching rows the popup renders at once; a narrower search reaches the rest. */
+const SHOWN = 200;
+
+export interface ModelSelect {
+  /** The button showing the current choice, for placing in a label. */
+  el: HTMLElement;
+  /** Replaces the choices. `selected` is kept even when it is not in `models`. */
+  setModels(
+    models: readonly string[],
+    selected: string,
+    opts?: { defaultLabel?: string; resetSearch?: boolean },
+  ): void;
+  /** The selected model, empty for the agent's default. */
+  value(): string;
+  setDisabled(disabled: boolean): void;
+}
+
+export function modelSelect(changed: (model: string) => void = () => {}): ModelSelect {
+  const valueText = h("span", { class: "model-picker-value" });
+  const trigger = h(
+    "button",
+    {
+      type: "button",
+      class: "model-picker-button",
+      "aria-haspopup": "dialog",
+      onclick: () => openPopup(),
+    },
+    valueText,
+    h("span", { class: "model-picker-chevron", "aria-hidden": "true" }, "▾"),
+  ) as HTMLButtonElement;
+  const el = h("div", { class: "model-picker" }, trigger);
+  let models: string[] = [];
+  let current = "";
+  let defaultLabel = "Default";
+  let disabled = false;
+  let hasChosen = false;
+  let popup: ReturnType<typeof openSheet> | null = null;
+
+  const label = () => current || defaultLabel;
+
+  function drawTrigger() {
+    valueText.textContent = label();
+    trigger.disabled = disabled;
+    trigger.title = current ? `Model: ${current}` : "Choose a model";
+    trigger.setAttribute("aria-label", `Model: ${label()}`);
+  }
+
+  function closePopup() {
+    const open = popup;
+    popup = null;
+    if (open) void open();
+  }
+
+  function openPopup() {
+    if (disabled) return;
+    const search = h("input", {
+      type: "search",
+      placeholder: "Search models",
+      "aria-label": "Search models",
+      autocapitalize: "off",
+      spellcheck: "false",
+      autofocus: true,
+    }) as HTMLInputElement;
+    const list = h("div", { class: "model-list", role: "listbox", "aria-label": "Models" });
+    const status = h("div", { class: "model-search-status", role: "status", "aria-live": "polite" });
+    const error = h("p", { class: "model-picker-error", role: "alert" });
+    let query = "";
+    let selected: string | null = hasChosen ? current : null;
+
+    const option = (value: string, name: string, note: string) => {
+      const on = selected === value;
+      return h(
+        "button",
+        {
+          type: "button",
+          class: `model-option${on ? " on" : ""}`,
+          role: "option",
+          "aria-selected": String(on),
+          onclick: () => {
+            selected = value;
+            error.textContent = "";
+            render();
+          },
+        },
+        h("span", { class: "model-option-name" }, name),
+        note ? h("span", { class: "model-option-note" }, note) : null,
+      );
+    };
+
+    const render = () => {
+      const matches = matchingModels(models, query);
+      const shown = matches.slice(0, SHOWN);
+      // Default is filtered like the models, but stays visible once chosen so the selection is clear.
+      const showDefault = selected === "" || matchingModels(["Default"], query).length > 0;
+      const rows: HTMLElement[] = [];
+      if (showDefault) rows.push(option("", "Default", "The agent's own setting"));
+      if (selected && !matches.includes(selected)) {
+        rows.push(option(selected, selected, models.includes(selected) ? "Selected" : "Not available"));
+      }
+      for (const model of shown) rows.push(option(model, model, ""));
+      list.replaceChildren(...rows);
+      const q = query.trim();
+      status.textContent = !q
+        ? `${models.length} models${models.length > shown.length ? ` · showing first ${shown.length}` : ""}`
+        : matches.length
+          ? `${matches.length} of ${models.length} models${matches.length > shown.length ? ` · showing first ${shown.length}` : ""}`
+          : showDefault
+            ? "Default"
+            : `No models match “${q}”`;
+    };
+
+    search.addEventListener("input", () => {
+      query = search.value;
+      render();
+    });
+    const add = h(
+      "button",
+      {
+        type: "button",
+        class: "primary",
+        onclick: () => {
+          if (selected === null) {
+            error.textContent = "Select a model first.";
+            return;
+          }
+          current = selected;
+          hasChosen = true;
+          changed(current);
+          closePopup();
+          drawTrigger();
+        },
+      },
+      "Add",
+    );
+    const close = openSheet(
+      h("h2", null, "Model"),
+      h("p", { class: "hint" }, "Search and choose a model, or Default for the agent's own setting."),
+      clearable(search),
+      status,
+      list,
+      error,
+      h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => closePopup() }, "Cancel"), add),
+    );
+    popup = close;
+    void close.done.then(() => {
+      if (popup === close) popup = null;
+    });
+    render();
+  }
+
+  drawTrigger();
+  return {
+    el,
+    setModels(next, selected, opts) {
+      closePopup();
+      models = [...next];
+      current = selected;
+      defaultLabel = opts?.defaultLabel ?? "Default";
+      if (opts?.resetSearch) hasChosen = selected !== "";
+      else if (selected !== "") hasChosen = true;
+      drawTrigger();
+    },
+    value: () => current,
+    setDisabled(value) {
+      disabled = value;
+      if (disabled) closePopup();
+      drawTrigger();
+    },
+  };
+}

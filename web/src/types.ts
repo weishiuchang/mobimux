@@ -48,6 +48,8 @@ export interface Agent {
   tasks: Task[];
   /** One line on what the agent did last. */
   preview: string | null;
+  /** The newest thinking excerpt, for the chat's typing bubble. */
+  thinking: string | null;
   /** The question or permission prompt it waits on. */
   dialog: Dialog | null;
   /** How full the model's context is, in percent. */

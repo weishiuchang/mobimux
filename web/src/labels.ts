@@ -7,8 +7,9 @@ import { conn } from "./conn";
 import { clearable, h } from "./dom";
 import { installItem } from "./install";
 import { openSheet } from "./sheet";
+import { connectionDot } from "./statusdot";
 import { currentTree } from "./tree";
-import type { Session } from "./types";
+import type { ServerMsg, Session } from "./types";
 
 const CHOSEN_KEY = "mobimux.label";
 /** Where the label editor returns to: the page it was opened from. */
@@ -63,6 +64,8 @@ export function openDrawer(changed: () => void) {
   const labels = t?.labels ?? [];
   const all = sessions();
   const chosen = chosenLabel(labels);
+  const status = connectionDot();
+  const devicesBadge = h("span", { class: "drawer-badge", title: "Connected now" }, "—");
   const item = (label: string, count: number) =>
     h(
       "button",
@@ -83,15 +86,49 @@ export function openDrawer(changed: () => void) {
     h("div", { class: "drawer-head" }, h("img", { class: "brand-icon", src: "/mobimux.svg", alt: "" }), "mobimux"),
     labels.length ? h("div", { class: "drawer-section" }, "Labels") : null,
     ...labels.map((l) => item(l, all.filter((s) => s.labels.includes(l)).length)),
-    h("a", { class: "drawer-item", href: "#/labels" }, h("span", { class: "drawer-icon" }, "✎"), h("span", { class: "drawer-name" }, "Create/edit labels")),
+    h(
+      "a",
+      { class: "drawer-item", href: "#/labels" },
+      h("span", { class: "drawer-icon" }, "✎"),
+      h("span", { class: "drawer-name" }, "Create/edit labels"),
+      h("span", { class: "drawer-badge", title: "Labels" }, String(labels.length)),
+    ),
     h("div", { class: "drawer-rule" }),
-    h("a", { class: "drawer-item", href: "#/status" }, h("span", { class: "drawer-icon" }, "◉"), h("span", { class: "drawer-name" }, "Connection status")),
-    h("a", { class: "drawer-item", href: "#/devices" }, h("span", { class: "drawer-icon" }, "⇄"), h("span", { class: "drawer-name" }, "Connected devices")),
+    h(
+      "a",
+      { class: "drawer-item", href: "#/status" },
+      h("span", { class: "drawer-icon" }, status.el),
+      h("span", { class: "drawer-name" }, "Connection status"),
+    ),
+    h(
+      "a",
+      { class: "drawer-item", href: "#/devices" },
+      h("span", { class: "drawer-icon" }, "⇄"),
+      h("span", { class: "drawer-name" }, "Connected devices"),
+      devicesBadge,
+    ),
     h("a", { class: "drawer-item", href: "#/settings" }, h("span", { class: "drawer-icon" }, "⚙"), h("span", { class: "drawer-name" }, "Settings")),
     installItem(() => close()),
   );
   const close = openSheet(drawer);
   drawer.closest(".sheet-backdrop")?.classList.add("drawer-backdrop");
+  // The badge is the same live connection count as the connected devices page.
+  const askDevices = () => {
+    if (conn.online) conn.send({ t: "devices" });
+    else devicesBadge.textContent = "—";
+  };
+  const offDevices = conn.on((m: ServerMsg) => {
+    if (m.t === "devices") devicesBadge.textContent = String(m.live.length);
+  });
+  const offStatus = conn.onStatus(askDevices);
+  askDevices();
+  const timer = window.setInterval(askDevices, 3000);
+  void close.done.then(() => {
+    offDevices();
+    offStatus();
+    status.stop();
+    clearInterval(timer);
+  });
 }
 
 /** A session to label, by one of its panes. */

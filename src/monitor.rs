@@ -59,6 +59,8 @@ pub struct AgentRec {
     pub dialog: Option<Dialog>,
     /// One line on what the agent did last, from its transcript.
     pub preview: Option<String>,
+    /// The newest thinking excerpt, from its transcript, for the chat's typing bubble.
+    pub thinking: Option<String>,
     /// The agent's latest reply in full (up to `REPLY_MAX`), from its transcript.
     pub reply: Option<String>,
     /// Why the agent's last turn failed, when its transcript ends in an error or an
@@ -215,6 +217,8 @@ type Previews = HashMap<PathBuf, (u64, Tail)>;
 struct Tail {
     /// The preview line.
     line: Option<String>,
+    /// The newest thinking excerpt.
+    thinking: Option<String>,
     /// The last reply.
     reply: Option<String>,
     /// Why the last turn failed, if it did.
@@ -347,6 +351,7 @@ async fn scan(
                         looped: tail.looped,
                         alert: None,
                         preview: tail.line,
+                        thinking: tail.thinking,
                         reply: tail.reply,
                         failed: tail.failed,
                         footer: Vec::new(),
@@ -428,6 +433,7 @@ async fn scan(
                     looped: tail.looped,
                     alert: None,
                     preview: tail.line,
+                    thinking: tail.thinking,
                     reply: tail.reply,
                     failed: tail.failed,
                     footer,
@@ -520,6 +526,7 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
         Ev::Answer { answers } => Some(format!("{PROMPT_MARK}{}", Answered::line(answers))),
         _ => None,
     });
+    let thinking = latest_thinking(events);
     // What a notification says: the last reply, or why the turn failed after it.
     let reply = events.iter().rev().find_map(|ev| match ev {
         Ev::Assistant { text } => Some(text.chars().take(REPLY_MAX).collect()),
@@ -565,6 +572,7 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
         len,
         Tail {
             line,
+            thinking,
             reply,
             failed,
             title,
@@ -573,6 +581,14 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
             looped,
         },
     )
+}
+
+/// The newest thinking in `events`, as the chat's typing bubble shows it.
+fn latest_thinking(events: &[Ev]) -> Option<String> {
+    events.iter().rev().find_map(|ev| match ev {
+        Ev::Thinking { text } if !text.trim().is_empty() => Some(one_line(text)),
+        _ => None,
+    })
 }
 
 /// When each agent entered its state and last changed what it was doing, as mobimux saw it.
@@ -856,6 +872,8 @@ pub struct TreeAgent {
     /// Its background tasks: those running, and the latest that ended.
     pub tasks: Vec<Task>,
     pub preview: Option<String>,
+    /// The newest thinking excerpt, for the chat's typing bubble.
+    pub thinking: Option<String>,
     /// The question or permission prompt it waits on, for the home page's Needs you list.
     pub dialog: Option<Dialog>,
     /// How full the model's context is, in percent.
@@ -915,6 +933,7 @@ impl TreeAgent {
             subagents: a.located.subagents.clone(),
             tasks: shown_tasks(&a.located.tasks),
             preview: a.preview.clone(),
+            thinking: a.thinking.clone(),
             dialog: a.dialog.clone(),
             context: a.context,
             since: a.since,
@@ -1131,8 +1150,8 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Times, build_tree, output_since};
-    use crate::agents::Located;
+    use super::{State, Times, build_tree, latest_thinking, output_since};
+    use crate::agents::{Ev, Located};
     use crate::app::{App, Net};
     use crate::auth::Auth;
     use crate::devices::Devices;
@@ -1198,6 +1217,7 @@ mod tests {
                     state: State::Idle,
                     dialog: None,
                     preview: None,
+                    thinking: None,
                     reply: None,
                     failed: None,
                     footer: Vec::new(),
@@ -1277,6 +1297,38 @@ mod tests {
         t.step(State::Working, Some(1), 120);
         assert_eq!(t.active_since, 110);
         assert_eq!(t.since, 100);
+    }
+
+    #[test]
+    fn the_bubble_follows_the_newest_thinking_and_ignores_tools() {
+        let tool = Ev::Tool {
+            id: "t1".into(),
+            name: "Bash".into(),
+            summary: "cargo test".into(),
+            input: None,
+            diff: None,
+        };
+        let thinking = Ev::Thinking {
+            text: "first line\nmore".into(),
+        };
+        assert_eq!(
+            latest_thinking(&[
+                Ev::Thinking {
+                    text: "older".into()
+                },
+                tool.clone(),
+                thinking,
+                tool,
+            ])
+            .as_deref(),
+            Some("first line")
+        );
+        assert!(
+            latest_thinking(&[Ev::Assistant {
+                text: "done".into()
+            }])
+            .is_none()
+        );
     }
 
     #[test]

@@ -32,7 +32,7 @@ export function switchRow(
         )
       : h("span", { class: "differs", title: "Not the default from Settings" }, "≠ default")
     : null;
-  return h(
+  const row = h(
     "label",
     { class: `switch-row${disabled ? " off" : ""}` },
     h(
@@ -50,6 +50,9 @@ export function switchRow(
       onchange: (e: Event) => change((e.target as HTMLInputElement).checked),
     }),
   );
+  // Settings search indexes switches by their label and hint wherever they appear.
+  row.dataset.settingsSearch = `${label} ${hint}`;
+  return row;
 }
 
 export function h<K extends keyof HTMLElementTagNameMap>(
