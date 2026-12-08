@@ -27,6 +27,9 @@ screen; the plugin contract is in [../README.md](../README.md).
   3. Anything else: no transcript, and chat shows the screen.
 - **Aside**: `--fork <session file> --tools read,grep,find,ls <prompt>`. The fork is a new session
   file in the folder's session directory; the receipt extension reports it like any other.
+- **Models**: the start sheet's list is `pi --list-models` in the home folder (the user's
+  extensions, cached 10 minutes), each row's provider and model as `provider/model`; `--model
+  <provider/model>` starts a session on one. Empty when pi cannot list.
 - **Usage**: `message.usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `cost.total`) with
   `message.provider` and `model`. Totals count each entry id once over every branch. The model is
   the shown branch's newest `model_change` (`provider`, `modelId`) or reply, so a selection shows

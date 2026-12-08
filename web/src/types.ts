@@ -126,7 +126,7 @@ export interface Settings {
   templates: Template[];
 }
 
-/** A start the user saved. `session` and `prompt` are empty for none. */
+/** A start the user saved. `session`, `prompt` and `model` are empty for none. */
 export interface Template {
   name: string;
   /** An agent's id, or `shell`. */
@@ -135,6 +135,8 @@ export interface Template {
   session: string;
   labels: string[];
   prompt: string;
+  /** The model, as the agent's command line names it; empty for the agent's own. */
+  model: string;
 }
 
 /** An aside forked from the open conversation. */
@@ -390,7 +392,10 @@ export type ServerMsg =
   | { t: "ack"; client: string; seq: number; ok: boolean; error: string | null }
   /** A prompt taken back; `typed` when it had reached the agent already. */
   | { t: "withdrawn"; client: string; seq: number; typed: boolean }
-  | { t: "created"; pane: string; agent: string }
+  | { t: "created"; pane: string; agent: string; model: string }
+  /** The models an agent offers for a new session, as its command line names them; empty when it
+   * cannot list them. Answers a request with the same `req`. */
+  | { t: "models"; agent: string; req: number; models: string[] }
   | { t: "gone"; pane: string }
   | { t: "error"; text: string }
   | { t: "pong" }

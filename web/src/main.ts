@@ -29,7 +29,7 @@ import "./style.css";
 import "./theme-8bit.css";
 import { textSizeGestures } from "./textsize";
 import "./theme";
-import { treeView, watchTree } from "./tree";
+import { rememberModel, treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
 import type { ServerMsg } from "./types";
 
@@ -109,6 +109,7 @@ conn.on((m: ServerMsg) => {
     toast("That message had reached the agent already: your edit goes as a new message that replaces it");
   }
   if (m.t === "created") {
+    if (m.agent !== "aside") rememberModel(m.agent, m.model ?? "");
     const to = m.agent === "shell" ? `#/term/${m.pane}` : `#/chat/${m.pane}`;
     // A new aside's page gives way to the aside itself, so back returns to the conversation.
     if (m.agent === "aside") location.replace(to);

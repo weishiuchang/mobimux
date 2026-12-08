@@ -32,6 +32,7 @@ use transcript::PiTranscript;
 #[derive(Default)]
 pub struct Pi {
     providers: Providers,
+    catalog: models::Catalog,
 }
 
 impl Pi {
@@ -123,8 +124,23 @@ impl AgentPlugin for Pi {
         Self::PROGRAM
     }
 
-    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+    fn start_models<'a>(
+        &'a self,
+        dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
+        Box::pin(self.catalog.list(dir))
+    }
+
+    fn start_args(
+        &self,
+        model: Option<&str>,
+        instructions: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Vec<String> {
         let mut args = Vec::new();
+        if let Some(m) = model {
+            args.extend(["--model".to_string(), m.to_string()]);
+        }
         if let Some(i) = instructions {
             args.extend(["--append-system-prompt".to_string(), i.to_string()]);
         }
@@ -270,12 +286,18 @@ mod tests {
     #[test]
     fn starts_with_instructions_and_a_first_prompt() {
         let pi = Pi::default();
-        assert!(pi.start_args(None, None).is_empty());
+        assert!(pi.start_args(None, None, None).is_empty());
         assert_eq!(
-            pi.start_args(Some("use pnpm"), Some("review")),
-            ["--append-system-prompt", "use pnpm", "review"]
+            pi.start_args(Some("opencode-cf/model"), Some("use pnpm"), Some("review")),
+            [
+                "--model",
+                "opencode-cf/model",
+                "--append-system-prompt",
+                "use pnpm",
+                "review"
+            ]
         );
-        assert_eq!(pi.start_args(None, Some("-x")), ["--", "-x"]);
+        assert_eq!(pi.start_args(None, None, Some("-x")), ["--", "-x"]);
     }
 
     #[test]

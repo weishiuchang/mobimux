@@ -1,11 +1,19 @@
-//! pi's catalog of models: `~/.pi/agent/models-store.json`.
+//! pi's models: the context window from its catalog (`~/.pi/agent/models-store.json`), and the
+//! models the user's pi offers for a new session (`pi --list-models`, as its `/model` picker
+//! lists them, with the extensions the user has installed).
 
 use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use super::home;
 use crate::agents::kit::str_field;
+
+/// How long the model list is kept before pi is asked again.
+const KEEP: Duration = Duration::from_secs(10 * 60);
 
 /// A model's context window from pi's own catalog of models (`~/.pi/agent/models-store.json`).
 /// Read only when the model changes.
@@ -19,4 +27,77 @@ pub fn window(provider: &str, model: &str) -> Option<u64> {
         .find(|m| str_field(m, "id") == Some(model))?
         .get("contextWindow")?
         .as_u64()
+}
+
+/// pi's available models, as `provider/model`, kept a while: asking starts pi.
+#[derive(Default)]
+pub struct Catalog {
+    found: Mutex<Option<(Instant, Vec<String>)>>,
+}
+
+impl Catalog {
+    /// The models `pi --list-models` shows in `dir`, the user's pi as they run it (their
+    /// extensions included). Empty when pi cannot list them.
+    pub async fn list(&self, dir: &Path) -> Vec<String> {
+        let mut found = self.found.lock().await;
+        if let Some((at, models)) = found.as_ref()
+            && at.elapsed() < KEEP
+        {
+            return models.clone();
+        }
+        let started = Instant::now();
+        let models = super::providers::pi(&["--list-models"], dir)
+            .await
+            .map(|table| parse(&table))
+            .unwrap_or_default();
+        tracing::info!(
+            models = models.len(),
+            ms = started.elapsed().as_millis(),
+            "pi's models for the start sheet"
+        );
+        if !models.is_empty() {
+            *found = Some((Instant::now(), models.clone()));
+        }
+        models
+    }
+}
+
+/// The models in `pi --list-models`' table, each `provider/model` as `--model` takes it.
+fn parse(table: &str) -> Vec<String> {
+    let mut lines = table.lines();
+    let header = lines.next().unwrap_or_default();
+    if !header.starts_with("provider") || !header.contains("model") {
+        return Vec::new();
+    }
+    let mut models: Vec<String> = lines
+        .filter_map(|line| {
+            let columns: Vec<&str> = line.split_whitespace().collect();
+            (columns.len() >= 6).then(|| format!("{}/{}", columns[0], columns[1]))
+        })
+        .collect();
+    models.sort();
+    models.dedup();
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_model_table() {
+        let table = "provider        model                context  max-out  thinking  images\n\
+                     opencode-cf     @cf/moonshotai/kimi-k3.1-pro  1.0M  32K  yes  no\n\
+                     workers-ai-mle  @cf/amazon-fmr/ergo  1.0M  32.8K  yes  no    \n\
+                     opencode-cf     @cf/moonshotai/kimi-k3.1-pro  1.0M  32K  yes  no\n";
+        assert_eq!(
+            parse(table),
+            [
+                "opencode-cf/@cf/moonshotai/kimi-k3.1-pro",
+                "workers-ai-mle/@cf/amazon-fmr/ergo"
+            ]
+        );
+        assert!(parse("No models available.\n").is_empty());
+        assert!(parse("").is_empty());
+    }
 }

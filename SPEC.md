@@ -336,13 +336,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 ## Starting and closing agents
 
 - From the main page the user starts a new agent, or a plain shell: picks the program, the folder
-  (completed as it is typed, see below), and optionally a session name, **labels** (ticked from the
-  existing ones, starting with the label the home page shows, or a new one named there), and a
-  **first prompt** the agent is sent as it starts (agents only). The labels' instructions go to the
-  agent (see Labels). The program and folder filled in first are those this device started last
-  (from the sheet, a template or the empty home page), else the first agent and the last of the
-  offered folders in alphabetical order; a template fills in its own. mobimux creates a tmux session
-  for it on the user's normal tmux server, so `tmux attach` from any terminal reaches it too.
+  (completed as it is typed, see below), its **model**, and optionally a session name, **labels**
+  (ticked from the existing ones, starting with the label the home page shows, or a new one named
+  there), and a **first prompt** the agent is sent as it starts (agents only). The labels'
+  instructions go to the agent (see Labels). The program and folder filled in first are those this
+  device started last (from the sheet, a template or the empty home page), else the first agent and
+  the last of the offered folders in alphabetical order; a template fills in its own. mobimux
+  creates a tmux session for it on the user's normal tmux server, so `tmux attach` from any
+  terminal reaches it too.
+- **Model**: the start sheet's model list is the chosen agent's own. **Default** starts it with
+  its own setting, as before; Claude Code offers its latest-model aliases (`opus`, `sonnet`,
+  `haiku`, `fable`), and pi the models its own `/model` picker lists for the user's logins and
+  extensions. A shell has no model. The model of the last session this device created with an
+  agent is remembered for it and filled in first on that device; a template fills in its own, as
+  for its agent and folder.
 - **The start sheet's folder completes as it is typed**: focused, it lists the folders of running
   agents and the home folder; typing narrows them and adds the folders on the computer that match,
   read from the home folder for `~/…` or a relative path, and from the root for `/…`. Files are not
@@ -351,7 +358,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   relative to the home folder, and starts there.
 - **Start templates**: **Save as template** in the start sheet saves what it holds under a name
   (saving under an existing name replaces it). The templates are listed at the top of the start
-  sheet and on the empty home page, each with its folder and labels; a tap starts it at once. A
+  sheet and on the empty home page, each with its folder, labels and model; a tap starts it at
+  once. A
   hold offers **Start**, **Edit template** (the start sheet filled in; saving under a new name
   replaces it) and **Delete template** (after a confirmation). At most 20, kept on the server for
   every device; a template's labels follow renamed labels and lose deleted ones.

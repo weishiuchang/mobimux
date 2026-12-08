@@ -60,7 +60,8 @@ impl Default for Settings {
 }
 
 /// A start the user saved: the agent (or `shell`), its folder, the new session's name (empty for
-/// one made up) and labels, and the prompt it is sent first (empty for none).
+/// one made up) and labels, the prompt it is sent first (empty for none), and the model (empty for
+/// the agent's own).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Template {
     pub name: String,
@@ -72,6 +73,8 @@ pub struct Template {
     pub labels: Vec<String>,
     #[serde(default)]
     pub prompt: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 /// Suggested next prompts: whether they are made, and how, per agent.
@@ -329,6 +332,7 @@ impl Store {
             session: t.session.trim().to_string(),
             labels,
             prompt: t.prompt.trim().to_string(),
+            model: t.model.trim().to_string(),
         };
         self.change(|d| {
             let list = &mut d.settings.templates;
@@ -657,6 +661,7 @@ mod tests {
             session: String::new(),
             labels: labels.iter().map(|l| l.to_string()).collect(),
             prompt: " review the diff ".into(),
+            model: " opus ".into(),
         };
         s.save_template(&t(" API review ", &["work"])).unwrap();
         assert_eq!(s.labels(), ["work"]);
@@ -666,6 +671,7 @@ mod tests {
             ("API review", "/src/api")
         );
         assert_eq!(saved.prompt, "review the diff");
+        assert_eq!(saved.model, "opus");
         s.save_template(&t("API review", &["rust"])).unwrap();
         assert_eq!(s.settings().templates.len(), 1);
         s.save_label(&edit(Some("rust"), "systems", "", &[], &[]))
@@ -679,13 +685,10 @@ mod tests {
         }
         assert!(s.save_template(&t("one too many", &[])).is_err());
         s.delete_template("API review").unwrap();
-        assert_eq!(
-            Store::open(&dir.join("state.json"))
-                .settings()
-                .templates
-                .len(),
-            19
-        );
+        let reopened = Store::open(&dir.join("state.json")).settings();
+        assert_eq!(reopened.templates.len(), 19);
+        // The model is kept with the rest of a template.
+        assert!(reopened.templates.iter().all(|t| t.model == "opus"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

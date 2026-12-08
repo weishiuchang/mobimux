@@ -110,9 +110,22 @@ pub trait AgentPlugin: Send + Sync {
     fn matches(&self, p: &Proc) -> bool;
     /// The program to run when the user starts this agent.
     fn command(&self) -> &'static str;
-    /// The arguments that start this agent with `instructions` added to its own and `prompt`
-    /// sent first, each when given.
-    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>;
+    /// The models this harness offers, as its command line names them, for the start sheet.
+    /// Empty when it has no list; `dir` is where its own listing runs.
+    fn start_models<'a>(
+        &'a self,
+        _dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// The arguments that start this agent with `model` (None for the harness's own), with
+    /// `instructions` added to its own and `prompt` sent first, each when given.
+    fn start_args(
+        &self,
+        model: Option<&str>,
+        instructions: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Vec<String>;
     /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
     fn locate(&self, ctx: &LocateCtx) -> Located;
     /// A fresh reader for this agent's transcript format.

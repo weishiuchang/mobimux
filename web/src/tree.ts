@@ -27,6 +27,8 @@ const RECENT_KEY = "mobimux.recentStarts";
 const SORT_KEY = "mobimux.sort";
 /** The program and folder this device started last, filled in first in the start sheet. */
 const LAST_START_KEY = "mobimux.lastStart";
+/** The model of the last session this device created for each agent; empty means the agent's own. */
+const MODELS_KEY = "mobimux.models";
 /** The group of agents outside tmux, collapsed until opened. */
 const OUTSIDE_GROUP = "outside";
 /** The group of panes that run no agent, collapsed until opened. */
@@ -153,6 +155,27 @@ function recentStarts(): Start[] {
   }
 }
 
+/** The models this device last chose, by agent; empty means the agent's own. */
+function modelsChosen(): Record<string, string> {
+  try {
+    const m = JSON.parse(localStorage.getItem(MODELS_KEY) ?? "{}") as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(m).filter((e): e is [string, string] => typeof e[1] === "string"));
+  } catch {
+    return {};
+  }
+}
+
+/** The model this device last created `agent` with; empty for the agent's own. */
+function modelFor(agent: string): string {
+  return modelsChosen()[agent] ?? "";
+}
+
+/** Remembers the model of a session this device created with `agent` (not a shell). */
+export function rememberModel(agent: string, model: string) {
+  if (agent === "shell") return;
+  localStorage.setItem(MODELS_KEY, JSON.stringify({ ...modelsChosen(), [agent]: model }));
+}
+
 /** What to start: a template without its name. */
 type StartReq = Omit<Template, "name">;
 
@@ -163,11 +186,11 @@ function start(s: StartReq) {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
   }
-  conn.send({ t: "create", agent: s.agent, dir: s.dir, name: s.session, labels: s.labels, prompt: s.prompt });
+  conn.send({ t: "create", agent: s.agent, dir: s.dir, name: s.session, labels: s.labels, prompt: s.prompt, model: s.model ?? "" });
 }
 
 /** Starts an agent in a folder, with nothing else. */
-const startIn = (agent: string, dir: string) => start({ agent, dir, session: "", labels: [], prompt: "" });
+const startIn = (agent: string, dir: string) => start({ agent, dir, session: "", labels: [], prompt: "", model: modelFor(agent) });
 
 /** The command that attaches a terminal on the computer to the pane's session, at the pane; null
  * when the pane is gone. Names are quoted for the shell when they need it. */
@@ -935,7 +958,7 @@ export function treeView(root: HTMLElement): () => void {
   function startLike(pane: Pane, session: Session) {
     const agent = pane.agent?.kind ?? "shell";
     if (agent !== "shell" && !latest?.agents.includes(agent)) return toast(`mobimux cannot start ${agent}`, "error");
-    openNew(undefined, { agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "" });
+    openNew(undefined, { agent, dir: pane.cwd, session: "", labels: session.labels, prompt: "", model: modelFor(agent) });
   }
 
   /** A session's row with its gestures: swipe for its actions or a reply, hold to select it,
@@ -1173,7 +1196,7 @@ export function treeView(root: HTMLElement): () => void {
         "span",
         { class: "welcome-start-text" },
         h("span", { class: "welcome-agent" }, tp.name),
-        h("span", { class: "welcome-dir" }, [shortPath(tp.dir, home), ...tp.labels].join(" · ")),
+        h("span", { class: "welcome-dir" }, [shortPath(tp.dir, home), ...tp.labels, tp.model].filter(Boolean).join(" · ")),
       ),
       h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
     );
@@ -1233,12 +1256,51 @@ export function treeView(root: HTMLElement): () => void {
     const promptRow = h("label", null, "First prompt", clearable(prompt));
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
+    // The model depends on the agent: each harness offers its own, and the last one chosen for it.
+    const modelSel = h("select", { "aria-label": "Model" });
+    const modelRow = h("label", null, "Model", modelSel);
+    let modelReq = 0;
+    let modelWanted = "";
+    let modelsReady = false;
+    let modelTouched = false;
+    modelSel.addEventListener("change", () => (modelTouched = true));
     function showInstructions() {
       const told = isShell() ? "" : instructionsOf(labels());
       instructionsNote.hidden = !told;
       instructionsNote.textContent = told ? `The agent is also given its labels' instructions: ${told}` : "";
       promptRow.hidden = isShell();
+      modelRow.hidden = isShell();
     }
+    /** Asks the server for the agent's models: at opening with the template's model (or the one
+     * this device last chose), and on a change of agent with the one last chosen for it. */
+    function loadModels(first: boolean) {
+      const shell = isShell();
+      const req = ++modelReq;
+      modelsReady = false;
+      modelTouched = false;
+      modelWanted = first && from ? (from.model ?? "") : modelFor(agentSel.value);
+      modelRow.hidden = shell;
+      if (shell) {
+        modelSel.replaceChildren();
+        return;
+      }
+      modelSel.disabled = true;
+      modelSel.replaceChildren(h("option", { value: "" }, "Default (loading…)"));
+      conn.send({ t: "models", agent: agentSel.value, req });
+    }
+    const offModels = conn.on((m: ServerMsg) => {
+      if (m.t !== "models" || m.req !== modelReq || m.agent !== agentSel.value) return;
+      const wanted = modelTouched ? modelSel.value : modelWanted;
+      modelSel.replaceChildren(
+        h("option", { value: "" }, "Default"),
+        ...m.models.map((model) => h("option", { value: model }, model)),
+      );
+      // A template's model may have gone: keep it visible, so starting says why it cannot.
+      if (wanted && !m.models.includes(wanted)) modelSel.append(h("option", { value: wanted }, `${wanted} (not available)`));
+      modelSel.value = wanted;
+      modelSel.disabled = false;
+      modelsReady = true;
+    });
     function drawLabels() {
       labelChips.replaceChildren(
         ...t!.labels.map((l) =>
@@ -1259,9 +1321,20 @@ export function treeView(root: HTMLElement): () => void {
       );
       showInstructions();
     }
-    agentSel.addEventListener("change", showInstructions);
+    agentSel.addEventListener("change", () => {
+      showInstructions();
+      loadModels(false);
+    });
     drawLabels();
-    const req = (): StartReq => ({ agent: agentSel.value, dir: dir.value.trim(), session: name.value.trim(), labels: labels(), prompt: isShell() ? "" : prompt.value.trim() });
+    loadModels(true);
+    const req = (): StartReq => ({
+      agent: agentSel.value,
+      dir: dir.value.trim(),
+      session: name.value.trim(),
+      labels: labels(),
+      prompt: isShell() ? "" : prompt.value.trim(),
+      model: isShell() ? "" : modelsReady ? modelSel.value : modelWanted,
+    });
     const saveTemplate = () => {
       const r = req();
       leave().then(() =>
@@ -1282,6 +1355,7 @@ export function treeView(root: HTMLElement): () => void {
     /** Closes the sheet, ending the folder's completion with it. */
     const leave = () => {
       folderCompletion.stop();
+      offModels();
       return close();
     };
     const close = openSheet(
@@ -1300,6 +1374,7 @@ export function treeView(root: HTMLElement): () => void {
         },
         h("h2", null, template ? `Template: ${template.name}` : "Start an agent"),
         h("label", null, "Agent", agentSel),
+        modelRow,
         h("label", null, "Folder", clearable(dir)),
         folderCompletion.box,
         h("label", null, "Session name", clearable(name)),
@@ -1315,6 +1390,8 @@ export function treeView(root: HTMLElement): () => void {
         ),
       ),
     );
+    // Closed by back or the backdrop too: stop listening for the agent's models.
+    close.done.then(offModels);
   }
 
   const off = conn.on((m: ServerMsg) => {

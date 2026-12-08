@@ -50,8 +50,10 @@ a shared helper to behave differently writes its own instead of changing the sha
      `crate::screen`'s tools; leave them out if the agent draws no such thing. `panel` is what
      shows in the input box's place that is not a `dialog` (a panel, a picker), so the chat can
      show it too.
-   - `start_args` adds its labels' instructions to the agent's own and sends it a first prompt, as
-     its command line allows.
+   - `start_models` lists the models a new session may use, as its command line names them (pi:
+     its `pi --list-models` table, Claude Code: its aliases); the start sheet offers them, and
+     mobimux starts only one of them. `start_args` adds the chosen model, its labels' instructions
+     to the agent's own and a first prompt, as its command line allows.
    - `clear_command` and `reload_command` name the agent's own commands for starting the
      conversation over and for reloading its program (settings, extensions, skills), or None.
    - `aside_args` starts a read-only copy of a conversation, or None.

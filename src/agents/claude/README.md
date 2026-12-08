@@ -57,6 +57,8 @@ files and screen; the plugin contract is in [../README.md](../README.md).
 - **Subagents**: `<project dir>/<sessionId>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json`
   (`agentType`, `description`, `finished`, `toolUseId`, which links the subagent to the tool call
   that started it). The newest 30 are listed; metadata is cached by modification time.
+- **Models**: Claude Code has no model list to read; the start sheet offers the aliases
+  `claude --help` names (`opus`, `sonnet`, `haiku`, `fable`), and `--model <alias>` starts on one.
 - **Usage**: `message.usage` of `assistant` records (`input_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`). A reply's blocks are
   separate records repeating its usage, so each `message.id` counts once (its latest record wins).

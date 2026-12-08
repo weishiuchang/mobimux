@@ -704,7 +704,7 @@ enum In {
         back: bool,
     },
     /// Starts an agent or a shell: in `dir`, named `name` (or a made-up name when empty), with
-    /// these labels, asked `prompt` first.
+    /// these labels, asked `prompt` first; `model` empty lets the agent use its own.
     Create {
         agent: String,
         dir: String,
@@ -714,6 +714,13 @@ enum In {
         labels: Vec<String>,
         #[serde(default)]
         prompt: String,
+        #[serde(default)]
+        model: String,
+    },
+    /// The models `agent` offers for a new session, for the start sheet.
+    Models {
+        agent: String,
+        req: u64,
     },
     /// Pins the session holding the pane to the top of the home page, or unpins it.
     Pin {
@@ -1476,6 +1483,7 @@ async fn handle(
             name,
             labels,
             prompt,
+            model,
         } => {
             let start = actions::Start {
                 agent: &agent,
@@ -1483,11 +1491,35 @@ async fn handle(
                 name: &name,
                 labels: &labels,
                 prompt: &prompt,
+                model: &model,
             };
             match actions::create(app, &start).await {
-                Ok(pane) => reply(json!({"t": "created", "pane": pane, "agent": agent})).await,
+                Ok(pane) => {
+                    reply(json!({"t": "created", "pane": pane, "agent": agent, "model": model}))
+                        .await
+                }
                 Err(e) => reply(failed(e)).await,
             }
+        }
+        // Listing models can start the harness, so the page's other messages go on meanwhile.
+        In::Models { agent, req } => {
+            let app = app.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                let models = match app.plugin(&agent) {
+                    Some(plugin) => plugin.start_models(&home).await,
+                    None => Vec::new(),
+                };
+                let _ = out
+                    .send(
+                        json!({"t": "models", "agent": agent, "req": req, "models": models})
+                            .to_string(),
+                    )
+                    .await;
+            });
         }
         In::Pin { pane, on } => {
             if let Err(e) = actions::pin(app, &pane, on) {
@@ -1575,7 +1607,9 @@ async fn handle(
             reply: answer,
             question,
         } => match actions::aside(app, &pane, at, &prompt, &answer, &question).await {
-            Ok(pane) => reply(json!({"t": "created", "pane": pane, "agent": "aside"})).await,
+            Ok(pane) => {
+                reply(json!({"t": "created", "pane": pane, "agent": "aside", "model": ""})).await
+            }
             Err(e) => reply(failed(e)).await,
         },
         In::Seen { pane } => {

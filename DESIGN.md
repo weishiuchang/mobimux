@@ -149,10 +149,13 @@ as `_`, including the `\x1f` between `list-panes` fields.
   written with control characters replaced by spaces, so they read back on one line.
 - **New sessions** (`new-session -d … -- <argv>`): the program and its arguments as separate argv
   entries, which tmux runs without a shell when there is more than one; session options are set
-  right after. An agent's arguments come from its plugin's `start_args(instructions, prompt)`
-  (both plugins: `--append-system-prompt <instructions>`, then the prompt, after `--` when it
-  starts with a dash); the instructions are the store's `instructions_for` the labels asked for,
-  which go on the new session's key once it exists.
+  right after. An agent's arguments come from its plugin's `start_args(model, instructions,
+  prompt)`: both plugins put a chosen `--model <model>` first, then `--append-system-prompt
+  <instructions>` and the prompt, after `--` when it starts with a dash. The model must be one the
+  plugin's `start_models` lists, so no other argument can ride along. The instructions are the
+  store's `instructions_for` the labels asked for, which go on the new session's key once it
+  exists. The `created` reply names the model it started with, which is what the device
+  remembers.
 - **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
   `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
@@ -237,7 +240,11 @@ trait AgentPlugin: Send + Sync {
     fn id(&self) -> &'static str;                  // "claude", "pi"
     fn matches(&self, p: &Proc) -> bool;
     fn command(&self) -> &'static str;             // what to run in a new session
-    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>; // labels' instructions, first prompt
+    fn start_models<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>;
+                                                  // the models for a new session: Claude Code's aliases,
+                                                  // pi's `pi --list-models` table; default: none
+    fn start_args(&self, model: Option<&str>, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>;
+                                                  // model, labels' instructions, first prompt
     fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents, tasks
     fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
@@ -398,7 +405,7 @@ after the session ends, so a session started again under the same name gets them
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
 the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
 suggested prompts (on or off, and each agent's command when changed), and the start templates
-(`{name, agent, dir, session, labels, prompt}`, at most 20, replaced by name; their labels follow
+(`{name, agent, dir, session, labels, prompt, model}`, at most 20, replaced by name; their labels follow
 label renames and deletions, and saving one creates its labels), and `seen`: the mark of the latest
 reply the user saw, by transcript path (at most 200; past that, those of conversations not open are
 dropped). A change that leaves the data as it was writes nothing. Renaming a session from mobimux
@@ -413,7 +420,8 @@ every page sees it.
   "settings": { "prompts": ["continue", "run the tests"],
                 "suggest": { "on": true, "commands": {} },
                 "templates": [{ "name": "Reviewer", "agent": "claude", "dir": "/home/me/api",
-                                "session": "", "labels": ["work"], "prompt": "review the diff" }] },
+                                "session": "", "labels": ["work"], "prompt": "review the diff",
+                                "model": "" }] },
   "seen": { "/home/me/.pi/agent/sessions/…/x.jsonl": "3f2a9c0d5e7b1a46" } }
 ```
 
@@ -674,7 +682,9 @@ is unread.
   cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane,
   client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
   option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
-  question), `create {agent, dir, name, labels, prompt}` (empty name and prompt for none), `pin
+  question), `create {agent, dir, name, labels, prompt, model}` (empty name, prompt and model for
+  none), `models {agent, req}` (answered by `models {agent, req, models}` from a task of its own),
+  `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
   `label_save {from | null, name, instructions, add, remove}` (one store change: creates the label,
   or renames `from` (merging onto an existing one), sets its instructions, and gives it to the
@@ -835,11 +845,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   take the row from under the gesture. The label chips (`.label-bar`) sit between the header and the
   scrolling list. The welcome's recent starts are `mobimux.recentStarts` in localStorage, the rows
   tip's dismissal `mobimux.tipRows`, the program and folder started last (what the start sheet fills
-  in first) `mobimux.lastStart` (`{agent, dir}`). + opens the start sheet (`openNew()`); a row's New
-  opens it with a fill of that row's agent, folder and labels (`openNew(undefined, fill)`). The
-  start sheet (`openNew`) sends `create` with the ticked labels and the prompt, shows
-  `instructionsOf` the labels (`labels.ts`, from the tree's `instructions`), and saves templates
-  with `template_save`. `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
+  in first) `mobimux.lastStart` (`{agent, dir}`). The model last chosen for each agent is
+  `mobimux.models` (`{agent: model}`; empty for the agent's own), written from the `created`
+  reply to a session this device started, so a failed start changes nothing. + opens the start sheet
+  (`openNew()`); a row's New opens it with a fill of that row's agent, folder, labels and model
+  (`openNew(undefined, fill)`). The start sheet asks `models` for the chosen agent's list (Claude
+  Code's aliases; pi runs `pi --list-models` in the home folder, cached for 10 minutes) and sends
+  `create` with the ticked labels, the prompt and the model, shows `instructionsOf` the labels
+  (`labels.ts`, from the tree's `instructions`), and saves templates with `template_save`.
+  `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
   server other than `default`, the pane label as target, quoted for the shell when needed);
   `continueOnComputer` copies it.
 - **Row gestures** (`rowgestures.ts`): pointer events, with window listeners for the rest of a

@@ -30,6 +30,16 @@ agents, so no test costs money or touches the user's agents.
   content's zoom. At 26 px no important text is clipped or overlaps, and long names still give
   way with an ellipsis. Raising the browser's default font size scales the pages too, while chat
   keeps its own size.
+- Start sheet models, on a test server on a private tmux socket whose `PATH` starts with a
+  stand-in `pi` (it answers `--list-models` from the real pi, and otherwise records its arguments
+  and sleeps): the model row follows the agent (no row for a shell), with Default and the
+  harness's own list (Claude Code's aliases, pi's table). The model of the last session this
+  device created is filled in first on reopening, for that agent; a failed start leaves it as it
+  was. A template saves its model and starts with it; a template whose model is gone says so in
+  the list, and starting it says the harness has no such
+  model. Starting pi with a model records `--model <provider/model>` as its first arguments.
+  Unit tests: pi's `--list-models` table read as `provider/model`, and each plugin's model list
+  and start arguments.
 - Text boxes, at 412 px wide by touch, in the light and 8-bit themes: the setup code, the message
   box, find, the start sheet, the label editor and a saved prompt's box show no ✕ while empty
   (the start sheet's filled-in folder shows one); typed into, ✕ sits inside the box at the right

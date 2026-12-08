@@ -95,8 +95,28 @@ impl AgentPlugin for Claude {
         "claude"
     }
 
-    fn start_args(&self, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String> {
+    /// Claude Code names no model list: its aliases for the latest models (`claude --help`).
+    fn start_models<'a>(
+        &'a self,
+        _dir: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
+        Box::pin(async {
+            ["opus", "sonnet", "haiku", "fable"]
+                .map(String::from)
+                .to_vec()
+        })
+    }
+
+    fn start_args(
+        &self,
+        model: Option<&str>,
+        instructions: Option<&str>,
+        prompt: Option<&str>,
+    ) -> Vec<String> {
         let mut args = Vec::new();
+        if let Some(m) = model {
+            args.extend(["--model".to_string(), m.to_string()]);
+        }
         if let Some(i) = instructions {
             args.extend(["--append-system-prompt".to_string(), i.to_string()]);
         }
@@ -420,15 +440,29 @@ mod tests {
         assert!(!c.insert_mode("no input box here\n-- INSERT --\n"));
     }
 
-    #[test]
-    fn starts_with_instructions_and_a_first_prompt() {
+    #[tokio::test]
+    async fn starts_with_instructions_and_a_first_prompt() {
         let c = Claude::default();
-        assert!(c.start_args(None, None).is_empty());
         assert_eq!(
-            c.start_args(Some("use pnpm"), Some("review")),
-            ["--append-system-prompt", "use pnpm", "review"]
+            c.start_models(Path::new("/"))
+                .await
+                .into_iter()
+                .take(3)
+                .collect::<Vec<_>>(),
+            ["opus", "sonnet", "haiku"]
         );
-        assert_eq!(c.start_args(None, Some("-x")), ["--", "-x"]);
+        assert!(c.start_args(None, None, None).is_empty());
+        assert_eq!(
+            c.start_args(Some("opus"), Some("use pnpm"), Some("review")),
+            [
+                "--model",
+                "opus",
+                "--append-system-prompt",
+                "use pnpm",
+                "review"
+            ]
+        );
+        assert_eq!(c.start_args(None, None, Some("-x")), ["--", "-x"]);
     }
 
     #[test]

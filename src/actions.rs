@@ -381,6 +381,8 @@ pub struct Start<'a> {
     pub labels: &'a [String],
     /// What an agent is asked first; empty for nothing.
     pub prompt: &'a str,
+    /// The model, as the agent's command line names it; empty for the agent's own.
+    pub model: &'a str,
 }
 
 /// Starts an agent (or a shell) in a new session on the user's default tmux server, with its
@@ -402,8 +404,23 @@ pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
             .with_context(|| format!("`{}` is not installed", plugin.command()))?;
         let instructions = app.store.instructions_for(s.labels);
         let prompt = Some(s.prompt.trim()).filter(|p| !p.is_empty());
+        let model = Some(s.model.trim()).filter(|m| !m.is_empty());
+        // Only a model the harness itself offers: no other argument can ride along.
+        if let Some(m) = model {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            if !plugin
+                .start_models(&home)
+                .await
+                .iter()
+                .any(|known| known == m)
+            {
+                bail!("{} has no model {m}", plugin.id());
+            }
+        }
         let mut argv = vec![program.to_string_lossy().into_owned()];
-        argv.extend(plugin.start_args(instructions.as_deref(), prompt));
+        argv.extend(plugin.start_args(model, instructions.as_deref(), prompt));
         argv
     };
     let name = session_name(s.name, s.agent, &dir);

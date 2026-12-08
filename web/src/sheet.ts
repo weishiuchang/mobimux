@@ -7,7 +7,9 @@ type Child = Node | string | null | undefined | false;
 
 /** Shows a sheet holding `children`. Returns a function that closes it and resolves once the
  * sheet's history entry is gone, so what follows may navigate. */
-export function openSheet(...children: Child[]): () => Promise<void> {
+type Close = (() => Promise<void>) & { done: Promise<void> };
+
+export function openSheet(...children: Child[]): Close {
   const sheet = h("div", { class: "sheet" }, ...children);
   const backdrop = h("div", { class: "sheet-backdrop" }, sheet);
   let open = true;
@@ -21,10 +23,12 @@ export function openSheet(...children: Child[]): () => Promise<void> {
     window.removeEventListener("hashchange", remove);
     closed();
   };
-  const close = () => {
+  const close = (() => {
     if (open) history.back();
     return gone;
-  };
+  }) as Close;
+  /** Resolves when the sheet is gone, however it closed (Cancel, a choice, back, the backdrop). */
+  close.done = gone;
   // Only a tap that starts on the backdrop closes the sheet: the finger lifting after the long
   // press that opened it lands there too.
   let downOnBackdrop = false;

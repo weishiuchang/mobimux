@@ -91,7 +91,7 @@ async fn extensions(dir: &Path) -> Vec<String> {
 }
 
 /// pi's output for `args`, when it succeeds in time.
-async fn pi(args: &[&str], dir: &Path) -> Option<String> {
+pub(super) async fn pi(args: &[&str], dir: &Path) -> Option<String> {
     let run = tokio::process::Command::new(super::Pi::PROGRAM)
         .args(args)
         .current_dir(dir)
