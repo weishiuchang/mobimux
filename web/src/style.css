@@ -335,7 +335,9 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .aside-tag { flex: none; display: inline-flex; color: var(--dim); }
 .aside-tag .ico { width: 18px; height: 18px; }
 .state.unread { background: var(--accent); color: #fff; }
+.state.alert { background: var(--bad); color: #fff; }
 :root[data-theme="contrast"] .state.unread { color: #000; }
+:root[data-theme="contrast"] .state.alert { color: #000; }
 .sub-state { flex: none; width: 1.2em; }
 .row.sub.working .sub-state { color: var(--accent); }
 .row.other { opacity: .7; margin-bottom: 6px; }
@@ -817,6 +819,27 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .aside-q { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .aside-note { flex: none; font-size: 0.75rem; }
 .edit-bar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; background: var(--panel); border-top: 1px solid var(--line); font-size: 0.9375rem; }
+.row-alert {
+  display: flex; align-items: center; gap: 8px; margin: 4px 8px 6px; padding: 6px 10px;
+  border-radius: 10px; background: color-mix(in srgb, var(--bad) 12%, var(--panel)); font-size: 0.8125rem;
+}
+.alert-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.alert-actions { display: flex; gap: 6px; flex: none; }
+.row-alert button, .alert-box button {
+  padding: 4px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2);
+  color: var(--text); font: inherit;
+}
+.alert-box {
+  flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
+  background: color-mix(in srgb, var(--bad) 12%, var(--panel)); border-top: 1px solid var(--line);
+  font-size: 0.9375rem;
+}
+.alert-box[hidden] { display: none; }
+.pick-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.page select {
+  font: inherit; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); max-width: 65%;
+}
 .edit-bar-text { flex: 1; min-width: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .edited-mark { font-size: 0.8em; color: var(--dim); margin-bottom: 2px; }
 .aside-bar {

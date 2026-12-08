@@ -112,9 +112,9 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `secure.rs` | the secure channel's crypto: mobimux's identity key, the Noise handshake's responder, sealing and opening messages |
 | `channel.rs` | one channel whatever carries it: the handshake, then a page (`server.rs`) or one sealed HTTP request through the router |
 | `relay.rs` | the link to the relay: proof with the relay key, reconnecting, streams to channels, plain requests to the router |
-| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address and relay, identity key, start time, devices |
+| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address and relay, identity key, start time, devices, the stuck/loop detector |
 | `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
-| `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, the tree |
+| `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, stuck/loop alerts, the tree |
 | `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (sysinfo); `terminate` sends SIGTERM through rustix |
 | `tmux.rs` | socket discovery and every tmux command mobimux runs |
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
@@ -128,6 +128,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `printed.rs` | what a command sent from a chat prints on the agent's screen and the agent keeps nowhere |
 | `queue.rs` | prompts queued for when an agent finishes its turn |
 | `suggest.rs` | suggested next prompts: the agent's own program, headless, asked after a turn |
+| `stuck.rs` | stuck/loop detection: transcript progress and repeated tool cycles, the alert, and the corrective prompt |
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
@@ -397,6 +398,30 @@ page (`renderPrinted`) puts each card at the end of the turn holding event `afte
 turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
 is the command.
 
+### Stuck and loop detection
+
+`stuck.rs` holds a `Detector` in `App`, run by the monitor after each scan with the current
+`Settings.auto_fix`. Each agent's `Tail` carries a `progress` fingerprint (the transcript length,
+its preview, reply, failure, title, context and loop signature) and `looped`: `detect_loop` pairs
+the last 60 completed tool calls with their results and looks for a cycle of one to four calls
+repeated three times, hashing the calls and results so a changing result is progress. A `Track`
+per pane key keeps the last progress fingerprint and when it changed, the current loop signature
+and when it appeared, the alert, its dismissal and whether it was answered. A working agent with a
+transcript is **stuck** after 10 minutes without a progress change, and **looping** after the same
+loop signature has been the latest for 30 s; loop wins when both hold. Leaving the working state
+resets the track, and an alert's signature (the progress fingerprint or loop signature) is what
+Dismiss and one auto-fix apply to. The alert is an `Alert {kind, since, detail}` on `AgentRec`
+and the tree's `TreeAgent.alert`; the signature stays server-side. Agents read from their screen
+are not judged, and an agent outside tmux gets the alert without a fix.
+
+Auto mode returns a `Fix` from `Detector::observe`; the monitor sends its text through
+`actions::prompt` with the `mobimux-auto-fix` ledger client and a sequence from
+`App.auto_fix_seq`, and an error puts the alert back (`Detector::undo`). Prompt mode leaves the
+alert for the page; `notify::Watch` sees the alert and sends it as a `Kind::Asking` note (the
+user's needs-you setting), while `fix` sends the same corrective text and `dismiss_alert` hides
+it. `actions::fix_alert` refuses agents outside tmux. The Settings pulldown is `auto_fix` in
+`store::Settings` (`off`, `prompt`, `auto`; `prompt` when absent), sent as `auto_fix {mode}`.
+
 ### Store
 
 `${XDG_STATE_HOME:-~/.local/state}/mobimux/state.json` (folder `0700`, file `0600`), written whole
@@ -404,8 +429,9 @@ through a temporary file and a rename on every change, and rolled back in memory
 It holds the sorted list of labels, labels per session keyed by `<server>/<session name>` (kept
 after the session ends, so a session started again under the same name gets them back), each label's
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
-the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
-suggested prompts (on or off, and each agent's command when changed), and the start templates
+the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts
+(and which defaults are switched off), suggested prompts (on or off, and each agent's command when
+changed), auto-fix for stuck/loop warnings (`auto_fix`: `off`, `prompt`, `auto`), and the start templates
 (`{name, agent, dir, session, labels, prompt, model}`, at most 20, replaced by name; their labels follow
 label renames and deletions, and saving one creates its labels), and `seen`: the mark of the latest
 reply the user saw, by transcript path (at most 200; past that, those of conversations not open are
@@ -420,6 +446,7 @@ every page sees it.
   "pinned": ["default/api"],
   "settings": { "prompts": ["continue", "run the tests"],
                 "suggest": { "on": true, "commands": {} },
+                "auto_fix": "prompt",
                 "templates": [{ "name": "Reviewer", "agent": "claude", "dir": "/home/me/api",
                                 "session": "", "labels": ["work"], "prompt": "review the diff",
                                 "model": "" }] },
@@ -457,6 +484,8 @@ every page sees it.
   baseline. Then: asking after not asking; a new last-reply hash (a reply); working, then idle for
   4 s (a stop), with the reply if it changed since the work began, otherwise the preview line;
   `repeats_reply` marks a stop whose reply was already sent, which subscribers to replies skip.
+  A stuck/loop alert, while auto-fix is Prompt, is sent as a `Kind::Asking` note (the needs-you
+  setting) with no dialog; a change of alert signature is a new note, and clearing it resets.
 - **Shell bells** (`bell.rs`): tmux's session-local `alert-bell[mobimux]` hook runs
   `<mobimux> bell` with the tmux socket, session id and active pane; `mobimux bell` leaves the
   event on `<state folder>/bell.sock` (a Unix datagram socket, `0600`), which the server reads and
@@ -1262,7 +1291,8 @@ web/                 frontend (Vite)
   Cargo.toml (`0.2.0`, or `0.2.0-rc.1` for a pre-release); any other tag fails the run.
 - **test** (ubuntu-latest and macos-latest; format and docs on Linux only): the frontend first (`npm
   ci`, `npm run check`, `npm test`, `npm run build`; the server embeds `web/dist`), the relay's
-  type check (`npm ci`, `npm run check` in `relay/`), then `cargo fmt --check`,
+  type check (`npm ci`, `npm run check` in `relay/`), tmux installed on the macOS runner for the
+  shell-prompt test, then `cargo fmt --check`,
   clippy with `-D warnings`, `cargo test`, and `cargo doc` with `-D warnings`, all `--locked`.
 - **linux**: static musl binaries on native runners, x86_64 (ubuntu-24.04) and aarch64
   (ubuntu-24.04-arm), with `musl-gcc` for aws-lc's C. Each must be static (`file`), answer

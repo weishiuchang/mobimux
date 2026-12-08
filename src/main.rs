@@ -21,6 +21,7 @@ mod screen;
 mod secure;
 mod server;
 mod store;
+mod stuck;
 mod suggest;
 mod system;
 mod tmux;

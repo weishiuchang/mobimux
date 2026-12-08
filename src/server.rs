@@ -792,6 +792,18 @@ enum In {
         name: String,
         on: bool,
     },
+    /// What to do when an agent looks stuck or looping.
+    AutoFix {
+        mode: crate::store::AutoFix,
+    },
+    /// Sends the corrective prompt for the agent's current warning.
+    Fix {
+        pane: String,
+    },
+    /// Hides the agent's current warning until it changes.
+    DismissAlert {
+        pane: String,
+    },
     /// Asks for the status page's figures.
     Status,
     /// Starts an aside about one reply in the pane's conversation: the reply at event `at`, its
@@ -1609,6 +1621,21 @@ async fn handle(
         In::Prompts { prompts } => stored(app, out, app.store.set_prompts(&prompts)).await,
         In::PromptDefault { name, on } => {
             stored(app, out, app.store.set_default_prompt(&name, on)).await
+        }
+        In::AutoFix { mode } => stored(app, out, app.store.set_auto_fix(mode)).await,
+        In::Fix { pane } => {
+            let fixed = actions::fix_alert(app, &pane).await;
+            if let Err(e) = fixed {
+                reply(failed(e)).await;
+            }
+            app.refresh.notify_one();
+        }
+        In::DismissAlert { pane } => {
+            app.stuck
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dismiss(&pane);
+            app.refresh.notify_one();
         }
         In::Status => {
             // Measuring CPU use takes a moment; the connection keeps serving meanwhile.

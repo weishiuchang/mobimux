@@ -13,7 +13,7 @@ import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults,
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { gearIcon } from "./icons";
-import type { LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
+import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
 
 const PROJECT_URL = "https://github.com/weishiuchang/mobimux";
 const AUTHOR = "Dave Chang";
@@ -130,6 +130,7 @@ export function settingsView(root: HTMLElement): () => void {
   const lockCard = h("section", { class: "card" });
   const promptsCard = h("section", { class: "card" });
   const suggestCard = h("section", { class: "card" });
+  const stuckCard = h("section", { class: "card" });
   const versionText = h("span", { class: "v" }, conn.version ?? "—");
 
   const page = h(
@@ -155,6 +156,7 @@ export function settingsView(root: HTMLElement): () => void {
     viewCard,
     notifyCard,
     suggestCard,
+    stuckCard,
     promptsCard,
     lockCard,
     h(
@@ -255,6 +257,38 @@ export function settingsView(root: HTMLElement): () => void {
       ownPrompts.length >= 12
         ? h("p", { class: "hint" }, "That is 12 of your own: remove one to add another.")
         : h("button", { class: "wide", onclick: () => askText("Add a saved prompt", "Prompt", "", (text) => saveOwn([...ownPrompts, text]), "Add") }, "Add a prompt"),
+    );
+  }
+
+  /** Stuck and loop detection: what auto-fix does when an agent stops making progress. */
+  function renderStuck() {
+    const mode: AutoFix = currentTree()?.settings.auto_fix ?? "prompt";
+    const select = h(
+      "select",
+      {
+        "aria-label": "Auto fix",
+        onchange: () => conn.send({ t: "auto_fix", mode: select.value as AutoFix }),
+      },
+      h("option", { value: "prompt" }, "Prompt — ask before fixing"),
+      h("option", { value: "auto" }, "Auto — send the fix without asking"),
+      h("option", { value: "off" }, "Off — only show the warning"),
+    ) as HTMLSelectElement;
+    select.value = mode;
+    const note =
+      mode === "prompt"
+        ? "When an agent looks stuck or looping, its row and chat show a warning with Fix and Dismiss. A notification uses this device's \"needs you\" setting."
+        : mode === "auto"
+          ? "Sends one corrective prompt without asking, then leaves the agent to it."
+          : "Shows the warning only: no notification and no corrective prompt.";
+    stuckCard.replaceChildren(
+      h("h3", null, "Stuck & loop detection"),
+      h(
+        "p",
+        { class: "hint" },
+        "For agents with transcripts, while they work: stuck means no transcript progress for 10 minutes; a loop is the same tool calls with the same results three times, still there 30 seconds later.",
+      ),
+      h("label", { class: "pick-row" }, h("span", null, "Auto fix"), select),
+      h("p", { class: "hint" }, note),
     );
   }
 
@@ -522,12 +556,14 @@ export function settingsView(root: HTMLElement): () => void {
   renderLock();
   renderPrompts();
   renderSuggest();
+  renderStuck();
   conn.send({ t: "auth_keys" });
   void load();
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
       renderPrompts();
       renderSuggest();
+      renderStuck();
     }
     if (m.t === "hello") {
       versionText.textContent = m.version;

@@ -412,6 +412,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const toBubble = h("button", { class: "jump", hidden: true, title: "Start of this message", "aria-label": "Start of this message", onclick: () => jumpToBubble() }, dotIcon());
   const downJumps = h("div", { class: "jumps down" }, toBubble, toBottom);
   const dialogBox = h("div", { class: "dialog", hidden: true });
+  const alertBox = h("div", { class: "alert-box", hidden: true });
   const panelBox = h("div", { class: "panel-card", hidden: true });
   const input = h("textarea", { rows: 1, placeholder: readOnly ? "" : "Message the agent", enterkeyhint: "enter" });
   const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
@@ -458,7 +459,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         grow();
         setDraft(pane, input.value);
       });
-  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
+  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
   applyView();
 
   const scrollerOf = () => scroller;
@@ -1331,9 +1332,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     title.textContent = subInfo ? `${subInfo.kind}: ${subInfo.description}` : m.aside ? `Aside: ${m.aside.question}` : m.session;
     // The agent's own name for the conversation, when it has one of its own.
     const own = agent?.title && agent.title !== m.session && !sub && !m.aside ? `${agent.title} · ` : "";
+    const alert = agent?.alert ?? null;
     subtitle.replaceChildren(
       agent ? agentIcon(agent.kind) : "",
-      h("span", { class: `state ${m.state}` }, m.state === "asking" ? "needs you" : m.state),
+      h(
+        "span",
+        { class: `state ${alert ? "alert" : m.state}` },
+        alert ? alert.kind : m.state === "asking" ? "needs you" : m.state,
+      ),
       ` · ${sub || m.aside ? `${m.session} · ` : own}`,
       h("span", { class: `source ${m.source}` }, m.source === "transcript" ? "transcript" : "screen"),
     );
@@ -1364,6 +1370,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     input.placeholder = readOnly ? "" : m.agent && m.state !== "idle" ? "Hold ➤ to queue" : "Message the agent";
     if (!readOnly && m.state !== "working") markSeen();
     renderDialog();
+    renderAlert();
     renderPanel();
     renderPrinted();
     flashForState(m.state);
@@ -1547,6 +1554,48 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         h("a", { class: "button", href: `#/term/${pane}` }, "Terminal"),
       ),
       body,
+    );
+  }
+
+  /** The stuck/loop warning above the composer, with the fix the setting allows. */
+  function renderAlert() {
+    const alert = sub ? null : meta?.agent?.alert ?? null;
+    alertBox.hidden = !alert;
+    if (!alert) {
+      alertBox.replaceChildren();
+      return;
+    }
+    const mode = currentTree()?.settings.auto_fix ?? "prompt";
+    alertBox.replaceChildren(
+      h("span", { class: "alert-text" }, `${alert.kind === "loop" ? "Loop" : "Stuck"}: ${alert.detail}`),
+      ...(!readOnly && mode !== "off"
+        ? [
+            h(
+              "button",
+              {
+                onclick: () => {
+                  conn.send({ t: "fix", pane });
+                  alertBox.hidden = true;
+                },
+              },
+              "Fix",
+            ),
+          ]
+        : []),
+      ...(readOnly
+        ? []
+        : [
+            h(
+              "button",
+              {
+                onclick: () => {
+                  conn.send({ t: "dismiss_alert", pane });
+                  alertBox.hidden = true;
+                },
+              },
+              "Dismiss",
+            ),
+          ]),
     );
   }
 

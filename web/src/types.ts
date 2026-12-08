@@ -28,6 +28,16 @@ export interface Task {
   events: number;
 }
 
+export type AutoFix = "off" | "prompt" | "auto";
+
+/** A warning that an agent looks stuck or is repeating itself. */
+export interface AgentAlert {
+  kind: "stuck" | "loop";
+  /** When the condition began, in seconds since the epoch by the server's clock. */
+  since: number;
+  detail: string;
+}
+
 export interface Agent {
   kind: string;
   title: string | null;
@@ -50,6 +60,8 @@ export interface Agent {
   unread: boolean;
   /** The agent's command that reloads its program; null when it has none. */
   reload: string | null;
+  /** Set when the agent looks stuck or looping. */
+  alert: AgentAlert | null;
 }
 
 export interface Pane {
@@ -99,7 +111,7 @@ export interface Tree {
   servers: Server[];
   folders: string[];
   agents: string[];
-  /** The saved prompts every list includes, before the user's own. */
+  /** The saved prompts every list includes, after the user's own. */
   default_prompts: string[];
   /** Each agent's default command line for suggesting next prompts. */
   suggest_defaults: Record<string, string>;
@@ -128,6 +140,8 @@ export interface Settings {
   prompts_off: string[];
   /** Suggested next prompts: on or off, and the command lines the user changed, by agent. */
   suggest: { on: boolean; commands: Record<string, string> };
+  /** What to do when an agent looks stuck or looping. */
+  auto_fix: AutoFix;
   /** What the user starts often, each with one tap. */
   templates: Template[];
 }

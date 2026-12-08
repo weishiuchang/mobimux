@@ -724,20 +724,31 @@ mod tests {
             socket: socket_dir(rustix::process::getuid().as_raw()).join(&sock),
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let pane = rt.block_on(server.panes()).unwrap().remove(0);
-        assert!(at_shell_prompt(&pane), "at a prompt: {pane:?}");
+        // tmux answers before the pane's child has exec'd the shell, so wait for the state
+        // instead of reading it once. `sleep` and Ctrl-C likewise take a moment to show.
+        let wait_for = |want: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let pane = rt.block_on(server.panes()).unwrap().remove(0);
+                if at_shell_prompt(&pane) == want {
+                    return pane;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for at_shell_prompt={want}: {pane:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        let pane = wait_for(true);
         rt.block_on(server.send_literal(&pane.pane_id, "sleep 20"))
             .unwrap();
         rt.block_on(server.send_keys(&pane.pane_id, &["Enter"]))
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let pane = rt.block_on(server.panes()).unwrap().remove(0);
-        assert!(!at_shell_prompt(&pane), "running sleep: {pane:?}");
+        let pane = wait_for(false);
         rt.block_on(server.send_keys(&pane.pane_id, &["C-c"]))
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let pane = rt.block_on(server.panes()).unwrap().remove(0);
-        assert!(at_shell_prompt(&pane), "back at a prompt: {pane:?}");
+        wait_for(true);
         drop(server_guard);
     }
 

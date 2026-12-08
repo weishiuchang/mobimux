@@ -19,6 +19,7 @@ use crate::notify;
 use crate::procs::{self, ProcTable};
 use crate::screen::Dialog;
 use crate::store::{Settings, Store, session_key};
+use crate::stuck::{Alert, LoopInfo};
 use crate::tmux::{self, PaneInfo, Server};
 
 const INTERVAL: Duration = Duration::from_millis(1500);
@@ -77,6 +78,12 @@ pub struct AgentRec {
     pub active_since: u64,
     /// The agent is idle with a reply the user has not seen.
     pub unread: bool,
+    /// A fingerprint of the transcript's progress, for stuck detection.
+    pub progress: u64,
+    /// The repeated tool cycle at the end of the transcript, when there is one.
+    pub looped: Option<LoopInfo>,
+    /// Set when the agent looks stuck or looping.
+    pub alert: Option<Alert>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -122,6 +129,34 @@ pub async fn run(app: Arc<App>) {
         (panes, outside, previews) = scan(&app, &mut screens, previews).await;
         clock.stamp(&mut panes, &mut outside, unix_secs());
         mark_unread(&app.store, &mut panes);
+        let auto_fix = app.store.settings().auto_fix;
+        let fixes = app.stuck.lock().unwrap_or_else(|e| e.into_inner()).observe(
+            &mut panes,
+            &mut outside,
+            Instant::now(),
+            unix_secs(),
+            auto_fix,
+        );
+        for fix in fixes {
+            let seq = app
+                .auto_fix_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = crate::actions::prompt(
+                &app,
+                &fix.key,
+                crate::actions::AUTO_FIX_CLIENT,
+                seq,
+                &fix.text,
+            )
+            .await
+            {
+                tracing::warn!(key = fix.key, "auto-fix failed: {e:#}");
+                app.stuck
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .undo(&fix.key, fix.signature);
+            }
+        }
         watch.observe(&app, &panes);
         crate::queue::run(&app, &panes);
         let tree = build_tree(&app, &panes, &outside);
@@ -166,6 +201,10 @@ struct Tail {
     title: Option<String>,
     /// How full the model's context is, in percent.
     context: Option<u8>,
+    /// A fingerprint of the transcript's progress, for stuck detection.
+    progress: u64,
+    /// The repeated tool cycle at the end of the transcript, when there is one.
+    looped: Option<LoopInfo>,
 }
 
 async fn scan(
@@ -282,6 +321,9 @@ async fn scan(
                         located,
                         state,
                         dialog: None,
+                        progress: tail.progress,
+                        looped: tail.looped,
+                        alert: None,
                         preview: tail.line,
                         reply: tail.reply,
                         failed: tail.failed,
@@ -360,6 +402,9 @@ async fn scan(
                     located,
                     state,
                     dialog,
+                    progress: tail.progress,
+                    looped: tail.looped,
+                    alert: None,
                     preview: tail.line,
                     reply: tail.reply,
                     failed: tail.failed,
@@ -480,14 +525,30 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
         (Some(c), Some(w)) if w > 0 => Some((c.saturating_mul(100) / w).min(100) as u8),
         _ => None,
     };
+    let title = transcript.title().map(str::to_string).or(kept);
+    let looped = crate::stuck::detect_loop(events);
+    let progress = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        len.hash(&mut h);
+        line.hash(&mut h);
+        reply.hash(&mut h);
+        failed.hash(&mut h);
+        title.hash(&mut h);
+        context.hash(&mut h);
+        looped.as_ref().map(|l| l.signature).hash(&mut h);
+        h.finish()
+    };
     (
         len,
         Tail {
             line,
             reply,
             failed,
-            title: transcript.title().map(str::to_string).or(kept),
+            title,
             context,
+            progress,
+            looped,
         },
     )
 }
@@ -659,7 +720,7 @@ pub struct Tree {
     agents: Vec<&'static str>,
     /// Each agent's default command line for suggesting next prompts.
     suggest_defaults: std::collections::BTreeMap<&'static str, &'static str>,
-    /// The saved prompts every list includes, before the user's own.
+    /// The saved prompts every list includes, after the user's own.
     default_prompts: Vec<String>,
     /// Every label, sorted.
     labels: Vec<String>,
@@ -762,6 +823,8 @@ pub struct TreeAgent {
     pub unread: bool,
     /// The agent's command that reloads its program, for Reload harness on several sessions.
     pub reload: Option<&'static str>,
+    /// Set when the agent looks stuck or looping.
+    pub alert: Option<Alert>,
 }
 
 /// Says "stopped" for the tasks mobimux stopped that ended after: their agents record a failure.
@@ -814,6 +877,7 @@ impl TreeAgent {
             active_since: a.active_since,
             unread: a.unread,
             reload: a.plugin.reload_command(),
+            alert: a.alert.clone(),
         }
     }
 }

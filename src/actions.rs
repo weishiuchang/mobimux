@@ -17,6 +17,8 @@ use crate::tmux::{self, Server};
 
 /// The most of a prompt or reply quoted to an aside.
 const ASIDE_QUOTE: usize = 1500;
+/// The ledger client for corrective prompts mobimux sends itself.
+pub const AUTO_FIX_CLIENT: &str = "mobimux-auto-fix";
 
 /// When to look again whether a prompt was taken, after it was sent. Some agents ignore Enter
 /// for a while after their input box first appears.
@@ -63,6 +65,34 @@ impl Ledger {
             seqs.remove(&seq);
         }
     }
+}
+
+/// Sends the corrective prompt for an agent's current stuck/loop warning. The warning is marked
+/// answered first; a failure puts it back for the next scan.
+pub async fn fix_alert(app: &Arc<App>, key: &str) -> Result<()> {
+    if app.store.settings().auto_fix == crate::store::AutoFix::Off {
+        bail!("Auto fix is off: the warning is only shown");
+    }
+    if crate::monitor::is_outside(key) {
+        bail!("This agent runs outside tmux: mobimux can only read it");
+    }
+    let fix = app
+        .stuck
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fix(key)
+        .ok_or_else(|| anyhow!("That agent has no stuck or loop warning now"))?;
+    let seq = app
+        .auto_fix_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Err(e) = prompt(app, key, AUTO_FIX_CLIENT, seq, &fix.text).await {
+        app.stuck
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .undo(key, fix.signature);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Sends a prompt to an agent: pasted as one piece, then Enter. Returns false when this

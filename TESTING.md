@@ -13,8 +13,10 @@ agents, so no test costs money or touches the user's agents.
   by hand in plain tmux on more than one tmux server.
 - Tests need no account, token, model or network: `cargo test`, `npm run check` and `npm run
   build` pass in a network namespace with no interfaces, an empty home folder and an environment
-  holding only the toolchain's paths. No test starts tmux or an agent; the only program a test
-  runs is `ps` (macOS). CI uses no secrets beyond GitHub's own token for publishing a release.
+  holding only the toolchain's paths. The shell-prompt test starts tmux on its own socket, and
+  `at_shell_prompt` runs `ps`; no test starts an agent or touches the user's tmux servers. CI
+  installs tmux on the macOS runner and uses no secrets beyond GitHub's own token for publishing a
+  release.
 
 ## Home page and sessions
 
@@ -454,11 +456,19 @@ second card; `/settings` is a panel and adds
 - Shell labels, through the UI: the shell ⚙'s Labels card lists the session's labels and Pick
   labels opens the same picker as an agent's; a label added there appears on the home row and in
   the label editor, and its instructions are not injected into the shell.
+- Stuck and loop detection, unit: three identical tool-call/result cycles are a loop, and a
+  changed result is not; a two-action cycle is found; a working transcript is stuck only after
+  10 minutes without progress, which restarts the wait; a loop alerts after 30 s, and a dismissed
+  alert stays away until the condition changes. On a test server, a transcript that repeats one
+  tool cycle shows **loop** on its row and in its chat, Fix sends the corrective prompt, Dismiss
+  hides it, Auto sends without asking, and Off shows no Fix.
 - Shell actions, on a test tmux server: Clear empties the visible screen and the pane's history,
   and the browser's own scrollback, and leaves a background `sleep` running; a shell running
   `cat` sees no `^L`. There is no confirmation. Reset runs `reset` at the shell's prompt, with no
   confirmation, and is disabled while a foreground `sleep` runs; the server also refuses a reset
-  sent while busy. A shell with a background job still allows Reset.
+  sent while busy. A shell with a background job still allows Reset. Unit test (Linux and
+  macOS): a pane running a shell is at its prompt only when the shell's process group is the
+  terminal's foreground group, waiting for tmux to exec the shell and for `sleep` to take over.
 - Fitting any terminal, on the test's own tmux servers: a shell mobimux did not start (100×40)
   opens fitted to a 412 px phone (44×41, `window-size` manual, marked `- -`); pinched apart, the
   text is 30 px (not a picture zoom) and the window 22×21; leaving gives it back (no mark, no own

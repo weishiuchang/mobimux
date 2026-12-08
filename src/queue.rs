@@ -554,6 +554,9 @@ mod tests {
                 since: 0,
                 active_since: 0,
                 unread: false,
+                progress: 0,
+                looped: None,
+                alert: None,
             }),
         }
     }

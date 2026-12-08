@@ -8,6 +8,8 @@ use crate::app::App;
 use crate::monitor::{PaneRec, State, hash_str};
 use crate::push::{Kind, Note};
 use crate::screen::Dialog;
+use crate::store::AutoFix;
+use crate::stuck::{Alert, AlertKind};
 
 /// The session key (`store::session_key`) of the session holding the pane, for its own
 /// notification settings.
@@ -33,6 +35,8 @@ struct Seen {
     /// The agent worked since it last stopped.
     worked: bool,
     idle_since: Option<Instant>,
+    /// The stuck/loop alert last seen, by signature.
+    alert: Option<u64>,
 }
 
 #[derive(Default)]
@@ -51,11 +55,14 @@ pub struct Snap<'a> {
     pub preview: Option<&'a str>,
     /// A question or permission prompt on screen.
     pub dialog: Option<&'a Dialog>,
+    /// A stuck/loop warning, when the user's auto-fix setting is Prompt.
+    pub alert: Option<&'a Alert>,
 }
 
 impl Watch {
     /// Compares a scan with the last one and sends what changed.
     pub fn observe(&mut self, app: &App, panes: &HashMap<String, PaneRec>) {
+        let prompt_alerts = app.store.settings().auto_fix == AutoFix::Prompt;
         let snaps: Vec<Snap> = panes
             .iter()
             .filter_map(|(key, rec)| {
@@ -68,6 +75,11 @@ impl Watch {
                     reply: agent.reply.as_deref(),
                     preview: agent.preview.as_deref(),
                     dialog: agent.dialog.as_ref(),
+                    alert: if prompt_alerts {
+                        agent.alert.as_ref()
+                    } else {
+                        None
+                    },
                 })
             })
             .collect();
@@ -97,6 +109,8 @@ impl Watch {
                         announced: None,
                         worked: snap.state == State::Working,
                         idle_since: None,
+                        // An alert already there when mobimux starts is not news.
+                        alert: snap.alert.map(|a| a.signature),
                     },
                 );
                 continue;
@@ -111,6 +125,22 @@ impl Watch {
                 dialog: None,
             };
             let latest = || snap.reply.or(snap.preview).unwrap_or_default().to_string();
+
+            let alert_sig = snap.alert.map(|a| a.signature);
+            if alert_sig != seen.alert {
+                seen.alert = alert_sig;
+                if let Some(alert) = snap.alert {
+                    let body = match alert.kind {
+                        AlertKind::Stuck => {
+                            format!("Needs you: {} looks stuck: {}", snap.title, alert.detail)
+                        }
+                        AlertKind::Loop => {
+                            format!("Needs you: {} may be looping: {}", snap.title, alert.detail)
+                        }
+                    };
+                    notes.push(note(Kind::Asking, body, false));
+                }
+            }
 
             if snap.state == State::Asking && seen.state != State::Asking {
                 let question = snap
@@ -182,6 +212,7 @@ mod tests {
                     ..Default::default()
                 }))
             }),
+            alert: None,
         }
     }
 
@@ -190,6 +221,35 @@ mod tests {
             .iter()
             .map(|n| (n.kind, n.body.clone(), n.repeats_reply))
             .collect()
+    }
+
+    #[test]
+    fn a_stuck_alert_at_start_is_not_news_but_a_new_one_is() {
+        let alert = Alert {
+            kind: AlertKind::Stuck,
+            since: 1,
+            detail: "No transcript progress for 10 minutes".into(),
+            signature: 7,
+        };
+        let mut w = Watch::default();
+        let t = Instant::now();
+        let mut s = snap(State::Working, Some("old"), None);
+        s.alert = Some(&alert);
+        assert!(w.step(&[s], t).is_empty());
+        let mut s = snap(State::Working, Some("old"), None);
+        s.alert = Some(&alert);
+        assert!(w.step(&[s], t + Duration::from_secs(1)).is_empty());
+        let mut w = Watch::default();
+        assert!(
+            w.step(&[snap(State::Working, Some("old"), None)], t)
+                .is_empty()
+        );
+        let mut s = snap(State::Working, Some("old"), None);
+        s.alert = Some(&alert);
+        let notes = w.step(&[s], t + Duration::from_secs(1));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, Kind::Asking);
+        assert!(notes[0].body.contains("looks stuck"));
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub struct App {
     pub push: Option<Arc<Push>>,
     /// The tmux bell hooks mobimux has set, so they can be removed again.
     pub bell_hooks: tokio::sync::Mutex<crate::bell::Hooks>,
+    /// Stuck/loop detection state, shared with the monitor that runs it.
+    pub stuck: Mutex<crate::stuck::Detector>,
+    /// Sequence numbers for corrective prompts mobimux sends itself.
+    pub auto_fix_seq: AtomicU64,
     /// Pane keys whose terminal views should clear their local scrollback now.
     pub terminal_clears: tokio::sync::broadcast::Sender<String>,
     /// Passkeys and logins.
@@ -134,6 +138,8 @@ impl App {
             started: Instant::now(),
             push: push.map(Arc::new),
             bell_hooks: tokio::sync::Mutex::new(bell_hooks),
+            stuck: Mutex::default(),
+            auto_fix_seq: AtomicU64::new(1),
             terminal_clears,
             auth,
             devices,

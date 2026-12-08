@@ -947,6 +947,29 @@ An aside asks about one reply without steering the main conversation.
 - mobimux confirms each prompt reached the agent, and retries the submit if the agent did not take
   it. A prompt typed while offline is held and sent once, when the connection returns.
 
+## Stuck and loop detection
+
+- For an agent whose conversation is read from a transcript, while it works, mobimux watches for
+  two things:
+  - **Stuck**: its transcript has not changed for 10 minutes. A long tool call that writes nothing
+    yet is not judged until then.
+  - **Loop**: the same sequence of up to four tool calls, with the same results, has appeared three
+    times and is still the latest activity 30 seconds later. A changing result is progress, not a
+    loop.
+- A warning shows on the agent's home row (its state reads **stuck** or **loop**, with how long)
+  and in its chat, saying why. Agents read from their screen are not judged. An agent outside tmux
+  can show a warning, marked view only, but mobimux cannot send it a fix.
+- **Auto fix**, a pulldown in Settings for every device, decides what happens:
+  - **Prompt** (the default): the warning has **Fix** and **Dismiss**, and a notification arrives
+    through the device's **When an agent needs you** setting. Fix sends a corrective prompt; Dismiss
+    hides the warning until the agent makes progress or shows a different condition.
+  - **Auto**: mobimux sends one corrective prompt without asking, then leaves the agent to it. A
+    warning that could not be sent comes back.
+  - **Off**: the warning only, with no notification and no Fix button.
+- The corrective prompt asks the agent to stop, say what is blocking it and try a different
+  approach. It is an ordinary prompt, not an interrupt, and it appears in the conversation. Auto
+  sends at most one per condition; a new stuck period or a different loop can be fixed again.
+
 ## Settings
 
 - **Theme**: System (follows the phone's dark or light mode), Dark, Light, High contrast (black and
@@ -969,6 +992,9 @@ An aside asks about one reply without steering the main conversation.
   conversation's model, `{small_model}` the agent's cheapest, and `{provider_args}`, an argument
   of its own, whatever the run needs to reach their provider (pi: the extension that adds it, or
   nothing). Kept on the server, for every device.
+- **Stuck & loop detection** (see Stuck and loop detection): the **Auto fix** pulldown, **Prompt**
+  (the default), **Auto** or **Off**, with what the chosen one does. Kept on the server, for every
+  device.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
 - **Notifications**, on this phone: **Enable notifications?**, and under it four switches, the
@@ -1007,7 +1033,9 @@ An aside asks about one reply without steering the main conversation.
   prompt's notification (not a form of questions, nor checkboxes) has two buttons, its first and last choices named shortly (for Claude
   Code: **Yes** and **No**), which answer it without opening mobimux. If mobimux is locked, or the
   prompt is no longer on screen, the button opens the chat instead. Android may run the buttons
-  without unlocking the phone; mobimux's own lock rule still applies.
+  without unlocking the phone; mobimux's own lock rule still applies. With auto fix on Prompt, a
+  stuck or loop warning also arrives as a Needs you notification; tapping it opens the chat's Fix
+  and Dismiss.
 - **Every reply**: each message an agent writes, even in the middle of its work.
 - **When an agent stops**: when an agent stays idle for a few seconds after working, with the
   turn's last reply, or what it did last if it wrote none. Whoever also gets every reply does not
@@ -1284,8 +1312,9 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 ## Non-goals
 
-- Running agents on its own: re-prompting idle agents, scheduled runs, autonomous loops,
-  orchestrating several agents. mobimux shows and relays; the user drives.
+- Running agents on its own beyond the one corrective prompt Auto fix sends: re-prompting idle
+  agents, scheduled runs, autonomous loops, or orchestrating several agents. mobimux shows and
+  relays; the user drives.
 - Accounts for several people.
 - A file browser or editor.
 - Replacing tmux: no layouts, splitting, or window management beyond starting and ending

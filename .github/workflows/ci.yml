@@ -88,6 +88,14 @@ jobs:
         cache: npm
         cache-dependency-path: web/package-lock.json
 
+    # The shell-prompt test starts tmux on its own socket; the macOS image has none.
+    - name: Install tmux (macOS)
+      if: runner.os == 'macOS'
+      run: |
+        if ! command -v tmux >/dev/null; then
+          brew install tmux
+        fi
+
     # The server embeds web/dist, so the frontend is built before any cargo step.
     - name: Frontend
       working-directory: web

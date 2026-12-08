@@ -36,7 +36,18 @@ pub const DEFAULT_PROMPTS: &[&str] = &[
 ];
 /// The most conversations whose seen reply is remembered.
 const SEEN_MAX: usize = 200;
-/// The themes a browser knows how to draw.
+/// What mobimux does when an agent looks stuck or looping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoFix {
+    /// Only show the warning.
+    Off,
+    /// Show the warning and ask before sending a corrective prompt.
+    #[default]
+    Prompt,
+    /// Send one corrective prompt without asking.
+    Auto,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -49,6 +60,9 @@ pub struct Settings {
     /// Next prompts suggested after each turn.
     #[serde(default)]
     pub suggest: Suggest,
+    /// What to do when an agent looks stuck or looping.
+    #[serde(default)]
+    pub auto_fix: AutoFix,
     /// What the user starts often, each started with one tap.
     #[serde(default)]
     pub templates: Vec<Template>,
@@ -60,6 +74,7 @@ impl Default for Settings {
             prompts: default_prompts(),
             prompts_off: Vec::new(),
             suggest: Suggest::default(),
+            auto_fix: AutoFix::Prompt,
             templates: Vec::new(),
         }
     }
@@ -536,6 +551,13 @@ impl Store {
         })
     }
 
+    pub fn set_auto_fix(&self, mode: AutoFix) -> Result<()> {
+        self.change(|d| {
+            d.settings.auto_fix = mode;
+            Ok(())
+        })
+    }
+
     pub fn set_suggest(&self, on: bool) -> Result<()> {
         self.change(|d| {
             d.settings.suggest.on = on;
@@ -733,6 +755,20 @@ mod tests {
         // The model is kept with the rest of a template.
         assert!(reopened.templates.iter().all(|t| t.model == "opus"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_fix_starts_at_prompt_and_is_kept() {
+        let (s, dir) = store();
+        assert_eq!(s.settings().auto_fix, AutoFix::Prompt);
+        s.set_auto_fix(AutoFix::Auto).unwrap();
+        assert_eq!(
+            Store::open(&dir.join("state.json")).settings().auto_fix,
+            AutoFix::Auto
+        );
+        s.set_auto_fix(AutoFix::Off).unwrap();
+        assert_eq!(s.settings().auto_fix, AutoFix::Off);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

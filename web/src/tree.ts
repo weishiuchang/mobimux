@@ -16,7 +16,7 @@ import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
-import type { Agent, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
+import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Task, Template, Tree } from "./types";
 
 const OPEN_KEY = "mobimux.openGroups";
 /** Set once the user has swiped a row or put the tip away. */
@@ -331,6 +331,10 @@ function timeText(kind: string, since: number): string {
       return `idle · ${span(s)}`;
     case "running":
       return `running · ${span(s)}`;
+    case "stuck":
+      return `stuck · ${span(s)}`;
+    case "loop":
+      return `loop · ${span(s)}`;
     default:
       return clock(s);
   }
@@ -1017,9 +1021,28 @@ export function treeView(root: HTMLElement): () => void {
 
   /** What an agent's row says of its state, with how long it has been so. */
   function stateTag(a: Agent): HTMLElement {
+    if (a.alert) return timed("span", "state alert", a.alert.kind, a.alert.since);
     if (a.state === "asking") return h("span", { class: "state asking" }, "needs you");
     const kind = a.state === "working" ? "working" : a.unread ? "finished" : "idle";
     return timed("span", `state ${kind === "finished" ? "unread" : a.state}`, kind, a.since);
+  }
+
+  /** A stuck/loop warning under the row, with the fix the setting allows. */
+  function alertRow(pane: Pane, alert: AgentAlert): HTMLElement {
+    const mode = currentTree()?.settings.auto_fix ?? "prompt";
+    return h(
+      "div",
+      { class: "row-alert" },
+      h("span", { class: "alert-text" }, `${alert.kind === "loop" ? "Loop" : "Stuck"}: ${alert.detail}`),
+      h(
+        "span",
+        { class: "alert-actions" },
+        mode === "off"
+          ? null
+          : h("button", { onclick: () => conn.send({ t: "fix", pane: pane.key }) }, "Fix"),
+        h("button", { onclick: () => conn.send({ t: "dismiss_alert", pane: pane.key }) }, "Dismiss"),
+      ),
+    );
   }
 
   /** How full the agent's context is, as a bar. */
@@ -1099,6 +1122,7 @@ export function treeView(root: HTMLElement): () => void {
       { class: `agent-group ${agent.state}` },
       gestures(main, pane, session, true),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
+      agent.alert ? alertRow(pane, agent.alert) : null,
       ...running.map(subRow),
       ...tasksRunning.map((t) => taskRow(pane.key, t, true)),
       ...(pane.asides ?? []).map(asideRow),
@@ -1158,6 +1182,13 @@ export function treeView(root: HTMLElement): () => void {
         h("div", { class: "row-top" }, agentIcon(a.kind), h("span", { class: "row-title" }, o.name), h("span", { class: `state ${state}` }, state)),
         h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(o.cwd, home)), h("span", { class: "row-label" }, "view only")),
         a.preview ? h("div", { class: "row-preview" }, a.preview) : null,
+        a.alert
+          ? h(
+              "div",
+              { class: "row-alert" },
+              h("span", { class: "alert-text" }, `${a.alert.kind === "loop" ? "Loop" : "Stuck"}: ${a.alert.detail} · view only`),
+            )
+          : null,
       ),
       ...a.subagents
         .filter((s) => !s.done)
