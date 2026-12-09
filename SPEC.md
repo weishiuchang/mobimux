@@ -1099,6 +1099,9 @@ An aside asks about one reply without steering the main conversation.
   - A form of several questions (Claude Code's AskUserQuestion) shows each question's title, ticked
     once answered, and **‹ Back** and **Next ›** to move between them. After
     the last comes the agent's review of the answers, sent with its **Submit answers**.
+  - **✕** at the card's top right closes it: mobimux checks the same prompt is still on screen, then
+    presses Esc for the agent, which cancels the question or permission prompt. The card goes when
+    the agent's prompt does.
 - **Holding ➤** offers **Send now** and **Add to saved prompts** (the text, without files, as a
   new chip; the composer keeps it; a prompt there already, or a full list, is said so).
 - **Queue the next prompt**: while the agent works (or waits on a question), holding ➤ also offers

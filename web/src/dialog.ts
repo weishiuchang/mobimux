@@ -1,9 +1,11 @@
-// A question an agent waits on, answered from the page: the whole question, each option with its
-// description, checkboxes when several may be picked, an option that takes typed text, and Back /
-// Next between the questions of a form. Shown under a chat and in the home page's rows.
+// A question an agent waits on, answered or closed from the page: the whole question, each option
+// with its description, checkboxes when several may be picked, an option that takes typed text,
+// Back / Next between the questions of a form, and ✕ for Esc. Shown under a chat and in the home
+// page's rows.
 
 import { conn } from "./conn";
 import { clearable, h } from "./dom";
+import { crossIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import type { Dialog } from "./types";
 
@@ -25,6 +27,14 @@ export function dialogView(pane: string, d: Dialog, done = false, sent?: () => v
         ...d.steps.map((s) => h("span", { class: `dialog-step${s.done ? " done" : ""}` }, s.done ? `✓ ${s.title}` : s.title)),
       )
     : null;
+  // Esc closes the agent's prompt: the server checks the same dialog is still on screen first.
+  const close = h(
+    "button",
+    { class: "icon dialog-close", title: "Close (Esc)", "aria-label": "Close question", disabled: done, onclick: () => send({ t: "dialog_close" }) },
+    crossIcon(),
+  );
+  buttons.push(close);
+  const head = h("div", { class: "dialog-head" }, steps, close);
   const question = h("div", { class: "dialog-q" }, d.question || "The agent is asking");
   const options = d.options.map((o) => {
     const mark = o.check ? (o.picked ? "☑" : "☐") : o.picked ? "✓" : `${o.n}.`;
@@ -69,6 +79,6 @@ export function dialogView(pane: string, d: Dialog, done = false, sent?: () => v
     b.disabled = done;
     buttons.push(b);
   }
-  const parts: (HTMLElement | null)[] = [steps, question, ...options, nav];
+  const parts: (HTMLElement | null)[] = [head, question, ...options, nav];
   return parts.filter((e): e is HTMLElement => e !== null);
 }

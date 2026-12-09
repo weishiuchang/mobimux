@@ -448,7 +448,8 @@ agents, so no test costs money or touches the user's agents.
   with none, is refused.
 - Prompts and quick actions, on a test server with a stand-in Claude Code that shows a permission
   prompt: the home page's Needs you group shows its question and three choices, and a tap answers it
-  (the stand-in sees 1) and disables the buttons; `/answer` refuses a stale prompt (409) and a
+  (the stand-in sees 1) and disables the buttons; the card's ✕ closes it (the stand-in sees Escape)
+  and a stale card's ✕ sends nothing; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
   answers (the stand-in sees 3).
 - Answers, on a test server with a stand-in Claude Code (receipt and transcript written by hand)

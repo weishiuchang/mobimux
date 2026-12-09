@@ -145,6 +145,12 @@ pub fn keys(screen: &str, input: &DialogInput) -> Vec<Key> {
             .into_iter()
             .chain([Key::Named("Left", 1)])
             .collect(),
+        // Esc cancels the dialog. From the text option, leave it first so the key reaches the
+        // dialog rather than the text box.
+        DialogInput::Cancel => off_text()
+            .into_iter()
+            .chain([Key::Named("Escape", 1)])
+            .collect(),
         DialogInput::Text(n, text) => {
             let Some(o) = d.options.iter().find(|o| o.n == *n && o.free) else {
                 return Vec::new();
@@ -460,6 +466,7 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
             ]
         );
         assert_eq!(keys(&form, &DialogInput::Next), [Key::Named("Right", 1)]);
+        assert_eq!(keys(&form, &DialogInput::Cancel), [Key::Named("Escape", 1)]);
         // With the cursor in the text box, a digit would be typed there.
         let in_box = form
             .replace("❯ 2. Charcoal", "  2. Charcoal")
@@ -467,6 +474,10 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
         assert_eq!(
             keys(&in_box, &DialogInput::Pick(1)),
             [Key::Named("Up", 1), Key::Text("1".into())]
+        );
+        assert_eq!(
+            keys(&in_box, &DialogInput::Cancel),
+            [Key::Named("Up", 1), Key::Named("Escape", 1)]
         );
         assert_eq!(
             keys(&in_box, &DialogInput::Text(3, "hi")),

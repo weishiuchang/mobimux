@@ -218,6 +218,7 @@ pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str
         DialogInput::Pick(n) => d.options.iter().any(|o| o.n == *n),
         DialogInput::Text(n, _) => d.options.iter().any(|o| o.n == *n && o.free),
         DialogInput::Next | DialogInput::Back => d.nav,
+        DialogInput::Cancel => true,
     };
     let keys = plugin.dialog_keys(&text, &input);
     if !offered || keys.is_empty() {

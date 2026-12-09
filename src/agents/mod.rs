@@ -136,10 +136,12 @@ pub trait AgentPlugin: Send + Sync {
         None
     }
     /// The keys that give `input` to the dialog `dialog` reads on `screen`, in order. By default
-    /// an option's number, and nothing for the inputs a plain dialog does not offer.
+    /// an option's number, Esc for `Cancel`, and nothing for the inputs a plain dialog does not
+    /// offer.
     fn dialog_keys(&self, _screen: &str, input: &DialogInput) -> Vec<Key> {
         match input {
             DialogInput::Pick(n) => vec![Key::Text(n.to_string())],
+            DialogInput::Cancel => vec![Key::Named("Escape", 1)],
             _ => Vec::new(),
         }
     }

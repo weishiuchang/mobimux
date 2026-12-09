@@ -217,8 +217,10 @@ as `_`, including the `\x1f` between `list-panes` fields.
   mark, so prompts can be retried or withdrawn in any order.
 - **Dialog answers**: the answer is sent only if a fresh capture still shows a dialog with the same
   signature (question, steps answered, options and which are picked) that offers it (`Text` only to
-  a `free` option, `Next`/`Back` only with `nav`). The plugin's `dialog_keys` turns it into keys,
-  sent 250 ms apart (the agent redraws between them; a named key may repeat, `send-keys -N`).
+  a `free` option, `Next`/`Back` only with `nav`, `Cancel` always). The plugin's `dialog_keys`
+  turns it into keys, sent 250 ms apart (the agent redraws between them; a named key may repeat,
+  `send-keys -N`). `Cancel` is the card's ✕: Esc, after leaving a text option, which closes the
+  agent's prompt.
 - **Interrupt** (the stop button, `actions::interrupt`): Esc means more than interrupt in Claude
   Code. In vim mode (a global setting) the first Esc only leaves INSERT mode, and two Escs within
   about 0.3 s while idle open its Rewind menu; a blind Esc per tap did one or the other. So the
@@ -352,7 +354,7 @@ are in its folder: [Claude Code](src/agents/claude/README.md), [pi](src/agents/p
   description, picked, check, free}], sig, steps: [{title, done}], nav}`: the whole text above
   the options, each option's explanation, ticks and checkboxes, the option taking typed text, and
   a form's questions with Back/Next. Inputs are `DialogInput::{Pick(n), Text(n, text), Next,
-  Back}`. The dialog's signature is checked again before an answer is sent.
+  Back, Cancel}`. The dialog's signature is checked again before an answer is sent.
 - **tmux history is not enough** (measured on tmux 3.6): pi runs on the alternate screen, so tmux
   keeps no history for it (`history_size=0`). Claude Code runs on the normal screen, limited by
   `history-limit` (2000 lines by default), and in-place repaints can leave duplicate rows. Chat from
@@ -926,7 +928,7 @@ is unread.
   cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane,
   client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
   option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
-  question), `create {agent, dir, name, labels, prompt, model}` (empty name, prompt and model for
+  question), `dialog_close {pane, sig}` (Esc for the dialog), `create {agent, dir, name, labels, prompt, model}` (empty name, prompt and model for
   none), `models {agent, req, pane?}` (answered by `models {agent, req, models}` from a task of
   its own; `pane` resolves the list in that session's folder), `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,

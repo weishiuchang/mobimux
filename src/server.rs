@@ -711,6 +711,11 @@ enum In {
         sig: String,
         back: bool,
     },
+    /// Closes the dialog `sig` without an answer, as Esc does.
+    DialogClose {
+        pane: String,
+        sig: String,
+    },
     /// Starts an agent or a shell: in `dir`, named `name` (or a made-up name when empty), with
     /// these labels, asked `prompt` first; `model` empty lets the agent use its own.
     Create {
@@ -1545,6 +1550,11 @@ async fn handle(
                 DialogInput::Next
             };
             if let Err(e) = actions::answer(app, &pane, input, &sig).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::DialogClose { pane, sig } => {
+            if let Err(e) = actions::answer(app, &pane, DialogInput::Cancel, &sig).await {
                 reply(failed(e)).await;
             }
         }

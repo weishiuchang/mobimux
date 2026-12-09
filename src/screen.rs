@@ -55,6 +55,8 @@ pub enum DialogInput<'a> {
     Text(u32, &'a str),
     Next,
     Back,
+    /// Closes the dialog without an answer, as Esc does.
+    Cancel,
 }
 
 /// Key presses for an agent: text typed as it is, or a named key (tmux's name, such as `Enter`)
