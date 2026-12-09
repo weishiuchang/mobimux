@@ -1268,6 +1268,7 @@ export function treeView(root: HTMLElement): () => void {
       "a",
       { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
       h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), rowName(label, session), stateTag(agent)),
+      model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
       h(
         "div",
         { class: "row-bottom" },
@@ -1282,7 +1283,6 @@ export function treeView(root: HTMLElement): () => void {
         ),
         session.reviewer ? null : followupMarks(session),
       ),
-      model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
       working && agent.preview
         ? h(
             "div",

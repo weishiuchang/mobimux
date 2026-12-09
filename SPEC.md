@@ -205,9 +205,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     up to two lines on what they did last. Both only when chat reads the transcript.
   - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
   red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
-  - **Model**: the model in use, on its own line when the agent has named one, following the
-    agent's model changes before its next reply. A new agent shows the model its own screen names
-    until its conversation names one.
+  - **Model**: the model in use, on its own line directly under the session name when the agent
+    has named one, following the agent's model changes before its next reply. A new agent shows
+    the model its own screen names until its conversation names one.
   - **Follow-ups**: at the end of the folder line, small icons for what the session's follow-ups
     (see Follow-ups) will do when its agent stops: a struck-through file first when **Only when
     files changed** is off (every stop starts a run, files changed or not), an eye with the number
