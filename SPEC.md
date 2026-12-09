@@ -208,15 +208,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - **Model**: the model in use, on its own line directly under the session name when the agent
     has named one, following the agent's model changes before its next reply. A new agent shows
     the model its own screen names until its conversation names one.
-  - **Follow-ups**: at the end of the folder line, small icons for what the session's follow-ups
-    (see Follow-ups) will do when its agent stops: a struck-through file first when **Only when
-    files changed** is off (every stop starts a run, files changed or not), an eye with the number
-    of reviewers switched on, then an icon for each action switched on, in the order they run (AI
-    remediation, git branch, git add, git commit, git push, shell command). They are dim, and in
-    the accent colour while a run for the session is active. Pointed at or read aloud, they say
-    what they stand for, naming the reviewers; a tap on them opens the chat like the rest of the
-    row. A session with nothing switched on shows none, nor do reviewer and AI remediation
-    sessions. Every agent pane of a session shows the same icons: the choices are the session's.
+  - **Git status**: at the end of the folder line, an amber git icon in a 1px ring when the
+    session's project folder (see Follow-ups; its own folder when the project folder is empty) is
+    a git work tree with uncommitted changes: staged, unstaged or untracked. A clean repository, a folder that is not
+    one, and reviewer sessions show none. Every agent pane of a session shows the same icon.
+  - **Follow-ups**: after the git status icon, small filled icons for what the session's
+    follow-ups (see Follow-ups) will do when its agent stops: a struck-through file first when
+    **Only when files changed** is off (every stop starts a run, files changed or not), an eye
+    with the number of reviewers switched on, then an icon for each action switched on, in the
+    order they run (AI remediation, git branch, git add, git commit, git push, shell command).
+    They are dim, and in the accent colour while a run for the session is active. Pointed at or
+    read aloud, they say what they stand for, naming the reviewers; a tap on them opens the chat
+    like the rest of the row. A session with nothing switched on shows none, nor do reviewer and
+    AI remediation sessions. Every agent pane of a session shows the same icons: the choices are
+    the session's.
 - Each subagent row, nested under its agent, shows its kind, description, and whether it is still
   running. Finished subagents fold under their running siblings. What the user unfolded stays
   unfolded on that device.

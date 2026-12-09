@@ -6,7 +6,7 @@
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, gitDirtyIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { changeAgentModel, modelLabel } from "./modelaction";
 import { modelSelect } from "./modelselect";
@@ -975,6 +975,26 @@ export function treeView(root: HTMLElement): () => void {
     return session.pinned ? h("span", { class: "pin-mark", title: "Pinned", "aria-label": "Pinned" }, pinIcon()) : null;
   }
 
+  /** The marks at the end of a session row's folder line: uncommitted changes in its project
+   * folder, then what its follow-ups will do. Reviewer sessions show none. */
+  function statusMarks(session: Session): HTMLElement | null {
+    if (session.reviewer) return null;
+    const git = session.git_dirty
+      ? h(
+          "span",
+          {
+            class: "status-mark git-dirty",
+            title: "Uncommitted changes in the project folder",
+            role: "img",
+            "aria-label": "Uncommitted changes in the project folder",
+          },
+          gitDirtyIcon(),
+        )
+      : null;
+    const followups = followupMarks(session);
+    return git || followups ? h("span", { class: "status-marks" }, git, followups) : null;
+  }
+
   /** A session row's name, followed by when its session was created. */
   function rowName(label: string, session: Session): HTMLElement {
     return h(
@@ -1281,7 +1301,7 @@ export function treeView(root: HTMLElement): () => void {
             .filter(Boolean)
             .join(" · "),
         ),
-        session.reviewer ? null : followupMarks(session),
+        statusMarks(session),
       ),
       working && agent.preview
         ? h(

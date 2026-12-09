@@ -172,12 +172,22 @@ fn file_id(path: &Path) -> Option<FileId> {
 }
 
 /// Whether nothing listens on the socket: its server has ended and left the file behind. A busy
-/// or slow server is not dead.
+/// or slow server is not dead. A listener that has just closed can still accept a connection on
+/// some systems, so a connect that succeeds is retried before the socket counts as live.
 async fn refused(path: &Path) -> bool {
-    matches!(
-        tokio::time::timeout(Duration::from_secs(1), tokio::net::UnixStream::connect(path)).await,
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
-    )
+    for attempt in 0..3 {
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::UnixStream::connect(path),
+        )
+        .await
+        {
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => return true,
+            Ok(Ok(_)) if attempt < 2 => tokio::time::sleep(Duration::from_millis(1)).await,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The user's tmux sockets, kept across scans. A socket whose server failed a command and refuses

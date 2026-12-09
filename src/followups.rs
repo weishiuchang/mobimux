@@ -40,7 +40,7 @@ fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
 }
 
 /// Where this session's reviewers and actions run: its project folder, or its current folder.
-fn project_dir(rec: &PaneRec) -> PathBuf {
+pub(crate) fn project_dir(rec: &PaneRec) -> PathBuf {
     configured_project_dir(rec).unwrap_or_else(|| PathBuf::from(&rec.info.path))
 }
 

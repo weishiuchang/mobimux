@@ -23,6 +23,22 @@ function icon(paths: string[], circles: [number, number, number][] = []): SVGSVG
   return svg;
 }
 
+type SolidPath = string | { d: string; evenodd?: boolean };
+
+/** A filled icon: solid shapes in the text colour, for marks too small to read as line drawings.
+ * `evenodd` paths cut their inner subpaths out, for a pupil or a slot. */
+function solidIcon(paths: SolidPath[], circles: [number, number, number][] = []): SVGSVGElement {
+  const svg = icon([], circles);
+  svg.classList.add("solid");
+  for (const path of paths) {
+    const p = document.createElementNS(SVG, "path");
+    p.setAttribute("d", typeof path === "string" ? path : path.d);
+    if (typeof path !== "string" && path.evenodd) p.setAttribute("fill-rule", "evenodd");
+    svg.append(p);
+  }
+  return svg;
+}
+
 /** A chevron pointing down: to the latest message. */
 export const chevronDownIcon = () => icon(["M5 9l7 7 7-7"]);
 /** A chevron pointing up: to the user's previous prompt. */
@@ -48,8 +64,10 @@ export const folderIcon = () => icon(["M3 6.5a1.5 1.5 0 0 1 1.5 -1.5h4.2l2 2.2h8
 const FILE = ["M14 3H7a2 2 0 0 0 -2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2V8z", "M14 3v5h5"];
 /** A sheet of paper with a folded corner: a file. */
 export const fileIcon = () => icon(FILE);
-/** A file struck through: follow-ups run on every stop, files changed or not. */
-export const anyStopIcon = () => icon([...FILE, "M3.5 3.5l17 17"]);
+const FILE_SOLID = "M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z";
+/** A solid file with a slot struck through it: follow-ups run on every stop, files changed or not. */
+export const anyStopIcon = () =>
+  solidIcon([{ d: `${FILE_SOLID} M7.35 5.65L18.35 16.65 16.65 18.35 5.65 7.35z`, evenodd: true }]);
 
 /** A gear: eight teeth around a hole, for settings and menus. */
 export const gearIcon = () => {
@@ -89,8 +107,14 @@ export const crossIcon = () => icon(["M6 6l12 12M18 6L6 18"]);
 
 /** Three shortening lines and an arrow onward: follow-ups. */
 export const followupsIcon = () => icon(["M4 6h16", "M4 12h10", "M4 18h7", "M17 15l3 3-3 3"]);
-/** An eye: reviewers. */
-export const reviewIcon = () => icon(["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"], [[12, 12, 2.8]]);
+/** A solid eye with its pupil cut out: reviewers. */
+export const reviewIcon = () =>
+  solidIcon([
+    {
+      d: "M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 1 0 0-5.6z",
+      evenodd: true,
+    },
+  ]);
 /** A chip: the model an agent is using. */
 export const modelIcon = () =>
   icon([
@@ -99,18 +123,28 @@ export const modelIcon = () =>
     "M10 10h4v4h-4z",
   ]);
 
-/** A sparkle: AI remediation. */
-export const sparkleIcon = () => icon(["M10 5l1.8 4.7L16.5 11.5l-4.7 1.8L10 18l-1.8-4.7L3.5 11.5l4.7-1.8z", "M18 3v5M15.5 5.5h5"]);
-/** A line forking off another: git branch. */
-export const branchIcon = () => icon(["M6 7v10", "M18 9c0 5-12 3-12 8"], [[6, 5, 2.2], [6, 19, 2.2], [18, 7, 2.2]]);
-/** A plus in a box: git add. */
-export const addIcon = () => icon(["M4.5 4.5h15v15h-15z", "M12 8.5v7M8.5 12h7"]);
-/** A ring on a line: git commit. */
-export const commitIcon = () => icon(["M3 12h5.5M15.5 12H21", "M15.5 12a3.5 3.5 0 1 1 -7 0a3.5 3.5 0 1 1 7 0"]);
-/** An arrow up to a bar: git push. */
-export const pushIcon = () => icon(["M5 4h14", "M12 20V8.5", "M7 13l5-5 5 5"]);
-/** A prompt and cursor: a shell command. */
-export const shellIcon = () => icon(["M4 7l5 5-5 5", "M12 18h8"]);
+/** A solid sparkle and a small plus: AI remediation. */
+export const sparkleIcon = () =>
+  solidIcon([
+    "M10 5l1.8 4.7L16.5 11.5l-4.7 1.8L10 18l-1.8-4.7L3.5 11.5l4.7-1.8z",
+    "M17 3h2v2.5h2.5v2H19V10h-2V7.5h-2.5v-2H17z",
+  ]);
+const BRANCH_SOLID = ["M5 7h2v10H5z", "M17 9c0 4.5-12 2.5-12 8h2c0-4.5 12-2.5 12-8z"];
+const BRANCH_NODES: [number, number, number][] = [[6, 5, 2.2], [6, 19, 2.2], [18, 7, 2.2]];
+/** Solid lines forking, with solid nodes: git branch. */
+export const branchIcon = () => solidIcon(BRANCH_SOLID, BRANCH_NODES);
+/** A git branch with a dot above it: the project folder has uncommitted changes. */
+export const gitDirtyIcon = () => solidIcon(BRANCH_SOLID, [...BRANCH_NODES, [18, 2, 2]]);
+/** A solid box with a plus cut out: git add. */
+export const addIcon = () =>
+  solidIcon([{ d: "M4.5 4.5h15v15h-15z M11 8h2v3h3v2h-3v3h-2v-3H8v-2h3z", evenodd: true }]);
+/** A solid node on a line: git commit. */
+export const commitIcon = () =>
+  solidIcon(["M3 11h6v2H3z", "M15 11h6v2h-6z", "M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 1 0 0-7z"]);
+/** A solid arrow up to a bar: git push. */
+export const pushIcon = () => solidIcon(["M5 3h14v2.5H5z", "M11 9h2v11h-2z", "M12 6.5L5.5 13h13z"]);
+/** A solid prompt and cursor: a shell command. */
+export const shellIcon = () => solidIcon(["M4 5.5L11 12 4 18.5v-3.4L7.2 12 4 8.9z", "M12 17h8v2.5h-8z"]);
 
 /** A laptop: continue on the computer. */
 export const laptopIcon = () => icon(["M5 5h14v10H5z", "M2.5 19h19"]);

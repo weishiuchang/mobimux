@@ -1,6 +1,7 @@
 //! Keeps the picture of every tmux server, pane, and agent current, and publishes the tree.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use futures_util::stream;
 use serde::Serialize;
+use tokio::task::JoinSet;
 
 use crate::agents::kit::one_line;
 use crate::agents::{
@@ -44,6 +46,12 @@ const OUTSIDE_MAX: usize = 20;
 /// How many direct children of one agent have their arguments read per scan, for subprocess
 /// labels. The rest still show, as tools.
 const MAX_INSPECT_CHILDREN: usize = 64;
+/// How often a session's project folder is checked for uncommitted changes while an agent there
+/// works, and while every agent there is idle (or the folder is not a git work tree).
+const GIT_ACTIVE: Duration = Duration::from_secs(3);
+const GIT_IDLE: Duration = Duration::from_secs(30);
+/// The most project folders checked at once, so many sessions never start a burst of git processes.
+const GIT_CONCURRENT: usize = 4;
 
 /// What mobimux knows about one pane.
 #[derive(Clone)]
@@ -134,6 +142,7 @@ pub async fn run(app: Arc<App>) {
     let mut watch = notify::Watch::default();
     let mut clock = Clock::default();
     let mut sockets = tmux::Sockets::new(tmux::socket_dir(app.uid));
+    let mut git = GitWatch::default();
     loop {
         let (mut panes, mut outside, subprocesses);
         (panes, outside, previews, subprocesses) =
@@ -191,7 +200,8 @@ pub async fn run(app: Arc<App>) {
         }
         watch.observe(&app, &panes);
         crate::queue::run(&app, &panes);
-        let tree = build_tree(&app, &panes, &outside, &subprocesses);
+        let git_states = git.update(&session_git_folders(&panes), Instant::now());
+        let tree = build_tree(&app, &panes, &outside, &subprocesses, &git_states);
         app.release_unviewed(&panes);
         app.forget_printed(&panes);
         app.set_panes(panes, outside);
@@ -884,6 +894,154 @@ pub fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
+// ---- git status of session project folders ----
+
+/// What a session's project folder says about git, for its status mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GitState {
+    pub repo: bool,
+    pub dirty: bool,
+}
+
+struct GitEntry {
+    state: GitState,
+    checked: Instant,
+}
+
+/// Checks each session's project folder in the background, at most one `git status` per folder at
+/// a time, so building the tree never waits for git.
+#[derive(Default)]
+struct GitWatch {
+    entries: HashMap<PathBuf, GitEntry>,
+    inflight: HashSet<PathBuf>,
+    /// Folders that came due while their previous check was still running: check again after it.
+    again: HashSet<PathBuf>,
+    tasks: JoinSet<(PathBuf, Option<bool>)>,
+    /// Whether an agent was working in each folder at the last scan.
+    active: HashMap<PathBuf, bool>,
+}
+
+impl GitWatch {
+    /// Starts the checks that are due and gives each wanted session its folder's last known state.
+    fn update(
+        &mut self,
+        wanted: &[(String, PathBuf, bool)],
+        now: Instant,
+    ) -> HashMap<String, GitState> {
+        while let Some(done) = self.tasks.try_join_next() {
+            let Ok((folder, dirty)) = done else { continue };
+            self.inflight.remove(&folder);
+            let state = match dirty {
+                Some(dirty) => GitState { repo: true, dirty },
+                None => GitState::default(),
+            };
+            self.entries.insert(
+                folder,
+                GitEntry {
+                    state,
+                    checked: now,
+                },
+            );
+        }
+        let mut folders: HashMap<PathBuf, bool> = HashMap::new();
+        for (_, folder, active) in wanted {
+            *folders.entry(folder.clone()).or_default() |= active;
+        }
+        self.entries
+            .retain(|folder, _| folders.contains_key(folder));
+        self.again.retain(|folder| folders.contains_key(folder));
+        let was_active = std::mem::replace(&mut self.active, folders.clone());
+        for (folder, active) in &folders {
+            if self.inflight.len() >= GIT_CONCURRENT {
+                break;
+            }
+            let was_active = was_active.get(folder).copied().unwrap_or(false);
+            let entry = self.entries.get(folder);
+            let interval = if *active { GIT_ACTIVE } else { GIT_IDLE };
+            let due = self.again.remove(folder)
+                || match entry {
+                    None => true,
+                    Some(entry) => {
+                        (was_active && !active) || now.duration_since(entry.checked) >= interval
+                    }
+                };
+            if !due {
+                continue;
+            }
+            if self.inflight.contains(folder) {
+                self.again.insert(folder.clone());
+                continue;
+            }
+            let folder = folder.clone();
+            self.inflight.insert(folder.clone());
+            self.tasks.spawn(async move {
+                let dirty = crate::git::dirty(&folder).await;
+                (folder, dirty)
+            });
+        }
+        wanted
+            .iter()
+            .map(|(key, folder, _)| {
+                let state = self
+                    .entries
+                    .get(folder)
+                    .map(|entry| entry.state)
+                    .unwrap_or_default();
+                (key.clone(), state)
+            })
+            .collect()
+    }
+}
+
+/// The order sessions and panes appear in the tree.
+fn tree_order(a: &PaneRec, b: &PaneRec) -> Ordering {
+    (
+        &a.server.socket,
+        &a.info.session_name,
+        a.info.window_index,
+        a.info.pane_index,
+    )
+        .cmp(&(
+            &b.server.socket,
+            &b.info.session_name,
+            b.info.window_index,
+            b.info.pane_index,
+        ))
+}
+
+/// The project folder of every session with an agent, in tree order, and whether an agent of that
+/// session is working. Reviewer and remediation sessions are left out: their rows show no status
+/// marks. The folder is the first pane's, whose follow-up choices the session's rows show (see
+/// `build_tree`).
+fn session_git_folders(panes: &HashMap<String, PaneRec>) -> Vec<(String, PathBuf, bool)> {
+    let mut sessions: HashMap<String, (bool, bool)> = HashMap::new();
+    for rec in panes.values() {
+        let key = session_key(&rec.server.name(), &rec.info.session_name);
+        let entry = sessions.entry(key).or_default();
+        if let Some(agent) = &rec.agent {
+            entry.0 = true;
+            entry.1 |= agent.state == State::Working;
+        }
+    }
+    let mut recs: Vec<&PaneRec> = panes.values().collect();
+    recs.sort_by(|a, b| tree_order(a, b));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for rec in recs {
+        let key = session_key(&rec.server.name(), &rec.info.session_name);
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if rec.info.followup.is_some() {
+            continue;
+        }
+        if let Some((true, active)) = sessions.get(&key) {
+            out.push((key, crate::followups::project_dir(rec), *active));
+        }
+    }
+    out
+}
+
 // ---- the tree sent to browsers ----
 
 #[derive(Serialize, PartialEq)]
@@ -939,6 +1097,8 @@ struct TreeSession {
     reviewer: Option<ReviewerTag>,
     /// This session's follow-up choices.
     followups: crate::store::SessionFollowups,
+    /// Its project folder is a git work tree with uncommitted changes.
+    git_dirty: bool,
     owned: bool,
     /// An aside nested under the conversation it was forked from (which is open), rather than
     /// shown on its own.
@@ -1142,6 +1302,7 @@ fn build_tree(
     panes: &HashMap<String, PaneRec>,
     outside: &Outside,
     subprocesses: &SubprocessMap,
+    git: &HashMap<String, GitState>,
 ) -> Tree {
     // Conversations open in a pane that is not itself an aside: their asides nest under them.
     let mains: std::collections::HashSet<&Path> = panes
@@ -1150,20 +1311,7 @@ fn build_tree(
         .filter_map(|r| r.agent.as_ref()?.located.transcript.as_deref())
         .collect();
     let mut recs: Vec<(&String, &PaneRec)> = panes.iter().collect();
-    recs.sort_by(|(_, a), (_, b)| {
-        (
-            &a.server.socket,
-            &a.info.session_name,
-            a.info.window_index,
-            a.info.pane_index,
-        )
-            .cmp(&(
-                &b.server.socket,
-                &b.info.session_name,
-                b.info.window_index,
-                b.info.pane_index,
-            ))
-    });
+    recs.sort_by(|(_, a), (_, b)| tree_order(a, b));
     let mut servers: Vec<TreeServer> = Vec::new();
     for (key, rec) in recs {
         let name = rec.server.name();
@@ -1179,6 +1327,9 @@ fn build_tree(
             .is_none_or(|s| s.name != rec.info.session_name)
         {
             let skey = session_key(&name, &rec.info.session_name);
+            let git_dirty = git
+                .get(&skey)
+                .is_some_and(|state| state.repo && state.dirty);
             sessions.push(TreeSession {
                 name: rec.info.session_name.clone(),
                 id: rec.info.session_id.clone(),
@@ -1190,6 +1341,7 @@ fn build_tree(
                     name: f.name.clone(),
                 }),
                 followups: rec.info.followups.clone(),
+                git_dirty,
                 owned: rec.info.owned,
                 aside: rec
                     .info
@@ -1329,7 +1481,10 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Times, build_tree, is_subagent_runner, latest_thinking, output_since};
+    use super::{
+        GIT_IDLE, GitState, GitWatch, State, Times, build_tree, is_subagent_runner,
+        latest_thinking, output_since, session_git_folders,
+    };
     use crate::agents::{Ev, Located};
     use crate::app::{App, Net};
     use crate::auth::Auth;
@@ -1338,7 +1493,9 @@ mod tests {
     use crate::store::Store;
     use crate::tmux::{FollowupInfo, PaneInfo, Server};
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn recognizes_pi_subagent_runners_by_their_arguments() {
@@ -1451,8 +1608,20 @@ mod tests {
             }),
         );
         let panes = HashMap::from([(parent_key, parent), (reviewer_key, reviewer)]);
-        let tree = build_tree(&app, &panes, &HashMap::new(), &HashMap::new());
+        let git = HashMap::from([(
+            "default/api".to_string(),
+            GitState {
+                repo: true,
+                dirty: true,
+            },
+        )]);
+        let tree = build_tree(&app, &panes, &HashMap::new(), &HashMap::new(), &git);
         assert_eq!(tree.settings.followup_defaults.reviewers.len(), 3);
+        let folders = session_git_folders(&panes);
+        assert_eq!(
+            folders,
+            vec![("default/api".to_string(), PathBuf::from("/tmp"), false)]
+        );
         let json = serde_json::to_value(&tree).unwrap();
         assert_eq!(
             json["settings"]["followup_defaults"]["reviewers"]
@@ -1468,6 +1637,52 @@ mod tests {
         assert_eq!(reviewer.reviewer.as_ref().unwrap().name, "Code reviewer");
         let parent = sessions.iter().find(|s| s.name == "api").unwrap();
         assert!(parent.parent.is_none());
+        assert!(parent.git_dirty);
+        assert!(!reviewer.git_dirty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_watch_checks_a_project_folder_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("mobimux-git-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut watch = GitWatch::default();
+        let wanted = vec![("default/api".to_string(), dir.clone(), false)];
+        let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
+        assert_eq!(states["default/api"], GitState::default());
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+        let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
+        assert_eq!(
+            states["default/api"],
+            GitState {
+                repo: true,
+                dirty: false
+            }
+        );
+        std::fs::write(dir.join("a.txt"), "uncommitted\n").unwrap();
+        // Make the folder due at once rather than waiting out the idle interval.
+        watch.entries.get_mut(&dir).unwrap().checked = Instant::now() - GIT_IDLE;
+        rt.block_on(async { watch.update(&wanted, Instant::now()) });
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
+        let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
+        assert_eq!(
+            states["default/api"],
+            GitState {
+                repo: true,
+                dirty: true
+            }
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

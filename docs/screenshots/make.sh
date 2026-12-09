@@ -45,6 +45,14 @@ t new-session -d -s garden -x 100 -y 40 -c "$home/projects/garden" "SESSION=$tmp
 # Follow-ups switched on, for the rows' follow-up icons: neither agent stops, so none runs.
 t set-option -t api-docs @mobimux-followups "{\"reviewers\":{\"r0\":{\"enabled\":true},\"r2\":{\"enabled\":true}},\"actions\":{\"commit\":{\"enabled\":true},\"push\":{\"enabled\":true}},\"project_dir\":\"$home/projects/docs\"}"
 t set-option -t release @mobimux-followups "{\"reviewers\":{\"r0\":{\"enabled\":true}},\"actions\":{\"shell\":{\"enabled\":true}},\"files_changed\":false,\"project_dir\":\"$home/projects/mobimux\"}"
+# api-docs' project folder is a git repository with uncommitted changes, for its status icon.
+git -C "$home/projects/docs" init -q
+git -C "$home/projects/docs" config user.email "screenshots@example.invalid"
+git -C "$home/projects/docs" config user.name "Screenshots"
+echo "# API docs" > "$home/projects/docs/README.md"
+git -C "$home/projects/docs" add README.md
+git -C "$home/projects/docs" commit -qm "Document the API"
+echo "Draft" >> "$home/projects/docs/README.md"
 sleep 1
 
 HOME="$home" PATH="$tmp/bin:$PATH" XDG_STATE_HOME="$tmp/state" "$bin" --port $port > "$tmp/server.log" 2>&1 &

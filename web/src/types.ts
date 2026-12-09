@@ -208,6 +208,8 @@ export interface Session {
   reviewer: { run: string; name: string } | null;
   /** This session's follow-up choices: reviewers and actions on, and their overrides. */
   followups: SessionFollowups;
+  /** Its project folder is a git work tree with uncommitted changes. */
+  git_dirty: boolean;
   windows: Win[];
 }
 

@@ -431,6 +431,14 @@ page (`renderPrinted`) puts each card at the end of the turn holding event `afte
 turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
 is the command.
 
+For each session with an agent (reviewer and remediation sessions excepted), its project folder
+(its first pane's follow-up project folder, or that pane's folder when the project folder is
+empty) is checked for uncommitted changes with one `git status --porcelain` per distinct folder,
+in the background so the tree never waits for it: at most every 3 s while an agent of the session
+works and every 30 s while all are idle (or the folder is not a work tree), plus a check when work
+stops. `TreeSession.git_dirty` carries the last result, and `tree.ts` shows it as the status mark
+before the follow-up marks.
+
 ### Stuck and loop detection
 
 `stuck.rs` holds a `Detector` in `App`, run by the monitor after each scan with the current
@@ -715,7 +723,8 @@ and Run enabled reviewers & actions now). `followupMarks` builds the home-page r
 the same `normalizeFollowups` and `effectiveReviewers` the sheet uses, so a reviewer counts only while it
 is on and still in the defaults, as in `SessionFollowups::effective`; `tree.ts` puts them at the end
 of an agent row's `row-bottom` (not for reviewer sessions), with `running` while a
-`Tree.followups` run for the session is active. Option sheets have no Save or reset buttons:
+`Tree.followups` run for the session is active; `statusMarks` puts the git status mark before
+them in the same group. Option sheets have no Save or reset buttons:
 changes are saved as they are made, and a reviewer/action whose effective values differ from the
 defaults gets the same "≠ default" mark as notification switches, as a button that restores the
 defaults. Reviewer and AI remediation model pickers use the same `models` request and the same
@@ -1004,7 +1013,9 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   page gets about 130 KB.
 - **Idle cost**: each 1.5 s scan runs one `list-panes` per live tmux server and a `capture-pane` only
   for an agent whose window had output since its last capture (see Monitor), and reads each
-  process's `stat` once. Transcripts are followed from an offset, never re-parsed on change.
+  process's `stat` once. Transcripts are followed from an offset, never re-parsed on change. Git
+  status is one `git status --porcelain` per distinct project folder, in the background, at most
+  every 3 s while an agent works there and 30 s otherwise, so it never holds up a scan.
 - No per-client queue grows without bound: views send into a bounded channel, and the tree is a
   latest-value channel, sent only when it changed.
 - **Disk**: nothing is written while nothing changes: the store, logins (last-seen at most once a
@@ -1311,7 +1322,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   row uses `modelaction.ts`, and the project folder edits the session's shared `sessionstate.ts`
   object through the `projectfolder.ts` input, saved with `followup_session_save`.
 - **Button icons** (`icons.ts`): inline SVG line drawings in the text colour, each button with a
-  title and an `aria-label`.
+  title and an `aria-label`. The status marks at the end of a session row's folder line are filled
+  (`solid`) versions of their icons, so they stay legible at that size; their inner detail (a
+  pupil, a plus, the struck-through slot) is cut out with `fill-rule: evenodd`. The git status
+  mark is amber (`--warn`) with a 1px ring, so it stands out from the dim follow-up marks.
 - **Sheets** (`sheet.ts`): bottom sheets for forms, menus, and the label drawer. Each pushes a
   history entry so the back gesture closes it; closing waits for that entry to go before an action
   navigates. Only a tap that starts on the backdrop closes a sheet, and a click inside one counts

@@ -393,11 +393,15 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .row-label { flex: none; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-model { margin-top: 4px; font-size: 0.8125rem; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-model span { font-family: var(--mono); color: var(--dim); }
-/* What a session's follow-ups do when its agent stops, at the end of its folder line. */
+/* The status marks at the end of a session row's folder line: git, then follow-ups. */
+.status-marks { flex: none; display: inline-flex; align-items: center; gap: 9px; }
+/* What a session's follow-ups do when its agent stops. */
 .followup-marks { flex: none; display: inline-flex; align-items: center; gap: 5px; }
 .followup-marks.running { color: var(--accent); }
-.followup-mark { display: inline-flex; align-items: center; gap: 1px; }
-.followup-mark .ico { width: 1.15em; height: 1.15em; }
+.status-mark, .followup-mark { display: inline-flex; align-items: center; gap: 1px; }
+/* The uncommitted-changes mark: a ring sets it apart from the follow-up marks. */
+.status-mark.git-dirty { border-radius: 50%; outline: 1px solid currentColor; outline-offset: 3px; color: var(--warn); }
+.status-mark .ico, .followup-mark .ico { width: 1.15em; height: 1.15em; }
 .followup-count { font-variant-numeric: tabular-nums; }
 .agent-icon { width: 20px; height: 20px; flex: none; vertical-align: -4px; }
 .subtitle .agent-icon { width: 15px; height: 15px; margin-right: 5px; vertical-align: -3px; }
@@ -963,6 +967,7 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .icon-btn { width: 42px; height: 38px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 .ico circle { fill: currentColor; stroke: none; }
 .ico { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.ico.solid { fill: currentColor; stroke: none; }
 .icon .ico { width: 24px; height: 24px; }
 .aside-chip {
   display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 10px; text-decoration: none;

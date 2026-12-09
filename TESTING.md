@@ -191,6 +191,11 @@ agents, so no test costs money or touches the user's agents.
   files changed** off adds the struck-through file first; switching everything off removes them.
   While a run for the session is active they take the accent colour. Reviewer rows show none, a
   second agent pane of the session shows the same, and a tap on the icons opens the chat.
+- Git status marks on the home page, with stand-in agents: a session whose project folder is a git
+  work tree with a modified or untracked file shows the git icon before its follow-up icons; a
+  clean repository, a non-repository folder, and reviewer sessions show none. Committing or
+  reverting the change removes it within a scan or two; while an agent works in the folder the
+  mark follows changes within a few seconds.
 - Gestures, with touches sent through CDP: a swipe left shows Model and End subs when the session
   has nested agents or child processes, Model and End otherwise (just End subs or End for a pane
   with no agent), and stays open across a tree update; a tap elsewhere closes it. Model opens the

@@ -70,6 +70,29 @@ fn hash<T: Hash>(value: T) -> u64 {
     h.finish()
 }
 
+/// Whether `dir` is a git work tree with uncommitted changes: staged, unstaged, or untracked.
+/// `None` when it is not a work tree, or git cannot say. Optional locks are off, so a background
+/// check never interferes with the user's own git commands.
+pub async fn dirty(dir: &Path) -> Option<bool> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["status", "--porcelain=v1", "--untracked-files=normal"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status.success().then_some(!out.stdout.is_empty())
+}
+
 /// The folder's git state: HEAD, changed paths, and a fingerprint of each changed path's content.
 /// A folder that is not a repository gives `repo: false`.
 pub async fn snapshot(dir: &Path) -> Baseline {
@@ -332,6 +355,45 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let base = rt.block_on(snapshot(&dir));
         assert!(!base.repo);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_tracks_uncommitted_changes_and_ignores_other_folders() {
+        let dir = std::env::temp_dir().join(format!("mobimux-git-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(rt.block_on(dirty(&dir)), None);
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(
+            git(&["config", "user.email", "mobimux@example.invalid"])
+                .status
+                .success()
+        );
+        assert!(
+            git(&["config", "user.name", "mobimux test"])
+                .status
+                .success()
+        );
+        assert_eq!(rt.block_on(dirty(&dir)), Some(false));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        // Untracked files are uncommitted changes too.
+        assert_eq!(rt.block_on(dirty(&dir)), Some(true));
+        assert!(git(&["add", "a.txt"]).status.success());
+        assert_eq!(rt.block_on(dirty(&dir)), Some(true));
+        assert!(git(&["commit", "-q", "-m", "first"]).status.success());
+        assert_eq!(rt.block_on(dirty(&dir)), Some(false));
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        assert_eq!(rt.block_on(dirty(&dir)), Some(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
