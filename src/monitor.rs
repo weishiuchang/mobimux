@@ -1009,10 +1009,10 @@ fn tree_order(a: &PaneRec, b: &PaneRec) -> Ordering {
         ))
 }
 
-/// The project folder of every session with an agent, in tree order, and whether an agent of that
-/// session is working. Reviewer and remediation sessions are left out: their rows show no status
-/// marks. The folder is the first pane's, whose follow-up choices the session's rows show (see
-/// `build_tree`).
+/// The configured project folder of every session with an agent that has one, in tree order, and
+/// whether an agent of that session is working. Sessions with no project folder, reviewer sessions
+/// and remediation sessions are left out: their rows show no git status mark. The folder is the
+/// first pane's, whose follow-up choices the session's rows show (see `build_tree`).
 fn session_git_folders(panes: &HashMap<String, PaneRec>) -> Vec<(String, PathBuf, bool)> {
     let mut sessions: HashMap<String, (bool, bool)> = HashMap::new();
     for rec in panes.values() {
@@ -1035,8 +1035,10 @@ fn session_git_folders(panes: &HashMap<String, PaneRec>) -> Vec<(String, PathBuf
         if rec.info.followup.is_some() {
             continue;
         }
-        if let Some((true, active)) = sessions.get(&key) {
-            out.push((key, crate::followups::project_dir(rec), *active));
+        if let Some((true, active)) = sessions.get(&key)
+            && let Some(folder) = crate::followups::configured_project_dir(rec)
+        {
+            out.push((key, folder, *active));
         }
     }
     out
@@ -1594,7 +1596,8 @@ mod tests {
             };
             (format!("default:{}", pane.trim_start_matches('%')), rec)
         };
-        let (parent_key, parent) = agent("%1", "api", None);
+        let (parent_key, mut parent) = agent("%1", "api", None);
+        parent.info.followups.project_dir = "/tmp".into();
         let (reviewer_key, reviewer) = agent(
             "%2",
             "api-review",
@@ -1607,7 +1610,7 @@ mod tests {
                 cwd: "/tmp".into(),
             }),
         );
-        let panes = HashMap::from([(parent_key, parent), (reviewer_key, reviewer)]);
+        let mut panes = HashMap::from([(parent_key.clone(), parent), (reviewer_key, reviewer)]);
         let git = HashMap::from([(
             "default/api".to_string(),
             GitState {
@@ -1622,6 +1625,14 @@ mod tests {
             folders,
             vec![("default/api".to_string(), PathBuf::from("/tmp"), false)]
         );
+        // No project folder: no git status check, so no mark.
+        panes
+            .get_mut(&parent_key)
+            .unwrap()
+            .info
+            .followups
+            .project_dir = String::new();
+        assert!(session_git_folders(&panes).is_empty());
         let json = serde_json::to_value(&tree).unwrap();
         assert_eq!(
             json["settings"]["followup_defaults"]["reviewers"]

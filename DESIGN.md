@@ -436,13 +436,12 @@ page (`renderPrinted`) puts each card at the end of the turn holding event `afte
 turn, or the list, when it is the latest), once that is loaded, and drops a delivered prompt that
 is the command.
 
-For each session with an agent (reviewer and remediation sessions excepted), its project folder
-(its first pane's follow-up project folder, or that pane's folder when the project folder is
-empty) is checked for uncommitted changes with one `git status --porcelain` per distinct folder,
-in the background so the tree never waits for it: at most every 3 s while an agent of the session
-works and every 30 s while all are idle (or the folder is not a work tree), plus a check when work
-stops. `TreeSession.git_dirty` carries the last result, and `tree.ts` shows it as the status mark
-before the follow-up marks.
+For each session with an agent and a configured project folder (reviewer and remediation sessions
+excepted), that folder is checked for uncommitted changes with one `git status --porcelain` per
+distinct folder, in the background so the tree never waits for it: at most every 3 s while an agent
+of the session works and every 30 s while all are idle (or the folder is not a work tree), plus a
+check when work stops. A session with no project folder is not checked. `TreeSession.git_dirty`
+carries the last result, and `tree.ts` shows it as the status mark before the follow-up marks.
 
 ### Stuck and loop detection
 

@@ -209,9 +209,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     has named one, following the agent's model changes before its next reply. A new agent shows
     the model its own screen names until its conversation names one.
   - **Git status**: at the end of the folder line, an amber git icon in a 1px ring when the
-    session's project folder (see Follow-ups; its own folder when the project folder is empty) is
-    a git work tree with uncommitted changes: staged, unstaged or untracked. A clean repository, a folder that is not
-    one, and reviewer sessions show none. Every agent pane of a session shows the same icon.
+    session's project folder (see Follow-ups) is set and is a git work tree with uncommitted
+    changes: staged, unstaged or untracked. A session with no project folder, a clean repository,
+    a folder that is not one, and reviewer sessions show none. Every agent pane of a session shows
+    the same icon.
   - **Follow-ups**: after the git status icon, small filled icons for what the session's
     follow-ups (see Follow-ups) will do when its agent stops: a struck-through file first when
     **Only when files changed** is off (every stop starts a run, files changed or not), an eye

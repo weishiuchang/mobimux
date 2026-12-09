@@ -35,7 +35,7 @@ fn resolve_project_dir(rec: &PaneRec, typed: &str) -> Option<PathBuf> {
     crate::files::resolve(Path::new(&rec.info.path), home.as_deref(), typed)
 }
 
-fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
+pub(crate) fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
     resolve_project_dir(rec, &rec.info.followups.project_dir)
 }
 
