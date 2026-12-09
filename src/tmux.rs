@@ -153,20 +153,110 @@ pub fn socket_dir(uid: u32) -> PathBuf {
     base.join(format!("tmux-{uid}"))
 }
 
-/// Every socket in the user's tmux socket directory. Dead ones are filtered out by the caller
-/// when a command against them fails.
-pub fn discover(uid: u32) -> Vec<Server> {
-    use std::os::unix::fs::FileTypeExt;
-    let Ok(dir) = std::fs::read_dir(socket_dir(uid)) else {
-        return Vec::new();
-    };
-    let mut servers: Vec<Server> = dir
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-        .map(|e| Server { socket: e.path() })
-        .collect();
-    servers.sort_by(|a, b| a.socket.cmp(&b.socket));
-    servers
+/// How many tmux commands one scan runs at once. Each holds two pipes while it runs, so a folder
+/// of many servers (or of dead sockets) asked all at once could use up the open files every other
+/// command needs.
+pub const MAX_AT_ONCE: usize = 8;
+
+/// How old a dead socket must be before it is removed: a starting server binds its socket a
+/// moment before it listens, so a younger one that refuses may be a server on its way up.
+const DEAD_SOCKET_AGE: Duration = Duration::from_secs(60);
+
+/// A socket file's identity: a server started again on the same path makes a new file.
+type FileId = (u64, std::time::SystemTime);
+
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some((meta.ino(), meta.modified().ok()?))
+}
+
+/// Whether nothing listens on the socket: its server has ended and left the file behind. A busy
+/// or slow server is not dead.
+async fn refused(path: &Path) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(1), tokio::net::UnixStream::connect(path)).await,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// The user's tmux sockets, kept across scans. A socket whose server failed a command and refuses
+/// connections is dead: it is skipped until its file changes, and removed once it is old enough
+/// and still refuses, as tmux itself removes a stale socket before starting a server on it.
+pub struct Sockets {
+    dir: PathBuf,
+    /// Dead sockets by path: the file found dead, and whether removing it already failed (then it
+    /// is only skipped).
+    dead: std::collections::HashMap<PathBuf, (FileId, bool)>,
+    min_age: Duration,
+}
+
+impl Sockets {
+    pub fn new(dir: PathBuf) -> Self {
+        Sockets {
+            dir,
+            dead: Default::default(),
+            min_age: DEAD_SOCKET_AGE,
+        }
+    }
+
+    /// Every socket in the folder but the dead ones, sorted. Removes dead ones old enough.
+    pub async fn servers(&mut self) -> Vec<Server> {
+        use std::os::unix::fs::FileTypeExt;
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&self.dir)
+            .map(|dir| {
+                dir.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort();
+        self.dead.retain(|path, _| found.contains(path));
+        let mut servers = Vec::new();
+        for path in found {
+            let Some(id) = file_id(&path) else { continue };
+            let Some(&(dead_id, kept)) = self.dead.get(&path) else {
+                servers.push(Server { socket: path });
+                continue;
+            };
+            if dead_id != id {
+                self.dead.remove(&path);
+                servers.push(Server { socket: path });
+                continue;
+            }
+            let age = id.1.elapsed().unwrap_or_default();
+            if kept || age < self.min_age {
+                continue;
+            }
+            if !refused(&path).await {
+                // A server answers on it after all.
+                self.dead.remove(&path);
+                servers.push(Server { socket: path });
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    tracing::info!(socket = %path.display(), "removed a dead tmux socket");
+                    self.dead.remove(&path);
+                }
+                Err(e) => {
+                    tracing::warn!(socket = %path.display(), "removing a dead tmux socket: {e}");
+                    self.dead.insert(path, (id, true));
+                }
+            }
+        }
+        servers
+    }
+
+    /// Notes that a command against `server` failed: its socket is dead if nothing listens on it.
+    pub async fn failed(&mut self, server: &Server) {
+        if refused(&server.socket).await
+            && let Some(id) = file_id(&server.socket)
+        {
+            self.dead.insert(server.socket.clone(), (id, false));
+        }
+    }
 }
 
 impl Server {
@@ -746,30 +836,99 @@ mod tests {
         assert_eq!(FitMark::parse(""), None);
     }
 
+    /// A short private folder, removed with everything in it when dropped: a test's tmux server
+    /// lives here, out of the sight of the user's own mobimux, which watches their socket folder.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(name: &str) -> Self {
+            let dir = PathBuf::from(format!("/tmp/mmx-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            ScratchDir(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A socket file nothing listens on, as an ended server leaves behind.
+    fn dead_socket(path: &Path) {
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dead_socket_is_skipped_then_removed() {
+        let dir = ScratchDir::new("dead");
+        let path = dir.0.join("gone");
+        dead_socket(&path);
+        let mut sockets = Sockets::new(dir.0.clone());
+        let servers = sockets.servers().await;
+        assert_eq!(servers.len(), 1);
+        sockets.failed(&servers[0]).await;
+        // Too young to be sure of: skipped, but kept.
+        assert!(sockets.servers().await.is_empty());
+        assert!(path.exists());
+        sockets.min_age = Duration::ZERO;
+        assert!(sockets.servers().await.is_empty());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_listening_socket_is_never_dead() {
+        let dir = ScratchDir::new("live");
+        let path = dir.0.join("up");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut sockets = Sockets::new(dir.0.clone());
+        sockets.min_age = Duration::ZERO;
+        let servers = sockets.servers().await;
+        sockets.failed(&servers[0]).await;
+        assert_eq!(sockets.servers().await.len(), 1);
+        assert!(path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_started_again_on_a_dead_socket_is_asked_again() {
+        let dir = ScratchDir::new("again");
+        let path = dir.0.join("back");
+        dead_socket(&path);
+        let mut sockets = Sockets::new(dir.0.clone());
+        let servers = sockets.servers().await;
+        sockets.failed(&servers[0]).await;
+        assert!(sockets.servers().await.is_empty());
+        // A new server makes a new socket file in its place.
+        std::fs::remove_file(&path).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(sockets.servers().await.len(), 1);
+    }
+
     #[test]
     fn a_shell_prompt_is_when_the_shell_is_the_foreground_process() {
-        struct KillServer(String);
+        let dir = ScratchDir::new("prompt");
+        let socket = dir.0.join("s");
+        struct KillServer(PathBuf);
         impl Drop for KillServer {
             fn drop(&mut self) {
                 let _ = std::process::Command::new("tmux")
-                    .args(["-L", &self.0, "kill-server"])
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
                     .output();
             }
         }
-        let sock = format!("mobimux-test-{}", std::process::id());
-        let _ = std::process::Command::new("tmux")
-            .args(["-L", &sock, "kill-server"])
-            .output();
-        let server_guard = KillServer(sock.clone());
+        let server_guard = KillServer(socket.clone());
         let ok = std::process::Command::new("tmux")
-            .args(["-L", &sock, "new-session", "-d", "-s", "probe", "sh"])
+            .arg("-S")
+            .arg(&socket)
+            .args(["new-session", "-d", "-s", "probe", "sh"])
             .status()
             .unwrap()
             .success();
         assert!(ok);
-        let server = Server {
-            socket: socket_dir(rustix::process::getuid().as_raw()).join(&sock),
-        };
+        let server = Server { socket };
         let rt = tokio::runtime::Runtime::new().unwrap();
         // tmux answers before the pane's child has exec'd the shell, so wait for the state
         // instead of reading it once. `sleep` and Ctrl-C likewise take a moment to show.

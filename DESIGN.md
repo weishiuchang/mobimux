@@ -143,8 +143,17 @@ as `_`, including the `\x1f` between `list-panes` fields.
 
 - **Running it**: the `tmux` program is found once (on `PATH`, then `~/.local/bin` and `~/bin`) and
   run by its path, since a service's `PATH` often lists folders before the one holding it.
-- **Discovery**: every socket in `${TMUX_TMPDIR:-/tmp}/tmux-$UID/`, listed on each refresh; a
-  socket that refuses `list-panes` is skipped.
+- **Discovery**: every socket in `${TMUX_TMPDIR:-/tmp}/tmux-$UID/`, listed on each refresh by
+  `tmux::Sockets`, which the monitor keeps across scans. A socket whose `list-panes` failed and
+  whose `connect` is refused (nothing listens) is dead: skipped until its file (inode and mtime)
+  changes, and removed on a later scan once its mtime is 60 s old and it still refuses. A server
+  binds its socket a moment before it listens, so the age keeps a starting server's socket safe;
+  one that answers on the later check is listed again, and one whose removal fails is only
+  skipped. A scan runs at most `MAX_AT_ONCE` (8) tmux commands at a time, its `list-panes` per
+  server and its `capture-pane` per pane alike, since each holds two pipes while it runs.
+- **Open files**: `main` raises the soft `RLIMIT_NOFILE` to the hard limit (launchd starts a
+  service with 256; on a macOS that refuses an unlimited soft limit, `OPEN_MAX`, 10,240) and logs
+  the result. Its children inherit it.
 - **Panes**: `list-panes -a -F` with fields separated by `\x1f`: session, the `@mobimux-owned`
   option, window, pane id and pid, current command and path, size, whether the pane is dead, the
   four aside options, `window_activity` (when the window last had output, in seconds), the
@@ -974,7 +983,7 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **Opening a chat**: the transcript is parsed whole before the first page of 150 events goes out.
   A 54 MB Claude Code transcript (3,769 events) parses in about 0.2 s in a release build; the
   page gets about 130 KB.
-- **Idle cost**: each 1.5 s scan runs one `list-panes` per tmux server and a `capture-pane` only
+- **Idle cost**: each 1.5 s scan runs one `list-panes` per live tmux server and a `capture-pane` only
   for an agent whose window had output since its last capture (see Monitor), and reads each
   process's `stat` once. Transcripts are followed from an offset, never re-parsed on change.
 - No per-client queue grows without bound: views send into a bounded channel, and the tree is a

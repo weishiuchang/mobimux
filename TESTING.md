@@ -13,8 +13,10 @@ agents, so no test costs money or touches the user's agents.
   by hand in plain tmux on more than one tmux server.
 - Tests need no account, token, model or network: `cargo test`, `npm run check` and `npm run
   build` pass in a network namespace with no interfaces, an empty home folder and an environment
-  holding only the toolchain's paths. The shell-prompt test starts tmux on its own socket, and
-  `at_shell_prompt` runs `ps`; no test starts an agent or touches the user's tmux servers. CI
+  holding only the toolchain's paths. The shell-prompt test starts tmux on a socket in its own
+  folder under `/tmp` and removes the folder, so even without `TMUX_TMPDIR` it leaves nothing in
+  the user's socket folder; `at_shell_prompt` runs `ps`; no test starts an agent or touches the
+  user's tmux servers. CI
   installs tmux on the macOS runner and uses no secrets beyond GitHub's own token for publishing a
   release.
 
@@ -72,6 +74,14 @@ agents, so no test costs money or touches the user's agents.
   back. Search boxes show no second, browser-drawn ✕.
 - Started with no locale, as launchd starts it (`env -i HOME=$HOME PATH=$PATH mobimux`): the main
   page lists the same agents, and a session or folder name with non-ASCII letters reads the same.
+- Dead tmux sockets and open files, on a test server whose `TMUX_TMPDIR` socket folder holds one
+  live tmux server, 150 sockets nothing listens on dated two minutes back, and one made just
+  before, started under `ulimit -S -n 256` as launchd would: the log says the open-file limit was
+  raised; within a few seconds the 150 are gone and logged as removed, the live server's socket
+  and the new dead one stay, and the new one goes a minute after it was made. The process holds
+  a handful of open files throughout. Unit tests: a dead socket is skipped once its command
+  fails, kept while young and removed once old; a socket something listens on is never dead; a
+  server started again on a dead socket's path is asked again.
 - Sort: by name by default (one list, A to Z); What needs you from the sort menu shows the groups;
   Recent change is one list; the choice is kept after a reload. The search field sits at the left
   of the row with Sort at the right, and filters as you type by session name, the creation date

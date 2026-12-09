@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::StreamExt;
+use futures_util::stream;
 use serde::Serialize;
 
 use crate::agents::kit::one_line;
@@ -129,9 +130,11 @@ pub async fn run(app: Arc<App>) {
     let mut previews: Previews = HashMap::new();
     let mut watch = notify::Watch::default();
     let mut clock = Clock::default();
+    let mut sockets = tmux::Sockets::new(tmux::socket_dir(app.uid));
     loop {
         let (mut panes, mut outside, subprocesses);
-        (panes, outside, previews, subprocesses) = scan(&app, &mut screens, previews).await;
+        (panes, outside, previews, subprocesses) =
+            scan(&app, &mut sockets, &mut screens, previews).await;
         clock.stamp(&mut panes, &mut outside, unix_secs());
         mark_unread(&app.store, &mut panes);
         let auto_fix = app.store.settings().auto_fix;
@@ -238,13 +241,27 @@ struct Tail {
     looped: Option<LoopInfo>,
 }
 
+/// Runs the tmux calls at most `tmux::MAX_AT_ONCE` at a time, with their results in order.
+async fn bounded<F: std::future::Future>(calls: Vec<F>) -> Vec<F::Output> {
+    stream::iter(calls)
+        .buffered(tmux::MAX_AT_ONCE)
+        .collect()
+        .await
+}
+
 async fn scan(
     app: &App,
+    sockets: &mut tmux::Sockets,
     screens: &mut HashMap<String, ScreenTrack>,
     previews: Previews,
 ) -> (HashMap<String, PaneRec>, Outside, Previews, SubprocessMap) {
-    let servers = tmux::discover(app.uid);
-    let listed = join_all(servers.iter().map(|s| s.panes())).await;
+    let servers = sockets.servers().await;
+    let listed = bounded(servers.iter().map(|s| s.panes()).collect()).await;
+    for (server, panes) in servers.iter().zip(&listed) {
+        if panes.is_err() {
+            sockets.failed(server).await;
+        }
+    }
     let table = tokio::task::spawn_blocking(ProcTable::scan)
         .await
         .unwrap_or_default();
@@ -381,18 +398,25 @@ async fn scan(
     .unwrap_or_default();
 
     let read_at = unix_secs();
-    let texts = join_all(found.iter().map(|f| async {
-        f.agent.as_ref()?;
-        match screens.get(&f.key) {
-            Some(t) if !output_since(f.info.activity, t.read_at) => Some((t.text.clone(), false)),
-            _ => f
-                .server
-                .screen_text(&f.info.pane_id)
-                .await
-                .ok()
-                .map(|t| (t, true)),
-        }
-    }))
+    let texts = bounded(
+        found
+            .iter()
+            .map(|f| async {
+                f.agent.as_ref()?;
+                match screens.get(&f.key) {
+                    Some(t) if !output_since(f.info.activity, t.read_at) => {
+                        Some((t.text.clone(), false))
+                    }
+                    _ => f
+                        .server
+                        .screen_text(&f.info.pane_id)
+                        .await
+                        .ok()
+                        .map(|t| (t, true)),
+                }
+            })
+            .collect(),
+    )
     .await;
 
     let now = Instant::now();

@@ -102,6 +102,38 @@ enum Command {
     },
 }
 
+/// Raises the soft limit on open files to the hard one. launchd starts a service with 256, which
+/// a scan's tmux commands (two pipes each) and the pages' connections can use up, and every
+/// command after that fails with "Too many open files". macOS refuses a soft limit above
+/// `OPEN_MAX` when the hard one is unlimited, so that is the fallback.
+fn raise_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    const OPEN_MAX: u64 = 10_240;
+    let limit = getrlimit(Resource::Nofile);
+    let set = |current| {
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current,
+                maximum: limit.maximum,
+            },
+        )
+    };
+    let fallback = limit.maximum.map_or(OPEN_MAX, |max| max.min(OPEN_MAX));
+    let raised = if limit.current == limit.maximum || set(limit.maximum).is_ok() {
+        Ok(limit.maximum)
+    } else if limit.current.is_some_and(|current| current >= fallback) {
+        Ok(limit.current)
+    } else {
+        set(Some(fallback)).map(|()| Some(fallback))
+    };
+    let shown = |n: Option<u64>| n.map_or("unlimited".to_string(), |n| n.to_string());
+    match raised {
+        Ok(n) => tracing::info!("open files: up to {}", shown(n)),
+        Err(e) => tracing::warn!("open files stay at {}: {e}", shown(limit.current)),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -139,6 +171,7 @@ async fn main() -> Result<()> {
         // Colours only on a terminal: the journal would keep their escape codes.
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
+    raise_open_files();
     let store = store::Store::open_default();
     let state_dir = store
         .path()
