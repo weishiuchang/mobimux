@@ -11,18 +11,35 @@ const SHOWN = 200;
 export interface ModelSelect {
   /** The button showing the current choice, for placing in a label. */
   el: HTMLElement;
-  /** Replaces the choices. `selected` is kept even when it is not in `models`. */
+  /** Opens the picker, as a tap on its button does. */
+  open(): void;
+  /** Replaces the choices. `selected` is kept even when it is not in `models`. `close` (default
+   * true) closes an open picker; false updates it in place while its model list loads. */
   setModels(
     models: readonly string[],
     selected: string,
-    opts?: { defaultLabel?: string; resetSearch?: boolean },
+    opts?: { defaultLabel?: string; resetSearch?: boolean; close?: boolean },
   ): void;
+  /** Shows or clears the picker's loading line. */
+  setLoading(loading: boolean): void;
   /** The selected model, empty for the agent's default. */
   value(): string;
   setDisabled(disabled: boolean): void;
 }
 
-export function modelSelect(changed: (model: string) => void = () => {}): ModelSelect {
+export interface ModelSelectOptions {
+  /** Offer the agent's own default as a choice. Off when the picker sends `/model <model>`. */
+  allowDefault?: boolean;
+  title?: string;
+  hint?: string;
+  /** Called when the popup closes, however it closes. */
+  onClose?: () => void;
+}
+
+export function modelSelect(
+  changed: (model: string) => void = () => {},
+  opts: ModelSelectOptions = {},
+): ModelSelect {
   const valueText = h("span", { class: "model-picker-value" });
   const trigger = h(
     "button",
@@ -41,7 +58,11 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
   let defaultLabel = "Default";
   let disabled = false;
   let hasChosen = false;
+  let loading = false;
   let popup: ReturnType<typeof openSheet> | null = null;
+  /** Redraws an open picker when its model list arrives. */
+  let redraw: (() => void) | null = null;
+  const allowDefault = opts.allowDefault ?? true;
 
   const label = () => current || defaultLabel;
 
@@ -55,6 +76,7 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
   function closePopup() {
     const open = popup;
     popup = null;
+    redraw = null;
     if (open) void open();
   }
 
@@ -72,7 +94,7 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
     const status = h("div", { class: "model-search-status", role: "status", "aria-live": "polite" });
     const error = h("p", { class: "model-picker-error", role: "alert" });
     let query = "";
-    let selected: string | null = hasChosen ? current : null;
+    let selected: string | null = allowDefault ? (hasChosen ? current : null) : current || null;
 
     const option = (value: string, name: string, note: string) => {
       const on = selected === value;
@@ -98,7 +120,8 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
       const matches = matchingModels(models, query);
       const shown = matches.slice(0, SHOWN);
       // Default is filtered like the models, but stays visible once chosen so the selection is clear.
-      const showDefault = selected === "" || matchingModels(["Default"], query).length > 0;
+      const showDefault =
+        allowDefault && (selected === "" || matchingModels(["Default"], query).length > 0);
       const rows: HTMLElement[] = [];
       if (showDefault) rows.push(option("", "Default", "The agent's own setting"));
       if (selected && !matches.includes(selected)) {
@@ -107,13 +130,17 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
       for (const model of shown) rows.push(option(model, model, ""));
       list.replaceChildren(...rows);
       const q = query.trim();
-      status.textContent = !q
-        ? `${models.length} models${models.length > shown.length ? ` · showing first ${shown.length}` : ""}`
-        : matches.length
-          ? `${matches.length} of ${models.length} models${matches.length > shown.length ? ` · showing first ${shown.length}` : ""}`
-          : showDefault
-            ? "Default"
-            : `No models match “${q}”`;
+      status.textContent = loading
+        ? "Loading models…"
+        : !models.length
+          ? "No models available."
+          : !q
+            ? `${models.length} models${models.length > shown.length ? ` · showing first ${shown.length}` : ""}`
+            : matches.length
+              ? `${matches.length} of ${models.length} models${matches.length > shown.length ? ` · showing first ${shown.length}` : ""}`
+              : showDefault
+                ? "Default"
+                : `No models match “${q}”`;
     };
 
     search.addEventListener("input", () => {
@@ -126,7 +153,7 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
         type: "button",
         class: "primary",
         onclick: () => {
-          if (selected === null) {
+          if (selected === null || (!allowDefault && selected === "")) {
             error.textContent = "Select a model first.";
             return;
           }
@@ -140,8 +167,15 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
       "Set",
     );
     const close = openSheet(
-      h("h2", null, "Model"),
-      h("p", { class: "hint" }, "Search and choose a model, or Default for the agent's own setting."),
+      h("h2", null, opts.title ?? "Model"),
+      h(
+        "p",
+        { class: "hint" },
+        opts.hint ??
+          (allowDefault
+            ? "Search and choose a model, or Default for the agent's own setting."
+            : "Search and choose a model for this session."),
+      ),
       clearable(search),
       status,
       list,
@@ -149,8 +183,13 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
       h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => closePopup() }, "Cancel"), add),
     );
     popup = close;
+    redraw = render;
     void close.done.then(() => {
-      if (popup === close) popup = null;
+      if (popup === close) {
+        popup = null;
+        redraw = null;
+      }
+      opts.onClose?.();
     });
     render();
   }
@@ -158,14 +197,20 @@ export function modelSelect(changed: (model: string) => void = () => {}): ModelS
   drawTrigger();
   return {
     el,
-    setModels(next, selected, opts) {
-      closePopup();
+    open: openPopup,
+    setModels(next, selected, setOpts) {
+      if (setOpts?.close ?? true) closePopup();
       models = [...next];
       current = selected;
-      defaultLabel = opts?.defaultLabel ?? "Default";
-      if (opts?.resetSearch) hasChosen = selected !== "";
+      defaultLabel = setOpts?.defaultLabel ?? "Default";
+      if (setOpts?.resetSearch) hasChosen = selected !== "";
       else if (selected !== "") hasChosen = true;
       drawTrigger();
+      redraw?.();
+    },
+    setLoading(value) {
+      loading = value;
+      redraw?.();
     },
     value: () => current,
     setDisabled(value) {

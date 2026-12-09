@@ -135,7 +135,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
-| `complete.rs` | name completion for the composer |
+| `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
 | `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
@@ -275,6 +275,8 @@ trait AgentPlugin: Send + Sync {
     fn dialog_keys(&self, screen: &str, input: &DialogInput) -> Vec<Key>; // default: Pick's number
     fn input_text(&self, screen: &str) -> Option<String>; // its input box, for the submit check
     fn footer(&self, screen: &str) -> Vec<String>;        // what it shows below the input box
+    fn screen_model(&self, screen: &str) -> Option<(String, Option<String>)>;
+                                                  // (model, provider) on screen before a transcript; default: none
     fn panel(&self, screen: &str) -> Option<Vec<String>>; // what it shows in the input box's place
     fn insert_mode(&self, screen: &str) -> bool;  // a vim-style insert mode Esc would only leave
     fn runs_task(&self, task: &Task, args: &[String]) -> bool; // which child process runs a task
@@ -376,7 +378,11 @@ nothing queues.
 
 **Context, times and unread** (for the home page): the preview's tail parse also gives the
 latest reply's context tokens over the current model's window (`Transcript::usage`), as a whole percent
-(`AgentRec.context`; none when the tail holds no reply, or after a compaction). `Clock` keeps, per
+(`AgentRec.context`; none when the tail holds no reply, or after a compaction). The same tail
+carries the model and provider (`AgentRec.model`, `AgentRec.provider`), so a model change reaches
+the tree before the next reply. When a new transcript has no model yet, `AgentRec` falls back to
+the plugin's `screen_model` (pi reads `(provider) model • thinking` from its footer).
+`Clock` keeps, per
 agent key, the state and when it began (`since`) and a hash of the preview line and when it last
 changed (`active_since`), whole seconds since the epoch, in memory only: tmux and the transcripts
 do not record state changes. An agent met for the first time takes its transcript's modification
@@ -706,7 +712,7 @@ page (including `RunView.ai` for remediation's live state and result), the Setti
 (reviewer names and action names with a ⚙ each, no on/off switches), and the swipe-right
 per-session sheet (every reviewer and action with a switch and a ⚙, plus the files-changed switch
 and Run enabled reviewers & actions now). `followupMarks` builds the home-page row's icons from
-the same `normalize` and `effectiveReviewers` the sheet uses, so a reviewer counts only while it
+the same `normalizeFollowups` and `effectiveReviewers` the sheet uses, so a reviewer counts only while it
 is on and still in the defaults, as in `SessionFollowups::effective`; `tree.ts` puts them at the end
 of an agent row's `row-bottom` (not for reviewer sessions), with `running` while a
 `Tree.followups` run for the session is active. Option sheets have no Save or reset buttons:
@@ -722,6 +728,18 @@ the filter excludes it. The list
 renders at most 200 matches at a time with a count, so a narrower search reaches the rest. **Set**
 commits the choice and closes; with no row chosen it shows "Select a model first." and stays
 open; **Cancel** changes nothing. `modelsearch.test.ts` covers the filter.
+`modelaction.ts` is the running session's variant: `modelLabel` names the model (`provider/model`
+where the agent names a provider), `changeAgentModel` asks `models {agent, req, pane}` (the server
+resolves the list in that pane's folder, so its agent's extensions count), opens the same popup
+with `allowDefault` off and loading updates, and sends `/model <model>` through the ordinary
+prompt path. `modelselect.ts` can open itself, update an open list in place, and show a loading
+line. The home row's swipe-left **Model** action uses it; the chat title's session sheet uses it
+for its model row. The session sheet (`chat.ts`) also edits the session name and the project
+folder; `sessionstate.ts` keeps one `SessionFollowups` object per session key for all three
+surfaces (Follow-ups, the chat title's session sheet, and the session settings pane). Edits
+mutate that object, notify every open surface, and save through `followup_session_save`; the
+server's tree and `chat.meta` updates refresh the same object in place, and a rename moves it to
+the new key. `projectfolder.ts` builds the shared input, explanation and clearing behaviour.
 `followup_defaults_save`, `followup_session_save` and `followup_run` are the page's messages.
 
 ### Agents outside tmux (view only)
@@ -886,8 +904,8 @@ is unread.
   client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
   option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
   question), `create {agent, dir, name, labels, prompt, model}` (empty name, prompt and model for
-  none), `models {agent, req}` (answered by `models {agent, req, models}` from a task of its own),
-  `pin
+  none), `models {agent, req, pane?}` (answered by `models {agent, req, models}` from a task of
+  its own; `pane` resolves the list in that session's folder), `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
   `label_save {from | null, name, instructions, project_dir, add, remove}` (one store change:
   creates the label, or renames `from` (merging onto an existing one), sets its instructions and
@@ -907,7 +925,8 @@ is unread.
   `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with each session's key, labels,
   settings including the saved prompts and follow-up defaults, and each agent's `dialog` and
   `reload` command), `followup_defaults_save`, `followup_session_save`, `followup_run`,
-  `chat.meta`, `chat.reset`,
+  `chat.meta` (including the session's follow-up config, so its session sheet has the project
+  folder), `chat.reset`,
   `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
   `chat.suggest {items}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`,
   `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,
@@ -1011,16 +1030,19 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   scoped to its `data-theme`; it adds no font or image, so nothing new is fetched.
 - **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
   `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
-  file), `{rooted}` (Send a prompt to several agents and a label's instructions: no one folder,
-  and only words starting `~` or `/x/`)
-  or `{folder}` (the start sheet). 120 ms after typing pauses, the word at the cursor goes as
+  file), `{rooted}` (Send a prompt to several agents, a label's instructions, the start sheet's
+  first prompt, suggestion command lines, and reviewer/AI prompt editors: no one folder, and only
+  words starting `~` or `/x/`) or `{folder}` (the start sheet and every project-folder field).
+  120 ms after typing pauses, the word at the cursor goes as
   `complete {pane, text, folders}`; the server reads the folder it points into (relative to the
   agent's working folder, else the pane's, else, with no pane, `$HOME`; `~/` from `$HOME`) in a
   blocking task, at most 5000 entries, and answers `completions {pane, text, items: [{text, dir}]}`
   (at most 40, sorted ignoring case; folders only with `folders`). An answer for a word no longer at
   the cursor is dropped. Folder mode (the start sheet's folder: `pane` null, `folders` true) takes
   the whole field as the word, shows the tree's `folders` that match it at once (as `~/…` when the
-  field starts with `~`), and merges the server's answer into them in one alphabetical list.
+  field starts with `~`), and merges the server's answer into them in one alphabetical list. The
+  project-folder fields use folder mode with no known list, so the server supplies folders from
+  the home folder; the label editor's project folder completes the same way.
   `create` resolves its folder the same way (`files::resolve` from `$HOME`), so a completed `~/…`
   starts there. The list stops listening once its field has left the page, as when the sheet closes
   with the back gesture.
@@ -1163,12 +1185,16 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   and connection. Opening pushes a history entry (`{sessionPage: true}`); a `popstate` to an entry
   without it, or a `hashchange`, closes it, so sheets opened over it close first. While open it
   re-renders on chat meta and tree messages when what it shows changed (one key of meta, the
-  session and the labels' instructions). Cards, in order: Chat, Actions (`.menu-item.with-icon`,
-  `justify-content: flex-start`), Asides, Labels and instructions. Its own swipe right (same rules,
+  session and the labels' instructions). Cards, in order: Project folder (the shared
+  `projectfolder.ts` input, hidden for asides and read-only chats), Chat, Actions
+  (`.menu-item.with-icon`, `justify-content: flex-start`), Asides, Labels and instructions. Its own swipe right (same rules,
   no `.zbox` exception) goes back. **Reload harness** sends `queue_add {pane, text}` with
   `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
-- **Context and tokens** (`usage.ts`): `showUsage(usage, meta)`, from the chat header's meter,
-  returns `update(usage, meta)` for the open sheet. The chat calls it on every `chat.usage` and
+- **Context and tokens** (`usage.ts`): `showUsage(usage, meta, compact?)`, from the chat header's
+  meter, returns `update(usage, meta)` for the open sheet. `compact` is the chat's `typeCommand`
+  callback for `/compact`, omitted for subagents and read-only chats; the **Compact** button at
+  the title's right closes the sheet and sends the command through the ordinary prompt path. The chat calls it on
+  every `chat.usage` and
   when the agent's state changes, so a model change, reply or turn boundary appears without
   reopening; it re-renders the sheet's `.usage-body`, keeps **What these mean** open, and returns
   false once the sheet has closed. Up is `chat.meta.created` by `conn.serverNow`, re-texted every
@@ -1280,7 +1306,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   ordinary prompt path and queues reload. **Find** walks the
   loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
   CSS Custom Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older
-  events re-runs it, keeping the current match.
+  events re-runs it, keeping the current match. Tapping the chat title opens `sessionSheet`:
+  `renameSessionTo` moves the session's per-device view when the tree shows the new name, the model
+  row uses `modelaction.ts`, and the project folder edits the session's shared `sessionstate.ts`
+  object through the `projectfolder.ts` input, saved with `followup_session_save`.
 - **Button icons** (`icons.ts`): inline SVG line drawings in the text colour, each button with a
   title and an `aria-label`.
 - **Sheets** (`sheet.ts`): bottom sheets for forms, menus, and the label drawer. Each pushes a
@@ -1406,7 +1435,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   `.cargo/config.toml` names `musl-gcc` for aws-lc's C on the musl targets.
 - Build: frontend first (`npm ci && npm run build` in `web/`), then
   `cargo build --release --target x86_64-unknown-linux-musl` on Linux or `cargo build --release`
-  on macOS, which embeds `web/dist/`.
+  on macOS, which embeds `web/dist/`. Cargo does not track files inside that embedded directory:
+  after a frontend-only change, `touch src/server.rs` before the cargo build, or the binary keeps
+  the previous page.
 - Run behind `tailscale serve`. To start it with the machine on Linux, save this as
   `~/.config/systemd/user/mobimux.service`:
 
@@ -1502,7 +1533,10 @@ web/                 frontend (Vite)
                      (an edited prompt's note), usage.ts (context and tokens), zoom.ts
                      (gestures), zoomlock.ts (the zoom/text-size lock), statusdot.ts (the shared connection
                      dot), settingssearch.ts (client-side Settings search), modelselect.ts and
-                     modelsearch.ts (the searchable model picker and its filter), textsearch.ts
+                     modelsearch.ts (the searchable model picker and its filter), modelaction.ts
+                     (the running session's model command), sessionstate.ts (one follow-up
+                     config per session, shared by every editor), projectfolder.ts (the
+                     project-folder input and shared explanation), textsearch.ts
                      (shared client-side term matching), markdown.ts, diff.ts, dom.ts, types.ts,
                      style.css, theme-8bit.css
 ```

@@ -8,16 +8,24 @@ import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments }
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
+import { changeAgentModel, modelLabel } from "./modelaction";
 import { clearNotifications, PREF_ROWS, subscription, unsupported } from "./notifications";
+import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
+import {
+  sessionFollowups,
+  subscribeSessionFollowups,
+  syncSessionFollowups,
+  updateSessionFollowups,
+} from "./sessionstate";
 import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf } from "./chatview";
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
 import { renderMarkdown, renderSharedMarkdown } from "./markdown";
-import { confirmSheet, menuSheet } from "./sheet";
+import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
-import { agentIcon, currentTree, renameSession, sessionOf } from "./tree";
+import { agentIcon, currentTree, renameSessionTo, sessionOf } from "./tree";
 import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
@@ -324,7 +332,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // ---- layout ----
   const title = h("div", { class: "title" }, "…");
   const subtitle = h("div", { class: "subtitle" });
-  const titles = h("button", { class: "titles tappable", title: "Rename session", onclick: () => meta && !readOnly && renameSession(pane, meta.session) }, title, subtitle);
+  const titles = h(
+    "button",
+    {
+      class: "titles tappable",
+      title: "Session name, model and project folder",
+      onclick: () => meta && !readOnly && sessionSheet(),
+    },
+    title,
+    subtitle,
+  );
   // How full the agent's context is; a tap shows the tokens used.
   let usage: Usage | null = null;
   let usageSheet: ReturnType<typeof showUsage> | null = null;
@@ -336,7 +353,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       class: "ctx-btn",
       hidden: true,
       onclick: () => {
-        if (usage) usageSheet = showUsage(usage, meta);
+        if (usage)
+          usageSheet = showUsage(usage, meta, readOnly ? undefined : () => typeCommand("/compact"));
       },
     },
     ctxText,
@@ -351,6 +369,85 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     h("button", { class: "icon", title: "Session: settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
     outside ? null : h("a", { class: "icon", title: "Terminal", href: `#/term/${pane}` }, "⌨"),
   );
+
+  /** The chat title's popup: the session's name, its model, and the project folder Follow-ups
+   * uses. The model row opens the same picker as the home page's swipe action. */
+  function sessionSheet() {
+    if (!meta || readOnly) return;
+    const sessionKey = meta.session_key;
+    const followups =
+      sessionKey && meta.followups ? sessionFollowups(sessionKey, meta.followups) : null;
+    const name = h("input", {
+      type: "text",
+      value: meta.session,
+      autocapitalize: "off",
+      autocorrect: "off",
+      spellcheck: "false",
+      autofocus: true,
+    }) as HTMLInputElement;
+    const modelValue = h(
+      "span",
+      { class: "model-picker-value" },
+      modelLabel(meta.agent) || "Not known yet",
+    );
+    const modelButton = h(
+      "button",
+      {
+        type: "button",
+        class: "model-picker-button",
+        "aria-haspopup": "dialog",
+        onclick: () => {
+          if (!meta?.agent) return;
+          changeAgentModel(pane, meta.agent, (model) => (modelValue.textContent = model));
+        },
+      },
+      modelValue,
+      h("span", { class: "model-picker-chevron", "aria-hidden": "true" }, "▾"),
+    );
+    const project =
+      followups && sessionKey
+        ? projectFolderInput(followups.project_dir, (dir) =>
+            updateSessionFollowups(pane, sessionKey, (c) => setProjectFolder(c, dir)),
+          )
+        : null;
+    const close = openSheet(
+      h(
+        "form",
+        {
+          class: "sheet-form",
+          onsubmit: (e: Event) => {
+            e.preventDefault();
+            const current = meta?.session;
+            if (!current) return;
+            close().then(() => renameSessionTo(pane, current, name.value));
+          },
+        },
+        h("h2", null, "Session"),
+        h("label", null, "Session name", clearable(name)),
+        h("label", null, "Model", h("div", { class: "model-picker" }, modelButton)),
+        project ? h("label", null, "Project folder", project.input, project.box) : null,
+        followups
+          ? h("p", { class: "hint" }, PROJECT_FOLDER_HINT)
+          : null,
+        h(
+          "div",
+          { class: "sheet-actions" },
+          h("button", { type: "button", onclick: () => close() }, "Cancel"),
+          h("button", { type: "submit", class: "primary" }, "Save"),
+        ),
+      ),
+    );
+    if (followups && sessionKey && project) {
+      const off = subscribeSessionFollowups(sessionKey, () => {
+        if (document.activeElement !== project.input) project.input.value = followups.project_dir;
+      });
+      void close.done.then(() => {
+        off();
+        project.stop();
+      });
+    }
+    name.select();
+  }
   const asideBar = h("div", { class: "aside-bar", hidden: true });
   const findInput = h("input", { type: "search", placeholder: "Find in this conversation", enterkeyhint: "search", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
   const findCount = h("span", { class: "find-count" });
@@ -1373,6 +1470,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   function updateMeta(m: ChatMeta) {
     expireDelivered(m);
+    if (m.session_key) syncSessionFollowups(m.session_key, m.followups);
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
     const stateChanged = meta?.state !== m.state;

@@ -59,11 +59,14 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   that started it). The newest 30 are listed; metadata is cached by modification time.
 - **Models**: Claude Code has no model list to read; the start sheet offers the aliases
   `claude --help` names (`opus`, `sonnet`, `haiku`, `fable`), and `--model <alias>` starts on one.
+  A running session's model picker sends `/model <alias>` the same way.
 - **Usage**: `message.usage` of `assistant` records (`input_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`). A reply's blocks are
   separate records repeating its usage, so each `message.id` counts once (its latest record wins).
-  `<synthetic>` replies were never requests. Only replies on the file's own side (`isSidechain` of
-  its first reply) size the context; a `compact_boundary` sets it to `compactMetadata.postTokens`.
+  A `/model <alias>` command names the model at once; the next reply replaces it with the full
+  model name. `<synthetic>` replies were never requests. Only replies on the file's own side
+  (`isSidechain` of its first reply) size the context; a `compact_boundary` sets it to
+  `compactMetadata.postTokens`.
   No cost: Claude Code writes a `cost-state` record only now and then, for its process, so it is
   not read. The window comes from the model name: 1M from the 4.6 models on and 200K before, per
   [Anthropic's model table](https://platform.claude.com/docs/en/about-claude/models/overview),

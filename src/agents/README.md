@@ -49,7 +49,8 @@ a shared helper to behave differently writes its own instead of changing the sha
    - `dialog`, `input_text`, `footer` and `panel` read the agent's screen, usually with
      `crate::screen`'s tools; leave them out if the agent draws no such thing. `panel` is what
      shows in the input box's place that is not a `dialog` (a panel, a picker), so the chat can
-     show it too.
+     show it too. `screen_model` reads the model from the screen for a new session whose
+     transcript has none yet; leave it out when the screen names no model.
    - `start_models` lists the models a new session may use, as its command line names them (pi:
      its `pi --list-models` table, Claude Code: its aliases); the start sheet offers them, and
      mobimux starts only one of them. `start_args` adds the chosen model, its labels' instructions

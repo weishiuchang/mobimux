@@ -176,7 +176,10 @@ pub async fn chat(
             "source": if path.is_some() { "transcript" } else { "screen" },
             "asides": asides,
             "aside": aside,
-            "queue": if sub.is_none() && rec.is_some() { app.queues().view(&key) } else { None },
+                         "queue": if sub.is_none() && rec.is_some() { app.queues().view(&key) } else { None },
+            // The session's follow-up choices, including the project folder the chat's session
+            // sheet shares with Follow-ups.
+            "followups": rec.map(|r| r.info.followups.clone()),
             // What the terminal shows below the agent's input box (not a subagent's).
             "footer": agent.filter(|_| sub.is_none()).map_or(&[][..], |a| &a.footer[..]),
             // What the agent shows in place of its input box (not in a subagent's chat).

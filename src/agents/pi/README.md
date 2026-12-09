@@ -30,16 +30,20 @@ screen; the plugin contract is in [../README.md](../README.md).
 - **Aside**: `--fork <session file> --tools read,grep,find,ls <prompt>`. The fork is a new session
   file in the folder's session directory; the receipt extension reports it like any other.
 - **Models**: the start sheet's list is `pi --list-models` in the home folder (the user's
-  extensions, cached 10 minutes), each row's provider and model as `provider/model`; `--model
-  <provider/model>` starts a session on one. Empty when pi cannot list.
+  extensions, cached 10 minutes per folder), each row's provider and model as `provider/model`; `--model
+  <provider/model>` starts a session on one. Empty when pi cannot list. A running session's model
+  picker asks in the session's folder and sends `/model <provider/model>`; pi resolves the exact
+  model and records `model_change`.
 - **Usage**: `message.usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `cost.total`) with
   `message.provider` and `model`. Totals count each entry id once over every branch. The model is
   the shown branch's newest `model_change` (`provider`, `modelId`) or reply, so a selection shows
   before the new model replies; the context is its newest reply's, or unknown after its newest
   `compaction`. The window is `contextWindow` in pi's catalog
-  `~/.pi/agent/models-store.json` (`<provider>.models[]`), read when the model changes.
+  `~/.pi/agent/models-store.json` (`<provider>.models[]`), read when the model changes. Before a
+  transcript names a model, the footer's `(provider) model • thinking` names it for the tree.
 - **Screen**: pi draws no numbered dialogs. Its input box sits between the last two horizontal
-  rules (`screen::ruled_input`); the folder, branch, tokens and cost below it are the footer.
+  rules (`screen::ruled_input`); the folder, branch, tokens, cost and current model below it are
+  the footer.
   Labels are set into those rules, each with a space either side: pi's working status at the top
   left and `↑ N more` / `↓ N more` when the prompt scrolls (`CustomEditor.renderTopBorder`,
   pi-tui's `createScrollBorder`), and pi-vim-editor's mode (` INSERT `, ` NORMAL `, pending keys)

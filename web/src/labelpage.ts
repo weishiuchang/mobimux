@@ -6,6 +6,7 @@ import { conn } from "./conn";
 import { clearable, h, shortPath, toast } from "./dom";
 import { editLabel, leaveLabelEditor } from "./labels";
 import { pathCompletion } from "./pathcomplete";
+import { projectFolderInput } from "./projectfolder";
 import { confirmSheet } from "./sheet";
 import { agentIcon, currentTree } from "./tree";
 import type { Pane, ServerMsg, Session, Tree } from "./types";
@@ -116,6 +117,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
   let sessionList: HTMLElement | null = null;
   let filter: HTMLInputElement | null = null;
   let stopCompletion: (() => void) | null = null;
+  let stopProjectCompletion: (() => void) | null = null;
 
   function build(t: Tree) {
     if (label !== null && !t.labels.includes(label)) {
@@ -124,14 +126,14 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     }
     built = true;
     const name = h("input", { type: "text", value: label ?? "", maxlength: NAME_MAX, placeholder: "api, urgent, personal…", autocapitalize: "off", spellcheck: "false", required: true });
-    const project = h("input", {
-      type: "text",
-      value: label === null ? "" : (t.label_projects[label] ?? ""),
-      placeholder: "~/gitcm/… or /absolute/path",
-      autocapitalize: "off",
-      autocorrect: "off",
-      spellcheck: "false",
-    }) as HTMLInputElement;
+    const projectField = projectFolderInput(
+      label === null ? "" : (t.label_projects[label] ?? ""),
+      () => {
+        apply.disabled = label === null || !project.value.trim();
+      },
+    );
+    const project = projectField.input;
+    stopProjectCompletion = projectField.stop;
     const apply = h(
       "button",
       {
@@ -177,6 +179,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
           { class: "field" },
           h("span", null, "Project folder"),
           clearable(project),
+          projectField.box,
         ),
         label === null ? null : apply,
         h(
@@ -312,5 +315,6 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
   return () => {
     off();
     stopCompletion?.();
+    stopProjectCompletion?.();
   };
 }

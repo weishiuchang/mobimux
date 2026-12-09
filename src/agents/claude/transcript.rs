@@ -84,6 +84,15 @@ impl Transcript for ClaudeTranscript {
             }
             _ => {}
         }
+        // `/model <alias>` names the model before the next reply records its full name.
+        if str_field(&v, "type") == Some("user")
+            && let Some(model) = model_command(&v)
+        {
+            self.usage.model = Some(model);
+            self.usage.provider = None;
+            // An alias does not name its context window; the next reply does.
+            self.usage.window = None;
+        }
         let events = record_events(&v);
         // Every branch was paid for and worked on: its turns count.
         let at = str_field(&v, "timestamp").and_then(utc_millis);
@@ -351,6 +360,16 @@ fn record_events(v: &Value) -> Vec<Ev> {
         _ => {}
     }
     out
+}
+
+/// The model a `/model <alias>` command selects, before the next reply names it in full.
+fn model_command(v: &Value) -> Option<String> {
+    let text = v.get("message")?.get("content")?.as_str()?;
+    if tag_inner(text, "command-name")?.trim() != "/model" {
+        return None;
+    }
+    let model = tag_inner(text, "command-args")?.trim().to_string();
+    (!model.is_empty()).then_some(model)
 }
 
 fn user(out: &mut Vec<Ev>, content: Option<&Value>) {
@@ -765,6 +784,15 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_model_command_names_the_model_before_the_next_reply() {
+        let mut t = ClaudeTranscript::default();
+        t.feed(
+            r#"{"type":"user","message":{"content":"<command-name>/model</command-name>\n<command-args>sonnet</command-args>"}}"#,
+        );
+        assert_eq!(t.usage().model.as_deref(), Some("sonnet"));
     }
 
     #[test]

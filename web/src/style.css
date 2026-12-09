@@ -260,6 +260,7 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .swipe-act.rename { background: #5d6578; color: #fff; }
 .swipe-act.new { background: var(--ok); color: var(--on-ok); }
 .swipe-act.pin { background: #8a6d3b; color: #fff; }
+.swipe-act.model { background: #3f6f8e; color: #fff; }
 .swipe-act.end { background: var(--bad); color: var(--on-bad); }
 .swipe.right-ready .right-actions { font-weight: 700; }
 .swipe.held > .row { box-shadow: 0 0 0 2px var(--accent); }
@@ -390,6 +391,8 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere;
 }
 .row-label { flex: none; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-model { margin-top: 4px; font-size: 0.8125rem; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.row-model span { font-family: var(--mono); color: var(--dim); }
 /* What a session's follow-ups do when its agent stops, at the end of its folder line. */
 .followup-marks { flex: none; display: inline-flex; align-items: center; gap: 5px; }
 .followup-marks.running { color: var(--accent); }
@@ -1059,6 +1062,9 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .ctx-btn.bad .ctx-fill, .usage-context.bad .ctx-fill { background: var(--bad); }
 .ctx-btn.bad { border-color: var(--bad); }
 .usage-body { display: flex; flex-direction: column; gap: 12px; }
+.usage-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.usage-title h2 { flex: 1; min-width: 0; }
+.usage-compact { flex: none; padding: 6px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit; cursor: pointer; }
 .usage-context { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 4px; }
 .usage-context .ctx-bar { height: 10px; border-radius: 5px; }
 /* The share in large type, and beside it what it is of. */

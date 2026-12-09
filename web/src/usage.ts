@@ -85,8 +85,9 @@ function room(u: Usage, t: TurnUsage | null): string | null {
 
 /** The Context and tokens sheet: how full the context is, the turn under way and the latest
  * finished one, and the whole session's time, requests, tokens and cost. `m` is the chat's meta.
- * Returns an update for the open sheet: false once it has been closed. */
-export function showUsage(u: Usage, m: ChatMeta | null) {
+ * `onCompact` sends the agent's compact command; omitted for read-only conversations. Returns
+ * an update for the open sheet: false once it has been closed. */
+export function showUsage(u: Usage, m: ChatMeta | null, onCompact?: () => void) {
   let close: () => Promise<void> = () => Promise.resolve();
   const content = (u: Usage, m: ChatMeta | null) => {
     const share = fullness(u);
@@ -115,7 +116,23 @@ export function showUsage(u: Usage, m: ChatMeta | null) {
       }, 1000);
     }
     return [
-      h("h2", null, "Context and tokens"),
+      h(
+        "div",
+        { class: "usage-title" },
+        h("h2", null, "Context and tokens"),
+        onCompact
+          ? h(
+              "button",
+              {
+                type: "button",
+                class: "usage-compact",
+                title: "Send /compact to the agent",
+                onclick: () => void close().then(onCompact),
+              },
+              "Compact",
+            )
+          : null,
+      ),
       h(
         "div",
         { class: `usage-context${level}` },

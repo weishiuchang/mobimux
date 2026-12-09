@@ -2,8 +2,9 @@
 //! models the user's pi offers for a new session (`pi --list-models`, as its `/model` picker
 //! lists them, with the extensions the user has installed).
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -32,7 +33,8 @@ pub fn window(provider: &str, model: &str) -> Option<u64> {
 /// pi's available models, as `provider/model`, kept a while: asking starts pi.
 #[derive(Default)]
 pub struct Catalog {
-    found: Mutex<Option<(Instant, Vec<String>)>>,
+    /// The list per folder: extensions there can add models.
+    found: Mutex<HashMap<PathBuf, (Instant, Vec<String>)>>,
 }
 
 impl Catalog {
@@ -40,7 +42,7 @@ impl Catalog {
     /// extensions included). Empty when pi cannot list them.
     pub async fn list(&self, dir: &Path) -> Vec<String> {
         let mut found = self.found.lock().await;
-        if let Some((at, models)) = found.as_ref()
+        if let Some((at, models)) = found.get(dir)
             && at.elapsed() < KEEP
         {
             return models.clone();
@@ -53,10 +55,10 @@ impl Catalog {
         tracing::info!(
             models = models.len(),
             ms = started.elapsed().as_millis(),
-            "pi's models for the start sheet"
+            "pi's models for a folder"
         );
         if !models.is_empty() {
-            *found = Some((Instant::now(), models.clone()));
+            found.insert(dir.to_path_buf(), (Instant::now(), models.clone()));
         }
         models
     }

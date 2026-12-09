@@ -184,6 +184,28 @@ impl AgentPlugin for Pi {
         screen::below_ruled_input(&editor::plain(screen))
     }
 
+    // Before the first prompt there is no transcript: pi names the model in its footer.
+    fn screen_model(&self, screen: &str) -> Option<(String, Option<String>)> {
+        for line in self.footer(screen) {
+            let Some(open) = line.rfind('(') else {
+                continue;
+            };
+            let Some(close) = line[open..].find(')') else {
+                continue;
+            };
+            let provider = line[open + 1..open + close].trim();
+            let model = line[open + close + 1..]
+                .split(" • ")
+                .next()
+                .unwrap_or_default()
+                .trim();
+            if !provider.is_empty() && !provider.contains(' ') && !model.is_empty() {
+                return Some((model.to_string(), Some(provider.to_string())));
+            }
+        }
+        None
+    }
+
     // pi-vim-editor names its mode in the input box's border.
     fn insert_mode(&self, screen: &str) -> bool {
         editor::insert_mode(screen)
@@ -315,6 +337,19 @@ mod tests {
         assert_eq!(pi.input_text(&screen).as_deref(), Some(""));
         assert!(pi.dialog("Pick one\n ❯ 1. a\n   2. b\n").is_none());
         assert!(!pi.insert_mode(&screen));
+        assert_eq!(pi.screen_model(&screen), None);
+    }
+
+    #[test]
+    fn reads_the_model_pi_shows_before_its_first_reply() {
+        let rule = "─".repeat(40);
+        let screen = format!(
+            "answer\n{rule}\n\n{rule}\n~/src (main)\n$0.000 (sub) 0.0%/1.0M (auto)  (opencode-cf) claude-opus-5-5 • xhigh\n"
+        );
+        assert_eq!(
+            Pi::default().screen_model(&screen),
+            Some(("claude-opus-5-5".into(), Some("opencode-cf".into())))
+        );
     }
 
     #[test]

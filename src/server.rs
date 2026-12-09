@@ -725,10 +725,12 @@ enum In {
         #[serde(default)]
         model: String,
     },
-    /// The models `agent` offers for a new session, for the start sheet.
+    /// The models `agent` offers, for the start sheet or a running session. `pane` resolves
+    /// them in that session's folder, where its agent's own extensions may add models.
     Models {
         agent: String,
         req: u64,
+        pane: Option<String>,
     },
     /// Pins the session holding the pane to the top of the home page, or unpins it.
     Pin {
@@ -1571,15 +1573,22 @@ async fn handle(
             }
         }
         // Listing models can start the harness, so the page's other messages go on meanwhile.
-        In::Models { agent, req } => {
+        In::Models { agent, req, pane } => {
             let app = app.clone();
             let out = out.clone();
             tokio::spawn(async move {
                 let home = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_default();
+                let dir = pane
+                    .and_then(|key| {
+                        let panes = app.panes();
+                        let a = panes.get(&key)?.agent.as_ref()?;
+                        (a.plugin.id() == agent).then(|| a.cwd.clone()).flatten()
+                    })
+                    .unwrap_or(home);
                 let models = match app.plugin(&agent) {
-                    Some(plugin) => plugin.start_models(&home).await,
+                    Some(plugin) => plugin.start_models(&dir).await,
                     None => Vec::new(),
                 };
                 let _ = out

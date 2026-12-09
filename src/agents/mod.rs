@@ -152,6 +152,11 @@ pub trait AgentPlugin: Send + Sync {
     fn footer(&self, _screen: &str) -> Vec<String> {
         Vec::new()
     }
+    /// The model the agent's own screen says is in use, as `(model, provider)`, for a session
+    /// whose transcript does not name one yet (a new session before its first reply).
+    fn screen_model(&self, _screen: &str) -> Option<(String, Option<String>)> {
+        None
+    }
     /// What the agent shows on this screen in place of its input box, other than a question its
     /// `dialog` reads: a panel, a picker or a view of its own (the lines to show). None while its
     /// input box is there, and for agents that cannot tell.

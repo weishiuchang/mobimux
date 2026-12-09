@@ -11,6 +11,7 @@ import { askText, confirmSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, setTextPx, textPx } from "./textsize";
 import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
 import { renderFollowupSettings } from "./followups";
+import { pathCompletion } from "./pathcomplete";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { gearIcon, lockIcon, searchIcon, unlockIcon } from "./icons";
@@ -423,6 +424,7 @@ export function settingsView(root: HTMLElement): () => void {
   function editCommands() {
     const t = currentTree();
     if (!t) return;
+    const stops: (() => void)[] = [];
     const close = openSheet(
       h("h2", null, "Suggestion commands"),
       h(
@@ -435,6 +437,8 @@ export function settingsView(root: HTMLElement): () => void {
         const own = t.settings.suggest.commands[agent];
         const area = h("textarea", { class: "command-edit", rows: 5, spellcheck: "false", autocapitalize: "off", autocorrect: "off", "aria-label": `${agent} command` });
         area.value = own ?? def;
+        const completion = pathCompletion(area, { rooted: true }, () => {});
+        stops.push(completion.stop);
         const save = (command: string | null, done: string) => {
           conn.send({ t: "suggest_command", agent, command });
           void close().then(() => toast(done));
@@ -444,6 +448,7 @@ export function settingsView(root: HTMLElement): () => void {
           { class: "command-row" },
           h("h3", { class: "sheet-sub" }, `${agent} · ${own ? "changed" : "default"}`),
           clearable(area),
+          completion.box,
           h(
             "div",
             { class: "sheet-actions" },
@@ -464,6 +469,9 @@ export function settingsView(root: HTMLElement): () => void {
       }),
       h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Done")),
     );
+    void close.done.then(() => {
+      for (const stop of stops) stop();
+    });
   }
 
   function renderThemes() {

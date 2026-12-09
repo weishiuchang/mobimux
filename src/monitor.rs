@@ -78,6 +78,9 @@ pub struct AgentRec {
     pub cwd: Option<PathBuf>,
     /// How full the model's context is, in percent, from the transcript.
     pub context: Option<u8>,
+    /// The model in use on the shown branch, and its provider where the agent names one.
+    pub model: Option<String>,
+    pub provider: Option<String>,
     /// When the agent entered its state, and when what it last did (its preview line) changed:
     /// whole seconds since the epoch. Set by `Clock`.
     pub since: u64,
@@ -235,6 +238,9 @@ struct Tail {
     title: Option<String>,
     /// How full the model's context is, in percent.
     context: Option<u8>,
+    /// The model in use on the shown branch, and its provider where the agent names one.
+    model: Option<String>,
+    provider: Option<String>,
     /// A fingerprint of the transcript's progress, for stuck detection.
     progress: u64,
     /// The repeated tool cycle at the end of the transcript, when there is one.
@@ -385,6 +391,8 @@ async fn scan(
                         panel: None,
                         cwd,
                         context: tail.context,
+                        model: tail.model,
+                        provider: tail.provider,
                         since: 0,
                         active_since: 0,
                         unread: false,
@@ -449,6 +457,13 @@ async fn scan(
                 let dialog = plugin.dialog(&text);
                 let footer = plugin.footer(&text);
                 let panel = plugin.panel(&text);
+                // A new session has no transcript yet: fall back to the model on its screen.
+                let (model, provider) = match tail.model {
+                    Some(model) => (Some(model), tail.provider),
+                    None => plugin
+                        .screen_model(&text)
+                        .map_or((None, None), |(model, provider)| (Some(model), provider)),
+                };
                 let recently_changed = now.duration_since(track.changed) < ACTIVE_WINDOW;
                 let state = match (&dialog, located.reported) {
                     (Some(_), _) | (None, Some(Reported::Asking)) => State::Asking,
@@ -474,6 +489,8 @@ async fn scan(
                     panel,
                     cwd,
                     context: tail.context,
+                    model,
+                    provider,
                     since: 0,
                     active_since: 0,
                     unread: false,
@@ -675,6 +692,8 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
         _ => None,
     };
     let title = transcript.title().map(str::to_string).or(kept);
+    let model = usage.model.clone();
+    let provider = usage.provider.clone();
     let looped = crate::stuck::detect_loop(events);
     let progress = {
         use std::hash::{Hash, Hasher};
@@ -697,6 +716,8 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
             failed,
             title,
             context,
+            model,
+            provider,
             progress,
             looped,
         },
@@ -1020,6 +1041,9 @@ pub struct TreeAgent {
     pub dialog: Option<Dialog>,
     /// How full the model's context is, in percent.
     pub context: Option<u8>,
+    /// The model in use on the shown branch, and its provider where the agent names one.
+    pub model: Option<String>,
+    pub provider: Option<String>,
     /// When it entered its state, and when what it last did changed (seconds since the epoch).
     pub since: u64,
     pub active_since: u64,
@@ -1078,6 +1102,8 @@ impl TreeAgent {
             thinking: a.thinking.clone(),
             dialog: a.dialog.clone(),
             context: a.context,
+            model: a.model.clone(),
+            provider: a.provider.clone(),
             since: a.since,
             active_since: a.active_since,
             unread: a.unread,
@@ -1399,6 +1425,8 @@ mod tests {
                     panel: None,
                     cwd: Some("/tmp".into()),
                     context: None,
+                    model: None,
+                    provider: None,
                     since: 0,
                     active_since: 0,
                     unread: false,

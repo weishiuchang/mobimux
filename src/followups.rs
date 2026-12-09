@@ -1796,6 +1796,8 @@ mod tests {
                 panel: None,
                 cwd: Some("/tmp".into()),
                 context: None,
+                model: None,
+                provider: None,
                 since: 0,
                 active_since: 0,
                 unread: false,

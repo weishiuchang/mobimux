@@ -7,7 +7,15 @@ import { addIcon, anyStopIcon, branchIcon, commitIcon, gearIcon, pushIcon, revie
 import { renderSharedMarkdown } from "./markdown";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
+import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
 import { searchGroup, searchItem } from "./settingssearch";
+import {
+  normalizeFollowups,
+  saveSessionFollowups,
+  sessionFollowups,
+  subscribeSessionFollowups,
+  updateSessionFollowups,
+} from "./sessionstate";
 import { openSheet, openSheetClass } from "./sheet";
 import { currentTree } from "./tree";
 import type {
@@ -69,23 +77,6 @@ function defaultOptions<K extends ActionKey>(key: K): OptionsFor[K] {
     case "shell":
       return { command: "", timeout_secs: 600 } as OptionsFor[K];
   }
-}
-
-function normalize(s?: SessionFollowups | null): SessionFollowups {
-  const a = s?.actions;
-  return {
-    reviewers: { ...(s?.reviewers ?? {}) },
-    files_changed: s?.files_changed ?? true,
-    project_dir: s?.project_dir ?? "",
-    actions: {
-      branch: { enabled: a?.branch?.enabled ?? false, options: a?.branch?.options ?? null },
-      ai: { enabled: a?.ai?.enabled ?? false, options: a?.ai?.options ?? null },
-      add: { enabled: a?.add?.enabled ?? false, options: a?.add?.options ?? null },
-      commit: { enabled: a?.commit?.enabled ?? false, options: a?.commit?.options ?? null },
-      push: { enabled: a?.push?.enabled ?? false, options: a?.push?.options ?? null },
-      shell: { enabled: a?.shell?.enabled ?? false, options: a?.shell?.options ?? null },
-    },
-  };
 }
 
 function defaults(): FollowupConfig {
@@ -158,7 +149,7 @@ function effectiveReviewers(config: SessionFollowups, defaults: FollowupConfig) 
  * then each action on, in the order they run. In the accent colour while a run is active. Null
  * when nothing is on. */
 export function followupMarks(session: Session): HTMLElement | null {
-  const config = normalize(session.followups);
+  const config = normalizeFollowups(session.followups);
   const reviewers = effectiveReviewers(config, defaults())
     .filter((r) => r.enabled)
     .map((r) => r.def.name);
@@ -372,6 +363,7 @@ function editDefaultReviewer(draft: FollowupConfig, index: number, done: () => v
   });
   const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
   prompt.value = r.prompt;
+  const promptCompletion = pathCompletion(prompt, { rooted: true }, () => update());
   function update() {
     draft.reviewers[index] = {
       ...r,
@@ -395,7 +387,7 @@ function editDefaultReviewer(draft: FollowupConfig, index: number, done: () => v
     h("label", null, "Name", clearable(name)),
     h("label", null, "Agent", agentSel),
     h("label", null, "Model", models.el),
-    h("label", null, "Prompt", clearable(prompt)),
+    h("label", null, "Prompt", clearable(prompt), promptCompletion.box),
     h(
       "div",
       { class: "sheet-actions" },
@@ -415,7 +407,10 @@ function editDefaultReviewer(draft: FollowupConfig, index: number, done: () => v
       ),
     ),
   );
-  void close.done.then(() => models.stop());
+  void close.done.then(() => {
+    models.stop();
+    promptCompletion.stop();
+  });
 }
 
 /** A sheet for one action's options. Every change is saved as it is made. */
@@ -522,6 +517,7 @@ function editAiAction(initial: OptionsFor["ai"], change: (options: OptionsFor["a
   });
   const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
   prompt.value = initial.prompt;
+  const promptCompletion = pathCompletion(prompt, { rooted: true }, () => emit());
   function emit() {
     change({ name: name.value.trim(), agent: agentSel.value, model, prompt: prompt.value });
   }
@@ -537,14 +533,17 @@ function editAiAction(initial: OptionsFor["ai"], change: (options: OptionsFor["a
     h("label", null, "Name", clearable(name)),
     h("label", null, "Agent", agentSel),
     h("label", null, "Model", models.el),
-    h("label", null, "Prompt", clearable(prompt)),
+    h("label", null, "Prompt", clearable(prompt), promptCompletion.box),
     h(
       "p",
       { class: "hint" },
       "Runs after the reviewers finish, before git branch/add/commit/push. It reads the transcripts of the session's live reviewers and edits files; the git actions then stage and commit them. With no associated reviewer sessions, or no reviewer transcript available, it is skipped.",
     ),
   );
-  void close.done.then(() => models.stop());
+  void close.done.then(() => {
+    models.stop();
+    promptCompletion.stop();
+  });
 }
 
 function editDefaultAction<K extends ActionKey>(key: K, draft: FollowupConfig, done: () => void) {
@@ -558,16 +557,15 @@ function editDefaultAction<K extends ActionKey>(key: K, draft: FollowupConfig, d
 
 /** The Follow-ups sheet: every reviewer and action, with a switch and a cog for this session. */
 export function openFollowups(pane: Pane, session: Session) {
-  const config = normalize(session.followups);
+  const config = sessionFollowups(session.key, session.followups);
   const list = h("div", { class: "server-list" });
-  openSheet(
-    h("h2", null, "Follow-ups"),
-    h("p", { class: "hint" }, `${session.name}: switch on reviewers and actions for this session. The cog overrides a default just here.`),
-    list,
+  const save = () => saveSessionFollowups(pane.key, session.key);
+  const project = projectFolderInput(config.project_dir, (dir) =>
+    updateSessionFollowups(pane.key, session.key, (c) => setProjectFolder(c, dir)),
   );
-  const save = () => conn.send({ t: "followup_session_save", pane: pane.key, config });
   const draw = () => {
     const defs = defaults();
+    project.input.value = config.project_dir;
     const reviewers = effectiveReviewers(config, defs);
     const canRun = config.project_dir.trim().length > 0;
     const running = (currentTree()?.followups ?? []).filter(
@@ -577,34 +575,8 @@ export function openFollowups(pane: Pane, session: Session) {
       h(
         "div",
         { class: "switch-list" },
-        h(
-          "label",
-          null,
-          "Project folder",
-          h("input", {
-            type: "text",
-            value: config.project_dir,
-            placeholder: "~/gitcm/… or /absolute/path",
-            autocapitalize: "off",
-            autocorrect: "off",
-            spellcheck: "false",
-            onchange: (e: Event) => {
-              const dir = (e.target as HTMLInputElement).value.trim();
-              config.project_dir = dir;
-              if (!dir) {
-                for (const r of Object.values(config.reviewers)) r.enabled = false;
-                for (const key of ACTION_KEYS) config.actions[key].enabled = false;
-              }
-              save();
-              draw();
-            },
-          }),
-        ),
-        h(
-          "p",
-          { class: "hint" },
-          "Required: reviewers and actions run here. Empty blocks them.",
-        ),
+        h("label", null, "Project folder", project.input, project.box),
+        h("p", { class: "hint" }, PROJECT_FOLDER_HINT),
         switchRow(
           "Only when files changed",
           "Review when agent has stopped AND there are file changes",
@@ -735,6 +707,16 @@ export function openFollowups(pane: Pane, session: Session) {
       ),
     );
   };
+  const close = openSheet(
+    h("h2", null, "Follow-ups"),
+    h("p", { class: "hint" }, `${session.name}: switch on reviewers and actions for this session. The cog overrides a default just here.`),
+    list,
+  );
+  const off = subscribeSessionFollowups(session.key, draw);
+  void close.done.then(() => {
+    off();
+    project.stop();
+  });
   draw();
 }
 
@@ -756,6 +738,7 @@ function reviewerEditor(
   });
   const prompt = h("textarea", { class: "prompt-edit", rows: 12, maxlength: 4000 }) as HTMLTextAreaElement;
   prompt.value = initial.prompt;
+  const promptCompletion = pathCompletion(prompt, { rooted: true }, () => update());
   function update() {
     save(agentSel.value, model, prompt.value);
   }
@@ -769,9 +752,12 @@ function reviewerEditor(
     h("h2", null, title),
     h("label", null, "Agent", agentSel),
     h("label", null, "Model", models.el),
-    h("label", null, "Prompt", clearable(prompt)),
+    h("label", null, "Prompt", clearable(prompt), promptCompletion.box),
   );
-  void close.done.then(() => models.stop());
+  void close.done.then(() => {
+    models.stop();
+    promptCompletion.stop();
+  });
 }
 
 function editSessionReviewer(
@@ -854,17 +840,29 @@ function editBulkAction<K extends ActionKey>(
 /** Follow-ups for several selected sessions at once: switches apply to every one of them. */
 export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
   const configs = new Map<string, SessionFollowups>();
-  for (const t of targets) configs.set(t.pane.key, normalize(t.session.followups));
+  const keys = new Map<string, string>();
+  for (const t of targets) {
+    configs.set(t.pane.key, sessionFollowups(t.session.key, t.session.followups));
+    keys.set(t.pane.key, t.session.key);
+  }
   const list = h("div", { class: "server-list" });
   const saveAll = () => {
     for (const t of targets) {
-      const config = configs.get(t.pane.key);
-      if (config) conn.send({ t: "followup_session_save", pane: t.pane.key, config });
+      const key = keys.get(t.pane.key);
+      if (key) saveSessionFollowups(t.pane.key, key);
     }
   };
+  const project = projectFolderInput(
+    configs.get(targets[0]?.pane.key)?.project_dir ?? "",
+    (dir) => {
+      for (const c of configs.values()) setProjectFolder(c, dir);
+      saveAll();
+    },
+  );
   const draw = () => {
     const defs = defaults();
     const values = targets.map((t) => configs.get(t.pane.key)!);
+    project.input.value = values[0]?.project_dir ?? "";
     const count = (on: (c: SessionFollowups) => boolean) => values.filter(on).length;
     const reviewerOn = (id: string) => count((c) => c.reviewers[id]?.enabled ?? false);
     const actionOn = (key: ActionKey) => count((c) => c.actions[key].enabled);
@@ -883,32 +881,10 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
           "label",
           null,
           "Project folder (all selected)",
-          h("input", {
-            type: "text",
-            value: values[0]?.project_dir ?? "",
-            placeholder: "~/gitcm/… or /absolute/path",
-            autocapitalize: "off",
-            autocorrect: "off",
-            spellcheck: "false",
-            onchange: (e: Event) => {
-              const dir = (e.target as HTMLInputElement).value.trim();
-              for (const c of values) {
-                c.project_dir = dir;
-                if (!dir) {
-                  for (const r of Object.values(c.reviewers)) r.enabled = false;
-                  for (const key of ACTION_KEYS) c.actions[key].enabled = false;
-                }
-              }
-              saveAll();
-              draw();
-            },
-          }),
+          project.input,
+          project.box,
         ),
-        h(
-          "p",
-          { class: "hint" },
-          "Required: reviewers and actions run here. Empty blocks them.",
-        ),
+        h("p", { class: "hint" }, PROJECT_FOLDER_HINT),
         switchRow(
           "Only when files changed",
           `${filesOn} of ${targets.length} on`,
@@ -984,10 +960,15 @@ export function openFollowupsFor(targets: { pane: Pane; session: Session }[]) {
     );
   };
   draw();
-  openSheet(
+  const close = openSheet(
     h("h2", null, `Follow-ups · ${targets.length} sessions`),
     list,
   );
+  const offs = targets.map((t) => subscribeSessionFollowups(t.session.key, draw));
+  void close.done.then(() => {
+    for (const off of offs) off();
+    project.stop();
+  });
 }
 
 function runAgentResult(r: FollowupReviewerView): HTMLElement {

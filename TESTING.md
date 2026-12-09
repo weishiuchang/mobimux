@@ -97,13 +97,14 @@ agents, so no test costs money or touches the user's agents.
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
-  until Start; a row's swipe shows only End subs when it has nested agents or child processes, else
-  End, with no Rename, New, Pin or Unpin.
+  until Start; the first prompt completes self-named paths; a row's swipe left shows Model and
+  End subs when it has nested agents or child processes, else Model and End, with no Rename, New,
+  Pin or Unpin.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
 - Labels: filter by them in the chips and the drawer (which has no All sessions or No label
   entries, and ends with Create/edit labels); rename a session and keep its labels. Rename from the
-  menu, a swipe action and from a chat's title.
+  menu, a swipe action and the Session name field in the sheet opened from a chat's title.
 - Label pages: Create/edit labels (drawer and ✎ chip) lists each label with its count and
   instructions; + New label with a name, instructions and two ticked sessions creates it on both in
   one change; a new label with an existing name is refused, saying so; renaming one onto another
@@ -126,8 +127,9 @@ agents, so no test costs money or touches the user's agents.
   them), and the new session has the label; in a running labelled agent's chat, the session page
   puts the instructions in the message box. The plugins' tests cover the arguments, the store's
   merging and dropping instructions.
-- Label project folders: a label's editor has a **Project folder** field (empty = none) and an
-  **Apply to sessions** button. Saving a label with a folder and adding it to sessions sets their
+- Label project folders: a label's editor has a **Project folder** field (empty = none), which
+  completes folders from the home folder, and an **Apply to sessions** button. Saving a label
+  with a folder and adding it to sessions sets their
   project folder once; later label edits and removal do not change it, and the session can
   override it afterward. Adding several labels uses the last non-empty folder. A new session
   created with a labelled template/start directory takes the label folder after the creation
@@ -147,8 +149,10 @@ agents, so no test costs money or touches the user's agents.
   remediation has a ⚙ with the same name/agent/model/prompt fields as a reviewer, saved as the
   default. A session's swipe-right sheet lists a **Project folder** (required; empty blocks the
   reviewer/action switches and **Run enabled reviewers & actions now**; `~/…` and absolute paths
-  work, a missing folder is refused when enabling/running), then every reviewer and action with switches and ⚙
-  overrides. Starting reviewers uses the project folder; baselines, changed-file lists, prompts
+  work, a missing folder is refused when enabling/running), completing folders from the home
+  folder, with the shared explanation "This folder controls where reviewers and remediation
+  agents work.", then every reviewer and action with switches and ⚙ overrides. Reviewer and AI
+  prompt editors complete self-named paths. Starting reviewers uses the project folder; baselines, changed-file lists, prompts
   and git actions use it too. A run started where the project folder differs from the session's
   own folder saves the project folder as its cwd, so its reviewers and AI remediation start there,
   shell commands run there, branch and commit-message `{folder}` placeholders expand to it, and
@@ -187,22 +191,33 @@ agents, so no test costs money or touches the user's agents.
   files changed** off adds the struck-through file first; switching everything off removes them.
   While a run for the session is active they take the accent colour. Reviewer rows show none, a
   second agent pane of the session shows the same, and a tap on the icons opens the chat.
-- Gestures, with touches sent through CDP: a swipe left shows one button, End subs when the
-  session has nested agents or child processes and End otherwise, and stays open across a tree
-  update; a tap elsewhere closes it. End subs ends the reviewer/remediation sessions and stops
-  the child processes but leaves the session and its own agent running. A swipe right shows
-  Follow-up and Rename for an agent session, Rename for another pane, and nothing for a reviewer
-  session; Follow-ups is also in the row menu; a hold and drag onto a chip lights it, does not scroll the page, and
-  gives the label. On a touch screen, a tap on the revealed right-side **Follow-up** opens the
-  Follow-ups sheet (the tray is not closed on pointerdown first). On a desktop
-  (hover/fine-pointer) viewport, every row with swipe actions has a
-  gear at its bottom right: it opens the same actions (Follow-up, Rename, End subs), Escape closes
-  it, and the swipe trays keep their icons; a subprocess row's gear has End and confirming removes
-  the process while the session stays. The gear is hidden on touch-only screens and in selection
-  mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯; Archive is
-  under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides apply to every
-  selected agent session, reviewer and remediation sessions left out, and saves each one,
-  replacing its own overrides.
+- Gestures, with touches sent through CDP: a swipe left shows Model and End subs when the session
+  has nested agents or child processes, Model and End otherwise (just End subs or End for a pane
+  with no agent), and stays open across a tree update; a tap elsewhere closes it. Model opens the
+  running session's picker (no Default) and Set sends `/model <model>` to the agent; End subs ends
+  the reviewer/remediation sessions and stops the child processes but leaves the session and its
+  own agent running. A swipe right shows Follow-up and Rename for an agent session, Rename for
+  another pane, and nothing for a reviewer session; Follow-ups is also in the row menu; a hold
+  and drag onto a chip lights it, does not scroll the page, and gives the label. On a touch screen,
+  a tap on the revealed right-side **Follow-up** opens the Follow-ups sheet (the tray is not
+  closed on pointerdown first). On a desktop (hover/fine-pointer) viewport, every row with swipe
+  actions has a gear at its bottom right: it opens the same actions (Model, Follow-up, Rename, End
+  subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End
+  and confirming removes the process while the session stays. The gear is hidden on touch-only
+  screens and in selection mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯;
+  Archive is under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides
+  apply to every selected agent session, reviewer and remediation sessions left out, and saves
+  each one, replacing its own overrides.
+- Running model and session sheet, on a test server with a real pi in a private tmux socket (no
+  prompt sent): the home card shows pi's `provider/model` from its footer before any transcript;
+  the swipe-left **Model** picker lists pi's models with no Default, and **Set** sends
+  `/model <provider/model>`. Tapping the chat title opens a session sheet with Session name,
+  Model and Project folder: the model row opens the same picker, Save renames the session and
+  tree, and Project folder is the same value as the Follow-ups pane and the session settings
+  card (set it in one and see it in the others; clearing it switches off that session's
+  reviewers and actions); each project-folder field completes folders from the home folder. Unit tests: pi reads
+  its footer's model before the first reply, and Claude Code's `/model <alias>` names the model
+  before its next reply.
 - Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
   the back gesture leaves it, staying on the home page; a tap selects another without opening it;
   Label for two half-ticks a label one of them has and gives it to both; dragging a selected row
@@ -306,9 +321,12 @@ agents, so no test costs money or touches the user's agents.
   stand-in (Clear asks first, and Cancel types nothing); renaming from the title changes the chat's
   title and the tree's.
 - Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
-  and ⚙ does too; its cards come in order (Chat, Actions, Asides, Labels and instructions), with no
-  Stats card; every action has an icon, left-aligned with its name, Find first and Reload harness
-  just before Clear session, and neither Pin nor Compact is among them; Reload harness asks first,
+  and ⚙ does too; its cards come in order (Project folder, Chat, Actions, Asides, Labels and
+  instructions), with no Stats card. Project folder is the same value as Follow-ups and the chat
+  title's session sheet, with the shared explanation; clearing it switches off the session's
+  reviewers and actions. Every action has an icon, left-aligned with its name, Find first and
+  Reload harness just before Clear session, and neither Pin nor Compact is among them; Reload
+  harness asks first,
   then queues `/reload` (a dashed queued bubble while the stand-in works, typed once it stops);
   Asides says none yet, and **+ New** opens a new aside about the latest reply; Labels and
   instructions shows the label with its instructions, Edit label opens the editor, and its button
@@ -342,7 +360,8 @@ agents, so no test costs money or touches the user's agents.
   Close returns to the chat; a stand-in Claude Code read from its screen has no meter. With the
   sheet left open, a model change updates the Model row before the new model replies, and a reply
   appended to the session updates the share, turn and totals in place; **What these mean** stays
-  open. Unit tests: Claude Code's repeated records of a reply count once, a subagent's reply in the
+  open. **Compact** at the top right, beside **Context and tokens**, closes the sheet and sends
+  `/compact` to the agent; it is not offered for a subagent or an agent outside tmux. Unit tests: Claude Code's repeated records of a reply count once, a subagent's reply in the
   same file counts but does not size the context, a compaction's `postTokens` sizes it, and context
   windows by model name; pi's totals count every branch once while the context follows the shown
   branch and is unknown after a compaction; pi's model changes apply before the next reply and a
@@ -502,8 +521,9 @@ second card; `/settings` is a panel and adds
   restarts the chat shows both, not held.
 - Suggested prompts, on a test server with a stand-in pi that logs each suggestion run (its
   command line, folder and stdin) and answers with four lines, one a saved prompt: Settings shows
-  the switch on with its warning, and the ⚙ both default commands; the idle agent's chat shows
-  3 suggestions first in the row, the saved one left out; the run had pi's default flags, the
+  the switch on with its warning, and the ⚙ both default commands, whose editor completes
+  self-named paths; the idle agent's chat shows 3 suggestions first in the row, the saved one
+  left out; the run had pi's default flags, the
   receipt's `smallModel`, and `-e` with the stand-in's extension folder for `{provider_args}` (the
   stand-in names that folder in `pi list` and lists the conversation's provider for
   `--list-models` only with that `-e`; with the provider listed without it, nothing), ran in the

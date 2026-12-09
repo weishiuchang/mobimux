@@ -6,6 +6,12 @@
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import { editLabel, instructionsOf, pickLabels } from "./labels";
+import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
+import {
+  sessionFollowups,
+  subscribeSessionFollowups,
+  updateSessionFollowups,
+} from "./sessionstate";
 import { confirmSheet } from "./sheet";
 import { archiveIcon, clearIcon, fileIcon, laptopIcon, pencilIcon, powerIcon, reloadIcon, searchIcon, shareIcon } from "./icons";
 import { continueOnComputer, currentTree, renameSession, sessionOf } from "./tree";
@@ -50,12 +56,13 @@ function fill(el: HTMLElement, ...kids: (Node | string | null | undefined)[]) {
 }
 
 export function sessionPage(chat: SessionChat) {
+  const projectCard = h("section", { class: "card" });
   const asidesCard = h("section", { class: "card" });
   const labelsCard = h("section", { class: "card" });
   const actionsCard = h("section", { class: "card" });
   const chatCard = h("section", { class: "card" });
   const title = h("div", { class: "subtitle" });
-  const body = h("div", { class: "page" }, chatCard, actionsCard, asidesCard, labelsCard);
+  const body = h("div", { class: "page" }, projectCard, chatCard, actionsCard, asidesCard, labelsCard);
   const el = h(
     "div",
     { class: "session-page", hidden: true, role: "dialog", "aria-label": "Session" },
@@ -70,6 +77,8 @@ export function sessionPage(chat: SessionChat) {
   document.body.append(el);
   let open = false;
   let rendered = "";
+  let stopProject: (() => void) | null = null;
+  let stopProjectInput: (() => void) | null = null;
 
   function render() {
     const m = chat.meta();
@@ -82,6 +91,32 @@ export function sessionPage(chat: SessionChat) {
     renderAsides(m);
     renderLabels(m);
     renderActions(m);
+  }
+
+  /** The project folder, shared with Follow-ups and the chat title's session sheet. */
+  function renderProject() {
+    stopProject?.();
+    stopProject = null;
+    stopProjectInput?.();
+    stopProjectInput = null;
+    const m = chat.meta();
+    const key = m?.session_key;
+    const config = key && m?.followups ? sessionFollowups(key, m.followups) : null;
+    projectCard.hidden = chat.readOnly || !config || !key || !!m?.aside;
+    if (projectCard.hidden || !config || !key) return;
+    const project = projectFolderInput(config.project_dir, (dir) =>
+      updateSessionFollowups(chat.pane, key, (c) => setProjectFolder(c, dir)),
+    );
+    fill(
+      projectCard,
+      h("h2", null, "Project folder"),
+      h("div", { class: "copy-field" }, project.input, project.box),
+      h("p", { class: "hint" }, PROJECT_FOLDER_HINT),
+    );
+    stopProjectInput = project.stop;
+    stopProject = subscribeSessionFollowups(key, () => {
+      if (document.activeElement !== project.input) project.input.value = config.project_dir;
+    });
   }
 
   function renderAsides(m: ChatMeta | null) {
@@ -203,6 +238,7 @@ export function sessionPage(chat: SessionChat) {
     open = true;
     rendered = "";
     render();
+    renderProject();
     // Built once per opening: its switches and size keep their own state while it is open.
     fill(chatCard, h("h2", null, "Chat"), ...chat.chatControls());
     const m = chat.meta();
@@ -215,6 +251,10 @@ export function sessionPage(chat: SessionChat) {
   function hide() {
     if (!open) return;
     open = false;
+    stopProject?.();
+    stopProject = null;
+    stopProjectInput?.();
+    stopProjectInput = null;
     el.classList.remove("open");
     el.style.transform = "";
     window.setTimeout(() => {

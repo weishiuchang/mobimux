@@ -54,6 +54,9 @@ export interface Agent {
   dialog: Dialog | null;
   /** How full the model's context is, in percent. */
   context: number | null;
+  /** The model in use on the shown branch, and its provider where the agent names one. */
+  model: string | null;
+  provider: string | null;
   /** When it entered its state, and when what it last did changed: seconds since the epoch, by
    * the server's clock. */
   since: number;
@@ -395,6 +398,9 @@ export interface ChatMeta {
   commands: { clear: string | null; reload: string | null };
   /** Prompts waiting for the agent to finish its turn, and why they are held, if they are. */
   queue: { items: Queued[]; held: string | null } | null;
+  /** This session's follow-up choices, including the project folder the chat's session sheet
+   * shares with Follow-ups. Null for agents outside tmux. */
+  followups: SessionFollowups | null;
   /** What the agent's terminal shows below its input box: its mode, notices, model and tokens. */
   footer: string[];
   /** What the agent shows on its screen in place of its input box (a panel, a picker), when it

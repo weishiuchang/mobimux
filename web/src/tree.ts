@@ -6,8 +6,9 @@
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { changeAgentModel, modelLabel } from "./modelaction";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
 import { notifyBell } from "./notifications";
@@ -17,6 +18,11 @@ import { followupMarks, openFollowups, openFollowupsFor } from "./followups";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
+import {
+  pruneSessionFollowups,
+  renameSessionFollowups,
+  syncSessionFollowups,
+} from "./sessionstate";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
 import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
@@ -85,8 +91,17 @@ export function watchTree(onTree: (t: Tree) => void) {
       const renamed = renaming && sessionOf(renaming.pane);
       if (renaming && renamed?.name === renaming.name) {
         renameSessionView(renaming.from, renamed.key);
+        renameSessionFollowups(renaming.from, renamed.key);
         renaming = null;
       }
+      const keys = new Set<string>();
+      for (const server of m.servers) {
+        for (const session of server.sessions) {
+          syncSessionFollowups(session.key, session.followups);
+          keys.add(session.key);
+        }
+      }
+      pruneSessionFollowups(keys);
       onTree(m);
     }
   });
@@ -111,14 +126,18 @@ export function agentIcon(kind: string): HTMLElement {
   return h("img", { class: "agent-icon", src: `/agent-icon/${encodeURIComponent(kind)}.svg`, alt: kind, title: kind });
 }
 
+/** Renames a session, moving this device's own view settings when the tree shows it done. */
+export function renameSessionTo(paneKey: string, current: string, name: string) {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === current) return;
+  const from = sessionOf(paneKey)?.key;
+  if (from) renaming = { pane: paneKey, from, name: trimmed };
+  conn.send({ t: "rename", pane: paneKey, name: trimmed });
+}
+
 /** Asks for a session's new name. */
 export function renameSession(paneKey: string, current: string) {
-  askText("Rename session", "tmux session name", current, (name) => {
-    if (name === current) return;
-    const from = sessionOf(paneKey)?.key;
-    if (from) renaming = { pane: paneKey, from, name: name.trim() };
-    conn.send({ t: "rename", pane: paneKey, name });
-  });
+  askText("Rename session", "tmux session name", current, (name) => renameSessionTo(paneKey, current, name));
 }
 
 function openGroups(): Set<string> {
@@ -901,7 +920,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe an agent left to rename or end it, or right for follow-ups. Hold one to select several."),
+        h("p", null, "Swipe an agent left for Model or End, right for Follow-up or Rename. Hold one to select several."),
         h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
@@ -915,7 +934,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe an agent left to rename or end it, or right for follow-ups. Hold one to select several",
+        "Swipe an agent left for Model or End, right for Follow-up or Rename. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -1057,8 +1076,18 @@ export function treeView(root: HTMLElement): () => void {
     const subprocesses = session.windows
       .flatMap((w) => w.panes)
       .reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0);
-    const actions =
-      agents || subprocesses
+    const actions = [
+      ...(pane.agent
+        ? [
+            {
+              label: "Model",
+              icon: modelIcon(),
+              kind: "model",
+              run: () => changeAgentModel(pane.key, pane.agent!),
+            },
+          ]
+        : []),
+      ...(agents || subprocesses
         ? [
             {
               label: "End subs",
@@ -1067,7 +1096,8 @@ export function treeView(root: HTMLElement): () => void {
               run: () => endSubprocesses(pane, session, agents, subprocesses),
             },
           ]
-        : [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }];
+        : [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }]),
+    ];
     const rightActions = session.reviewer
       ? []
       : [
@@ -1233,6 +1263,7 @@ export function treeView(root: HTMLElement): () => void {
     const tasksEnded = agent.tasks.filter((t) => t.ended).reverse();
     const tasksId = `${pane.key}:tasks`;
     const working = agent.state === "working";
+    const model = modelLabel(agent);
     const main = h(
       "a",
       { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
@@ -1251,6 +1282,7 @@ export function treeView(root: HTMLElement): () => void {
         ),
         session.reviewer ? null : followupMarks(session),
       ),
+      model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
       working && agent.preview
         ? h(
             "div",
@@ -1480,7 +1512,9 @@ export function treeView(root: HTMLElement): () => void {
     const labelChips = h("div", { class: "start-labels" });
     const instructionsNote = h("p", { class: "hint" });
     const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
+    const promptCompletion = pathCompletion(prompt, { rooted: true }, () => {});
     const promptRow = h("label", null, "First prompt", clearable(prompt));
+    promptRow.append(promptCompletion.box);
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
     // The model depends on the agent: each harness offers its own, and the last one chosen for it.
@@ -1611,8 +1645,11 @@ export function treeView(root: HTMLElement): () => void {
         ),
       ),
     );
-    // Closed by back or the backdrop too: stop listening for the agent's models.
-    close.done.then(offModels);
+    // Closed by back or the backdrop too: stop listening for the agent's models and paths.
+    close.done.then(() => {
+      offModels();
+      promptCompletion.stop();
+    });
   }
 
   const off = conn.on((m: ServerMsg) => {

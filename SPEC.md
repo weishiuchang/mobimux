@@ -204,7 +204,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     line with a spinner and how long it has been at it, counting by the second. Other agents show
     up to two lines on what they did last. Both only when chat reads the transcript.
   - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
-    red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
+  red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
+  - **Model**: the model in use, on its own line when the agent has named one, following the
+    agent's model changes before its next reply. A new agent shows the model its own screen names
+    until its conversation names one.
   - **Follow-ups**: at the end of the folder line, small icons for what the session's follow-ups
     (see Follow-ups) will do when its agent stops: a struck-through file first when **Only when
     files changed** is off (every stop starts a run, files changed or not), an eye with the number
@@ -244,19 +247,21 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: one button: **End subs** when the session has nested agents or child processes,
-    otherwise **End**. **End subs** ends the session's reviewer/remediation sessions and stops its
-    child processes, but leaves the session and its own agent running; **End** ends the session.
-    Both ask first. A tap on the button uses it; a tap anywhere else closes it, and it stays open
-    when the page updates. Pinning and unpinning are not swipe actions; they stay in the row's
-    menu and the selection bar.
+  - **Swipe left**: agent sessions show **Model** and **End subs** when the session has nested
+    agents or child processes, otherwise **Model** and **End**; other panes show only **End subs**
+    or **End**. **Model** opens the running session's model picker (the same list as the start
+    sheet, without **Default**) and sends `/model <model>` to the agent. **End subs** ends the
+    session's reviewer/remediation sessions and stops its child processes, but leaves the session
+    and its own agent running; **End** ends the session. Both ask first. A tap on a button uses
+    it; a tap anywhere else closes it, and it stays open when the page updates. Pinning and
+    unpinning are not swipe actions; they stay in the row's menu and the selection bar.
   - **Swipe right**: agent sessions show **Follow-up** and **Rename**; other panes show
     **Rename**. Reviewer sessions have no swipe-right action. A tap on a revealed action uses it;
     a tap anywhere else closes the tray. Follow-ups is also in the row menu.
   - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
-    right of each row that has swipe actions opens the same actions in a menu: **Follow-up** and
-    **Rename** where the row has them, then **End subs** or **End**; a subprocess row's gear has
-    **End**. It is hidden on touch-only screens and in selection mode.
+    right of each row that has swipe actions opens the same actions in a menu: **Model** (agents),
+    **Follow-up** and **Rename** where the row has them, then **End subs** or **End**; a
+    subprocess row's gear has **End**. It is hidden on touch-only screens and in selection mode.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
     rename the session, pick its labels, open its **Follow-ups** (agents), copy the folder path,
@@ -416,7 +421,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   reaches the rest. **Set**
   confirms the choice and closes the popup; with nothing chosen it says to select a model first
   and stays open. **Cancel** leaves the model as it was. A selected model stays selected while the
-  filter hides it, and clearing the search restores the whole list.
+  filter hides it, and clearing the search restores the whole list. A running session's **Model**
+  button (the home row's swipe left, and the model in the chat's session sheet) opens the same
+  popup without **Default**; **Set** sends `/model <model>` to the agent, and the row and sheet
+  follow the model the agent records.
 - **The start sheet's folder completes as it is typed**: focused, it lists the folders of running
   agents and the home folder; typing narrows them and adds the folders on the computer that match,
   read from the home folder for `~/…` or a relative path, and from the root for `/…`. Files are not
@@ -468,14 +476,18 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   its files-changed baseline then.
 - **Project folder**: required before any reviewer or action can run; there is no default. A new
   session gets its creation directory as the project folder, and a session attached from outside
-  starts empty until one is set. Empty blocks enabling reviewers/actions and starting runs. A
-  label can carry a project folder (empty = none): it is applied once when the label is added to
-  a session, overriding that session's folder, and the label editor's **Apply to sessions** button
-  pushes it to every live session with the label. Users can override the session's folder
-  afterward; later label edits do not. The folder is used for baselines, changed-file lists,
-  reviewer/remediation working folders and prompts, git actions, shell commands, `{folder}`
-  expansion, and the "folder free of other working agents" guard. Reviewer sessions are tagged
-  with their project folder, so remediation only uses reviewers from the same project.
+  starts empty until one is set. Empty blocks enabling reviewers/actions and starting runs. The
+  same folder is edited from the chat title's session sheet and the session page's Project folder
+  card: all three fields show one value and update together, and clearing it turns off the
+  session's reviewers and actions; each field says "This folder controls where reviewers and
+  remediation agents work." A label can carry a project folder (empty = none): it is
+  applied once when the label is added to a session, overriding that session's folder, and the
+  label editor's **Apply to sessions** button pushes it to every live session with the label.
+  Users can override the session's folder afterward; later label edits do not. The folder is used
+  for baselines, changed-file lists, reviewer/remediation working folders and prompts, git actions,
+  shell commands, `{folder}` expansion, and the "folder free of other working agents" guard.
+  Reviewer sessions are tagged with their project folder, so remediation only uses reviewers from
+  the same project.
 - **When it runs**: the same stop as a **When an agent stops** notification: after the agent has
   worked, once it has been idle for 4 seconds, so a pause between tool calls does not count. A
   question resets that, as it does for the notification; a stop after a failure or interruption
@@ -623,9 +635,9 @@ A terminal with no supported agent is a shell session, and its ⚙ opens a sheet
 The agent's conversation as a chat, built for reading on a phone.
 
 The header holds back (‹; on every page a wide target, 60 px from the screen's edge, so a thumb
-reaching for it does not land on the session's name), the session's name (a tap renames it) over the agent's own name for the
-conversation, the context meter, ⚙ (the session page), and ⌨ to the terminal (for
-agents in tmux).
+reaching for it does not land on the session's name), the session's name (a tap opens its session
+sheet) over the agent's own name for the conversation, the context meter, ⚙ (the session page),
+and ⌨ to the terminal (for agents in tmux).
 
 ### Where the conversation comes from
 
@@ -761,7 +773,9 @@ agents in tmux).
     selection shows before its first reply), with its provider under it where the agent names one.
     Working, Requests and Cost show, smaller, about how much a turn, once there is more than one.
     The sheet updates while open as new records arrive, including model changes and replies, and
-    keeps **What these mean** open if it was.
+    keeps **What these mean** open if it was. **Compact** at the top right, beside the title, sends
+    `/compact` to the agent and closes the sheet; it is not shown for subagents or view-only
+    chats.
   - Token counts are short ("5.4k", "352k", "1.21M"), and short times leave out empty units ("9s").
   - **What these mean**, folded until tapped, explains the figures: each request sends the whole
     conversation again, so Sent is large and mostly cheap cache reads; how the agent's records are
@@ -828,10 +842,13 @@ unreadable size by default.
   rendered reply instead, with its formatting for apps that accept it.
 - **Share the conversation**, on the session page, shares the whole conversation as Markdown, as a
   file when it is long.
-- The title at the top is the session's name; tapping it renames the session. The agent's own name
-  for the conversation, when different, is in the line under it. For Claude Code, that is the
-  name the session was given, but not one Claude Code made up for itself to address its sessions
-  by; else the conversation's title: the user's own (`/rename`) before the one Claude Code wrote.
+- The title at the top is the session's name; tapping it opens a session sheet with a **Session
+  name** field (Save renames), the current **Model** (a tap opens the running session's model
+  picker and sends `/model <model>`), and the **Project folder** shared with Follow-ups (empty
+  turns off that session's reviewers and actions). The agent's own name for the conversation, when
+  different, is in the line under the title. For Claude Code, that is the name the session was
+  given, but not one Claude Code made up for itself to address its sessions by; else the
+  conversation's title: the user's own (`/rename`) before the one Claude Code wrote.
 
 ### What chats show
 
@@ -867,6 +884,9 @@ stays as it was underneath. A swipe right on the page, its ‹, or the back gest
 chat. It keeps itself up to date while open. Its cards, in this order, each shown where it
 applies:
 
+- **Project folder** (sessions in tmux, not asides): the same field as Follow-ups and the chat
+  title's session sheet, with the same explanation and effect. Empty turns off the session's
+  reviewers and actions.
 - **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset (the same
   per-device text size as every page); **What to show**:
   the session's own switches for what chats show (see What chats show), and **Hands-free** (where
@@ -1012,7 +1032,10 @@ An aside asks about one reply without steering the main conversation.
   **Send a prompt…** to several agents, which have no one folder, only a word that names a place on
   its own completes: `~/…`, or a path from the root once it has a second "/" (so a command such as
   `/compact` lists nothing). A label's instructions complete the same way, since a label can reach
-  agents in different folders.
+  agents in different folders. Project-folder fields complete folders only, from the home folder:
+  Follow-ups, the chat title's session sheet, the session page, and the label editor. The start
+  sheet's first prompt, suggestion command lines, and reviewer/AI prompt editors complete only
+  paths that name a place on their own, as **Send a prompt…** does.
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
   text) turns what the user says into text in the composer, after anything already typed, live while
   they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If the

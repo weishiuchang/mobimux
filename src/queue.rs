@@ -555,6 +555,8 @@ mod tests {
                 panel: None,
                 cwd: None,
                 context: None,
+                model: None,
+                provider: None,
                 since: 0,
                 active_since: 0,
                 unread: false,

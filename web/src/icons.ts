@@ -91,6 +91,14 @@ export const crossIcon = () => icon(["M6 6l12 12M18 6L6 18"]);
 export const followupsIcon = () => icon(["M4 6h16", "M4 12h10", "M4 18h7", "M17 15l3 3-3 3"]);
 /** An eye: reviewers. */
 export const reviewIcon = () => icon(["M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z"], [[12, 12, 2.8]]);
+/** A chip: the model an agent is using. */
+export const modelIcon = () =>
+  icon([
+    "M7 7h10v10H7z",
+    "M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3",
+    "M10 10h4v4h-4z",
+  ]);
+
 /** A sparkle: AI remediation. */
 export const sparkleIcon = () => icon(["M10 5l1.8 4.7L16.5 11.5l-4.7 1.8L10 18l-1.8-4.7L3.5 11.5l4.7-1.8z", "M18 3v5M15.5 5.5h5"]);
 /** A line forking off another: git branch. */
