@@ -121,7 +121,8 @@ laptop has been away; it connects again by itself when the laptop is back.
 - **Typing goes through tmux**: a bracketed paste, then Enter, exactly as if you typed it. Each
   prompt carries a sequence number, so a flaky phone connection never sends it twice.
 - **Private by layers.** It listens only on localhost; Tailscale Serve gives it HTTPS and keeps it
-  to your tailnet; a WebAuthn passkey guards every connection. Traffic through Tailscale Funnel is
+  to your tailnet; a WebAuthn passkey guards every connection. To reach it on your home network
+  without Tailscale, give it a certificate and an address of its own with `--https`. Traffic through Tailscale Funnel is
   refused unless you start it with `--allow-funnel`.
 - **Encrypted end to end.** Inside every connection, the page and mobimux run a Noise handshake:
   the browser's own key (which never leaves it) proves which login it is, and everything after is

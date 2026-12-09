@@ -66,6 +66,8 @@ security relevant; nothing for what a few lines do.
 | HTTPS to push services | `reqwest` with `rustls` on `aws-lc-rs`, `http`, `base64` |
 | the secure channel (Noise `IK`, X25519, AES-GCM, SHA-256) | `snow` (no default features: those three only), `curve25519-dalek` for the identity key's public half |
 | the relay link | `tokio-tungstenite` (`handshake` only), `tokio-rustls` with `rustls-platform-verifier` (the system's certificates), `p256` for the relay key |
+| `--https` listeners | `tokio-rustls` (server side), certificates and keys read with `rustls`'s `pki_types` PEM reader |
+| test certificates (tests only) | `rcgen` (`aws_lc_rs`, `pem`) |
 | routing sealed and relayed requests through the router | `tower` (`util`, already under axum) |
 
 `web-push-native`'s own VAPID support pulls in BoringSSL through `jwt-simple`, so the short ES256
@@ -137,6 +139,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
+| `tls.rs` | `--https` listeners: the certificate and key, TLS handshakes side by side, connections handed to axum once secure |
 | `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
 ### tmux
@@ -798,6 +801,17 @@ is unread.
 
 - Binds `127.0.0.1:7820` by default. Another address requires `--allow-plain-http` (for an HTTPS
   proxy on another machine).
+- **HTTPS listeners** ([src/tls.rs](src/tls.rs)): each `--https` address gets a `tls::Listener`
+  serving the same router, beside the plain one; `main` runs every server in a `JoinSet` and stops
+  when any of them fails. `tls::acceptor` reads `--tls-cert` (the chain, PEM) and `--tls-key`
+  (PEM) once at start; rustls (aws-lc-rs, safe default versions) refuses a key that is not the
+  certificate's. ALPN offers `http/1.1` only, since `/ws` is an HTTP/1.1 upgrade. A task accepts
+  TCP connections and runs each handshake in its own task, at most 64 at once (a connection past
+  that is closed) and 10 s each, handing finished streams to the listener over a channel, so a
+  silent client holds up no one. axum gives `ConnectInfo<SocketAddr>` for its own `TcpListener`
+  and for tapped listeners, so the TLS listener is served through a no-op `tap_io`. The client is
+  the TCP peer: on a non-loopback address `peer_of` trusts no forwarding header. The status
+  message's `listen` lists every address as a URL.
 - **Secure channel** ([src/secure.rs](src/secure.rs), [src/channel.rs](src/channel.rs),
   [web/src/noise.ts](web/src/noise.ts), [web/src/channel.ts](web/src/channel.ts); protocol,
   kinds and reasoning in [RELAY.md](RELAY.md)): `/ws` (or a relay stream) first sends the text

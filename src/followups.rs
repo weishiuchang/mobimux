@@ -2153,7 +2153,7 @@ mod tests {
             crate::app::Net {
                 allowed_hosts: Vec::new(),
                 allow_funnel: false,
-                listen: None,
+                listen: Vec::new(),
                 relay: None,
                 identity: crate::secure::Identity::open(&state).unwrap(),
             },

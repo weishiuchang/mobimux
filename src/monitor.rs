@@ -1528,7 +1528,7 @@ mod tests {
             Net {
                 allowed_hosts: vec![],
                 allow_funnel: false,
-                listen: None,
+                listen: Vec::new(),
                 relay: None,
                 identity: Identity::open(&dir).unwrap(),
             },

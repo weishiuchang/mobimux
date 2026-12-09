@@ -770,6 +770,20 @@ second card; `/settings` is a panel and adds
 - Body limits, on a test server: 8 locked 25 MB sealed uploads at once answer 401 and leave its
   peak memory where it was; unlocked, 3 MB and 26,000,000 bytes save and 27,000,000 bytes answer
   413; a message over 1 MiB closes the page's channel.
+- HTTPS of its own. Unit tests (`tls.rs`, certificates made by `rcgen`): a request over the TLS
+  listener answers with the client's address as the TCP peer, and ALPN settles on `http/1.1` when
+  the client also offers `h2`; a client that opens a connection and says nothing does not hold up
+  another's request; a key that is not the certificate's is refused with "do not go together". On
+  a test server started with `--https 127.0.0.1:<port>`, a certificate for a test name and
+  `--allow-host` for it: `curl --cacert <cert> --resolve <name>:<port>:127.0.0.1` gets the page and
+  `/key`; the same without `--allow-host` gets 403 "Unknown host"; the status page lists both
+  addresses (`http://` and `https://`). Unit test (`server.rs`): `X-Forwarded-For` and
+  `Tailscale-User-Login` name the client only when the TCP peer is loopback; from a network
+  address the client is the peer and has no login. Chrome (a throwaway profile and NSS trust store) opens the page with only the
+  certificate trusted, and the `mobimux enroll --url` link sets up a passkey there. `--https`
+  without `--tls-cert` and `--tls-key`, either of those without `--https`, and `--https` with
+  `--no-listen` are refused by the command line; a missing certificate file stops mobimux at start
+  naming it.
 - Post-quantum TLS: the same rustls and aws-lc-rs versions negotiate `X25519MLKEM768` with
   fcm.googleapis.com and updates.push.services.mozilla.com, and `X25519` with web.push.apple.com.
 

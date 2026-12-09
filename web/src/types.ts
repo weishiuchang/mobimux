@@ -312,7 +312,8 @@ export interface Status {
   t: "status";
   client: string;
   user: string | null;
-  listen: string | null;
+  /** Every address mobimux listens on, as `http://` and `https://` URLs; empty when it has no port of its own. */
+  listen: string[];
   relay: { url: string; online: boolean } | null;
   version: string;
   uptime_s: number;

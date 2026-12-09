@@ -65,7 +65,7 @@ export function statusView(root: HTMLElement): () => void {
     serverCard.replaceChildren(
       h("h3", null, "Server"),
       row("Address", location.host),
-      row("Listening on", s.listen ?? "no port of its own"),
+      row("Listening on", s.listen.length ? s.listen.join(", ") : "no port of its own"),
       ...(s.relay ? [row("Relay", `${s.relay.url} (${s.relay.online ? "connected" : "not connected"})`)] : []),
       row("mobimux", `${s.version}, up ${duration(s.uptime_s)}`),
     );

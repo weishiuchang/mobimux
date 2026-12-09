@@ -1737,7 +1737,7 @@ async fn handle(
                 "t": "status",
                 "client": peer.ip,
                 "user": peer.user,
-                "listen": app.listen.map(|a| a.to_string()),
+                "listen": app.listen,
                 "relay": app.relay.as_ref().map(|r| json!({"url": r.url, "online": r.online()})),
                 "version": env!("CARGO_PKG_VERSION"),
                 "uptime_s": app.started.elapsed().as_secs(),
@@ -1813,7 +1813,25 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderMap, accepts, host_of};
+    use super::{HeaderMap, accepts, host_of, peer_of};
+
+    #[test]
+    fn trusts_forwarding_headers_only_from_loopback() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "100.64.0.7, 10.0.0.1".parse().unwrap());
+        headers.insert(
+            "tailscale-user-login",
+            "someone@example.com".parse().unwrap(),
+        );
+        // Tailscale Serve on the same machine names the real client.
+        let served = peer_of("127.0.0.1:50000".parse().unwrap(), &headers);
+        assert_eq!(served.ip, "100.64.0.7");
+        assert_eq!(served.user.as_deref(), Some("someone@example.com"));
+        // A client on the network (an --https address) is its TCP peer, whatever it claims.
+        let direct = peer_of("192.168.1.50:50000".parse().unwrap(), &headers);
+        assert_eq!(direct.ip, "192.168.1.50");
+        assert_eq!(direct.user, None);
+    }
 
     #[test]
     fn reads_which_encodings_a_browser_takes() {

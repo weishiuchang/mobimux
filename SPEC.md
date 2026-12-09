@@ -1285,7 +1285,8 @@ An aside asks about one reply without steering the main conversation.
 - Whether the phone is connected, and the round trip to the server.
 - **This phone**: its address as the server sees it, and its tailnet login when the connection came
   through Tailscale Serve (no line without one).
-- **Server**: the address in the browser, the address mobimux listens on, its version and uptime.
+- **Server**: the address in the browser, every address mobimux listens on (`http://` or
+  `https://`), its version and uptime.
 - **Mobimux service**: its CPU use (share of one core), memory, threads and open files, and what it
   takes on disk (the program, and the labels and settings file).
 - **Machine**: CPU and memory in use (with bars), load averages and the number of cores, and uptime.
@@ -1359,7 +1360,23 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 - mobimux listens only on the machine itself by default. The user reaches it remotely through a
   private network (such as Tailscale's serve) or a reverse proxy they control, through a relay of
-  their own on Cloudflare (below), or both.
+  their own on Cloudflare (below), through HTTPS of its own on an address they choose (below), or
+  any of these together.
+- **HTTPS of its own** (optional): with `--https <address:port>`, mobimux also listens on that
+  address over HTTPS, with a certificate and key the user gives it, for a network where nothing in
+  front gives it HTTPS, such as the home network reached as `box.local`. Its plain port on the
+  machine itself stays as it is, so Tailscale Serve keeps working beside it. Each such address is
+  chosen one by one, so HTTPS is only where the user asks for it.
+  - The certificate is usually the user's own, installed on their phones as trusted (a public
+    authority cannot vouch for a name like `box.local`); its host name must also be an
+    `--allow-host`.
+  - To the browser it is a site of its own: a phone sets up its passkey there and installs the app
+    and turns notifications on there, apart from the tailnet address.
+  - A client that takes too long to start its secure connection is let go, and one such client
+    never holds up the others.
+  - A missing or unreadable certificate, or a key that is not the certificate's, stops mobimux at
+    start with a message saying which.
+  - The certificate is read at start: a new one takes a restart.
 - **Encrypted end to end**, on every way in: everything between the page and mobimux (the
   conversations, what is typed, files, passkey steps) is sealed so that only mobimux and that
   browser can read it. A proxy, a relay or the network in between sees only the app's own files
@@ -1429,8 +1446,9 @@ From the drawer: the devices connected to mobimux, now and lately.
   device already has. A refused request is told why, and refusals do not fill the log.
 - A locked request cannot make mobimux hold much memory: an upload is refused before its file is
   read, and every other request body is at most 64 KB.
-- Listening on a network address (not through a proxy on the machine) requires the user to say
-  explicitly that they will put an HTTPS proxy in front, since passkeys need HTTPS.
+- Listening on a network address over plain HTTP (not through a proxy on the machine) requires
+  the user to say explicitly that they will put an HTTPS proxy in front, since passkeys need HTTPS.
+  An address with HTTPS of its own needs no such word.
 - It answers only to the host names it was told (the machine itself, plus names the user adds, such
   as the Tailscale name); any other is refused with a note on how to allow it.
 - Pages and connections from other websites are refused, so a web page the user visits cannot
@@ -1456,6 +1474,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   - `mobimux` runs the server, by default on the machine itself only (127.0.0.1, port 7820);
     `--bind` and `--port` change where. A non-loopback address also needs `--allow-plain-http`
     (see Access and security).
+  - `--https <address:port>`, repeatable, with `--tls-cert <file>` and `--tls-key <file>` (PEM):
+    also listen there over HTTPS (see Access and security). Not with `--no-listen`.
   - `--allow-host <name>`, repeatable: a host name it answers to besides the machine's own, such as
     its Tailscale name.
   - `--allow-funnel`: answer requests from the public internet (see Access and security).

@@ -26,11 +26,13 @@ mod store;
 mod stuck;
 mod suggest;
 mod system;
+mod tls;
 mod tmux;
 mod uploads;
 mod views;
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -39,9 +41,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Address to listen on. Anything but loopback needs --allow-plain-http: mobimux speaks plain
-    /// HTTP and passkeys need HTTPS, so put it behind something that gives it, such as tailscale
-    /// serve.
+    /// Address to listen on over plain HTTP. Anything but loopback needs --allow-plain-http:
+    /// passkeys need HTTPS, so put mobimux behind something that gives it, such as tailscale
+    /// serve, or give it HTTPS of its own with --https.
     #[arg(long, default_value = "127.0.0.1")]
     bind: IpAddr,
     #[arg(long, default_value_t = 7820)]
@@ -53,6 +55,17 @@ struct Args {
     /// Listen on a non-loopback address over plain HTTP, for an HTTPS proxy on another machine.
     #[arg(long)]
     allow_plain_http: bool,
+    /// Also listen on this address and port over HTTPS, with --tls-cert and --tls-key, such as
+    /// `192.168.1.20:7821` for phones on the home network. Repeat for several. The plain HTTP
+    /// port stays as it is, for tailscale serve.
+    #[arg(long, value_name = "ADDRESS:PORT", requires_all = ["tls_cert", "tls_key"], conflicts_with = "no_listen")]
+    https: Vec<SocketAddr>,
+    /// The certificate --https serves: PEM, the server's own first, then any intermediates.
+    #[arg(long, value_name = "FILE", requires = "https")]
+    tls_cert: Option<PathBuf>,
+    /// The private key of --tls-cert, PEM.
+    #[arg(long, value_name = "FILE", requires = "https")]
+    tls_key: Option<PathBuf>,
     /// Answer requests from the public internet through Tailscale Funnel. Without it they are
     /// refused, so turning Funnel on by mistake opens nothing. Passkeys are still set up only
     /// from the tailnet.
@@ -191,6 +204,16 @@ async fn main() -> Result<()> {
     }
     let addr = SocketAddr::new(args.bind, args.port);
     let listen = (!args.no_listen).then_some(addr);
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => Some(tls::acceptor(cert, key)?),
+        _ => None,
+    };
+    // Every address mobimux listens on, for the status page.
+    let listen_urls: Vec<String> = listen
+        .iter()
+        .map(|a| format!("http://{a}"))
+        .chain(args.https.iter().map(|a| format!("https://{a}")))
+        .collect();
     let identity = secure::Identity::open(&state_dir)?;
     let relay = match &args.relay {
         Some(url) => {
@@ -210,7 +233,11 @@ async fn main() -> Result<()> {
         .collect();
     if let Some((r, _)) = &relay {
         allowed_hosts.push(r.host().to_string());
-        let at = if listen.is_some() { urls.len() } else { 0 };
+        let at = if listen_urls.is_empty() {
+            0
+        } else {
+            urls.len()
+        };
         urls.insert(at, r.url.clone());
     }
     let push = push::Push::open(&state_dir).map(Some).unwrap_or_else(|e| {
@@ -230,7 +257,7 @@ async fn main() -> Result<()> {
         app::Net {
             allowed_hosts,
             allow_funnel: args.allow_funnel,
-            listen,
+            listen: listen_urls,
             relay: relay.as_ref().map(|(r, _)| r.clone()),
             identity,
         },
@@ -244,21 +271,42 @@ async fn main() -> Result<()> {
     if let Some((r, key)) = relay {
         tokio::spawn(relay::run(app.clone(), r, key));
     }
-    let serve = async {
-        let Some(addr) = listen else {
-            tracing::info!("mobimux listens on no port of its own: only through the relay");
-            return std::future::pending::<Result<()>>().await;
-        };
+    let mut servers = tokio::task::JoinSet::new();
+    if let Some(addr) = listen {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("listening on {addr}"))?;
         tracing::info!("mobimux listening on http://{addr}");
-        axum::serve(
-            listener,
-            server::router(app).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
-        Ok(())
+        let service =
+            server::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        servers.spawn(async move { axum::serve(listener, service).await.context("serving HTTP") });
+    }
+    for &addr in &args.https {
+        let tcp = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("listening on {addr}"))?;
+        let acceptor = tls.clone().context("--https without a certificate")?;
+        let listener = tls::Listener::new(tcp, acceptor)?;
+        tracing::info!("mobimux listening on https://{addr}");
+        let service =
+            server::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        // A tap that does nothing: axum gives connection info (the client's address) for its own
+        // TCP listener and for tapped ones, not for a listener of mobimux's own.
+        use axum::serve::ListenerExt;
+        servers.spawn(async move {
+            axum::serve(listener.tap_io(|_| {}), service)
+                .await
+                .context("serving HTTPS")
+        });
+    }
+    if servers.is_empty() {
+        tracing::info!("mobimux listens on no port of its own: only through the relay");
+    }
+    let serve = async {
+        match servers.join_next().await {
+            Some(done) => done?,
+            None => std::future::pending().await,
+        }
     };
     tokio::select! {
         r = serve => r?,

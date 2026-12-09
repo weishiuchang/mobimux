@@ -1,7 +1,6 @@
 //! State shared by the monitor and every browser connection.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
@@ -57,8 +56,9 @@ pub struct App {
     pub allow_funnel: bool,
     /// Labels and settings.
     pub store: Store,
-    /// The address the server listens on, unless it does not (`--no-listen`).
-    pub listen: Option<SocketAddr>,
+    /// The addresses the server listens on, as `http://` and `https://` URLs; none under
+    /// `--no-listen`.
+    pub listen: Vec<String>,
     /// The relay phones reach mobimux through, when there is one.
     pub relay: Option<Arc<crate::relay::Relay>>,
     /// mobimux's own key, which every page's channel is sealed to.
@@ -86,7 +86,7 @@ pub struct App {
 pub struct Net {
     pub allowed_hosts: Vec<String>,
     pub allow_funnel: bool,
-    pub listen: Option<SocketAddr>,
+    pub listen: Vec<String>,
     pub relay: Option<Arc<crate::relay::Relay>>,
     pub identity: crate::secure::Identity,
 }
@@ -349,7 +349,7 @@ mod tests {
             Net {
                 allowed_hosts: vec![],
                 allow_funnel: false,
-                listen: None,
+                listen: Vec::new(),
                 relay: None,
                 identity: crate::secure::Identity::open(&dir).unwrap(),
             },
