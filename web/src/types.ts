@@ -249,7 +249,7 @@ export interface OutsideAgent {
   agent: Agent;
 }
 
-export type Theme = "system" | "dark" | "light" | "contrast" | "8bit";
+export type Theme = "system" | "dark" | "light" | "contrast" | "lcars" | "8bit";
 
 export interface Settings {
   /** The user's own prompts first, then the default prompts that are switched on. */

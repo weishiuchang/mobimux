@@ -46,6 +46,7 @@ const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsa
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/ws", get(ws))
+        .route("/manifest.webmanifest", get(web_manifest))
         .route("/agent-icon/{file}", get(agent_icon))
         .route("/file", get(file))
         .route("/render", get(render_page))
@@ -156,6 +157,31 @@ fn accepts(headers: &HeaderMap, coding: &str) -> bool {
                         .is_some_and(|q| q <= 0.0)
                 })
         })
+}
+
+/// The web app manifest, named after the server so each installed app is distinguishable.
+/// The static manifest supplies everything else, including the stable identity `/mobimux`.
+fn manifest_for(hostname: &str) -> Option<String> {
+    let file = Assets::get("manifest.webmanifest")?;
+    let mut manifest: serde_json::Value = serde_json::from_slice(&file.data).ok()?;
+    let fields = manifest.as_object_mut()?;
+    fields.insert("name".into(), hostname.into());
+    fields.insert("short_name".into(), hostname.into());
+    serde_json::to_string(&manifest).ok()
+}
+
+async fn web_manifest(State(app): State<Arc<App>>) -> Response {
+    let Some(body) = manifest_for(&app.hostname) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn asset(req: Request) -> Response {
@@ -1823,7 +1849,7 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderMap, accepts, host_of, peer_of};
+    use super::{HeaderMap, accepts, host_of, manifest_for, peer_of};
 
     #[test]
     fn trusts_forwarding_headers_only_from_loopback() {
@@ -1864,5 +1890,16 @@ mod tests {
         assert_eq!(host_of("https://box.tail1.ts.net:8443"), "box.tail1.ts.net");
         assert_eq!(host_of("http://[::1]:7820/x"), "::1");
         assert_eq!(host_of("example.com"), "example.com");
+    }
+
+    #[test]
+    fn the_manifest_names_the_server_and_keeps_its_identity() {
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_for("testbox").unwrap()).unwrap();
+        assert_eq!(manifest["name"], "testbox");
+        assert_eq!(manifest["short_name"], "testbox");
+        assert_eq!(manifest["id"], "/mobimux");
+        assert_eq!(manifest["start_url"], "/");
+        assert!(manifest["icons"].as_array().is_some_and(|i| !i.is_empty()));
     }
 }

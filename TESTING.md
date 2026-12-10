@@ -253,6 +253,9 @@ agents, so no test costs money or touches the user's agents.
   shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
   Talk; ✕ turns it off. On the asking stand-in Claude it reads the question with its numbered
   answers, and a spoken "yes" answers 1.
+- Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
+  server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
+  checks those fields and that the start URL and icons survive.
 - Sharing in: the manifest has the share target; with the service worker in control, a form
   posted to `/share` (title, text, url, a file) opens on `#/share` with the text once and the
   file; picking an agent opens its chat with the text in the composer and the file attached.
@@ -647,8 +650,9 @@ second card; `/settings` is a panel and adds
 
 ## Settings, status and updates
 
-- Settings: each theme, chosen on one device and not changing another's, text size reset (both
-  sample lines follow), What chats show's defaults (changed and kept after a reload; in a chat that
+- Settings: each theme (System, Dark, Light, High contrast, LCARS, 8 bit), chosen on one device and
+  not changing another's, text size reset (both sample lines follow), What chats show's defaults
+  (changed and kept after a reload; in a chat that
   follows them, the change shows), the
   install button; About shows the author, the server's version (as its hello names it) and the
   project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
@@ -658,6 +662,9 @@ second card; `/settings` is a panel and adds
   every setting; no search request reaches the server. Status page figures; connected, no
   Open Tailscale button and, without a tailnet login (a direct connection), no Tailnet login line;
   and the page opening with the server unreachable, with Open Tailscale and Try again now.
+- LCARS: at phone width, black panels carry the orange, lilac, blue and peach rails and accents;
+  headings and controls are condensed uppercase, panels and controls are rounded, and chat and
+  reading text stays in the system face. No external font or image is fetched.
 - Seasonal 8 bit: `holiday.test.ts` covers the exact local-date boundaries. In a phone-sized
   browser with the date set in each window, 8 bit keeps its name and shows the Christmas palette
   and drifting snow at two depths with the supplied reindeer picture, its colours and detail unchanged and its

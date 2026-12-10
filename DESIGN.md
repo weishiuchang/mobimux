@@ -1051,9 +1051,11 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **Themes** (`theme.ts`, `holiday.ts`): `data-theme` on the root element picks a set of colour
   variables on `:root[data-theme=…]`, chosen per device and kept in local storage
   (`mobimux.theme`); "system" resolves to dark or light from `prefers-color-scheme` and follows its
-  changes, and the browser's theme colour follows. 8 bit also reshapes things (square corners,
-  outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in its own
-  `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
+  changes, and the browser's theme colour follows. LCARS adds its own `theme-lcars.css`: black
+  panels with orange, lilac, blue and peach accents, condensed uppercase headings, rounded panels
+  and pill controls, with ordinary system type for reading. 8 bit also reshapes things (square
+  corners, outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in
+  its own `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
   `data-holiday` for the week ending on Christmas Day or Halloween, which swaps the 8 bit variables
   and shows the CSS snow with the local transparent-PNG reindeer, pixel-art Santa sleigh, crescent
   moon and snowflake button, or the Halloween moon, cat, witch and jack-o'-lantern button; a midnight timer and the page's next
@@ -1441,7 +1443,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   packaging server need not reach a private address.
 - **App identity**: the manifest's `id` is `/mobimux`, not the default (the start URL, `/`), so an
   app installed earlier from the same address by another program is not taken for mobimux: Android
-  would keep that app's name and icon.
+  would keep that app's name and icon. The server serves `/manifest.webmanifest` from the embedded
+  static manifest with `name` and `short_name` set to `App.hostname`, the machine host name the tree
+  shows, so installing from different servers gives different app names while `id` stays
+  `/mobimux`.
 - **Installable**: a web app manifest (linked with `crossorigin="use-credentials"`: browsers fetch a
   manifest without cookies otherwise, so a login in front of the address, such as Cloudflare Access,
   would answer its login page instead and Chrome could only add a shortcut) and a service worker
@@ -1574,7 +1579,7 @@ web/                 frontend (Vite)
                      config per session, shared by every editor), projectfolder.ts (the
                      project-folder input and shared explanation), textsearch.ts
                      (shared client-side term matching), markdown.ts, diff.ts, dom.ts, types.ts,
-                     style.css, theme-8bit.css
+                     style.css, theme-lcars.css, theme-8bit.css
 ```
 
 ## CI

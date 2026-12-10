@@ -1189,7 +1189,9 @@ An aside asks about one reply without steering the main conversation.
   control stay, and clearing the field shows every setting again. The search uses only what the
   page already has: no search request goes to the server.
 - **Theme**: System (follows the phone's dark or light mode), Dark, Light, High contrast (black and
-  white, brighter secondary text, heavier type), or 8 bit (pastels on baby blue: a soft sky dotted
+  white, brighter secondary text, heavier type), LCARS (black with orange, lilac, blue and peach
+  accents, rounded panels, pill controls and condensed uppercase headings; reading text stays in
+  the system face), or 8 bit (pastels on baby blue: a soft sky dotted
   with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle
   header over a pastel rainbow, butter-yellow buttons, mint, peach and lilac labels, square corners
   and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
@@ -1516,7 +1518,8 @@ From the drawer: the devices connected to mobimux, now and lately.
   files a service manager may give it (launchd's is 256): many tmux servers, sockets and panes
   never leave it unable to reach tmux or start an agent ("Too many open files").
 - mobimux's logo is a powder-blue chat bubble with a violet outline, holding an "=". The page can
-  be installed to a phone's home screen as an app, with the logo on white for its icon.
+  be installed to a phone's home screen as an app named after the server's host name, with the
+  logo on white for its icon.
 - Linux (x86-64, arm64) and macOS (Apple silicon, Intel).
 
 ## Reliability

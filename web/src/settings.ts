@@ -26,6 +26,7 @@ const THEMES: { id: Theme; name: string; note: string }[] = [
   { id: "dark", name: "Dark", note: "" },
   { id: "light", name: "Light", note: "" },
   { id: "contrast", name: "High contrast", note: "Black and white, bolder text" },
+  { id: "lcars", name: "LCARS", note: "Orange, lilac and blue computer panels on black" },
   { id: "8bit", name: "8 bit", note: "" },
 ];
 const LOCK_RULES: { id: LockRule; name: string; note: string }[] = [

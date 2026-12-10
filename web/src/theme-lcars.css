@@ -1,0 +1,174 @@
+/* LCARS: the black computer panels and warm pastel accents of a starship bridge. The shapes
+   are rounded panels, rails and pill controls; reading text keeps the ordinary system face. */
+
+:root[data-theme="lcars"] {
+  --bg: #000000;
+  --panel: #0b0b10;
+  --panel2: #191722;
+  --line: #3a3247;
+  --text: #f6eaff;
+  --dim: #b9a9c9;
+  --accent: #ff9f43;
+  --user: #6c55a5;
+  --ok: #83e6b5;
+  --warn: #ffd166;
+  --bell: #83e6b5;
+  --bad: #ff8580;
+  --on-accent: #000;
+  --on-bad: #000;
+  --on-ok: #000;
+  --head: #ff9f43;
+  --lcars-orange: #ff9f43;
+  --lcars-peach: #ffc4a3;
+  --lcars-lilac: #c9a0ff;
+  --lcars-blue: #8ab4ff;
+  color-scheme: dark;
+}
+
+:root[data-theme="lcars"] body {
+  font-family: "Roboto Condensed", "Arial Narrow", "Helvetica Neue", sans-serif;
+  letter-spacing: .015em;
+  background: var(--bg);
+}
+:root[data-theme="lcars"] :is(.md, .msg.user .bubble, .row-title, .row-preview, .row-cwd, .composer textarea) {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: normal;
+}
+:root[data-theme="lcars"] ::selection { background: var(--lcars-lilac); color: #000; }
+
+/* A black header over a segmented LCARS rail. */
+:root[data-theme="lcars"] header {
+  position: relative;
+  margin-bottom: 10px;
+  background: #000;
+  border-bottom: 0;
+}
+:root[data-theme="lcars"] header::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -8px;
+  height: 5px;
+  border-radius: 99px;
+  background: linear-gradient(
+    90deg,
+    var(--lcars-orange) 0 22%,
+    var(--lcars-lilac) 22% 48%,
+    var(--lcars-blue) 48% 72%,
+    var(--lcars-peach) 72%
+  );
+}
+:root[data-theme="lcars"] header .title {
+  color: var(--lcars-orange);
+  font-weight: 700;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+}
+:root[data-theme="lcars"] header .subtitle { color: var(--lcars-lilac); }
+:root[data-theme="lcars"] header .icon:not(.danger) { color: var(--lcars-peach); }
+:root[data-theme="lcars"] header .icon.bell.on { color: var(--bell); }
+:root[data-theme="lcars"] header .icon.bell.muted { color: var(--dim); }
+
+/* Rounded panels with a coloured cap, and session rows with LCARS state rails. */
+:root[data-theme="lcars"] :is(.card, .welcome-start, .welcome-tips, .tool, .zbox, .dialog-opt, .attachment) {
+  border-radius: 16px;
+}
+:root[data-theme="lcars"] .card { box-shadow: inset 0 3px 0 var(--lcars-lilac); }
+:root[data-theme="lcars"] .card h2,
+:root[data-theme="lcars"] .card h3,
+:root[data-theme="lcars"] .sheet h2 {
+  color: var(--lcars-peach);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+:root[data-theme="lcars"] .row:not(.sub) {
+  border-left: 5px solid var(--lcars-blue);
+  border-radius: 16px;
+}
+:root[data-theme="lcars"] .row:not(.sub).agent.asking { border-left-color: var(--warn); }
+:root[data-theme="lcars"] .row:not(.sub).agent.working { border-left-color: var(--lcars-orange); }
+:root[data-theme="lcars"] .row:not(.sub).agent.idle { border-left-color: var(--ok); }
+:root[data-theme="lcars"] .row-activity { background: color-mix(in srgb, var(--lcars-lilac) 12%, var(--panel)); }
+:root[data-theme="lcars"] .group-name {
+  color: var(--lcars-lilac);
+  letter-spacing: .12em;
+}
+
+/* Pills, rails and the condensed control lettering. */
+:root[data-theme="lcars"] :is(
+  .label-chip,
+  .quick-prompt,
+  .sort-btn,
+  .fontbar button,
+  .sheet-actions button,
+  button.primary,
+  .button.primary,
+  .sheet .wide.primary,
+  .welcome-other,
+  .dialog-send,
+  .hands-talk
+) {
+  border-radius: 999px;
+}
+:root[data-theme="lcars"] :is(
+  button.primary,
+  .button.primary,
+  .sheet-actions .primary,
+  .sheet .wide.primary,
+  .welcome-other,
+  .dialog-send,
+  .hands-talk,
+  .drawer-section,
+  .state
+) {
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+:root[data-theme="lcars"] :is(
+  button.primary,
+  .button.primary,
+  .sheet-actions .primary,
+  .sheet .wide.primary,
+  .welcome-other,
+  .dialog-send,
+  .hands-talk,
+  .update-banner,
+  .fab,
+  .composer .send,
+  .lock-unlock,
+  .state.unread
+) {
+  color: var(--on-accent);
+}
+:root[data-theme="lcars"] :is(.state.alert, .sheet-actions button.danger-btn, .task-stop, .msg.typing .stop, .composer .mic.on) {
+  color: var(--on-bad);
+}
+
+/* Chat: violet prompts, dark replies with an orange rail, blue tool panels. */
+:root[data-theme="lcars"] .msg.user .bubble {
+  background: var(--user);
+  border: 1px solid var(--lcars-lilac);
+  color: #fff;
+}
+:root[data-theme="lcars"] .msg.agent .bubble {
+  border-left: 4px solid var(--lcars-orange);
+}
+:root[data-theme="lcars"] .tool { border-left: 4px solid var(--lcars-blue); }
+:root[data-theme="lcars"] .md code { background: #24202e; color: var(--lcars-peach); }
+:root[data-theme="lcars"] .md pre,
+:root[data-theme="lcars"] .zbox pre {
+  background: #050507;
+  border: 1px solid var(--line);
+}
+:root[data-theme="lcars"] .composer,
+:root[data-theme="lcars"] .quick-prompts,
+:root[data-theme="lcars"] .attachments {
+  background: #050507;
+}
+:root[data-theme="lcars"] .composer textarea {
+  background: #000;
+  border-color: var(--lcars-lilac);
+}
+:root[data-theme="lcars"] .composer textarea:focus { border-color: var(--lcars-orange); outline: none; }

@@ -4,7 +4,13 @@ import { holidayFor, type Holiday } from "./holiday";
 import type { Theme } from "./types";
 
 const KEY = "mobimux.theme";
-const BARS: Record<Exclude<Theme, "system">, string> = { dark: "#14171f", light: "#f6f7f9", contrast: "#000000", "8bit": "#9cc2f5" };
+const BARS: Record<Exclude<Theme, "system">, string> = {
+  dark: "#14171f",
+  light: "#f6f7f9",
+  contrast: "#000000",
+  lcars: "#000000",
+  "8bit": "#9cc2f5",
+};
 const HOLIDAY_BARS: Record<Holiday, string> = { christmas: "#a9cfe8", halloween: "#5b527d" };
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 let chosen: Theme = (localStorage.getItem(KEY) as Theme | null) ?? "system";

@@ -28,6 +28,7 @@ import { settingsView } from "./settings";
 import { shareView } from "./share";
 import { statusView } from "./status";
 import "./style.css";
+import "./theme-lcars.css";
 import "./theme-8bit.css";
 import { textSizeGestures } from "./textsize";
 import "./theme";
