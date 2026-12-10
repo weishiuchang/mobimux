@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -87,31 +86,7 @@ pub struct PaneInfo {
     pub followup: Option<FollowupInfo>,
 }
 
-/// What a follow-up agent session's option says: the run, the reviewer or remediation id, and
-/// the parent session/pane it belongs under.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FollowupInfo {
-    pub run: String,
-    pub reviewer: String,
-    pub name: String,
-    pub parent: String,
-    pub parent_pane: String,
-    /// The project folder this reviewer or remediation session was started in.
-    #[serde(default)]
-    pub cwd: String,
-}
-
-/// What an aside session's options say about it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AsideInfo {
-    /// The transcript of the conversation it was forked from.
-    pub of: PathBuf,
-    /// The index, among that conversation's events, of the reply it is about.
-    pub at: usize,
-    pub question: String,
-    /// A hash of the last reply the user saw, empty before they saw any.
-    pub seen: String,
-}
+pub use crate::connector::{AsideInfo, FollowupInfo};
 
 const SEP: char = '\u{1f}';
 const PANE_FORMAT: &[&str] = &[
@@ -748,7 +723,7 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
         path: f[9].to_string(),
         dead: f[10] == "1",
         aside: (!f[11].is_empty()).then(|| AsideInfo {
-            of: PathBuf::from(f[11]),
+            of: crate::connector::ConversationRef::File(PathBuf::from(f[11])),
             at: f[12].parse().unwrap_or(0),
             question: f[13].to_string(),
             seen: f[14].to_string(),

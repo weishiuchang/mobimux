@@ -116,8 +116,8 @@ laptop has been away; it connects again by itself when the laptop is back.
   process table; conversations come from the agents' transcript files. What mobimux adds to a
   session (owned, archived, what an aside is about) is kept as tmux session options, so a restart
   loses nothing. Only labels and settings live in a small JSON file.
-- **Agents are plugins.** Each agent's support lives in its own folder under `src/agents/`;
-  adding one changes nothing else.
+- **Agents are plugins, and where they run is a connector.** Each agent's support lives in its own
+  folder under `src/agents/`; adding one changes nothing else. The tmux connector is the first.
 - **Typing goes through tmux**: a bracketed paste, then Enter, exactly as if you typed it. Each
   prompt carries a sequence number, so a flaky phone connection never sends it twice.
 - **Private by layers.** It listens only on localhost; Tailscale Serve gives it HTTPS and keeps it

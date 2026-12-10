@@ -13,12 +13,13 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
         └──HTTPS──▶ relay (Cloudflare Worker, ◀───┤     WebSocket out to the user's relay,
                     Durable Object)               │     carrying every phone connection
         (every page connection is sealed end to end, page ⇄ mobimux, whichever way it comes)
-                                                  ├── monitor: every 1.5 s, tmux panes + processes → tree
+                                                  ├── connectors: tmux (the first)
+                                                  │     └── monitor: every 1.5 s, scans → sessions → tree
                                                   ├── agent plugins: claude, pi
                                                   │     └── transcript followers (~/.claude, ~/.pi)
                                                   ├── views: one task per open chat or terminal
-                                                  ├── actions: prompt, answer, keys, create, kill,
-                                                  │            rename, labels, pin, archive, asides
+                                                  ├── actions: connector operations, then tmux-only
+                                                  │            keys, create, kill, rename, labels, …
                                                   └── store: labels, instructions, pins, settings
                                                              (one JSON file)
 ```
@@ -30,8 +31,9 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
 - **Relay** (`relay/`, optional): a Cloudflare Worker and Durable Object the user deploys, which
   carries sealed channels it cannot read between phones and a mobimux that keeps one link to it.
   Design, threat model and costs in [RELAY.md](RELAY.md).
-- **State**: derived from the source on every refresh. The tree comes from tmux and the process
-  table, conversations from the agents' transcripts or screens. Which sessions it created, which the
+- **State**: derived from the source on every refresh. The tree comes from the connectors' scans
+  (the tmux connector reads tmux and the process table), conversations from the agents'
+  transcripts or screens. Which sessions it created, which the
   user archived, and what each aside is about, are kept in tmux itself as session options
   (`@mobimux-owned`, `@mobimux-archived`, `@mobimux-aside-of`, `-at`, `-question`, `-seen`), so they
   survive mobimux restarts and live exactly as long as the session. Besides the store (labels and
@@ -115,15 +117,16 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `secure.rs` | the secure channel's crypto: mobimux's identity key, the Noise handshake's responder, sealing and opening messages |
 | `channel.rs` | one channel whatever carries it: the handshake, then a page (`server.rs`) or one sealed HTTP request through the router |
 | `relay.rs` | the link to the relay: proof with the relay key, reconnecting, streams to channels, plain requests to the router |
-| `app.rs` | shared state: pane records, the tree (a `watch` channel), plugins, allowed hosts, store, listen address and relay, identity key, start time, devices, the stuck/loop detector |
+| `app.rs` | shared state: connector sessions and their tmux/outside views, the tree (a `watch` channel), plugins and connectors, allowed hosts, store, listen address and relay, identity key, start time, devices, the stuck/loop detector |
+| `connectors/` | the connector contract (`mod.rs`) and the tmux implementation (`tmux.rs`), with [its README](src/connectors/README.md): sessions, capabilities, identity, conversation references and actions. Hosted platforms implement the same trait |
 | `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
-| `monitor.rs` | the refresh loop: panes, process trees, agents, states, their times and unread replies, stuck/loop alerts, the tree |
+| `monitor.rs` | the refresh loop: every connector's scan, states, times and unread replies, stuck/loop alerts, the tree |
 | `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (sysinfo); `terminate` sends SIGTERM through rustix |
 | `tmux.rs` | socket discovery and every tmux command mobimux runs |
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
-| `views.rs` | chat and terminal view tasks, one per open view |
-| `actions.rs` | prompts with the submit check, dialog answers, keys, fit, create (with labels, their instructions and first prompt), archive, pin, kill, rename, labels, label save, asides, seen |
+| `views.rs` | chat and terminal view tasks, one per open view; chat reads a session through its connector, and a terminal through tmux |
+| `actions.rs` | connector operations (prompt, answer, interrupt, start, close, rename, archive, labels, aside, stop task), the exactly-once prompt ledger, and tmux-only terminal/subprocess actions |
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
 | `notify.rs` | which agent changes make a notification |
@@ -141,6 +144,65 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
 | `tls.rs` | `--https` listeners: the certificate and key, TLS handshakes side by side, connections handed to axum once secure |
 | `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
+
+### Connectors
+
+A connector owns where an agent runs, finds its sessions, and performs actions on them. The
+contract is in `connectors/mod.rs`; `connectors/tmux.rs` is the only implementation. It is shaped
+by hosted agent platforms such as OpenAI's Agents API and Claude Managed Agents. They share a
+common shape: a durable session, an event stream, input that starts or steers a turn, an
+interrupt, and a way to start or attach. The contract uses that shape, not any one platform's
+names:
+
+| Concept | OpenAI | Claude |
+|---|---|---|
+| Agent configuration | Agent | Agent |
+| Where it runs | Environment (hosted or self-hosted) | Environment (cloud or self-hosted) |
+| Durable unit | Session | Session |
+| Input | Input to a session/turn | User event |
+| Output | Events/items, streamed or webhooks | Events, streamed and fetchable |
+| Stop | Interrupt/steer | Interrupt |
+| Waiting for a person | Needs-input state | Not mapped |
+| Start or attach | Create or resume session | Create agent, environment, session |
+
+[src/connectors/README.md](src/connectors/README.md) is the short version for someone adding one.
+
+- **`Session`**: a connector-qualified `key`, `SessionInfo` (id, name, created, owned, archived,
+  cwd, capabilities, labels key, follow-up/aside metadata), a `Location`, and an optional `Agent`.
+- **`Capabilities`**: per session, not just per connector. A connector has defaults; a session can
+  narrow them, as an agent outside tmux does with `Capabilities::read_only()`. The page uses
+  `caps` records terminal, screen, prompt, steer, answer, interrupt, close, rename, archive,
+  labels, files, asides, tasks, model, follow-ups and notifications. The page uses them to hide
+  what a session cannot do, never a connector name.
+- **`Location`**: `Tmux(TmuxLocation)` (server and pane), `Process` (a read-only local agent), or
+  `Remote` (a hosted session reached by `SessionInfo::id`). tmux-only modules use `tmux()`.
+- **`Agent`**: `plugin: Option<Arc<dyn AgentPlugin>>`, a `harness` id, `AgentIdentity` (a process
+  or a connector's session/agent ids), a `ConversationRef` (`None`, `File`, or `Connector`), and
+  the state the page shows. A hosted agent has no local plugin until its events are mapped.
+- **`Connector`**: `id`, `title`, `capabilities`, `scan`, `start`, `prompt`, `answer`, `interrupt`,
+  `close`, `rename`, `set_archived`, `set_labels`, `aside`, `stop_task`, and
+  `read_conversation`. `scan` returns sessions and any local process rows; a hosted connector can
+  cache its event stream and return snapshots. `read_conversation` returns `Ev` pages for a
+  hosted conversation; tmux returns its transcript file's events.
+- **Common layers stay common where they are.** The prompt ledger and queue are keyed by the
+  session key and the agent's identity, not by a pid. Labels and pins use the session's labels key.
+  Notifications and follow-ups are still tmux-only and stay in their modules. `start` and `aside`
+  are connector operations, so starting and attaching are both part of the contract.
+- **A scan is stored without cloning it again.** The monitor hands its session, pane and outside
+  maps to `App::set_scan`, which keeps all three. `App::set_sessions` derives the tmux views for
+  tests and callers that only have one map.
+- **Hosted files are not local files.** `server::folders` returns no folder for `Location::Remote`,
+  so `/file`, `/render`, `Look` and completion cannot fall back to the server's home folder for a
+  hosted session. tmux and outside agents keep their local folders.
+- **The tree mixes connectors.** A hosted session is one `TreeSession` under a server named for
+  its connector, with `connector` and `caps` on each `TreePane`. Labels, sorts, pins and archives
+  therefore mix hosted sessions with tmux sessions instead of putting them in a separate list.
+  `Tree.connectors` carries each connector's id, title and capabilities for the page.
+
+The monitor asks every connector for a scan each tick, then keeps the tmux views (`panes` and
+`outside`) that the tmux-specific modules use. `App.sessions` holds every connector's sessions.
+Actions that are common go through the session's connector; terminal, subprocess, bell and
+follow-up actions stay tmux-only and check the session's capabilities.
 
 ### tmux
 
@@ -371,8 +433,8 @@ server and no `capture-pane`. Each agent with a transcript gets a preview line: 
 last 64 KiB of the transcript run through a fresh parser, re-read only when the file's length
 changed (one cached entry per live transcript), and the full text of the last reply found there
 (up to 4000 characters), for notifications, and whether the transcript ends in a failed turn: its
-last event other than thinking and notes is an error or an interruption (`AgentRec.failed`). The
-same parse keeps `AgentRec.thinking`: the newest non-empty `Ev::Thinking` (its first line),
+last event other than thinking and notes is an error or an interruption (`Agent.failed`). The
+same parse keeps `Agent.thinking`: the newest non-empty `Ev::Thinking` (its first line),
 serialized to the page as `thinking` for the chat's typing bubble; `TreeAgent` carries it, so a
 change publishes a new tree. Each agent also carries its process as `(pid, start time)`. State: a
 dialog
@@ -383,9 +445,9 @@ nothing queues.
 
 **Context, times and unread** (for the home page): the preview's tail parse also gives the
 latest reply's context tokens over the current model's window (`Transcript::usage`), as a whole percent
-(`AgentRec.context`; none when the tail holds no reply, or after a compaction). The same tail
-carries the model and provider (`AgentRec.model`, `AgentRec.provider`), so a model change reaches
-the tree before the next reply. When a new transcript has no model yet, `AgentRec` falls back to
+(`Agent.context`; none when the tail holds no reply, or after a compaction). The same tail
+carries the model and provider (`Agent.model`, `Agent.provider`), so a model change reaches
+the tree before the next reply. When a new transcript has no model yet, `Agent` falls back to
 the plugin's `screen_model` (pi reads `(provider) model • thinking` from its footer).
 `Clock` keeps, per
 agent key, the state and when it began (`since`) and a hash of the preview line and when it last
@@ -401,7 +463,7 @@ replies count, and writes only when it added one. The page counts times by the s
 
 **Terminal footer** (the plugin's `footer`; for both agents `screen::below_ruled_input`: the
 non-empty lines below the last of the two rules that frame the input box, at most 6 of 300
-characters), read from the screen the monitor already has and kept as `AgentRec.footer`; `chat.meta` carries it as
+characters), read from the screen the monitor already has and kept as `Agent.footer`; `chat.meta` carries it as
 `footer` (empty for subagents). The page shows it under the composer unless the chat is read
 from the screen, or when the chat's view hides it (`chatview.ts`).
 
@@ -409,7 +471,7 @@ from the screen, or when the chat's view hides it (`chatview.ts`).
 `dialog`, as screen lines (`screen::panel_lines`: blank lines around them dropped, at most 200 of
 300 characters). Claude Code's are what lies under its last line of `▔` with no input box below;
 pi's are a picker between its input box's rules, told by its key hints (see the plugins' READMEs).
-Kept as `AgentRec.panel`; `chat.meta` carries it as `panel` (null for subagents). The page shows
+Kept as `Agent.panel`; `chat.meta` carries it as `panel` (null for subagents). The page shows
 it as `.panel-card` once it has been there 1.5 s, and Esc sends `keys` with `\x1b`. A panel is no
 input box: both plugins' `input_text` and Claude Code's `footer` give none while one shows.
 
@@ -455,7 +517,7 @@ and when it appeared, the alert, its dismissal and whether it was answered. A wo
 transcript is **stuck** after 10 minutes without a progress change, and **looping** after the same
 loop signature has been the latest for 30 s; loop wins when both hold. Leaving the working state
 resets the track, and an alert's signature (the progress fingerprint or loop signature) is what
-Dismiss and one auto-fix apply to. The alert is an `Alert {kind, since, detail}` on `AgentRec`
+Dismiss and one auto-fix apply to. The alert is an `Alert {kind, since, detail}` on `Agent`
 and the tree's `TreeAgent.alert`; the signature stays server-side. Agents read from their screen
 are not judged, and an agent outside tmux gets the alert without a fix.
 
@@ -683,7 +745,7 @@ least one live reviewer session associated with the parent and its project folde
 transcript. `live_reviewers` scans the scan's pane map for `FollowupInfo.parent ==
 run.parent_session_id` on the run's server, excludes `reviewer == "ai"` and reviewers whose
 `FollowupInfo.cwd` (or, for older sessions, their pane path) differs from `Run.cwd`, and reads
-`AgentRec.located.transcript`, the same plugin-resolved path chat uses. It includes reviewers from any run and needs no tmux command or run-history
+`Agent.transcript()`, the same plugin-resolved path chat uses. It includes reviewers from any run and needs no tmux command or run-history
 fallback. `ai_prompt` lists each reviewer's name, agent, state, session, pane and transcript
 path; it does not embed reviewer replies or a parent transcript. With no associated reviewers,
 or none with a transcript, `update_states` records a skipped `RunReviewer` (idle, no pane) and no

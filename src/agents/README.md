@@ -4,6 +4,12 @@ Everything mobimux knows about one agent program lives in that agent's folder he
 else. The rest of mobimux works through the `AgentPlugin` and `Transcript` traits in
 [mod.rs](mod.rs) and never names an agent, so:
 
+- **A connector says where an agent runs; a plugin says which harness it is.** Connectors
+  (`../connectors/`) own sessions, discovery and actions. A local tmux session has both: the
+  tmux connector finds it, and its plugin reads the harness. A hosted session may have only a
+  connector until its event format is mapped.
+- **The page works from `Ev`s and capabilities, never from a harness or platform name.**
+
 - **A fix to one agent cannot break another.** Change only that agent's folder; its tests hold its
   own transcripts and screens.
 - **A new agent is a new folder** plus one line in `registry()`.
@@ -19,6 +25,9 @@ agents/
   claude/       Claude Code
   pi/           pi, with its companion pi extension in extension/
 ```
+
+`Subagent`, `Task`, `Reported` and the conversation references live in `connector`, because a
+connector reports them for hosted sessions too; `agents` re-exports them for plugins.
 
 ## What a plugin is
 

@@ -11,6 +11,7 @@ use tokio::sync::{Notify, watch};
 use crate::actions::Ledger;
 use crate::agents::{self, AgentPlugin};
 use crate::auth::Auth;
+use crate::connector::{self, Connector, Session};
 use crate::monitor::{AgentRec, Outside, PaneRec, Tree};
 use crate::printed::Printed;
 use crate::push::Push;
@@ -22,6 +23,10 @@ pub struct App {
     pub uid: u32,
     pub hostname: String,
     pub plugins: Vec<Arc<dyn AgentPlugin>>,
+    /// Where agents run. Every session belongs to one connector.
+    pub connectors: Vec<Arc<dyn Connector>>,
+    /// Every session, by its connector-qualified key.
+    sessions: RwLock<Arc<HashMap<String, Session>>>,
     panes: RwLock<Arc<HashMap<String, PaneRec>>>,
     /// Agents outside tmux, kept apart from the panes so no action on a pane can reach them.
     outside: RwLock<Arc<Outside>>,
@@ -109,7 +114,13 @@ impl App {
         let uid = rustix::process::getuid().as_raw();
         let hostname = hostname().unwrap_or_else(|| "localhost".into());
         let plugins = agents::registry();
-        let (tree, _) = watch::channel(Arc::new(Tree::empty(&hostname, &plugins, &store)));
+        let connectors = connector::registry();
+        let (tree, _) = watch::channel(Arc::new(Tree::empty(
+            &hostname,
+            &plugins,
+            &connectors,
+            &store,
+        )));
         let bell_hooks = crate::bell::Hooks::open(&store);
         let followups =
             crate::followups::Engine::open(&store.path().with_file_name("followups.json"));
@@ -118,6 +129,8 @@ impl App {
             uid,
             hostname,
             plugins,
+            connectors,
+            sessions: RwLock::default(),
             panes: RwLock::default(),
             outside: RwLock::default(),
             suggestions: Mutex::default(),
@@ -151,6 +164,21 @@ impl App {
         })
     }
 
+    pub fn connector(&self, id: &str) -> Option<Arc<dyn Connector>> {
+        self.connectors.iter().find(|c| c.id() == id).cloned()
+    }
+
+    pub fn sessions(&self) -> Arc<HashMap<String, Session>> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn session(&self, key: &str) -> Option<Session> {
+        self.sessions().get(key).cloned()
+    }
+
     pub fn panes(&self) -> Arc<HashMap<String, PaneRec>> {
         self.panes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -159,18 +187,68 @@ impl App {
         self.panes().get(key).cloned()
     }
 
-    /// An agent outside tmux, to read only.
-    pub fn outside(&self, key: &str) -> Option<AgentRec> {
+    /// Every agent outside tmux, to read only.
+    pub fn outside_all(&self) -> Arc<Outside> {
         self.outside
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+            .clone()
     }
 
-    pub fn set_panes(&self, panes: HashMap<String, PaneRec>, outside: Outside) {
+    /// Replaces every connector's sessions, deriving the tmux views from them.
+    #[cfg(test)]
+    pub fn set_sessions(&self, sessions: HashMap<String, Session>) {
+        let panes: HashMap<String, PaneRec> = sessions
+            .iter()
+            .filter(|(_, s)| matches!(s.location, crate::connector::Location::Tmux(_)))
+            .map(|(key, s)| (key.clone(), s.clone()))
+            .collect();
+        let outside: Outside = sessions
+            .iter()
+            .filter(|(_, s)| matches!(s.location, crate::connector::Location::Process))
+            .filter_map(|(key, s)| Some((key.clone(), s.agent.clone()?)))
+            .collect();
+        self.set_scan(sessions, panes, outside);
+    }
+
+    /// Replaces every connector's sessions with the tmux views the monitor already built, so
+    /// no session is cloned again just to store it.
+    pub fn set_scan(
+        &self,
+        sessions: HashMap<String, Session>,
+        panes: HashMap<String, PaneRec>,
+        outside: Outside,
+    ) {
+        *self.sessions.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(sessions);
         *self.panes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(panes);
         *self.outside.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(outside);
+    }
+
+    /// A read-only session for an agent process outside tmux.
+    pub fn outside_session(&self, key: &str, agent: &AgentRec) -> Session {
+        let connector = self
+            .connector("tmux")
+            .expect("the tmux connector is registered");
+        let info = crate::connector::SessionInfo {
+            id: key.to_string(),
+            name: crate::monitor::outside_name(agent),
+            created: 0,
+            owned: false,
+            archived: false,
+            cwd: agent.cwd.clone(),
+            caps: crate::connector::Capabilities::read_only(),
+            labels_key: key.to_string(),
+            followups: Default::default(),
+            followup: None,
+            aside: None,
+        };
+        Session {
+            key: key.to_string(),
+            connector,
+            info,
+            location: crate::connector::Location::Process,
+            agent: Some(agent.clone()),
+        }
     }
 
     pub fn suggestions(&self) -> MutexGuard<'_, crate::suggest::Cache> {
@@ -247,7 +325,7 @@ impl App {
         Viewing {
             app: self.clone(),
             key,
-            pane: rec.info.pane_id.clone(),
+            pane: rec.tmux_pane().pane.pane_id.clone(),
         }
     }
 }
@@ -257,9 +335,9 @@ type WindowKey = (Server, String, u32);
 
 fn window_key(rec: &PaneRec) -> WindowKey {
     (
-        rec.server.clone(),
-        rec.info.session_id.clone(),
-        rec.info.window_index,
+        rec.tmux_pane().server.clone(),
+        rec.info.id.clone(),
+        rec.tmux_pane().pane.window_index,
     )
 }
 
@@ -267,7 +345,10 @@ impl App {
     /// Fits the window of `rec` to a page's screen of `cols` by `rows`.
     pub async fn fit(&self, rec: &PaneRec, cols: u32, rows: u32) -> anyhow::Result<()> {
         let _fitting = self.fitting.lock().await;
-        rec.server.fit_window(&rec.info.pane_id, cols, rows).await
+        rec.tmux_pane()
+            .server
+            .fit_window(&rec.tmux_pane().pane.pane_id, cols, rows)
+            .await
     }
 
     /// Gives the window of `rec` back to tmux unless a page shows it.
@@ -285,12 +366,12 @@ impl App {
     /// mobimux was not running to give them back (a restart), or failed to.
     pub fn release_unviewed(self: &Arc<Self>, panes: &HashMap<String, PaneRec>) {
         let mut seen = HashSet::new();
-        for rec in panes.values().filter(|r| r.info.fitted) {
+        for rec in panes.values().filter(|r| r.tmux_pane().pane.fitted) {
             let key = window_key(rec);
             if self.viewers().contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            let (app, pane) = (self.clone(), rec.info.pane_id.clone());
+            let (app, pane) = (self.clone(), rec.tmux_pane().pane.pane_id.clone());
             tokio::spawn(async move { app.release(&key.0, &key, &pane).await });
         }
     }

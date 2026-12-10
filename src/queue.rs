@@ -1,6 +1,6 @@
 //! Prompts queued for when an agent finishes its turn, rather than steering it mid-turn. The
 //! server holds them, so they go out while the phone sleeps, and works the same for every agent:
-//! it types each one as a prompt once the agent has stopped. One goes per turn.
+//! it sends each one as a prompt once the agent has stopped. One goes per turn.
 //!
 //! A queue is held, and the user notified, when sending could go wrong: the last turn failed (an
 //! error or an interruption), sending failed, or the pane's agent is no longer the process the
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions;
 use crate::app::App;
+use crate::connector::AgentIdentity;
 use crate::monitor::{AgentRec, PaneRec, State};
 use crate::push::{Kind, Note};
 
@@ -54,8 +55,8 @@ pub struct View {
 
 struct PaneQueue {
     items: VecDeque<Queued>,
-    /// The agent process the prompts were queued for.
-    process: (u32, u64),
+    /// The agent the prompts were queued for.
+    identity: AgentIdentity,
     /// Who notifications come from, and their icon: kept for when the pane is gone.
     title: String,
     agent: String,
@@ -76,6 +77,9 @@ struct PaneQueue {
 struct SavedQueue {
     items: Vec<Queued>,
     process: (u32, u64),
+    /// The agent's identity; older files have only `process`.
+    #[serde(default)]
+    identity: Option<AgentIdentity>,
     title: String,
     agent: String,
     held: Option<String>,
@@ -162,7 +166,10 @@ impl Queues {
                 .max(s.items.iter().map(|i| i.id).max().unwrap_or(0));
             let mut q = PaneQueue {
                 items: s.items.into(),
-                process: s.process,
+                identity: s.identity.unwrap_or(AgentIdentity::Process {
+                    pid: s.process.0,
+                    start: s.process.1,
+                }),
                 title: s.title,
                 agent: s.agent,
                 held: s.held,
@@ -206,7 +213,8 @@ impl Queues {
                 .map(|(key, q)| {
                     let s = SavedQueue {
                         items: q.items.iter().cloned().collect(),
-                        process: q.process,
+                        process: q.identity.process().unwrap_or((0, 0)),
+                        identity: Some(q.identity.clone()),
                         title: q.title.clone(),
                         agent: q.agent.clone(),
                         held: q.held.clone(),
@@ -263,9 +271,9 @@ impl Queues {
             .entry(pane.to_string())
             .or_insert_with(|| PaneQueue {
                 items: VecDeque::new(),
-                process: agent.process,
-                title: rec.info.session_name.clone(),
-                agent: agent.plugin.id().to_string(),
+                identity: agent.identity.clone(),
+                title: rec.info.name.clone(),
+                agent: agent.harness.clone(),
                 held: None,
                 worked: agent.state != State::Idle,
                 idle_since: None,
@@ -274,7 +282,7 @@ impl Queues {
                 sending: false,
                 missing_since: None,
             });
-        if q.process != agent.process {
+        if q.identity != agent.identity {
             bail!("The agent in this pane changed: send or remove the queued prompts first");
         }
         if q.items.len() >= MAX_ITEMS {
@@ -319,7 +327,7 @@ impl Queues {
         let Some(q) = self.panes.get_mut(pane) else {
             bail!("Nothing is queued");
         };
-        if agent.map(|a| a.process) != Some(q.process) {
+        if agent.map(|a| a.identity.clone()) != Some(q.identity.clone()) {
             bail!("The agent in this pane changed: edit or remove the queued prompts");
         }
         q.held = None;
@@ -334,7 +342,7 @@ impl Queues {
     pub fn same_agent(&self, pane: &str, agent: Option<&AgentRec>) -> bool {
         self.panes
             .get(pane)
-            .is_none_or(|q| agent.map(|a| a.process) == Some(q.process))
+            .is_none_or(|q| agent.map(|a| a.identity.clone()) == Some(q.identity.clone()))
     }
 
     /// Compares a scan with the queues: the prompts to type now, and the notes for queues it
@@ -378,7 +386,7 @@ impl Queues {
                 q.held = Some(why);
             };
             let agent = match &rec.agent {
-                Some(a) if a.process == q.process => a,
+                Some(a) if a.identity == q.identity => a,
                 _ => {
                     hold(q, "the agent in this pane changed".into());
                     return true;
@@ -453,14 +461,15 @@ fn waiting(n: usize) -> String {
     }
 }
 
-/// Runs a scan's step: types what is due and sends the notes.
-pub fn run(app: &Arc<App>, panes: &HashMap<String, PaneRec>) {
+/// Runs a scan's step: sends what is due and sends the notes.
+pub fn run(app: &Arc<App>) {
     // Prompts being sent when mobimux last stopped: Enter again if one still waits to be sent.
     for (pane, text) in app.queues().take_unfinished() {
         tracing::info!(pane, "finishing a queued prompt sent as mobimux stopped");
         actions::finish_prompt(app, &pane, &text);
     }
-    let (sends, notes) = app.queues().step(panes, Instant::now());
+    let sessions = app.sessions();
+    let (sends, notes) = app.queues().step(&sessions, Instant::now());
     notify(app, notes);
     for s in sends {
         let app = app.clone();
@@ -483,7 +492,7 @@ pub async fn send_now(
     id: u64,
 ) -> Result<(), (anyhow::Error, Option<String>)> {
     let text = {
-        let rec = app.pane(pane);
+        let rec = app.session(pane);
         let mut queues = app.queues();
         if !queues.same_agent(pane, rec.as_ref().and_then(|r| r.agent.as_ref())) {
             return Err((
@@ -501,9 +510,9 @@ pub async fn send_now(
 
 fn notify(app: &App, notes: Vec<Note>) {
     if let Some(push) = &app.push {
-        let panes = app.panes();
+        let sessions = app.sessions();
         for n in notes {
-            let session = crate::notify::session_of(&panes, &n.pane);
+            let session = crate::notify::session_of(&sessions, &n.pane);
             push.notify(n, session.as_deref());
         }
     }
@@ -516,11 +525,22 @@ mod tests {
     use crate::tmux::{PaneInfo, Server};
 
     fn rec(state: State, process: (u32, u64), failed: Option<&str>) -> PaneRec {
-        PaneRec {
-            server: Server {
+        let connector: Arc<dyn crate::connector::Connector> =
+            Arc::new(crate::connector::Tmux::new());
+        let mut agent = crate::connector::Agent::local(
+            agents::registry()[0].clone(),
+            process,
+            Located::default(),
+            state,
+        );
+        agent.failed = failed.map(str::to_string);
+        crate::connector::tmux::session(
+            connector,
+            "test:1".into(),
+            Server {
                 socket: "/nowhere".into(),
             },
-            info: PaneInfo {
+            PaneInfo {
                 session_name: "alpha".into(),
                 session_id: "$1".into(),
                 owned: true,
@@ -541,30 +561,8 @@ mod tests {
                 followups: crate::store::SessionFollowups::default(),
                 followup: None,
             },
-            agent: Some(AgentRec {
-                plugin: agents::registry()[0].clone(),
-                process,
-                located: Located::default(),
-                state,
-                dialog: None,
-                preview: None,
-                thinking: None,
-                reply: None,
-                failed: failed.map(str::to_string),
-                footer: Vec::new(),
-                panel: None,
-                cwd: None,
-                context: None,
-                model: None,
-                provider: None,
-                since: 0,
-                active_since: 0,
-                unread: false,
-                progress: 0,
-                looped: None,
-                alert: None,
-            }),
-        }
+            Some(agent),
+        )
     }
 
     fn scan(r: PaneRec) -> HashMap<String, PaneRec> {
@@ -745,6 +743,7 @@ mod tests {
                             text: "x".into(),
                         }],
                         process: P,
+                        identity: None,
                         title: "alpha".into(),
                         agent: "pi".into(),
                         held: None,

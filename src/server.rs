@@ -260,24 +260,35 @@ async fn upload(
     }
 }
 
-/// The folders a path typed in a pane is read from: the agent's working folder (else the pane's,
-/// else the home folder), and the home folder for `~`.
-fn folders(app: &App, pane: Option<&str>) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+/// The folders a path typed in a session is read from: the agent's working folder (else the
+/// pane's, else the home folder), and the home folder for `~`. A hosted session's files are not
+/// on this machine, so it has no local folder.
+fn folders(
+    app: &App,
+    pane: Option<&str>,
+) -> Option<(std::path::PathBuf, Option<std::path::PathBuf>)> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let cwd = pane
-        .and_then(|p| match app.pane(p) {
-            Some(rec) => Some(
-                rec.agent
+    let fallback = || home.clone().unwrap_or_else(|| "/".into());
+    let cwd = match pane {
+        None => fallback(),
+        Some(key) => match app.session(key) {
+            None => fallback(),
+            Some(rec) => match rec.location {
+                crate::connector::Location::Tmux(_) => rec
+                    .agent
                     .as_ref()
                     .and_then(|a| a.cwd.clone())
-                    .unwrap_or_else(|| std::path::PathBuf::from(&rec.info.path)),
-            ),
-            // An agent outside tmux: its folder, for reading the files its conversation names.
-            None => app.outside(p)?.cwd,
-        })
-        .or_else(|| home.clone())
-        .unwrap_or_else(|| "/".into());
-    (cwd, home)
+                    .unwrap_or_else(|| std::path::PathBuf::from(&rec.tmux_pane().pane.path)),
+                crate::connector::Location::Process => rec
+                    .agent
+                    .as_ref()
+                    .and_then(|a| a.cwd.clone())
+                    .unwrap_or_else(fallback),
+                crate::connector::Location::Remote => return None,
+            },
+        },
+    };
+    Some((cwd, home))
 }
 
 /// Every file served from disk runs in a sandbox of its own: an HTML or SVG file an agent wrote
@@ -306,7 +317,9 @@ async fn file(
     if let Some(refusal) = locked(&app, device.as_ref()) {
         return refusal;
     }
-    let (cwd, home) = folders(&app, q.pane.as_deref());
+    let Some((cwd, home)) = folders(&app, q.pane.as_deref()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let Some(path) = crate::files::resolve(&cwd, home.as_deref(), &q.path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -393,7 +406,9 @@ async fn render_page(
     if let Some(refusal) = locked(&app, device.as_ref()) {
         return refusal;
     }
-    let (cwd, home) = folders(&app, q.pane.as_deref());
+    let Some((cwd, home)) = folders(&app, q.pane.as_deref()) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
     let Some(path) = crate::files::resolve(&cwd, home.as_deref(), &q.path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1398,7 +1413,10 @@ async fn handle(
         | In::AuthLoginStart
         | In::AuthLoginFinish { .. } => {}
         In::Look { pane, paths } => {
-            let (cwd, home) = folders(app, Some(&pane));
+            let Some((cwd, home)) = folders(app, Some(&pane)) else {
+                reply(json!({"t": "found", "pane": pane, "files": {}})).await;
+                return;
+            };
             let found = tokio::task::spawn_blocking(move || {
                 paths
                     .into_iter()
@@ -1422,7 +1440,9 @@ async fn handle(
             if pane.as_ref().is_some_and(|p| app.pane(p).is_none()) {
                 return;
             }
-            let (cwd, home) = folders(app, pane.as_deref());
+            let Some((cwd, home)) = folders(app, pane.as_deref()) else {
+                return;
+            };
             let typed = text.clone();
             let items = tokio::task::spawn_blocking(move || {
                 crate::complete::complete(&cwd, home.as_deref(), &typed, folders_only)
@@ -1620,7 +1640,7 @@ async fn handle(
                     .and_then(|key| {
                         let panes = app.panes();
                         let a = panes.get(&key)?.agent.as_ref()?;
-                        (a.plugin.id() == agent).then(|| a.cwd.clone()).flatten()
+                        (a.harness == agent).then(|| a.cwd.clone()).flatten()
                     })
                     .unwrap_or(home);
                 let models = match app.plugin(&agent) {
@@ -1849,7 +1869,140 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderMap, accepts, host_of, manifest_for, peer_of};
+    use super::{HeaderMap, accepts, folders, host_of, manifest_for, peer_of};
+    use crate::app::{App, Net};
+    use crate::auth::Auth;
+    use crate::connector::{self, Agent, Capabilities, Location, Session, SessionInfo};
+    use crate::devices::Devices;
+    use crate::secure::Identity;
+    use crate::store::Store;
+    use crate::tmux::{PaneInfo, Server};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn app_in(dir: &std::path::Path) -> Arc<App> {
+        App::new(
+            Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: Identity::open(dir).unwrap(),
+            },
+            Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(Auth::open(dir)),
+            Devices::open(dir),
+        )
+    }
+
+    #[test]
+    fn hosted_sessions_have_no_local_file_folder() {
+        let dir = std::env::temp_dir().join(format!("mobimux-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = app_in(&dir);
+        let connector = app.connector("tmux").unwrap();
+        let remote = Session {
+            key: "hosted:1".into(),
+            connector,
+            info: SessionInfo {
+                id: "1".into(),
+                name: "hosted".into(),
+                created: 0,
+                owned: true,
+                archived: false,
+                cwd: Some("/etc".into()),
+                caps: Capabilities::read_only(),
+                labels_key: "hosted:1".into(),
+                followups: Default::default(),
+                followup: None,
+                aside: None,
+            },
+            location: Location::Remote,
+            agent: None,
+        };
+        app.set_sessions(HashMap::from([("hosted:1".to_string(), remote)]));
+        assert!(folders(&app, Some("hosted:1")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmux_and_outside_sessions_keep_their_local_folders() {
+        let dir = std::env::temp_dir().join(format!("mobimux-files-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = app_in(&dir);
+        let connector = app.connector("tmux").unwrap();
+        let tmux = connector::tmux::session(
+            connector.clone(),
+            "tmux:1".into(),
+            Server {
+                socket: "/tmp/tmux-test/default".into(),
+            },
+            PaneInfo {
+                session_name: "one".into(),
+                session_id: "$1".into(),
+                owned: true,
+                window_index: 0,
+                window_name: "w".into(),
+                pane_index: 0,
+                pane_id: "%1".into(),
+                pane_pid: 1,
+                command: "claude".into(),
+                path: "/tmp/tmux-folder".into(),
+                dead: false,
+                archived: false,
+                created: 0,
+                fitted: false,
+                pane_tty: String::new(),
+                aside: None,
+                activity: 0,
+                followups: Default::default(),
+                followup: None,
+            },
+            None,
+        );
+        let mut agent = Agent::local(
+            app.plugins[0].clone(),
+            (1, 1),
+            Default::default(),
+            crate::connector::State::Idle,
+        );
+        agent.cwd = Some("/tmp/outside-folder".into());
+        let outside = Session {
+            key: "proc:1-1".into(),
+            connector,
+            info: SessionInfo {
+                id: "proc:1-1".into(),
+                name: "outside".into(),
+                created: 0,
+                owned: false,
+                archived: false,
+                cwd: agent.cwd.clone(),
+                caps: Capabilities::read_only(),
+                labels_key: "proc:1-1".into(),
+                followups: Default::default(),
+                followup: None,
+                aside: None,
+            },
+            location: Location::Process,
+            agent: Some(agent),
+        };
+        app.set_sessions(HashMap::from([
+            ("tmux:1".to_string(), tmux),
+            ("proc:1-1".to_string(), outside),
+        ]));
+        assert_eq!(
+            folders(&app, Some("tmux:1")).unwrap().0,
+            std::path::PathBuf::from("/tmp/tmux-folder")
+        );
+        assert_eq!(
+            folders(&app, Some("proc:1-1")).unwrap().0,
+            std::path::PathBuf::from("/tmp/outside-folder")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn trusts_forwarding_headers_only_from_loopback() {

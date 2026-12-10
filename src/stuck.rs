@@ -184,7 +184,7 @@ impl Detector {
                 continue;
             };
             live.insert(key.clone());
-            let has_transcript = agent.located.transcript.is_some() && agent.progress != 0;
+            let has_transcript = agent.transcript().is_some() && agent.progress != 0;
             let track = self
                 .tracks
                 .entry(key.clone())
@@ -216,7 +216,7 @@ impl Detector {
         }
         for (key, agent) in outside.iter_mut() {
             live.insert(key.clone());
-            let has_transcript = agent.located.transcript.is_some() && agent.progress != 0;
+            let has_transcript = agent.transcript().is_some() && agent.progress != 0;
             let track = self
                 .tracks
                 .entry(key.clone())

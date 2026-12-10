@@ -11,12 +11,9 @@ use crate::screen::Dialog;
 use crate::store::AutoFix;
 use crate::stuck::{Alert, AlertKind};
 
-/// The session key (`store::session_key`) of the session holding the pane, for its own
-/// notification settings.
-pub fn session_of(panes: &HashMap<String, PaneRec>, pane: &str) -> Option<String> {
-    panes
-        .get(pane)
-        .map(|r| crate::store::session_key(&r.server.name(), &r.info.session_name))
+/// The key a session's own notification settings are kept under.
+pub fn session_of(sessions: &HashMap<String, PaneRec>, session: &str) -> Option<String> {
+    sessions.get(session).map(|r| r.info.labels_key.clone())
 }
 
 /// How long an agent must stay idle after working before it counts as stopped, so a pause
@@ -69,8 +66,8 @@ impl Watch {
                 let agent = rec.agent.as_ref()?;
                 Some(Snap {
                     key,
-                    title: &rec.info.session_name,
-                    agent: agent.plugin.id(),
+                    title: &rec.info.name,
+                    agent: agent.harness.as_str(),
                     state: agent.state,
                     reply: agent.reply.as_deref(),
                     preview: agent.preview.as_deref(),

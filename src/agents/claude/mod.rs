@@ -325,7 +325,9 @@ impl Claude {
                 continue;
             };
             let sub = Subagent {
-                transcript: dir.join(format!("agent-{id}.jsonl")),
+                conversation: crate::connector::ConversationRef::File(
+                    dir.join(format!("agent-{id}.jsonl")),
+                ),
                 id,
                 kind: str_field(&meta, "agentType").unwrap_or("agent").to_string(),
                 description: str_field(&meta, "description").unwrap_or("").to_string(),

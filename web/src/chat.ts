@@ -360,6 +360,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     ctxText,
     h("span", { class: "ctx-bar" }, ctxFill),
   );
+  const terminalLink = h("a", {
+    class: "icon",
+    title: "Terminal",
+    href: `#/term/${pane}`,
+  }, "⌨");
   const header = h(
     "header",
     null,
@@ -367,7 +372,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     titles,
     ctxBtn,
     h("button", { class: "icon", title: "Session: settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
-    outside ? null : h("a", { class: "icon", title: "Terminal", href: `#/term/${pane}` }, "⌨"),
+    outside ? null : terminalLink,
   );
 
   /** The chat title's popup: the session's name, its model, and the project folder Follow-ups
@@ -377,6 +382,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const sessionKey = meta.session_key;
     const followups =
       sessionKey && meta.followups ? sessionFollowups(sessionKey, meta.followups) : null;
+    const canRename = meta.caps?.rename !== false;
+    const canModel = meta.caps?.model !== false;
     const name = h("input", {
       type: "text",
       value: meta.session,
@@ -384,6 +391,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       autocorrect: "off",
       spellcheck: "false",
       autofocus: true,
+      disabled: !canRename,
     }) as HTMLInputElement;
     const modelValue = h(
       "span",
@@ -418,13 +426,15 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           onsubmit: (e: Event) => {
             e.preventDefault();
             const current = meta?.session;
-            if (!current) return;
+            if (!current || !canRename) return;
             close().then(() => renameSessionTo(pane, current, name.value));
           },
         },
         h("h2", null, "Session"),
         h("label", null, "Session name", clearable(name)),
-        h("label", null, "Model", h("div", { class: "model-picker" }, modelButton)),
+        canModel
+          ? h("label", null, "Model", h("div", { class: "model-picker" }, modelButton))
+          : null,
         project ? h("label", null, "Project folder", project.input, project.box) : null,
         followups
           ? h("p", { class: "hint" }, PROJECT_FOLDER_HINT)
@@ -433,7 +443,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           "div",
           { class: "sheet-actions" },
           h("button", { type: "button", onclick: () => close() }, "Cancel"),
-          h("button", { type: "submit", class: "primary" }, "Save"),
+          canRename ? h("button", { type: "submit", class: "primary" }, "Save") : null,
         ),
       ),
     );
@@ -976,7 +986,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** A reply's footer: its asides, and asking about or sharing it. */
   function renderReplyFoot(r: Reply) {
     const asides = asidesOf(r);
-    const canAside = meta?.source === "transcript" && !meta.aside;
+    const canAside = meta?.caps?.asides !== false && meta?.source === "transcript" && !meta.aside;
     const key = JSON.stringify([asides, canAside]);
     if (r.foot && key === r.key) return;
     r.key = key;
@@ -1475,6 +1485,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
     const stateChanged = meta?.state !== m.state;
     meta = m;
+    terminalLink.hidden = !(m.caps?.terminal ?? !m.outside);
     if (stateChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {
       viewKey = m.session_key;

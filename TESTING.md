@@ -20,6 +20,17 @@ agents, so no test costs money or touches the user's agents.
   installs tmux on the macOS runner and uses no secrets beyond GitHub's own token for publishing a
   release.
 
+## Connectors
+
+- `cargo test` covers the connector contract without a network: the registry has tmux, a tmux
+  session carries its server/pane and full capabilities, and a fake hosted session appears in the
+  same tree and label group as tmux sessions, with its connector, `caps`, harness and conversation
+  source. The hosted fixture has no terminal or screen, so the page can hide those actions.
+- A session's `caps` narrow its connector's defaults: an agent outside tmux is read only (no
+  prompt, answer, terminal or notifications), and the tree keeps it in the outside list.
+- A hosted session has no local file folder: `/file`, `/render`, `Look` and completion cannot fall
+  back to the server's home. tmux and outside sessions keep their folders.
+
 ## Home page and sessions
 
 - Main page: agents appear, change state, and leave; subagents appear and finish. Each lands in its

@@ -38,6 +38,34 @@ export interface AgentAlert {
   detail: string;
 }
 
+/** What a session can do. The page uses this instead of knowing its connector. */
+export interface Capabilities {
+  start: boolean;
+  prompt: boolean;
+  steer: boolean;
+  answer: boolean;
+  interrupt: boolean;
+  close: boolean;
+  rename: boolean;
+  archive: boolean;
+  labels: boolean;
+  terminal: boolean;
+  screen: boolean;
+  files: boolean;
+  asides: boolean;
+  tasks: boolean;
+  model: boolean;
+  followups: boolean;
+  notify: boolean;
+}
+
+/** A place agents run, such as tmux or a hosted agent platform. */
+export interface Connector {
+  id: string;
+  title: string;
+  capabilities: Capabilities;
+}
+
 export interface Agent {
   kind: string;
   title: string | null;
@@ -84,6 +112,10 @@ export interface Subprocess {
 
 export interface Pane {
   key: string;
+  /** The connector that owns the session. */
+  connector: string;
+  /** What this session can do; a read-only session narrows its connector's defaults. */
+  caps: Capabilities;
   index: number;
   cmd: string;
   cwd: string;
@@ -188,7 +220,9 @@ export interface FollowupRun {
 
 export interface Session {
   name: string;
-  /** The key its labels, pins and per-device settings are kept under (`server/session`). */
+  /** The connector that owns the session. */
+  connector: string;
+  /** The key its labels, pins and per-device settings are kept under. */
   key: string;
   owned: boolean;
   /** An aside: shown with the conversation it was forked from, not in the tree. */
@@ -215,6 +249,7 @@ export interface Session {
 
 interface Server {
   name: string;
+  connector: string;
   sessions: Session[];
 }
 
@@ -235,6 +270,8 @@ export interface Tree {
   /** The project folder each label gives sessions when applied, by label. */
   label_projects: Record<string, string>;
   settings: Settings;
+  /** Where agents run, and what each can do. */
+  connectors: Connector[];
   /** Agents outside tmux, which another application runs: mobimux only reads them. */
   outside: OutsideAgent[];
   /** Follow-up runs, newest first. */
@@ -375,6 +412,10 @@ export interface DialogOption {
 export interface ChatMeta {
   t: "chat.meta";
   pane: string;
+  /** The connector that owns the session; null when it is gone. */
+  connector: string | null;
+  /** What the session can do; null when it is gone. */
+  caps: Capabilities | null;
   sub: string | null;
   session: string;
   owned: boolean;

@@ -72,7 +72,8 @@ It works on agents the user started by hand in plain tmux just as well as on one
 
 - **tmux server**: one tmux instance, identified by its socket. A user can have several.
 - **Session, window, pane**: tmux's own units. An agent runs in a pane.
-- **Agent**: a supported coding-agent program running in a pane (Claude Code, pi).
+- **Connector**: where an agent runs and how mobimux reaches it. tmux is the only one today.
+- **Agent**: a supported coding agent, running in a tmux pane today (Claude Code, pi).
 - **Subagent**: a helper an agent starts inside its own process (for example Claude Code's Task
   agents). It has no pane of its own.
 - **Background task**: work an agent left running while it goes on or waits: a shell command, or
@@ -93,6 +94,18 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - **Follow-up defaults**: the reviewer prompts and action options every session starts from.
 - **Follow-up run**: one execution of a session's enabled reviewers and actions: its reviewer
   sessions, their states and replies, and the post-action results.
+
+## Connectors
+
+- Every session belongs to a connector. The tmux connector finds agents in tmux panes and, read
+  only, the user's agent processes outside tmux. A connector finds sessions, reports what each
+  can do, and performs actions on them.
+- What a session can do is explicit: a terminal, a screen, prompts, steering, answers, interrupt,
+  close, rename, archive, labels, files, asides, background tasks, model changes, follow-ups and
+  notifications. tmux sessions have all of them; agents outside tmux have only reading their
+  conversation and files. The page offers only what the session supports.
+- A session's labels, pins and per-session settings belong to the session, not to tmux, so a
+  connector's sessions can sit in the same lists and label groups as tmux sessions.
 
 ## Text size and zoom
 
@@ -1573,7 +1586,8 @@ From the drawer: the devices connected to mobimux, now and lately.
 - More viewers in mobimux itself (PDF, video and others open in the browser for now).
 - One command that installs mobimux and sets it up to start with the machine.
 - More agent programs (Codex, OpenCode, Gemini, and others).
-- Agents on other machines (over SSH).
+- Connectors for hosted agent platforms (such as OpenAI's Agents API and Claude Managed Agents),
+  and agents on other machines (over SSH).
 
 ## Non-goals
 

@@ -122,13 +122,13 @@ fn deliver(app: &Arc<App>, event: BellEvent) {
     let panes = app.panes();
     let mut found = None;
     for rec in panes.values() {
-        if rec.server.socket != event.server || rec.info.session_id != event.session {
+        if rec.tmux_pane().server.socket != event.server || rec.info.id != event.session {
             continue;
         }
         if rec.agent.is_some() {
             return;
         }
-        if rec.info.pane_id == event.pane {
+        if rec.tmux_pane().pane.pane_id == event.pane {
             found = Some(rec.clone());
             break;
         }
@@ -137,12 +137,12 @@ fn deliver(app: &Arc<App>, event: BellEvent) {
     let Some(rec) = found else {
         return;
     };
-    let session = session_key(&rec.server.name(), &rec.info.session_name);
+    let session = session_key(&rec.tmux_pane().server.name(), &rec.info.name);
     push.notify(
         Note {
             kind: Kind::Bell,
-            pane: pane_key(&rec.server, &rec.info.pane_id),
-            title: rec.info.session_name.clone(),
+            pane: pane_key(&rec.tmux_pane().server, &rec.tmux_pane().pane.pane_id),
+            title: rec.info.name.clone(),
             body: "Terminal bell".into(),
             agent: "shell".into(),
             repeats_reply: false,
@@ -162,8 +162,8 @@ pub async fn sync_hooks(app: &Arc<App>) {
     let mut sessions: HashMap<(PathBuf, String), (String, bool)> = HashMap::new();
     for rec in panes.values() {
         let entry = sessions
-            .entry((rec.server.socket.clone(), rec.info.session_id.clone()))
-            .or_insert_with(|| (rec.info.session_name.clone(), true));
+            .entry((rec.tmux_pane().server.socket.clone(), rec.info.id.clone()))
+            .or_insert_with(|| (rec.info.name.clone(), true));
         entry.1 &= rec.agent.is_none();
     }
     let Some(exe) = std::env::current_exe().ok() else {

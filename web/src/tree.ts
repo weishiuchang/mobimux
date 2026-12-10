@@ -421,6 +421,8 @@ export function treeView(root: HTMLElement): () => void {
     return { el: h("button", { class: `select-act${cls ? ` ${cls}` : ""}`, onclick: run }, icon, text), text };
   };
   const pinAct = selAct(pinIcon(), "Pin", () => toggleSelected("pin"));
+  const followUpAct = selAct(followupsIcon(), "Follow-up", () => followupsSelected());
+  const endAct = selAct(crossIcon(), "End", () => endSelected(), "end");
   const selBar = h(
     "header",
     { class: "select-bar", hidden: true },
@@ -428,8 +430,8 @@ export function treeView(root: HTMLElement): () => void {
     selCount,
     selAct(tagIcon(), "Label", () => labelSelected()).el,
     pinAct.el,
-    selAct(followupsIcon(), "Follow-up", () => followupsSelected()).el,
-    selAct(crossIcon(), "End", () => endSelected(), "end").el,
+    followUpAct.el,
+    endAct.el,
     h("button", { class: "icon", title: "More", "aria-label": "More", onclick: () => selectMenu() }, "⋯"),
   );
   root.append(header, selBar, bar, controls, body, fab);
@@ -634,6 +636,8 @@ export function treeView(root: HTMLElement): () => void {
       selCount.textContent = String(c.length);
       selCount.setAttribute("aria-label", `${c.length} selected`);
       pinAct.text.textContent = c.every((x) => x.session.pinned) ? "Unpin" : "Pin";
+      followUpAct.el.hidden = !c.every((x) => x.pane.caps?.followups !== false);
+      endAct.el.hidden = !c.every((x) => x.pane.caps?.close !== false);
     }
   }
 
@@ -775,7 +779,9 @@ export function treeView(root: HTMLElement): () => void {
   function followupsSelected() {
     const targets = chosen().flatMap(({ session }) => {
       if (session.reviewer) return [];
-      const pane = session.windows.flatMap((w) => w.panes).find((p) => p.agent);
+      const pane = session.windows
+        .flatMap((w) => w.panes)
+        .find((p) => p.agent && p.caps?.followups !== false);
       return pane ? [{ pane, session }] : [];
     });
     if (!targets.length) return toast("None of the selected sessions runs an agent", "error");
@@ -796,21 +802,33 @@ export function treeView(root: HTMLElement): () => void {
           showSelection();
         },
       },
-      {
-        label: c.every((x) => x.session.archived) ? "Unarchive" : "Archive",
-        run: () => toggleSelected("archive"),
-      },
+      ...(c.every((x) => x.pane.caps?.archive !== false)
+        ? [{
+            label: c.every((x) => x.session.archived) ? "Unarchive" : "Archive",
+            run: () => toggleSelected("archive"),
+          }]
+        : []),
       ...(agents.length
         ? [
-            { label: "Send a prompt…", run: () => promptSelected() },
-            ...(agents.some((a) => a.pane.agent.reload) ? [{ label: "Reload harness…", run: () => reloadSelected() }] : []),
+            ...(c.every((x) => x.pane.caps?.prompt !== false)
+              ? [{ label: "Send a prompt…", run: () => promptSelected() }]
+              : []),
+            ...(agents.some((a) => a.pane.agent.reload)
+              ? [{ label: "Reload harness…", run: () => reloadSelected() }]
+              : []),
           ]
         : []),
       ...(one
         ? [
-            { label: "Rename session", run: () => void endSelect().then(() => renameSession(one.pane.key, one.session.name)) },
-            { label: "Copy folder path", run: () => copyText(one.pane.cwd, "Folder path copied") },
-            { label: "Continue on the computer", run: () => continueOnComputer(one.pane.key) },
+            ...(one.pane.caps?.rename !== false
+              ? [{ label: "Rename session", run: () => void endSelect().then(() => renameSession(one.pane.key, one.session.name)) }]
+              : []),
+            ...(one.pane.caps?.files !== false
+              ? [{ label: "Copy folder path", run: () => copyText(one.pane.cwd, "Folder path copied") }]
+              : []),
+            ...(one.pane.caps?.terminal !== false
+              ? [{ label: "Continue on the computer", run: () => continueOnComputer(one.pane.key) }]
+              : []),
           ]
         : []),
     ]);
@@ -1040,18 +1058,31 @@ export function treeView(root: HTMLElement): () => void {
 
   /** The menu of a row, for a right click. */
   function rowMenu(pane: Pane, session: Session) {
+    const caps = pane.caps;
     menuSheet(session.name, [
       { label: "Select", run: () => select(pane.key) },
       { label: session.pinned ? "Unpin" : "Pin to the top", run: () => conn.send({ t: "pin", pane: pane.key, on: !session.pinned }) },
-      { label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) },
-      { label: "Rename session", run: () => renameSession(pane.key, session.name) },
-      { label: "Labels…", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) },
-      ...(pane.agent && !session.reviewer
+      ...(caps?.archive !== false
+        ? [{ label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) }]
+        : []),
+      ...(caps?.rename !== false
+        ? [{ label: "Rename session", run: () => renameSession(pane.key, session.name) }]
+        : []),
+      ...(caps?.labels !== false
+        ? [{ label: "Labels…", run: () => pickLabels([{ pane: pane.key, session }], latest?.labels ?? []) }]
+        : []),
+      ...(pane.agent && !session.reviewer && caps?.followups !== false
         ? [{ label: "Follow-ups…", run: () => openFollowups(pane, session) }]
         : []),
-      { label: "Copy folder path", run: () => copyText(pane.cwd, "Folder path copied") },
-      { label: "Continue on the computer", run: () => continueOnComputer(pane.key) },
-      { label: "End session", danger: true, run: () => endSessions([{ pane, session }]) },
+      ...(caps?.files !== false
+        ? [{ label: "Copy folder path", run: () => copyText(pane.cwd, "Folder path copied") }]
+        : []),
+      ...(caps?.terminal !== false
+        ? [{ label: "Continue on the computer", run: () => continueOnComputer(pane.key) }]
+        : []),
+      ...(caps?.close !== false
+        ? [{ label: "End session", danger: true, run: () => endSessions([{ pane, session }]) }]
+        : []),
     ]);
   }
 
@@ -1096,8 +1127,9 @@ export function treeView(root: HTMLElement): () => void {
     const subprocesses = session.windows
       .flatMap((w) => w.panes)
       .reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0);
+    const caps = pane.caps;
     const actions = [
-      ...(pane.agent
+      ...(pane.agent && caps?.model !== false
         ? [
             {
               label: "Model",
@@ -1107,7 +1139,7 @@ export function treeView(root: HTMLElement): () => void {
             },
           ]
         : []),
-      ...(agents || subprocesses
+      ...((agents || subprocesses) && caps?.tasks !== false
         ? [
             {
               label: "End subs",
@@ -1116,15 +1148,19 @@ export function treeView(root: HTMLElement): () => void {
               run: () => endSubprocesses(pane, session, agents, subprocesses),
             },
           ]
-        : [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }]),
+        : caps?.close !== false
+          ? [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }]
+          : []),
     ];
     const rightActions = session.reviewer
       ? []
       : [
-          ...(pane.agent
+          ...(pane.agent && caps?.followups !== false
             ? [{ label: "Follow-up", icon: followupsIcon(), kind: "new", run: () => openFollowups(pane, session) }]
             : []),
-          { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
+          ...(caps?.rename !== false
+            ? [{ label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) }]
+            : []),
         ];
     return swipeRow(pane.key, row, {
       name: session.name,

@@ -7,6 +7,8 @@ mod auth;
 mod bell;
 mod channel;
 mod complete;
+#[path = "connectors/mod.rs"]
+mod connector;
 mod devices;
 mod files;
 mod followups;

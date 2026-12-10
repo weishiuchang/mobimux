@@ -32,7 +32,11 @@ fn resolve_project_dir(rec: &PaneRec, typed: &str) -> Option<PathBuf> {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    crate::files::resolve(Path::new(&rec.info.path), home.as_deref(), typed)
+    crate::files::resolve(
+        Path::new(&rec.tmux_pane().pane.path),
+        home.as_deref(),
+        typed,
+    )
 }
 
 pub(crate) fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
@@ -41,7 +45,7 @@ pub(crate) fn configured_project_dir(rec: &PaneRec) -> Option<PathBuf> {
 
 /// Where this session's reviewers and actions run: its project folder, or its current folder.
 pub(crate) fn project_dir(rec: &PaneRec) -> PathBuf {
-    configured_project_dir(rec).unwrap_or_else(|| PathBuf::from(&rec.info.path))
+    configured_project_dir(rec).unwrap_or_else(|| PathBuf::from(&rec.tmux_pane().pane.path))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,8 +541,9 @@ pub async fn save_session(app: &Arc<App>, pane: &str, config: SessionFollowups) 
         );
     }
     let value = serde_json::to_string(&config)?;
-    rec.server
-        .set_session_option(&rec.info.session_id, tmux::FOLLOWUPS_OPTION, &value)
+    rec.tmux_pane()
+        .server
+        .set_session_option(&rec.info.id, tmux::FOLLOWUPS_OPTION, &value)
         .await?;
     let needs_baseline = any_enabled
         && !config.project_dir.trim().is_empty()
@@ -595,7 +600,7 @@ pub async fn run_now(app: &Arc<App>, pane: &str) -> Result<()> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .runs
-        .active_for_parent(&rec.server.name(), &rec.info.session_id)
+        .active_for_parent(&rec.tmux_pane().server.name(), &rec.info.id)
     {
         bail!("A follow-up is already running for this session");
     }
@@ -638,7 +643,7 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .runs
-        .active_for_parent(&rec.server.name(), &rec.info.session_id)
+        .active_for_parent(&rec.tmux_pane().server.name(), &rec.info.id)
     {
         return Ok(());
     }
@@ -672,7 +677,7 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                let wanted = format!("{}-{}-{}-{}", rec.info.session_name, r.name, i, run_id);
+                let wanted = format!("{}-{}-{}-{}", rec.info.name, r.name, i, run_id);
                 actions::session_name(&wanted, "", Path::new(""))
             })
             .collect::<Vec<_>>();
@@ -680,13 +685,13 @@ async fn start_run(app: &Arc<App>, trigger: Trigger, manual: bool) -> Result<()>
     };
     let run = Run {
         id: run_id.clone(),
-        parent: crate::store::session_key(&rec.server.name(), &rec.info.session_name),
-        parent_name: rec.info.session_name.clone(),
-        parent_agent: agent.plugin.id().to_string(),
+        parent: crate::store::session_key(&rec.tmux_pane().server.name(), &rec.info.name),
+        parent_name: rec.info.name.clone(),
+        parent_agent: agent.harness.clone(),
         parent_pane: trigger.pane.clone(),
         cwd: cwd.to_string_lossy().into_owned(),
-        server: rec.server.name(),
-        parent_session_id: rec.info.session_id.clone(),
+        server: rec.tmux_pane().server.name(),
+        parent_session_id: rec.info.id.clone(),
         created: now,
         baseline: current,
         changed_files,
@@ -901,7 +906,7 @@ fn live_reviewers(panes: &HashMap<String, PaneRec>, run: &Run) -> Vec<LiveReview
     let mut reviewers: Vec<_> = panes
         .iter()
         .filter_map(|(pane, rec)| {
-            if rec.server.name() != run.server {
+            if rec.tmux_pane().server.name() != run.server {
                 return None;
             }
             let info = rec.info.followup.as_ref()?;
@@ -910,7 +915,7 @@ fn live_reviewers(panes: &HashMap<String, PaneRec>, run: &Run) -> Vec<LiveReview
             }
             // Reviewers belong to the project they were started in, not just the session.
             let reviewer_cwd = if info.cwd.is_empty() {
-                rec.info.path.as_str()
+                rec.tmux_pane().pane.path.as_str()
             } else {
                 info.cwd.as_str()
             };
@@ -921,12 +926,12 @@ fn live_reviewers(panes: &HashMap<String, PaneRec>, run: &Run) -> Vec<LiveReview
             Some(LiveReviewer {
                 name: info.name.clone(),
                 agent: agent
-                    .map(|a| a.plugin.id().to_string())
+                    .map(|a| a.harness.clone())
                     .unwrap_or_else(|| "unknown".into()),
-                session: rec.info.session_name.clone(),
+                session: rec.info.name.clone(),
                 pane: pane.clone(),
                 state: agent.map(|a| a.state),
-                transcript: agent.and_then(|a| a.located.transcript.clone()),
+                transcript: agent.and_then(|a| a.transcript().map(|p| p.to_path_buf())),
             })
         })
         .collect();
@@ -1655,13 +1660,15 @@ async fn run_actions(app: &Arc<App>, run: &Run, all_ok: bool) -> Vec<ActionResul
 
 fn find_parent(app: &App, run: &Run) -> Option<PaneRec> {
     if let Some(rec) = app.pane(&run.parent_pane)
-        && rec.info.session_id == run.parent_session_id
+        && rec.info.id == run.parent_session_id
     {
         return Some(rec);
     }
     app.panes()
         .values()
-        .find(|rec| rec.server.name() == run.server && rec.info.session_id == run.parent_session_id)
+        .find(|rec| {
+            rec.tmux_pane().server.name() == run.server && rec.info.id == run.parent_session_id
+        })
         .cloned()
 }
 
@@ -1710,7 +1717,6 @@ fn utc_date(unix: u64) -> String {
 mod tests {
     use super::*;
     use crate::agents::{Located, registry};
-    use crate::monitor::AgentRec;
     use crate::store::{FollowupActions, Reviewer, ReviewerOverride, SessionActions};
     use crate::tmux::PaneInfo;
 
@@ -1750,11 +1756,22 @@ mod tests {
         followups: SessionFollowups,
         reviewer: bool,
     ) -> PaneRec {
-        PaneRec {
-            server: Server {
+        let connector: Arc<dyn crate::connector::Connector> =
+            Arc::new(crate::connector::Tmux::new());
+        let mut agent = crate::connector::Agent::local(
+            registry()[0].clone(),
+            (1, 1),
+            Located::default(),
+            state,
+        );
+        agent.failed = failed.map(str::to_string);
+        crate::connector::tmux::session(
+            connector,
+            "default:1".into(),
+            Server {
                 socket: "/tmp/tmux-test/default".into(),
             },
-            info: PaneInfo {
+            PaneInfo {
                 session_name: "api".into(),
                 session_id: "$1".into(),
                 owned: true,
@@ -1782,30 +1799,8 @@ mod tests {
                     cwd: "/tmp".into(),
                 }),
             },
-            agent: Some(AgentRec {
-                plugin: registry()[0].clone(),
-                process: (1, 1),
-                located: Located::default(),
-                state,
-                dialog: None,
-                preview: None,
-                thinking: None,
-                reply: None,
-                failed: failed.map(str::to_string),
-                footer: Vec::new(),
-                panel: None,
-                cwd: Some("/tmp".into()),
-                context: None,
-                model: None,
-                provider: None,
-                since: 0,
-                active_since: 0,
-                unread: false,
-                progress: 0,
-                looped: None,
-                alert: None,
-            }),
-        }
+            Some(agent),
+        )
     }
 
     fn tracked(id: &str, pane: Option<&str>, state: ReviewerState) -> RunReviewer {
@@ -1871,12 +1866,15 @@ mod tests {
         state: State,
     ) -> PaneRec {
         let mut rec = pane(state, None, SessionFollowups::default(), true);
-        rec.info.session_name = session_name.into();
+        rec.info.name = session_name.into();
         let info = rec.info.followup.as_mut().unwrap();
         info.name = name.into();
         info.reviewer = name.to_lowercase().replace(' ', "-");
         info.parent = "$1".into();
-        rec.agent.as_mut().unwrap().located.transcript = transcript.map(PathBuf::from);
+        rec.agent.as_mut().unwrap().conversation = transcript
+            .map_or(crate::connector::ConversationRef::None, |p| {
+                crate::connector::ConversationRef::File(PathBuf::from(p))
+            });
         rec
     }
 
@@ -2173,11 +2171,8 @@ mod tests {
             timeout_secs: 1,
         });
         let mut rec = pane(State::Idle, None, followups, false);
-        rec.info.path = session_folder.to_string_lossy().into_owned();
-        app.set_panes(
-            HashMap::from([("default:1".to_string(), rec)]),
-            HashMap::new(),
-        );
+        rec.tmux_pane_mut().pane.path = session_folder.to_string_lossy().into_owned();
+        app.set_sessions(HashMap::from([("default:1".to_string(), rec)]));
 
         start_run(
             &app,
@@ -2207,7 +2202,7 @@ mod tests {
     #[test]
     fn project_dir_defaults_to_the_session_folder_and_honours_an_override() {
         let mut rec = pane(State::Idle, None, session(false), false);
-        rec.info.path = "/tmp/session".into();
+        rec.tmux_pane_mut().pane.path = "/tmp/session".into();
         rec.info.followups.project_dir = String::new();
         assert_eq!(project_dir(&rec), PathBuf::from("/tmp/session"));
         rec.info.followups.project_dir = "/tmp/project".into();
@@ -2360,16 +2355,16 @@ mod tests {
         engine.runs.saved.runs.push(run);
         let mut working = agent_at(State::Working, None, true);
         working.info.followup.as_mut().unwrap().parent = "$1".into();
-        working.agent.as_mut().unwrap().located.transcript =
-            Some(PathBuf::from("/tmp/reviewer.jsonl"));
+        working.agent.as_mut().unwrap().conversation =
+            crate::connector::ConversationRef::File(PathBuf::from("/tmp/reviewer.jsonl"));
         let mut panes = HashMap::from([("default:reviewer".to_string(), working)]);
         let (steps, _) = update_states(&mut engine, &panes, 11);
         assert!(steps.is_empty());
 
         let mut idle = agent_at(State::Idle, Some("fix src/lib.rs"), true);
         idle.info.followup.as_mut().unwrap().parent = "$1".into();
-        idle.agent.as_mut().unwrap().located.transcript =
-            Some(PathBuf::from("/tmp/reviewer.jsonl"));
+        idle.agent.as_mut().unwrap().conversation =
+            crate::connector::ConversationRef::File(PathBuf::from("/tmp/reviewer.jsonl"));
         panes.insert("default:reviewer".into(), idle);
         let (steps, _) = update_states(&mut engine, &panes, 12);
         assert_eq!(steps, [RunStep::StartAi("f-test".into())]);

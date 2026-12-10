@@ -13,56 +13,10 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
-use serde::Serialize;
-
 use crate::procs::Proc;
 use crate::screen::{Dialog, DialogInput, Key};
 
-/// A helper agent started inside an agent's process.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Subagent {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-    pub done: bool,
-    /// The tool call that started it, so chat can show it in place.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_id: Option<String>,
-    #[serde(skip)]
-    pub transcript: PathBuf,
-}
-
-/// Work an agent left running in the background, a shell command or a watch on one, as its records
-/// tell it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Task {
-    pub id: String,
-    /// `shell` or `monitor`.
-    pub kind: &'static str,
-    pub description: String,
-    /// The tool call that started it, so chat can show it in place.
-    pub tool_use_id: String,
-    /// When it started, in seconds since the epoch.
-    pub started: u64,
-    /// How it ended (`completed`, `failed`, `killed`, `stopped`, `expired`, `timed out`, or
-    /// `gone`: its agent's process is a later one); None while it runs.
-    pub ended: Option<String>,
-    /// What it said last: a watch's latest event, or how it ended.
-    pub latest: Option<String>,
-    /// How many events it reported.
-    pub events: u32,
-    /// What it runs, which finds its process.
-    #[serde(skip)]
-    pub command: String,
-}
-
-/// What the agent itself reports about whether it is busy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reported {
-    Working,
-    Idle,
-    Asking,
-}
+pub use crate::connector::{Reported, Subagent, Task};
 
 /// Where an agent's conversation is, when the plugin can tell for certain.
 #[derive(Clone, Debug, Default)]

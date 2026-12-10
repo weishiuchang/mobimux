@@ -1,4 +1,4 @@
-//! Things a browser asks mobimux to do to a pane or a session.
+//! Things a browser asks mobimux to do to a session, through its connector.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::agents::AgentPlugin;
 use crate::app::App;
+use crate::connector::{Session, StartRequest};
 use crate::monitor::{PaneRec, State, pane_key, reply_mark};
 use crate::procs::{self, ProcTable};
 use crate::screen::{self, DialogInput, Key};
@@ -26,6 +27,11 @@ const SUBMIT_CHECKS: &[u64] = &[1500, 3000, 6000, 12000, 25000];
 
 fn pane(app: &App, key: &str) -> Result<PaneRec> {
     app.pane(key).ok_or_else(|| anyhow!("That pane is gone"))
+}
+
+fn session(app: &App, key: &str) -> Result<Session> {
+    app.session(key)
+        .ok_or_else(|| anyhow!("That session is gone"))
 }
 
 /// How many prompts per browser the ledger remembers.
@@ -95,10 +101,13 @@ pub async fn fix_alert(app: &Arc<App>, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sends a prompt to an agent: pasted as one piece, then Enter. Returns false when this
-/// browser already sent it, or took it back (same sequence number).
+/// Sends a prompt to an agent through its connector. Returns false when this browser already
+/// sent it, or took it back (same sequence number).
 pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &str) -> Result<bool> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
+    if !rec.caps().prompt {
+        bail!("This session cannot be sent prompts from mobimux");
+    }
     let text = text.trim_end_matches(['\r', '\n']);
     if text.trim().is_empty() {
         bail!("Nothing to send");
@@ -111,62 +120,80 @@ pub async fn prompt(app: &Arc<App>, key: &str, client: &str, seq: u64, text: &st
     if settled.is_some() {
         return Ok(false);
     }
-    // A command may print what its agent keeps nowhere: the screen before it, to tell.
-    let before = crate::printed::before(&rec, text).await;
-    if text.starts_with('/') {
-        tracing::info!(
-            key,
-            command = text,
-            watched = before.is_some(),
-            "typing a command"
-        );
-    }
-    let sent = async {
-        rec.server.paste(&rec.info.pane_id, text).await?;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        rec.server.send_keys(&rec.info.pane_id, &["Enter"]).await
-    }
-    .await;
-    if let Err(e) = sent {
+    if let Err(e) = rec.connector.prompt(app, &rec, text).await {
         app.prompts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .forget(client, seq);
         return Err(e);
     }
+    Ok(true)
+}
+
+/// The tmux connector's delivery: one bracketed paste, then Enter, and a check that the agent
+/// took it. A command may print what its agent keeps nowhere: the screen before it, to tell.
+pub(crate) async fn prompt_tmux(app: &Arc<App>, rec: &Session, text: &str) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    let before = crate::printed::before(rec, text).await;
+    if text.starts_with('/') {
+        tracing::info!(
+            key = rec.key,
+            command = text,
+            watched = before.is_some(),
+            "typing a command"
+        );
+    }
+    tmux.server.paste(&tmux.pane.pane_id, text).await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    tmux.server
+        .send_keys(&tmux.pane.pane_id, &["Enter"])
+        .await?;
     if let Some(before) = before {
         tokio::spawn(crate::printed::watch(
             app.clone(),
-            key.to_string(),
+            rec.key.clone(),
             rec.clone(),
             text.to_string(),
             before,
         ));
     }
-    if let Some(agent) = rec.agent {
+    if let Some(plugin) = rec.agent.as_ref().and_then(|a| a.plugin.clone()) {
         tokio::spawn(confirm_submit(
-            agent.plugin,
-            rec.server,
-            rec.info.pane_id,
+            plugin,
+            tmux.server.clone(),
+            tmux.pane.pane_id.clone(),
             text.to_string(),
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
-/// Sees through a prompt sent to the agent in pane `key` before mobimux restarted: Enter again if
-/// it still sits in the input box, as after any prompt.
-pub fn finish_prompt(app: &App, key: &str, text: &str) {
-    let Some(rec) = app.pane(key) else {
+/// Sees through a prompt sent to the agent in `key` before mobimux restarted. A tmux agent gets
+/// Enter again if the prompt still sits in its input box; a hosted session is sent the prompt
+/// again through its connector.
+pub fn finish_prompt(app: &Arc<App>, key: &str, text: &str) {
+    let Some(rec) = app.session(key) else {
         return;
     };
-    if let Some(agent) = rec.agent {
-        tokio::spawn(confirm_submit(
-            agent.plugin,
-            rec.server,
-            rec.info.pane_id,
-            text.to_string(),
-        ));
+    if let Some(tmux) = rec.tmux() {
+        if let Some(plugin) = rec.agent.as_ref().and_then(|a| a.plugin.clone()) {
+            tokio::spawn(confirm_submit(
+                plugin,
+                tmux.server.clone(),
+                tmux.pane.pane_id.clone(),
+                text.to_string(),
+            ));
+        }
+        return;
+    }
+    if rec.caps().prompt {
+        let app = app.clone();
+        let text = text.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = rec.connector.prompt(&app, &rec, &text).await {
+                tracing::warn!(key = rec.key, "finishing a queued prompt: {e:#}");
+            }
+        });
     }
 }
 
@@ -202,15 +229,29 @@ async fn confirm_submit(plugin: Arc<dyn AgentPlugin>, server: Server, pane: Stri
     }
 }
 
-/// Gives `input` to the dialog on screen, if the same dialog is still there and offers it.
+/// Gives `input` to the question the session is waiting on, through its connector.
 pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str) -> Result<()> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
+    if !rec.caps().answer {
+        bail!("This session's questions are answered where it runs");
+    }
+    rec.connector.answer(app, &rec, input, sig).await
+}
+
+/// The tmux connector's answer: check the same dialog is still on screen, then press its keys.
+pub(crate) async fn answer_tmux<'a>(
+    app: &Arc<App>,
+    rec: &Session,
+    input: DialogInput<'a>,
+    sig: &str,
+) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
     let plugin = rec
         .agent
         .as_ref()
-        .map(|a| a.plugin.clone())
+        .and_then(|a| a.plugin.clone())
         .context("No agent runs in that pane")?;
-    let text = rec.server.screen_text(&rec.info.pane_id).await?;
+    let text = tmux.server.screen_text(&tmux.pane.pane_id).await?;
     let Some(d) = plugin.dialog(&text).filter(|d| d.sig == sig) else {
         bail!("That question is no longer on screen; nothing was sent");
     };
@@ -230,10 +271,10 @@ pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str
             tokio::time::sleep(KEY_GAP).await;
         }
         match k {
-            Key::Text(t) => rec.server.send_literal(&rec.info.pane_id, t).await?,
+            Key::Text(t) => tmux.server.send_literal(&tmux.pane.pane_id, t).await?,
             Key::Named(name, times) => {
-                rec.server
-                    .send_key_times(&rec.info.pane_id, name, *times)
+                tmux.server
+                    .send_key_times(&tmux.pane.pane_id, name, *times)
                     .await?
             }
         }
@@ -255,22 +296,30 @@ const STOP_WAIT: Duration = Duration::from_secs(8);
 /// How often to look while waiting.
 const LOOK_EVERY: Duration = Duration::from_millis(100);
 
-/// Interrupts the agent's turn, as Esc does in the agent: only while it works, and once however
-/// often it is asked. A press while an interrupt is under way, until mobimux sees the agent stop,
-/// does nothing; so does one while it is not working, where Esc would mean something else (two
-/// open Claude Code's Rewind menu). In a vim-style insert mode it leaves the mode first, then
-/// enters it again.
+/// Interrupts the agent's turn through its connector.
 pub async fn interrupt(app: &Arc<App>, key: &str) -> Result<()> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
+    if !rec.caps().interrupt {
+        bail!("This session cannot be interrupted from mobimux");
+    }
+    rec.connector.interrupt(app, &rec).await
+}
+
+/// The tmux connector's interrupt: Esc, leaving vim insert mode first when the plugin says so.
+pub(crate) async fn interrupt_tmux(app: &Arc<App>, rec: &Session) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
     let agent = rec.agent.as_ref().context("No agent runs in that pane")?;
     if agent.state != State::Working {
         return Ok(());
     }
-    let Some(_claim) = Interrupting::claim(app, key) else {
+    let Some(_claim) = Interrupting::claim(app, &rec.key) else {
         return Ok(());
     };
-    let plugin = &agent.plugin;
-    let (server, pane_id) = (&rec.server, rec.info.pane_id.as_str());
+    let plugin = agent
+        .plugin
+        .as_ref()
+        .context("No agent runs in that pane")?;
+    let (server, pane_id) = (&tmux.server, tmux.pane.pane_id.as_str());
     let insert = plugin.insert_mode(&server.screen_text(pane_id).await?);
     if insert {
         server.send_keys(pane_id, &["Escape"]).await?;
@@ -294,7 +343,7 @@ pub async fn interrupt(app: &Arc<App>, key: &str) -> Result<()> {
     }
     let stopped = until(STOP_WAIT, || async {
         app.refresh.notify_one();
-        app.pane(key)
+        app.pane(&rec.key)
             .and_then(|p| p.agent)
             .is_none_or(|a| a.state != State::Working)
     })
@@ -345,13 +394,20 @@ impl Drop for Interrupting<'_> {
     }
 }
 
-/// Stops an agent's background task by ending its process (with what it started), as the
-/// agent's own task stop would. The agent then records how it ended.
+/// Stops an agent's background task through its connector.
 pub async fn stop_task(app: &Arc<App>, key: &str, id: &str) -> Result<()> {
-    let rec = pane(app, key)?;
-    let agent = rec.agent.context("No agent runs in that pane")?;
+    let rec = session(app, key)?;
+    if !rec.caps().tasks {
+        bail!("This session's tasks cannot be stopped from mobimux");
+    }
+    rec.connector.stop_task(app, &rec, id).await
+}
+
+/// The tmux connector's task stop: find the task's process under the agent and end it.
+pub(crate) async fn stop_task_tmux(app: &Arc<App>, rec: &Session, id: &str) -> Result<()> {
+    rec.tmux().context("That session is not in tmux")?;
+    let agent = rec.agent.as_ref().context("No agent runs in that pane")?;
     let task = agent
-        .located
         .tasks
         .iter()
         .find(|t| t.id == id)
@@ -360,7 +416,8 @@ pub async fn stop_task(app: &Arc<App>, key: &str, id: &str) -> Result<()> {
     if task.ended.is_some() {
         bail!("That task has ended already");
     }
-    let (plugin, agent_pid) = (agent.plugin.clone(), agent.process.0);
+    let plugin = agent.plugin.clone().context("No agent runs in that pane")?;
+    let agent_pid = agent.process().context("No agent process")?.0;
     tokio::task::spawn_blocking(move || {
         let table = ProcTable::scan();
         let found = table
@@ -389,8 +446,9 @@ pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {
     if data.is_empty() {
         return Ok(());
     }
-    rec.server
-        .send_bytes(&rec.info.pane_id, data.as_bytes())
+    rec.tmux_pane()
+        .server
+        .send_bytes(&rec.tmux_pane().pane.pane_id, data.as_bytes())
         .await
 }
 
@@ -400,20 +458,27 @@ pub async fn keys(app: &Arc<App>, key: &str, data: &str) -> Result<()> {
 pub async fn clear_terminal(app: &Arc<App>, key: &str) -> Result<()> {
     use std::io::Write;
     let rec = pane(app, key)?;
-    rec.server.clear_history(&rec.info.pane_id).await?;
-    if rec.info.pane_tty.starts_with("/dev/")
+    rec.tmux_pane()
+        .server
+        .clear_history(&rec.tmux_pane().pane.pane_id)
+        .await?;
+    if rec.tmux_pane().pane.pane_tty.starts_with("/dev/")
         && let Ok(mut tty) = std::fs::OpenOptions::new()
             .write(true)
-            .open(&rec.info.pane_tty)
+            .open(&rec.tmux_pane().pane.pane_tty)
     {
         let _ = tty.write_all(b"\x1b[H\x1b[2J\x1b[3J");
     }
-    if rec.agent.is_none() && tmux::at_shell_prompt(&rec.info) {
-        rec.server.send_keys(&rec.info.pane_id, &["C-l"]).await?;
+    if rec.agent.is_none() && tmux::at_shell_prompt(&rec.tmux_pane().pane) {
+        rec.tmux_pane()
+            .server
+            .send_keys(&rec.tmux_pane().pane.pane_id, &["C-l"])
+            .await?;
     }
-    let _ = app
-        .terminal_clears
-        .send(pane_key(&rec.server, &rec.info.pane_id));
+    let _ = app.terminal_clears.send(pane_key(
+        &rec.tmux_pane().server,
+        &rec.tmux_pane().pane.pane_id,
+    ));
     Ok(())
 }
 
@@ -421,13 +486,22 @@ pub async fn clear_terminal(app: &Arc<App>, key: &str) -> Result<()> {
 /// command is in front, so the text goes to the shell and not to a running program.
 pub async fn reset_terminal(app: &Arc<App>, key: &str) -> Result<()> {
     let rec = pane(app, key)?;
-    if rec.agent.is_some() || !tmux::at_shell_prompt(&rec.info) {
+    if rec.agent.is_some() || !tmux::at_shell_prompt(&rec.tmux_pane().pane) {
         bail!("The shell is busy");
     }
-    rec.server.send_keys(&rec.info.pane_id, &["C-c"]).await?;
+    rec.tmux_pane()
+        .server
+        .send_keys(&rec.tmux_pane().pane.pane_id, &["C-c"])
+        .await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    rec.server.send_literal(&rec.info.pane_id, "reset").await?;
-    rec.server.send_keys(&rec.info.pane_id, &["Enter"]).await?;
+    rec.tmux_pane()
+        .server
+        .send_literal(&rec.tmux_pane().pane.pane_id, "reset")
+        .await?;
+    rec.tmux_pane()
+        .server
+        .send_keys(&rec.tmux_pane().pane.pane_id, &["Enter"])
+        .await?;
     Ok(())
 }
 
@@ -458,13 +532,42 @@ pub struct Created {
     pub pane: String,
 }
 
-/// Starts an agent (or a shell) in a new session on the user's default tmux server, with its
-/// labels. Returns the new pane's key.
+/// Starts an agent (or a shell) through the connector that owns its kind of session.
 pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
+    let connector = app
+        .connector("tmux")
+        .context("No connector can start that")?;
+    connector
+        .start(
+            app,
+            StartRequest {
+                agent: s.agent,
+                cwd: Path::new(s.dir),
+                name: s.name,
+                labels: s.labels,
+                prompt: s.prompt,
+                model: Some(s.model).filter(|m| !m.is_empty()),
+            },
+        )
+        .await
+}
+
+/// The tmux connector's start: a new session on the user's default tmux server.
+pub(crate) async fn start_tmux(app: &Arc<App>, request: StartRequest<'_>) -> Result<String> {
     let server = Server {
         socket: tmux::socket_dir(app.uid).join("default"),
     };
-    Ok(create_on(app, &server, s, &[]).await?.pane)
+    let dir = request.cwd.to_string_lossy();
+    let model = request.model.unwrap_or("");
+    let s = Start {
+        agent: request.agent,
+        dir: &dir,
+        name: request.name,
+        labels: request.labels,
+        prompt: request.prompt,
+        model,
+    };
+    Ok(create_on(app, &server, &s, &[]).await?.pane)
 }
 
 /// Starts an agent (or a shell) on `server`, with extra tmux session options. Returns the new
@@ -555,19 +658,20 @@ pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
     let panes: Vec<PaneRec> = all
         .values()
         .filter(|r| {
-            r.server.name() == parent.server.name() && r.info.session_id == parent.info.session_id
+            r.tmux_pane().server.name() == parent.tmux_pane().server.name()
+                && r.info.id == parent.info.id
         })
         .cloned()
         .collect();
     let table = ProcTable::scan();
     let mut roots = Vec::new();
     for rec in &panes {
-        let agent = rec.agent.as_ref().map(|a| a.process.0);
+        let agent = rec.agent.as_ref().and_then(|a| a.process()).map(|p| p.0);
         let mut direct: Vec<u32> = table
-            .subtree(rec.info.pane_pid)
+            .subtree(rec.tmux_pane().pane.pane_pid)
             .into_iter()
             .skip(1)
-            .filter(|p| p.ppid == rec.info.pane_pid)
+            .filter(|p| p.ppid == rec.tmux_pane().pane.pane_pid)
             .map(|p| p.pid)
             .collect();
         if let Some(agent) = agent {
@@ -598,20 +702,27 @@ pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
         let Some(info) = rec.info.followup.as_ref() else {
             continue;
         };
-        if info.parent == parent.info.session_id && rec.server.name() == parent.server.name() {
-            subagents.insert(rec.info.session_id.clone());
+        if info.parent == parent.info.id
+            && rec.tmux_pane().server.name() == parent.tmux_pane().server.name()
+        {
+            subagents.insert(rec.info.id.clone());
         }
     }
     for session_id in subagents {
-        if let Some(rec) = all
-            .values()
-            .find(|r| r.server.name() == parent.server.name() && r.info.session_id == session_id)
-            && rec.server.kill_session(&session_id).await.is_ok()
+        if let Some(rec) = all.values().find(|r| {
+            r.tmux_pane().server.name() == parent.tmux_pane().server.name()
+                && r.info.id == session_id
+        }) && rec
+            .tmux_pane()
+            .server
+            .kill_session(&session_id)
+            .await
+            .is_ok()
         {
             ended += 1;
         }
     }
-    tracing::info!(session = %parent.info.session_name, ended, "ended subprocesses");
+    tracing::info!(session = %parent.info.name, ended, "ended subprocesses");
     app.refresh.notify_one();
     Ok(ended)
 }
@@ -635,25 +746,33 @@ fn check_subprocess(table: &ProcTable, pane_pid: u32, agent: Option<u32>, pid: u
 pub async fn end_process(app: &Arc<App>, key: &str, pid: u32) -> Result<()> {
     let rec = pane(app, key)?;
     let table = ProcTable::scan();
-    let agent = rec.agent.as_ref().map(|a| a.process.0);
-    check_subprocess(&table, rec.info.pane_pid, agent, pid)?;
+    let agent = rec.agent.as_ref().and_then(|a| a.process()).map(|p| p.0);
+    check_subprocess(&table, rec.tmux_pane().pane.pane_pid, agent, pid)?;
     procs::terminate(&table, pid)?;
     tracing::info!(pane = %key, pid, "ended subprocess");
     app.refresh.notify_one();
     Ok(())
 }
 
-/// Archives the session holding the pane (off the home page's list until unarchived), or
-/// unarchives it.
+/// Archives the session (off the home page's list until unarchived), or unarchives it.
 pub async fn archive(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
-    let rec = pane(app, key)?;
-    let session = &rec.info.session_id;
+    let rec = session(app, key)?;
+    if !rec.caps().archive {
+        bail!("This session cannot be archived");
+    }
+    rec.connector.set_archived(app, &rec, on).await
+}
+
+/// The tmux connector's archive: a session option, so it survives mobimux restarts.
+pub(crate) async fn archive_tmux(app: &Arc<App>, rec: &Session, on: bool) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    let session = &tmux.pane.session_id;
     if on {
-        rec.server
+        tmux.server
             .set_session_option(session, tmux::ARCHIVED_OPTION, "1")
             .await?;
     } else {
-        rec.server
+        tmux.server
             .unset_session_option(session, tmux::ARCHIVED_OPTION)
             .await?;
     }
@@ -661,26 +780,46 @@ pub async fn archive(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// Pins the session holding the pane to the top of the home page, or unpins it.
+/// Pins the session to the top of the home page, or unpins it.
 pub fn pin(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
-    let rec = pane(app, key)?;
-    app.store
-        .set_pinned(&session_key(&rec.server.name(), &rec.info.session_name), on)?;
+    let rec = session(app, key)?;
+    if !rec.caps().labels {
+        bail!("This session cannot be pinned");
+    }
+    app.store.set_pinned(&rec.info.labels_key, on)?;
     app.refresh.notify_one();
     Ok(())
 }
 
-/// Ends a session mobimux started.
+/// Ends a session.
 pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
-    let rec = pane(app, key)?;
-    rec.server.kill_session(&rec.info.session_id).await?;
+    let rec = session(app, key)?;
+    if !rec.caps().close {
+        bail!("This session cannot be ended from mobimux");
+    }
+    rec.connector.close(app, &rec).await
+}
+
+/// The tmux connector's close: kill the tmux session.
+pub(crate) async fn close_tmux(app: &Arc<App>, rec: &Session) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    tmux.server.kill_session(&tmux.pane.session_id).await?;
     app.refresh.notify_one();
     Ok(())
 }
 
-/// Renames the session holding the pane, and moves its labels along.
+/// Renames the session, and moves its labels along.
 pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
+    if !rec.caps().rename {
+        bail!("This session cannot be renamed");
+    }
+    rec.connector.rename(app, &rec, name).await
+}
+
+/// The tmux connector's rename, with the same name rules tmux needs.
+pub(crate) async fn rename_tmux(app: &Arc<App>, rec: &Session, name: &str) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 64 {
         bail!("A session name needs 1 to 64 characters");
@@ -688,15 +827,15 @@ pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
     if name.chars().any(|c| c.is_control() || c == ':' || c == '.') {
         bail!("A session name cannot contain a colon, a dot, or control characters");
     }
-    if name == rec.info.session_name {
+    if name == tmux.pane.session_name {
         return Ok(());
     }
-    rec.server
-        .rename_session(&rec.info.session_id, name)
+    tmux.server
+        .rename_session(&tmux.pane.session_id, name)
         .await?;
-    let server = rec.server.name();
+    let server = tmux.server.name();
     let (from, to) = (
-        session_key(&server, &rec.info.session_name),
+        session_key(&server, &tmux.pane.session_name),
         session_key(&server, name),
     );
     app.store.rename_session(&from, &to)?;
@@ -711,8 +850,9 @@ pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
 /// project folder saved moments earlier.
 async fn followups_for(rec: &PaneRec) -> SessionFollowups {
     if let Some(text) = rec
+        .tmux_pane()
         .server
-        .session_option(&rec.info.session_id, tmux::FOLLOWUPS_OPTION)
+        .session_option(&rec.info.id, tmux::FOLLOWUPS_OPTION)
         .await
         && let Ok(config) = serde_json::from_str(&text)
     {
@@ -721,11 +861,20 @@ async fn followups_for(rec: &PaneRec) -> SessionFollowups {
     rec.info.followups.clone()
 }
 
-/// Gives the session holding the pane exactly these labels. A label newly given to the session
-/// applies its project folder once; later label edits do not change it.
+/// Gives the session exactly these labels. A label newly given to the session applies its
+/// project folder once; later label edits do not change it.
 pub async fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<()> {
-    let rec = pane(app, key)?;
-    let key = session_key(&rec.server.name(), &rec.info.session_name);
+    let rec = session(app, key)?;
+    if !rec.caps().labels {
+        bail!("This session cannot be labelled");
+    }
+    rec.connector.set_labels(app, &rec, labels).await
+}
+
+/// The tmux connector's labels, and their one-time project folder.
+pub(crate) async fn labels_tmux(app: &Arc<App>, rec: &Session, labels: &[String]) -> Result<()> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    let key = session_key(&tmux.server.name(), &tmux.pane.session_name);
     let old = app.store.session_labels(&key);
     app.store.set_session_labels(&key, labels)?;
     let label_projects = app.store.label_projects();
@@ -739,11 +888,11 @@ pub async fn set_labels(app: &Arc<App>, key: &str, labels: &[String]) -> Result<
         }
     }
     if let Some(project) = project {
-        let mut followups = followups_for(&rec).await;
+        let mut followups = followups_for(rec).await;
         followups.project_dir = project;
-        rec.server
+        tmux.server
             .set_session_option(
-                &rec.info.session_id,
+                &tmux.pane.session_id,
                 tmux::FOLLOWUPS_OPTION,
                 &serde_json::to_string(&followups)?,
             )
@@ -763,18 +912,19 @@ pub async fn apply_label_project(app: &Arc<App>, name: &str, project_dir: &str) 
     let panes = app.panes();
     let mut seen = HashSet::new();
     for rec in panes.values() {
-        let key = session_key(&rec.server.name(), &rec.info.session_name);
+        let key = session_key(&rec.tmux_pane().server.name(), &rec.info.name);
         if !app.store.session_labels(&key).iter().any(|l| l == name) {
             continue;
         }
-        if !seen.insert((rec.server.name(), rec.info.session_id.clone())) {
+        if !seen.insert((rec.tmux_pane().server.name(), rec.info.id.clone())) {
             continue;
         }
         let mut followups = followups_for(rec).await;
         followups.project_dir = project_dir.to_string();
-        rec.server
+        rec.tmux_pane()
+            .server
             .set_session_option(
-                &rec.info.session_id,
+                &rec.info.id,
                 tmux::FOLLOWUPS_OPTION,
                 &serde_json::to_string(&followups)?,
             )
@@ -795,20 +945,20 @@ pub async fn save_label(
     add: &[String],
     remove: &[String],
 ) -> Result<()> {
-    let add_recs: Vec<PaneRec> = add.iter().map(|k| pane(app, k)).collect::<Result<_>>()?;
+    let add_recs: Vec<Session> = add.iter().map(|k| session(app, k)).collect::<Result<_>>()?;
     let was_labelled: Vec<bool> = add_recs
         .iter()
         .map(|rec| {
             app.store
-                .session_labels(&session_key(&rec.server.name(), &rec.info.session_name))
+                .session_labels(&rec.info.labels_key)
                 .iter()
                 .any(|l| l == name)
         })
         .collect();
-    let keys = |panes: &[String]| -> Result<Vec<String>> {
-        panes
+    let keys = |sessions: &[String]| -> Result<Vec<String>> {
+        sessions
             .iter()
-            .map(|k| pane(app, k).map(|r| session_key(&r.server.name(), &r.info.session_name)))
+            .map(|k| session(app, k).map(|r| r.info.labels_key.clone()))
             .collect()
     };
     app.store.save_label(&crate::store::LabelEdit {
@@ -823,27 +973,41 @@ pub async fn save_label(
     if !project_dir.is_empty() {
         let mut seen = HashSet::new();
         for (rec, had) in add_recs.iter().zip(was_labelled) {
-            if had || !seen.insert((rec.server.name(), rec.info.session_id.clone())) {
+            let Some(tmux) = rec.tmux() else {
+                continue;
+            };
+            if had || !seen.insert((tmux.server.name(), rec.info.id.clone())) {
                 continue;
             }
             let mut followups = followups_for(rec).await;
             followups.project_dir = project_dir.to_string();
-            rec.server
+            tmux.server
                 .set_session_option(
-                    &rec.info.session_id,
+                    &rec.info.id,
                     tmux::FOLLOWUPS_OPTION,
                     &serde_json::to_string(&followups)?,
                 )
                 .await?;
         }
     }
+    // A hosted connector may keep labels with the session; give it the final set.
+    if add.iter().chain(remove.iter()).any(|k| {
+        app.session(k)
+            .is_some_and(|r| r.tmux().is_none() && r.caps().labels)
+    }) {
+        for key in add.iter().chain(remove.iter()) {
+            let rec = session(app, key)?;
+            if rec.tmux().is_none() && rec.caps().labels {
+                let labels = app.store.session_labels(&rec.info.labels_key);
+                rec.connector.set_labels(app, &rec, &labels).await?;
+            }
+        }
+    }
     app.refresh.notify_one();
     Ok(())
 }
 
-/// Starts an aside: a copy of the pane agent's conversation, in a new session of the same tmux
-/// server, asked `question` about the reply at event `at` (`reply`, which answered `prompt`).
-/// Returns the new pane's key.
+/// Starts an aside through the session's connector.
 pub async fn aside(
     app: &Arc<App>,
     key: &str,
@@ -852,35 +1016,52 @@ pub async fn aside(
     reply: &str,
     question: &str,
 ) -> Result<String> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
+    if !rec.caps().asides {
+        bail!("This session cannot start an aside");
+    }
+    rec.connector
+        .aside(app, &rec, at, prompt, reply, question)
+        .await
+}
+
+/// The tmux connector's aside: a new session of the same tmux server with a copy of the
+/// conversation.
+pub(crate) async fn aside_tmux(
+    app: &Arc<App>,
+    rec: &Session,
+    at: usize,
+    prompt: &str,
+    reply: &str,
+    question: &str,
+) -> Result<String> {
+    let tmux = rec.tmux().context("That session is not in tmux")?;
     let question = question.trim();
     if question.is_empty() {
         bail!("Ask a question first");
     }
     let agent = rec.agent.as_ref().context("No agent in that pane")?;
     let transcript = agent
-        .located
-        .transcript
-        .as_ref()
+        .transcript()
         .context("This agent's conversation file is unknown, so it cannot be copied")?;
+    let plugin = agent.plugin.as_ref().context("No agent in that pane")?;
     let first = aside_prompt(prompt, reply, question);
-    let args = agent
-        .plugin
+    let args = plugin
         .aside_args(transcript, &first)
         .context("This agent cannot copy its conversation")?;
-    let program = crate::procs::find_program(agent.plugin.command())
-        .with_context(|| format!("`{}` is not installed", agent.plugin.command()))?;
+    let program = crate::procs::find_program(plugin.command())
+        .with_context(|| format!("`{}` is not installed", plugin.command()))?;
     let dir = agent
         .cwd
         .clone()
-        .unwrap_or_else(|| PathBuf::from(&rec.info.path));
+        .unwrap_or_else(|| PathBuf::from(&tmux.pane.path));
     let argv: Vec<String> = std::iter::once(program.to_string_lossy().into_owned())
         .chain(args)
         .collect();
     let name = session_name(
         &format!(
             "aside-{}-{}",
-            clean_name(&rec.info.session_name, 16),
+            clean_name(&tmux.pane.session_name, 16),
             stamp()
         ),
         "",
@@ -888,7 +1069,7 @@ pub async fn aside(
     );
     let at = at.to_string();
     let of = transcript.to_string_lossy();
-    let new = rec
+    let new = tmux
         .server
         .new_owned_session(
             &name,
@@ -902,7 +1083,7 @@ pub async fn aside(
         )
         .await?;
     app.refresh.notify_one();
-    Ok(pane_key(&rec.server, &new.pane))
+    Ok(pane_key(&tmux.server, &new.pane))
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -942,17 +1123,29 @@ fn aside_prompt(prompt: &str, reply: &str, question: &str) -> String {
 /// Remembers that the user has seen an agent's latest reply: an aside's in its own session, any
 /// other's in the store, by its conversation.
 pub async fn seen(app: &Arc<App>, key: &str) -> Result<()> {
-    let rec = pane(app, key)?;
+    let rec = session(app, key)?;
     let Some(agent) = &rec.agent else {
         return Ok(());
     };
     let Some(mark) = reply_mark(agent) else {
         return Ok(());
     };
-    match (&rec.info.aside, &agent.located.transcript) {
+    let Some(tmux) = rec.tmux() else {
+        // A hosted session's seen mark is mobimux's own, keyed by its session key. An agent
+        // outside tmux is read only and has no seen state to keep.
+        if matches!(rec.location, crate::connector::Location::Remote) {
+            let key = &rec.info.labels_key;
+            if app.store.seen(key).as_deref() != Some(mark.as_str()) {
+                app.store.set_seen(key, &mark)?;
+                app.refresh.notify_one();
+            }
+        }
+        return Ok(());
+    };
+    match (&rec.info.aside, &agent.transcript()) {
         (Some(aside), _) if mark != aside.seen => {
-            rec.server
-                .set_session_option(&rec.info.session_id, tmux::ASIDE_SEEN_OPTION, &mark)
+            tmux.server
+                .set_session_option(&rec.info.id, tmux::ASIDE_SEEN_OPTION, &mark)
                 .await?;
         }
         (None, Some(t)) => {

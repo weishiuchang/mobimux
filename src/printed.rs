@@ -55,10 +55,11 @@ pub async fn before(rec: &PaneRec, text: &str) -> Option<Before> {
     if !text.trim_start().starts_with('/') {
         return None;
     }
-    let path = rec.agent.as_ref()?.located.transcript.clone()?;
+    let path = rec.agent.as_ref()?.transcript()?.to_path_buf();
     let text = rec
+        .tmux_pane()
         .server
-        .recent_text(&rec.info.pane_id, HISTORY_LINES)
+        .recent_text(&rec.tmux_pane().pane.pane_id, HISTORY_LINES)
         .await
         .ok()?;
     let offset = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -71,16 +72,21 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
     let Some(agent) = rec.agent.clone() else {
         return;
     };
-    let Some(path) = agent.located.transcript.clone() else {
+    let Some(path) = agent.transcript().map(|p| p.to_path_buf()) else {
         return;
     };
-    let pane = &rec.info.pane_id;
+    let pane = &rec.tmux_pane().pane.pane_id;
     let started = Instant::now();
     let mut last = String::new();
     let mut still_since = Instant::now();
     while started.elapsed() < WAIT_AT_MOST {
         tokio::time::sleep(CHECK_EVERY).await;
-        let Ok(text) = rec.server.recent_text(pane, HISTORY_LINES).await else {
+        let Ok(text) = rec
+            .tmux_pane()
+            .server
+            .recent_text(pane, HISTORY_LINES)
+            .await
+        else {
             return;
         };
         if text != last {
@@ -92,29 +98,33 @@ pub async fn watch(app: Arc<App>, key: String, rec: PaneRec, command: String, be
     }
     // A command that opened another conversation (pi's `/new`) left the old one as it was: what
     // the screen shows now is the new one, not a printout.
-    let open = app.pane(&key).and_then(|r| r.agent?.located.transcript);
+    let open = app
+        .pane(&key)
+        .and_then(|r| r.agent?.transcript().map(|p| p.to_path_buf()));
     if open.as_ref() != Some(&path) {
         tracing::info!(key, command, "printout: another conversation is open");
         return;
     }
     // A panel or a question in place of the input box shows in the chat already.
-    let Ok(screen) = rec.server.screen_text(pane).await else {
+    let Ok(screen) = rec.tmux_pane().server.screen_text(pane).await else {
         return;
     };
-    if agent.plugin.dialog(&screen).is_some() || agent.plugin.panel(&screen).is_some() {
+    let Some(plugin) = agent.plugin.as_ref() else {
+        return;
+    };
+    if plugin.dialog(&screen).is_some() || plugin.panel(&screen).is_some() {
         tracing::info!(key, command, "printout: a panel or question shows instead");
         return;
     }
     // Not taken in yet (the agent is busy, say): no reply to it either.
-    if agent
-        .plugin
+    if plugin
         .input_text(&screen)
         .is_some_and(|input| screen::holds_prompt(&input, &command))
     {
         tracing::info!(key, command, "printout: still in the input box");
         return;
     }
-    let plugin = agent.plugin.clone();
+    let plugin = plugin.clone();
     let offset = before.offset;
     let file = path.clone();
     let unrecorded =

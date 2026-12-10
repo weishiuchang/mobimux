@@ -1,5 +1,5 @@
-//! What one browser is looking at: a pane in chat mode or terminal mode. Each view is a task that
-//! polls its source and sends only what changed.
+//! What one browser is looking at: a session in chat mode, or a tmux pane in terminal mode.
+//! Each view is a task that polls its source and sends only what changed.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -103,14 +103,16 @@ pub async fn chat(
     let mut last_usage = String::new();
     let mut last_suggest = String::new();
     let mut last_screen = String::new();
+    let mut remote_after: Option<String> = None;
+    let mut remote_done = false;
+    let mut remote_signature: Option<(State, u64)> = None;
+    let mut remote_events: Vec<Ev> = Vec::new();
     let mut missing_since: Option<Instant> = None;
 
     loop {
-        // An agent outside tmux has no pane: it is only read, never typed into.
-        let outside = monitor::is_outside(&key);
-        let rec = if outside { None } else { app.pane(&key) };
-        let lone = if outside { app.outside(&key) } else { None };
-        if rec.is_none() && lone.is_none() {
+        // A session is found by its connector key; an agent outside tmux is read only.
+        let found = app.session(&key);
+        if found.is_none() {
             let since = *missing_since.get_or_insert_with(Instant::now);
             if since.elapsed() > GONE_AFTER {
                 let _ = out
@@ -123,63 +125,108 @@ pub async fn chat(
         }
         missing_since = None;
 
-        let rec = rec.as_ref();
-        let agent = rec.map_or(lone.as_ref(), |r| r.agent.as_ref());
+        let rec = found.as_ref();
+        let outside =
+            rec.is_some_and(|r| matches!(r.location, crate::connector::Location::Process));
+        let agent = rec.and_then(|r| r.agent.as_ref());
+        // A new turn or new connector progress can bring events after the last page.
+        let signature = agent.map(|a| (a.state, a.progress));
+        if signature != remote_signature {
+            remote_signature = signature;
+            remote_done = false;
+            remote_after = None;
+            remote_events.clear();
+        }
         let path = agent.and_then(|a| match &sub {
             Some(id) => a
-                .located
                 .subagents
                 .iter()
                 .find(|s| &s.id == id)
-                .map(|s| s.transcript.clone()),
-            None => a.located.transcript.clone(),
+                .and_then(|s| s.conversation.path().map(|p| p.to_path_buf())),
+            None => a.transcript().map(|p| p.to_path_buf()),
         });
 
         let panes = app.panes();
-        let asides = match (&sub, agent.and_then(|a| a.located.transcript.as_ref())) {
+        let asides = match (&sub, agent.and_then(|a| a.transcript())) {
             (None, Some(t)) => monitor::asides_of(&panes, t),
             _ => Vec::new(),
         };
         // For an aside: the pane whose conversation it was forked from, if that is still open.
         let aside = rec.and_then(|r| r.info.aside.as_ref()).map(|a| {
             let main = panes.iter().find_map(|(k, r)| {
-                let t = r.agent.as_ref()?.located.transcript.as_ref()?;
-                (*t == a.of).then(|| k.clone())
+                let t = r.agent.as_ref()?.transcript()?;
+                (Some(t) == a.of.path()).then(|| k.clone())
             });
             json!({"main": main, "at": a.at, "question": a.question})
         });
         let meta = json!({
             "t": "chat.meta",
             "pane": key,
+            "connector": rec.map(|r| r.connector.id()),
+            "caps": rec.map(|r| r.caps()),
             "sub": sub,
-            "session": match rec {
-                Some(r) => r.info.session_name.clone(),
-                None => agent.map(monitor::outside_name).unwrap_or_default(),
+            "session": if outside {
+                agent.map(monitor::outside_name).unwrap_or_default()
+            } else {
+                rec.map(|r| r.info.name.clone()).unwrap_or_default()
             },
             "owned": rec.is_some_and(|r| r.info.owned),
-            // When its tmux session was created (seconds since the epoch), for its uptime.
-            "created": rec.map(|r| r.info.created),
-            "cwd": match rec {
-                Some(r) => r.info.path.clone(),
-                None => agent
+            // When the session was created (seconds since the epoch), for its uptime. An agent
+            // outside tmux has no session mobimux can date.
+            "created": if outside {
+                None
+            } else {
+                rec.map(|r| r.info.created)
+            },
+            "cwd": if outside {
+                agent
                     .and_then(|a| a.cwd.as_ref())
                     .map(|c| c.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+            } else {
+                rec.and_then(|r| r.info.cwd.as_ref())
+                    .or_else(|| agent.and_then(|a| a.cwd.as_ref()))
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_default()
             },
             // The key its session's own settings are kept under (a subagent's is its session's).
-            "session_key": rec.map(|r| crate::store::session_key(&r.server.name(), &r.info.session_name)),
+            // An agent outside tmux has none.
+            "session_key": if outside {
+                None
+            } else {
+                rec.map(|r| r.info.labels_key.clone())
+            },
             // Run by another application, outside tmux: read only.
-            "outside": rec.is_none(),
+            "outside": outside,
             "agent": agent.map(TreeAgent::of),
             "state": agent.map_or(State::Idle, |a| a.state),
             "dialog": agent.and_then(|a| a.dialog.clone()),
-            "source": if path.is_some() { "transcript" } else { "screen" },
+            "source": if path.is_some()
+                || agent.is_some_and(|a| {
+                    matches!(
+                        a.conversation,
+                        crate::connector::ConversationRef::Connector { .. }
+                    )
+                })
+            {
+                "transcript"
+            } else {
+                "screen"
+            },
             "asides": asides,
             "aside": aside,
-                         "queue": if sub.is_none() && rec.is_some() { app.queues().view(&key) } else { None },
+                         "queue": if sub.is_none() && rec.is_some_and(|r| r.caps().prompt) {
+                app.queues().view(&key)
+            } else {
+                None
+            },
             // The session's follow-up choices, including the project folder the chat's session
-            // sheet shares with Follow-ups.
-            "followups": rec.map(|r| r.info.followups.clone()),
+            // sheet shares with Follow-ups. An agent outside tmux has none.
+            "followups": if rec.is_some_and(|r| r.caps().followups) {
+                rec.map(|r| r.info.followups.clone())
+            } else {
+                None
+            },
             // What the terminal shows below the agent's input box (not a subagent's).
             "footer": agent.filter(|_| sub.is_none()).map_or(&[][..], |a| &a.footer[..]),
             // What the agent shows in place of its input box (not in a subagent's chat).
@@ -187,15 +234,23 @@ pub async fn chat(
             // What it printed on its screen for commands and kept nowhere, in the conversation
             // shown (not in a subagent's).
             "printed": match (&sub, &path) {
-                (None, Some(conversation)) => app.printed(&key, conversation),
+                (None, Some(conversation)) if rec.is_some_and(|r| r.tmux().is_some()) => {
+                    app.printed(&key, conversation)
+                }
                 _ => Vec::new(),
             },
             // Where the agent's token figures come from, for the context and tokens sheet.
-            "usage_note": agent.map(|a| a.plugin.usage_note()),
+            "usage_note": agent.and_then(|a| a.plugin.as_ref()).map(|p| p.usage_note()),
             // What the session page can type for the agent.
             "commands": {
-                "clear": agent.filter(|_| rec.is_some()).and_then(|a| a.plugin.clear_command()),
-                "reload": agent.filter(|_| rec.is_some()).and_then(|a| a.plugin.reload_command()),
+                "clear": agent
+                    .filter(|_| rec.is_some_and(|r| r.tmux().is_some()))
+                    .and_then(|a| a.plugin.as_ref())
+                    .and_then(|p| p.clear_command()),
+                "reload": agent
+                    .filter(|_| rec.is_some_and(|r| r.tmux().is_some()))
+                    .and_then(|a| a.plugin.as_ref())
+                    .and_then(|p| p.reload_command()),
             },
         })
         .to_string();
@@ -217,8 +272,11 @@ pub async fn chat(
                             path,
                             offset: 0,
                             partial: Vec::new(),
-                            // A transcript path only comes from an agent.
-                            parser: agent.expect("transcript without agent").plugin.transcript(),
+                            // A transcript path only comes from an agent's plugin.
+                            parser: agent
+                                .and_then(|a| a.plugin.as_ref())
+                                .expect("transcript without an agent plugin")
+                                .transcript(),
                         }
                     }
                 };
@@ -262,28 +320,37 @@ pub async fn chat(
                 // Next prompts, for a pane's agent that finished a turn with a reply.
                 let settings = app.store.settings();
                 let turn = match (agent, rec, &sub) {
-                    (Some(a), Some(_), None) if settings.suggest.on && a.state == State::Idle => {
+                    // Suggestions run the agent's own program, so only a tmux agent can have
+                    // them; an agent outside tmux is read only.
+                    (Some(a), Some(r), None)
+                        if r.tmux().is_some() && settings.suggest.on && a.state == State::Idle =>
+                    {
                         suggest::last_turn(events).map(|(p, r)| (a, p, r))
                     }
                     _ => None,
                 };
-                let items = turn.map_or_else(Vec::new, |(a, prompt, reply)| {
-                    let key = suggest::turn_key(prompt, &reply);
-                    suggest::for_turn(&app, &f.path, key, || suggest::Job {
-                        plugin: a.plugin.clone(),
-                        process: a.process,
-                        usage: f.parser.usage().clone(),
-                        prompt: prompt.to_string(),
-                        reply,
-                        command: settings
+                let items = turn
+                    .and_then(|(a, prompt, reply)| {
+                        let plugin = a.plugin.clone()?;
+                        let process = a.process()?;
+                        let key = suggest::turn_key(prompt, &reply);
+                        let command = settings
                             .suggest
                             .commands
-                            .get(a.plugin.id())
+                            .get(a.harness.as_str())
                             .cloned()
-                            .unwrap_or_else(|| a.plugin.suggest_command().to_string()),
-                        saved: settings.prompts.clone(),
+                            .unwrap_or_else(|| plugin.suggest_command().to_string());
+                        Some(suggest::for_turn(&app, &f.path, key, || suggest::Job {
+                            plugin,
+                            process,
+                            usage: f.parser.usage().clone(),
+                            prompt: prompt.to_string(),
+                            reply,
+                            command,
+                            saved: settings.prompts.clone(),
+                        }))
                     })
-                });
+                    .unwrap_or_default();
                 let suggested =
                     json!({"t": "chat.suggest", "pane": key, "sub": sub, "items": items})
                         .to_string();
@@ -311,9 +378,45 @@ pub async fn chat(
                 epoch = u64::MAX;
                 last_usage.clear();
                 last_suggest.clear();
+                // A hosted session's conversation comes through its connector, a page at a time.
+                if let (Some(rec), Some(agent)) = (rec, agent)
+                    && !remote_done
+                    && matches!(
+                        agent.conversation,
+                        crate::connector::ConversationRef::Connector { .. }
+                    )
+                {
+                    match rec
+                        .connector
+                        .read_conversation(rec, sub.as_deref(), remote_after.as_deref())
+                        .await
+                    {
+                        Ok(page) => {
+                            remote_events.extend(page.events);
+                            remote_after = page.next;
+                            remote_done = remote_after.is_none();
+                            let m = json!({
+                                "t": "chat.reset",
+                                "pane": key,
+                                "sub": sub,
+                                "start": 0,
+                                "events": remote_events.clone(),
+                                "next": remote_after,
+                            });
+                            if out.send(m.to_string()).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(key, "reading a hosted conversation: {e:#}");
+                            remote_done = true;
+                        }
+                    }
+                }
                 // An agent outside tmux is listed only with its conversation: no screen to read.
                 if let Some(rec) = rec
-                    && let Ok(text) = rec.server.screen_text(&rec.info.pane_id).await
+                    && let Some(tmux) = rec.tmux()
+                    && let Ok(text) = tmux.server.screen_text(&tmux.pane.pane_id).await
                     && text != last_screen
                 {
                     let m = json!({"t": "chat.screen", "pane": key, "sub": sub, "blocks": screen::blocks(&text)});
@@ -338,7 +441,7 @@ pub async fn chat(
                         json!({"t": "chat.older", "pane": key, "sub": sub, "start": start, "events": &events[start..before]})
                     }
                     ChatReq::Export => {
-                        let kind = agent.map_or("agent", |a| a.plugin.id());
+                        let kind = agent.map_or("agent", |a| a.harness.as_str());
                         json!({"t": "chat.export", "pane": key, "sub": sub, "text": markdown(events, kind)})
                     }
                 };
@@ -380,14 +483,15 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
         return;
     };
     let history = rec
+        .tmux_pane()
         .server
-        .history(&rec.info.pane_id, HISTORY_LINES)
+        .history(&rec.tmux_pane().pane.pane_id, HISTORY_LINES)
         .await
         .unwrap_or_default();
     let meta = json!({
         "t": "term.meta",
         "pane": key,
-        "session": rec.info.session_name,
+        "session": rec.info.name,
         "agent": rec.agent.as_ref().map(TreeAgent::of),
         "history": history,
     });
@@ -400,7 +504,12 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
     let mut failures = 0;
     let mut clears = app.terminal_clears.subscribe();
     loop {
-        match rec.server.screen_frame(&rec.info.pane_id).await {
+        match rec
+            .tmux_pane()
+            .server
+            .screen_frame(&rec.tmux_pane().pane.pane_id)
+            .await
+        {
             Ok(frame) => {
                 failures = 0;
                 if last.as_ref() != Some(&frame) {
