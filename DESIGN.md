@@ -1048,12 +1048,18 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   is shorter, which put the composer under the gesture bar (seen on a Pixel 7 Pro: dvh 882 px,
   window 826 px). The viewport's `interactive-widget=resizes-content` shrinks the window for the
   keyboard.
-- **Themes** (`theme.ts`): `data-theme` on the root element picks a set of colour variables on
-  `:root[data-theme=…]`, chosen per device and kept in local storage (`mobimux.theme`); "system"
-  resolves to dark or light from `prefers-color-scheme` and follows its changes, and the browser's
-  theme colour follows. 8 bit also reshapes things (square corners, outlines, shadows, bevels, the
-  periwinkle header and pastel rainbow, blinking blocks) in its own `theme-8bit.css`, every rule
-  scoped to its `data-theme`; it adds no font or image, so nothing new is fetched.
+- **Themes** (`theme.ts`, `holiday.ts`): `data-theme` on the root element picks a set of colour
+  variables on `:root[data-theme=…]`, chosen per device and kept in local storage
+  (`mobimux.theme`); "system" resolves to dark or light from `prefers-color-scheme` and follows its
+  changes, and the browser's theme colour follows. 8 bit also reshapes things (square corners,
+  outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in its own
+  `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
+  `data-holiday` for the week ending on Christmas Day or Halloween, which swaps the 8 bit variables
+  and shows the CSS snow with the local transparent-PNG reindeer, pixel-art Santa sleigh, crescent
+  moon and snowflake button, or the Halloween moon, cat, witch and jack-o'-lantern button; a midnight timer and the page's next
+  return to the foreground keep it current. Decorations sit below translucent app surfaces and take
+  no pointer input. The reindeer and witch are local PNGs with their backgrounds removed; the
+  other decorations are CSS and inline SVG, so no external font or image is fetched.
 - **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
   `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
   file), `{rooted}` (Send a prompt to several agents, a label's instructions, the start sheet's
@@ -1546,7 +1552,7 @@ relay/               the relay: src/index.ts (Worker and Durable Object), wrangl
 web/                 frontend (Vite)
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html
-  public/            manifest, icons
+  public/            manifest, icons, the transparent reindeer and witch pictures
   src/               main.ts (router), conn.ts (the page's channel, outbox), noise.ts (Noise on
                      WebCrypto; noise.test.ts and noise.vector.json hold it to snow's bytes),
                      channel.ts (a channel over /ws, sealedFetch), keys.ts (device key, pin),
@@ -1554,7 +1560,8 @@ web/                 frontend (Vite)
                      (swipe, hold to select, drag on home page rows), labels.ts (drawer,
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
-                     textsize.ts, chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
+                     holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
+                     chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
                      text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),

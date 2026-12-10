@@ -1193,8 +1193,20 @@ An aside asks about one reply without steering the main conversation.
   with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle
   header over a pastel rainbow, butter-yellow buttons, mint, peach and lilac labels, square corners
   and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
-  for "working"; text stays large, dark navy and plain). Chosen for this device only: each phone or
-  computer keeps its own.
+  for "working"; text stays large, dark navy and plain). During the week ending on Christmas Day
+  (19–25 December, local time) it quietly becomes a red, green and gold Christmas theme, with
+  light snow drifting down behind the page at two depths and the supplied reindeer picture, unchanged apart from its
+  removed background, in the bottom left corner, above the message box and suggestions in a chat.
+  An 8-bit pixel-art silhouette of Santa on a sleigh sits where the Halloween witch rides, a
+  pixelated white crescent moon hangs where Halloween's full moon does, and the chat's prompt
+  submit button is a pixel-art snowflake. During the week ending on Halloween (25–31 October,
+  local time) it becomes a purple and orange dusk theme, with a pixelated full moon crossed by
+  clouds and an 8-bit pixel-art cat in a witch's hat in the bottom left corner, above the message
+  box and suggestions in a chat. The supplied pixel-art picture of a witch riding a broom, its tip
+  pointing at the moon, sits a quarter of the chat's width from the left and a third of its height
+  from the top. The chat's prompt submit button is an 8-bit jack-o'-lantern with a stem and leaf. The
+  setting keeps the name 8 bit, and the decorations never take a touch. Chosen for this device
+  only: each phone or computer keeps its own.
 - **Text size** for this device, with Reset and sample lines for other pages and chat. A− / A+,
   a two-finger pinch on any page (outside the terminal, zoom boxes, form fields and chat's
   conversation), or the session page's Chat card change the same setting.

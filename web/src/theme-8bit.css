@@ -178,6 +178,206 @@
 /* The chosen option wears a butter frame. */
 :root[data-theme="8bit"] .choice.on { box-shadow: var(--bevel), 3px 3px 0 var(--line), 0 0 0 3px var(--butter); }
 
+/* Secret seasonal versions, selected by theme.ts from the device's date. The setting stays
+   "8 bit"; only its colours and the scene behind the page change. */
+:root[data-theme="8bit"][data-holiday="christmas"] {
+  --bg: #a9cfe8;
+  --panel: #fffdf4cc;
+  --panel2: #eef7f0cc;
+  --line: #244c3a;
+  --text: #1c332a;
+  --dim: #526c5f;
+  --accent: #c33c4a;
+  --head: #176344;
+  --user: #d9f0d5cc;
+  --ok: #3c9261;
+  --warn: #ffd18a;
+  --bell: #1f6a45;
+  --bad: #c9364f;
+  --sky: #b7e3f2;
+  --pink: #ffc4c7;
+  --butter: #ffe59a;
+  --mint: #c4e8cf;
+  --lilac: #d8cdf0;
+  --peri: #b9ddcb;
+  --rainbow: linear-gradient(90deg, #d9475f 0 20%, #f5d76e 0 40%, #2f8f5b 0 60%, #f5d76e 0 80%, #d9475f 0);
+}
+:root[data-theme="8bit"][data-holiday="christmas"] body {
+  background:
+    radial-gradient(#ffffffd9 1.8px, transparent 1.9px) 0 0 / 28px 28px,
+    radial-gradient(#d9475f66 1.5px, transparent 1.6px) 14px 14px / 28px 28px,
+    radial-gradient(#2f8f5b55 1.4px, transparent 1.5px) 7px 21px / 28px 28px,
+    linear-gradient(#8fb9d8, #c4e0f0);
+}
+:root[data-theme="8bit"][data-holiday="christmas"] header .subtitle { color: #365446; }
+
+:root[data-theme="8bit"][data-holiday="halloween"] {
+  --bg: #e8ccc4;
+  --panel: #fff8e8cc;
+  --panel2: #f2e8ffcc;
+  --line: #34204f;
+  --text: #261837;
+  --dim: #675578;
+  --accent: #8a3fd1;
+  --head: #6d2ca6;
+  --user: #ffe0adcc;
+  --ok: #4aa77c;
+  --warn: #ffb14a;
+  --bell: #ffd166;
+  --bad: #d94364;
+  --sky: #b9a7e6;
+  --pink: #f2b5d4;
+  --butter: #ffd166;
+  --mint: #b8e6c8;
+  --lilac: #d7b9f5;
+  --peri: #4a2a70;
+  --rainbow: linear-gradient(90deg, #ff9f43 0 25%, #6d3aa0 0 50%, #ff9f43 0 75%, #6d3aa0 0);
+}
+:root[data-theme="8bit"][data-holiday="halloween"] body {
+  background:
+    radial-gradient(#ffffff8c .8px, transparent 1px) 0 0 / 47px 47px,
+    radial-gradient(#c9b8ff73 1px, transparent 1.2px) 19px 23px / 71px 71px,
+    linear-gradient(#5b527d, #9a688d 58%, #d68f72);
+}
+:root[data-theme="8bit"][data-holiday="halloween"] header .title { color: #fff3c4; text-shadow: 2px 2px 0 #241435; }
+:root[data-theme="8bit"][data-holiday="halloween"] header .subtitle { color: #e9ddff; }
+:root[data-theme="8bit"][data-holiday="halloween"] header .icon:not(.danger) { color: #fff3c4; }
+
+/* Decorations sit behind the page's translucent surfaces and never take a touch. */
+.season-scene, .christmas-cat { display: none; }
+:root[data-theme="8bit"][data-holiday] .season-scene {
+  display: block; position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+}
+:root[data-theme="8bit"][data-holiday] #app { z-index: 1; }
+:root[data-theme="8bit"][data-holiday] .snow,
+:root[data-theme="8bit"][data-holiday] .halloween-moon,
+:root[data-theme="8bit"][data-holiday] .halloween-cat,
+:root[data-theme="8bit"][data-holiday] .halloween-witch,
+:root[data-theme="8bit"][data-holiday] .christmas-cat,
+:root[data-theme="8bit"][data-holiday] .christmas-sleigh,
+:root[data-theme="8bit"][data-holiday] .christmas-moon { display: none; }
+
+:root[data-theme="8bit"][data-holiday="christmas"] .christmas-cat {
+  display: block; position: absolute; left: 6px; bottom: env(safe-area-inset-bottom);
+  width: auto; height: 158px; filter: drop-shadow(2px 2px 0 rgb(0 0 0 / .25));
+}
+:root[data-theme="8bit"][data-holiday="christmas"] #app.view-chat ~ .season-scene .christmas-cat {
+  bottom: calc(128px + env(safe-area-inset-bottom));
+}
+:root[data-theme="8bit"][data-holiday="christmas"] #app.view-chat ~ .season-scene .christmas-sleigh {
+  display: block; position: absolute; left: 25%; top: 33.333%; width: 96px; height: 96px;
+  transform: translate(-50%, -50%); opacity: .9;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .christmas-moon {
+  display: block; position: absolute; top: 66px; right: 10px; width: 150px; height: 150px;
+  filter: drop-shadow(2px 2px 0 rgb(36 76 58 / .35));
+}
+/* The chat's send button becomes a snowflake on an icy button. */
+:root[data-theme="8bit"][data-holiday="christmas"] .composer .send {
+  position: relative;
+  border: 3px solid #244c3a !important;
+  border-radius: 50% !important;
+  background: radial-gradient(circle at 35% 30%, #f4fbff, #a9d6f5 70%, #7fb7dd) !important;
+  box-shadow: inset -3px -3px 0 #7fb7dd, inset 3px 3px 0 #fff, 2px 2px 0 var(--line) !important;
+  color: transparent !important;
+  font-size: 0 !important;
+  overflow: visible;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .composer .send::before {
+  content: ""; position: absolute; inset: auto; left: calc(50% - 2px); top: calc(50% - 2px);
+  width: 4px; height: 4px; border-radius: 0 !important; background: #fff;
+  box-shadow:
+    0 -12px #fff,
+    -8px -8px #fff, 0 -8px #fff, 8px -8px #fff,
+    -4px -4px #fff, 0 -4px #fff, 4px -4px #fff,
+    -12px 0 #fff, -8px 0 #fff, -4px 0 #fff, 4px 0 #fff, 8px 0 #fff, 12px 0 #fff,
+    -4px 4px #fff, 0 4px #fff, 4px 4px #fff,
+    -8px 8px #fff, 0 8px #fff, 8px 8px #fff,
+    0 12px #fff;
+  filter: drop-shadow(1px 1px 0 #244c3a);
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .composer .send::after { content: none; }
+:root[data-theme="8bit"][data-holiday="christmas"] .snow {
+  display: block; position: absolute; inset: 0; opacity: .85;
+  background-image:
+    radial-gradient(circle, #fff 0 2.4px, transparent 2.8px),
+    radial-gradient(circle, #fff 0 1.8px, transparent 2.2px),
+    radial-gradient(circle, #fff 0 1.2px, transparent 1.6px);
+  background-size: 90px 90px, 60px 60px, 45px 45px;
+  background-position: 0 0, 20px 25px, 40px 15px;
+  animation: holiday-snow 16s linear infinite;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .snow::before {
+  content: ""; position: absolute; inset: 0; opacity: .55;
+  background-image:
+    radial-gradient(circle, #fff 0 2.8px, transparent 3.2px),
+    radial-gradient(circle, #fff 0 2px, transparent 2.4px);
+  background-size: 150px 150px, 110px 110px;
+  background-position: 10px 0, 50px 40px;
+  animation: holiday-snow-near 18s linear infinite;
+}
+:root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon {
+  display: block; position: absolute; top: 66px; right: 10px; width: 150px; height: 150px;
+}
+:root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon .cloud-front {
+  animation: holiday-cloud 7s ease-in-out infinite alternate;
+}
+:root[data-theme="8bit"][data-holiday="halloween"] .halloween-cat {
+  display: block; position: absolute; left: 6px; bottom: env(safe-area-inset-bottom);
+  width: 126px; height: 158px; filter: drop-shadow(2px 2px 0 rgb(0 0 0 / .25));
+}
+/* In a chat the cat sits above the suggestion chips and the message box. */
+:root[data-theme="8bit"][data-holiday="halloween"] #app.view-chat ~ .season-scene .halloween-cat {
+  bottom: calc(128px + env(safe-area-inset-bottom));
+}
+:root[data-theme="8bit"][data-holiday="halloween"] #app.view-chat ~ .season-scene .halloween-witch {
+  display: block; position: absolute; left: 25%; top: 33.333%; width: auto; height: 72px;
+  transform: translate(-50%, -50%); opacity: .9;
+}
+/* The chat's send button is a little ribbed pumpkin; its arrow gives way to the stem and leaf. */
+:root[data-theme="8bit"][data-holiday="halloween"] .composer .send {
+  position: relative;
+  border: 3px solid #5a321d !important;
+  border-radius: 48% 48% 45% 45% !important;
+  background:
+    linear-gradient(#2b1a12, #2b1a12) 10px 12px / 5px 5px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 27px 12px / 5px 5px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 19px 18px / 4px 4px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 10px 27px / 4px 3px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 14px 30px / 4px 3px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 18px 27px / 4px 3px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 22px 30px / 4px 3px no-repeat,
+    linear-gradient(#2b1a12, #2b1a12) 26px 27px / 4px 3px no-repeat,
+    repeating-linear-gradient(90deg, #d96416 0 4px, #f58a1f 4px 8px, #e87518 8px 12px) !important;
+  box-shadow: inset -4px -3px 0 #b84b12, inset 3px 3px 0 #ffb03a, 2px 2px 0 var(--line) !important;
+  color: transparent !important;
+  font-size: 0 !important;
+  overflow: visible;
+}
+:root[data-theme="8bit"][data-holiday="halloween"] .composer .send::before {
+  content: ""; position: absolute; left: 17px; top: -7px; width: 7px; height: 9px;
+  background: #4d6b2a; border: 2px solid #2f4a1c; transform: rotate(8deg);
+}
+:root[data-theme="8bit"][data-holiday="halloween"] .composer .send::after {
+  content: ""; position: absolute; left: 23px; top: -7px; width: 11px; height: 7px;
+  background: #6a8f3a; border: 2px solid #2f4a1c; transform: rotate(-18deg);
+}
+
+/* Each layer moves a whole tile on both axes, so the drift loops without a jump. */
+@keyframes holiday-snow {
+  to { background-position: 90px 90px, 80px 85px, 85px 60px; }
+}
+@keyframes holiday-snow-near {
+  to { background-position: 160px 150px, 160px 150px; }
+}
+@keyframes holiday-cloud {
+  to { transform: translateX(7px); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  :root[data-theme="8bit"] .tdot, :root[data-theme="8bit"] .state.asking { animation: none; }
+  :root[data-theme="8bit"] .tdot,
+  :root[data-theme="8bit"] .state.asking,
+  :root[data-theme="8bit"][data-holiday="christmas"] .snow,
+  :root[data-theme="8bit"][data-holiday="christmas"] .snow::before,
+  :root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon .cloud-front { animation: none; }
 }
