@@ -760,14 +760,20 @@ and ⌨ to the terminal (for agents in tmux).
     pulses meanwhile).
   - **↑** (top right, under ⇈): the user's nearest prompt (or command whose printout shows) above
     the screen; each further press goes to the one before, loading earlier parts as needed.
-  - **•** (bottom right, above ↓): the start of the message (a prompt, a reply or a printout) the top of the
-    screen is in, shown while that start is above the screen. It puts the message's date and time,
-    when it has one, at the top of the screen, for reading a long one from the beginning.
+  - **•** (bottom right, above ↓): the start of the message (a prompt, a reply or a printout) at
+    or below the top of the screen. When the view is above a message, it goes to that message's
+    start. It puts the message's date and time, when it has one, at the top of the screen, for
+    reading a long one from the beginning, and stays available there. Every press brings it back
+    to 60% before it fades again.
   - **↓** (bottom right, while scrolled up): the latest message. While new content has arrived
-    below, it pulses between half and a tenth opacity once a second until the view is at the bottom
+    below, it is filled with the accent colour and pulses once a second between half and a tenth
+    opacity (0.6 to 0.8 in the dark, contrast and LCARS themes) until the view is at the bottom
     again or ↓ is tapped.
-  The buttons show half see-through as the conversation scrolls and at once start fading, over
-  2 s, to faint (a tenth seen), still working when pressed; each scroll brings them back to half.
+  The buttons stay at 60% opacity while the conversation scrolls and, once scrolling stops, fade
+  over 3 s to faint (a tenth seen), still working when pressed; each scroll brings them back to
+  60%. While scrolling, the buttons keep their visibility; once scrolling stops, any that no
+  longer lead somewhere hide. Their shadow is dark in Light, light in Dark, High contrast and
+  LCARS, and 8 bit's own hard-edged one.
   A message jumped to is placed at the top of the screen; ⇈ and ↑ may lie faintly over the end of
   its first line. Each jump glides there quickly (about a quarter to under half a
   second, longer for further, slowing as it arrives), so the eye follows which way it went; at
@@ -1243,7 +1249,8 @@ An aside asks about one reply without steering the main conversation.
   pointing at the moon, sits a quarter of the chat's width from the left and a third of its height
   from the top. The chat's prompt submit button is an 8-bit jack-o'-lantern with a stem and leaf. The
   setting keeps the name 8 bit, and the decorations never take a touch. Chosen for this device
-  only: each phone or computer keeps its own.
+  only: each phone or computer keeps its own. Text and icons on accent, warning and danger fills,
+  and switch knobs, stay readable in every theme.
 - **Text size** for this device, with Reset and sample lines for other pages and chat. A− / A+,
   a two-finger pinch on any page (outside the terminal, zoom boxes, form fields and chat's
   conversation), or the session page's Chat card change the same setting.

@@ -113,6 +113,7 @@
 :root[data-theme="8bit"] .state.idle { background: var(--mint); color: var(--text); }
 :root[data-theme="8bit"] .state.asking { background: var(--warn); color: var(--text); animation: blink8 1s steps(2) infinite; }
 :root[data-theme="8bit"] .state.unread { background: var(--pink); color: var(--text); }
+:root[data-theme="8bit"] .state.alert { background: var(--bad); color: var(--on-bad); }
 
 /* Buttons are bevelled blocks that press in. */
 :root[data-theme="8bit"] button:not(.titles):not(.icon):not(.link):not(.row),
@@ -130,8 +131,10 @@
 :root[data-theme="8bit"] .msg.typing .stop,
 :root[data-theme="8bit"] .danger-btn { background-color: #ff8fa6 !important; color: var(--text) !important; }
 :root[data-theme="8bit"] .fab { box-shadow: var(--bevel), 5px 5px 0 var(--line); }
-/* A swiped row's actions keep their own colours: mint, butter, lilac, and End in the danger pink. */
-:root[data-theme="8bit"] .swipe-act { color: var(--text) !important; }
+/* A swiped row's actions keep their own colours: the main action is blue, the rest mint, butter,
+   lilac, and End in the danger pink. Each takes the text colour that reads on its own fill. */
+:root[data-theme="8bit"] .swipe-act { color: var(--on-accent) !important; }
+:root[data-theme="8bit"] .swipe-act:is(.new, .pin, .model, .rename, .end) { color: var(--text) !important; }
 :root[data-theme="8bit"] .swipe-act.new { background-color: var(--mint) !important; }
 :root[data-theme="8bit"] .swipe-act.pin { background-color: var(--butter) !important; }
 :root[data-theme="8bit"] .swipe-act.model { background-color: var(--mint) !important; }
@@ -143,6 +146,7 @@
   transform: translate(3px, 3px); box-shadow: inset 3px 3px 0 rgb(0 0 0 / .25) !important;
 }
 :root[data-theme="8bit"] .jump { background: var(--lilac); color: var(--text); border: var(--px) solid var(--line); box-shadow: var(--bevel), 3px 3px 0 var(--line); }
+:root[data-theme="8bit"] .jump.new { background-color: var(--accent) !important; color: var(--on-accent) !important; }
 :root[data-theme="8bit"] header .icon.danger { color: var(--bad); }
 :root[data-theme="8bit"] .menu-item.danger { color: var(--bad) !important; }
 
@@ -169,6 +173,7 @@
 /* Switches: a block that jumps from side to side. */
 :root[data-theme="8bit"] .switch { border: var(--px) solid var(--line); background: var(--panel2); }
 :root[data-theme="8bit"] .switch:checked { background: var(--mint); border-color: var(--line); }
+:root[data-theme="8bit"] .switch:checked::after { background: var(--text); }
 :root[data-theme="8bit"] .switch::after { background: #fff; box-shadow: inset -2px -2px 0 rgb(61 90 128 / .3); }
 
 /* Sheets: white boxes with a butter edge. */

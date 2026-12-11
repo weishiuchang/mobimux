@@ -674,7 +674,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * the conversation from there as it would from the bottom. Let go when something comes after it
    * (a message, or the typing dots), and when the user scrolls. */
   let parked: HTMLElement | null = null;
-  /** New content arrived below while the view was scrolled up: the ↓ jump pulses until it is seen. */
+  /** New content arrived below while the view was scrolled up: the ↓ jump is filled and pulses. */
   let hasNew = false;
   /** Whether new messages should come into view: the chat is at the bottom, or holds a reply. */
   const following = () => parked !== null || atBottom();
@@ -719,23 +719,42 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       done?.();
     });
   }
-  // Each scroll shows the jumps half seen, and they start fading to faint at once (the fade is
-  // `.jumps.idle .jump`'s transition): taking the class off and reading each button's style puts
-  // them back at half before it goes on again.
+  // Each scroll holds the jumps at 60%; after scrolling stops they fade to faint (the
+  // `.jumps.idle .jump` transition). `.hold` snaps there without a transition, so repeated scroll
+  // events never restart a fade part way.
+  let scrolling = false;
+  let scrollJumps: number | undefined;
   function wakeJumps() {
     for (const jumps of [upJumps, downJumps]) {
+      jumps.classList.add("hold");
       jumps.classList.remove("idle");
-      for (const b of jumps.querySelectorAll(".jump")) void getComputedStyle(b).opacity;
-      jumps.classList.add("idle");
     }
   }
+  function settleJumps() {
+    scrolling = false;
+    for (const jumps of [upJumps, downJumps]) {
+      jumps.classList.remove("hold");
+      jumps.classList.add("idle");
+    }
+    showJumps();
+  }
+  function scheduleJumps() {
+    clearTimeout(scrollJumps);
+    scrollJumps = window.setTimeout(() => {
+      scrollJumps = undefined;
+      settleJumps();
+    }, 150);
+  }
   wakeJumps();
+  scheduleJumps();
   /** Whether the view was at the bottom as of its latest scroll (a glide's counts once it ends). */
   let pinned = true;
   scroller.addEventListener("scroll", () => {
     if (!glide) pinned = atBottom();
+    scrolling = true;
     showJumps();
     wakeJumps();
+    scheduleJumps();
   });
   // Things that change size after they are drawn (suggestions above the composer, reply footers,
   // file links, pictures loading, the keyboard) keep the view where it was following: at the
@@ -796,36 +815,55 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** The top of `el` below the top of the conversation's view, in pixels. */
   const below = (el: Element) => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
   /** Shows the jumps that lead somewhere: up while there is more above, and to a prompt while one
-   * is above the screen (the first prompt on the page tells) or earlier pages may hold one. */
+   * is above the screen (the first prompt on the page tells) or earlier pages may hold one.
+   * While scrolling, the visibility stays as it was so buttons don't blink at the thresholds;
+   * the scroll listener applies it once scrolling settles. */
   function showJumps() {
-    const top = first === 0 && scroller.scrollTop < 8;
-    const firstPrompt = list.querySelector(PROMPTS);
     const at = atBottom();
     if (at) hasNew = false;
+    toBottom.classList.toggle("new", hasNew && !at);
+    if (scrolling) return;
+    const top = first === 0 && scroller.scrollTop < 8;
+    const firstPrompt = list.querySelector(PROMPTS);
     toStart.hidden = top;
     toPrompt.hidden = !(first > 0 || (firstPrompt && below(firstPrompt) < -4));
     toBottom.hidden = at;
-    toBottom.classList.toggle("new", hasNew && !at);
     toBubble.hidden = !bubbleAtTop();
   }
 
-  /** The message the top of the screen is in, when its start is above the screen. Read where the
-   * top edge meets a reply (at the left) or a prompt (at the right, clear of the up jumps): two
-   * lookups, however long the conversation. A bubble is represented by its wrapper, so the
-   * timestamp above it is part of the message's start. */
+  /** The message to go to the start of: the one the top of the screen is in, the one at the top
+   * where a jump lands it, or the one below the top when the view is above a message. Read where
+   * the top edge, the landing line and the middle meet a reply (at the left) or a prompt (at the
+   * right, clear of the up jumps): a few lookups, however long the conversation. A bubble is
+   * represented by its wrapper, so the timestamp above it is part of the message's start. */
   function bubbleAtTop(): HTMLElement | null {
     const r = scroller.getBoundingClientRect();
+    const messageAt = (x: number, y: number) => {
+      const hit = document.elementFromPoint(x, y);
+      return hit?.closest<HTMLElement>(".msgs .printed") ?? hit?.closest<HTMLElement>(".bubble-wrap") ?? null;
+    };
     for (const x of [r.left + 24, r.right - 90]) {
-      const b = document.elementFromPoint(x, r.top + 2)?.closest<HTMLElement>(".msgs .bubble, .msgs .printed");
-      if (!b) continue;
-      const start = b.closest<HTMLElement>(".bubble-wrap") ?? b;
-      if (below(start) < -4) return start;
+      const atTop = messageAt(x, r.top + 2);
+      if (atTop && below(atTop) < -4) return atTop;
+      const atLanding = messageAt(x, r.top + LAND_GAP + 2);
+      if (atLanding) {
+        const top = below(atLanding);
+        if (top >= -4 && top < LAND_GAP + 4) return atLanding;
+      }
+      const belowTop = messageAt(x, r.top + r.height / 2);
+      if (belowTop) return belowTop;
     }
-    return null;
+    // Above the first message, which may be shorter than half the view.
+    const first = list.querySelector<HTMLElement>(".bubble-wrap, .msgs .printed");
+    return first && below(first) >= -4 ? first : null;
   }
 
   /** Scrolls to the start of the message being read. */
   function jumpToBubble() {
+    // A press at the same start may not scroll, so wake the button here as well: every press
+    // brings it back to 60% and starts its fade again.
+    wakeJumps();
+    scheduleJumps();
     finishGlide();
     const b = bubbleAtTop();
     if (b) land(b);
@@ -2632,6 +2670,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     clearTimeout(flashTimer);
     clearTimeout(panelTimer);
+    clearTimeout(scrollJumps);
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();

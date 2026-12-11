@@ -269,12 +269,20 @@ agents, so no test costs money or touches the user's agents.
   first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
   table's ⤢ under it) puts the next earlier prompt 8 px under the view's top; ⇈ reaches scroll position 0 and
   hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's wrapper (its timestamp, when it has one) 8 px under the view's top, then
-  hides. The jumps show at opacity .5 at a
-  scroll and fade at once: below .5 within a second, .1 after 2 s; they still take a tap there,
-  and are back at .5 on the next scroll. Scrolled up, a new reply makes ↓ pulse (1 s, .5 to .1)
-  until the view reaches the bottom or ↓ is tapped; a reply that arrived while at the bottom does
-  not make it pulse when scrolling up afterwards.
+  puts that message's wrapper (its timestamp, when it has one) 8 px under the view's top, and
+  stays visible there; scrolling down keeps it, and scrolling above the message keeps it and
+  goes to that message's start. Tapping • again at the same start brings it back to .6 before
+  the fade. The jumps show at opacity .6 at a
+  scroll and hold there through continuous scrolling, without blinking as scroll events repeat;
+  once scrolling stops they fade below .6 within a second to .1 after 3 s in every theme; they
+  still take a tap there, and are back at .6 on the next scroll. Scrolling across the first
+    prompt does not blink the up jumps: their
+  visibility holds until scrolling stops, then settles to the right buttons. The buttons' shadow
+  is dark in Light and light in Dark, High contrast and LCARS; 8 bit keeps its own hard-edged
+  shadow. Scrolled up, a new reply fills ↓ with the accent colour and makes it pulse
+  (1 s, .5 to .1, or .6 to .8 in the dark, contrast and LCARS themes) until the view reaches the
+  bottom or ↓ is tapped; the arrow stays readable against the fill in every theme. A reply that
+  arrived while at the bottom does not fill or pulse it when scrolling up afterwards.
 - Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
   hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
   shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
@@ -705,6 +713,11 @@ second card; `/settings` is a panel and adds
   every setting; no search request reaches the server. Status page figures; connected, no
   Open Tailscale button and, without a tailnet login (a direct connection), no Tailnet login line;
   and the page opening with the server unreachable, with Open Tailscale and Try again now.
+- Accent, warning and danger fills, in every theme: the update bar, primary and start buttons,
+  the floating action button, send, the question, unread and alert badges, label chips, swipe
+  actions, task stops, the hands-free and unlock buttons, and the key bar's on key have readable
+  text and icons (4.5:1, or 3:1 for large symbols); a checked switch's knob has 3:1 against its
+  track. Dark, high contrast, LCARS and 8 bit all keep their own contrasting foreground.
 - LCARS: at phone width, black panels carry the orange, lilac, blue and peach rails and accents;
   headings and controls are condensed uppercase, panels and controls are rounded, and chat and
   reading text stays in the system face. No external font or image is fetched.

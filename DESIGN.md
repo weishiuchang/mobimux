@@ -1149,9 +1149,12 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **Themes** (`theme.ts`, `holiday.ts`): `data-theme` on the root element picks a set of colour
   variables on `:root[data-theme=…]`, chosen per device and kept in local storage
   (`mobimux.theme`); "system" resolves to dark or light from `prefers-color-scheme` and follows its
-  changes, and the browser's theme colour follows. LCARS adds its own `theme-lcars.css`: black
-  panels with orange, lilac, blue and peach accents, condensed uppercase headings, rounded panels
-  and pill controls, with ordinary system type for reading. 8 bit also reshapes things (square
+  changes, and the browser's theme colour follows. Every theme defines `--on-accent`, `--on-bad`
+  and `--on-ok` for text and icons on those fills; controls use them rather than a fixed white, so
+  dark themes get dark content on light fills and the contrast theme has explicit values. LCARS
+  adds its own `theme-lcars.css`: black panels with orange, lilac, blue and peach accents,
+  condensed uppercase headings, rounded panels and pill controls, with ordinary system type for
+  reading. 8 bit also reshapes things (square
   corners, outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in
   its own `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
   `data-holiday` for the week ending on Christmas Day or Halloween, which swaps the 8 bit variables
@@ -1345,17 +1348,32 @@ the filter is active, including after the field loses focus. `textsearch.ts`
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
-  and • while `bubbleAtTop` finds a bubble's wrapper (its timestamp included) or printout starting
-  above the view (two `elementFromPoint` probes at the view's top edge: left, for replies, and
-  right of centre, clear of the up jumps, for prompts).
+  and • while `bubbleAtTop` finds a bubble's wrapper (its timestamp included) or printout: the
+  message the top is in, the one at the landing line (`LAND_GAP + 4`, so it stays after a jump),
+  or, when the view is above a message, the one below the top (probed at mid-height, then the
+  first message). It probes at the left, for replies, and right of centre, clear of the up jumps,
+  for prompts: a few `elementFromPoint` lookups, however long the conversation. `jumpToBubble`
+  calls `wakeJumps` and `scheduleJumps` before it lands, so a press at the same start still snaps
+  the button to .6 and restarts its fade. While a scroll is under way, `showJumps`
+  leaves the hidden states alone and only updates ↓'s new-content class; a 150 ms timer after the
+  last scroll applies them, so the up stack does not blink as ⇈ and ↑ cross their different
+  thresholds near the top.
   ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
-  scroller's content (`z-index` above zoom boxes' buttons). Each jump is at opacity .5, with no
-  transition; every scroll removes `.idle`, reads each button's computed opacity (so the style
-  applies .5) and adds it back: `.jumps.idle .jump` is opacity .1 with a 2 s transition, so the fade
-  starts at once. `hasNew` is set when `append` (or new screen blocks) arrives while `following()`
-  is false, and cleared by reaching the bottom or using ↓; `showJumps` toggles `.new` on `toBottom`,
-  whose `new-pulse` animation runs once a second between .5 and .1 until then. `land` puts a
-  message
+  scroller's content (`z-index` above zoom boxes' buttons). `.jump`'s shadow takes
+  `--jump-shadow`: dark (`#0005`) in Light, light (`#fff5`) in the dark, contrast and LCARS
+  themes so it shows on their backgrounds; 8 bit's own hard-edged `.jump` shadow wins there.
+  Every scroll adds `.hold`, which forces .6 with no transition, and removes `.idle`, so repeated scroll
+  events never restart a
+  fade part way. A 150 ms timer after the last scroll removes `.hold` and
+  adds `.idle`, whose `.jumps.idle .jump` takes opacity from `--jump-faded` (.1 in every theme)
+  with a 3 s transition. The same timer applies the visibility states. The pulse keyframes take
+  their ends from `--jump-busy-low`, `--jump-idle-busy-high`,
+  `--jump-idle-busy-low`, `--jump-new-high` and `--jump-new-low`, raised in those themes so no
+  button fades to near-invisible. `hasNew` is set when `append` (or new screen blocks) arrives
+  while `following()` is false, and cleared by reaching the bottom or using ↓; `showJumps` toggles
+  `.new` on `toBottom`, which fills it with the accent and its arrow with the contrasting
+  on-accent colour, and whose `new-pulse` animation runs once a second between .5 and .1 (or .6
+  and .8 there) until then. `land` puts a message
   `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` or
   `.printed` (`PROMPTS`) above the view, • the bubble's wrapper (its timestamp included) or
   printout found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
