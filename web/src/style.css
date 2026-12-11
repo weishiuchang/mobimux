@@ -816,20 +816,26 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 /* Jumps up the conversation, stacked at its top right, and down, at its bottom right. */
 .jumps {
   position: absolute; right: 14px; z-index: 5; display: flex; flex-direction: column; gap: 10px; pointer-events: none;
-  opacity: .5;
 }
-/* Back at half at each scroll, then fading to faint over 2 s; still pressed as usual. */
-.jumps.idle { opacity: .1; transition: opacity 2s; }
 .jumps.up { top: 14px; }
 .jumps.down { bottom: 14px; }
 .jump {
   pointer-events: auto; width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center;
   border: 1px solid var(--line); background: var(--panel); color: var(--text); box-shadow: 0 2px 8px #0005;
+  opacity: .5; transition: opacity 2s;
 }
+/* Back at half at each scroll, then fading to faint over 2 s; still pressed as usual. */
+.jumps.idle .jump { opacity: .1; }
 .jump[hidden] { display: none; }
 .jump .ico { width: 24px; height: 24px; }
 .jump.busy { animation: pulse 1s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .45; } }
+@keyframes pulse { 0%, 100% { opacity: .5; } 50% { opacity: .225; } }
+.jumps.idle .jump.busy { animation-name: pulse-faint; }
+@keyframes pulse-faint { 0%, 100% { opacity: .1; } 50% { opacity: .045; } }
+/* New content below while the view is scrolled up: the way to it pulses half to faint and back,
+   once a second, until the view is at the bottom again. */
+.jump.new { animation: new-pulse 1s ease-in-out infinite; }
+@keyframes new-pulse { 0%, 100% { opacity: .5; } 50% { opacity: .1; } }
 
 /* What the agent shows in place of its input box: below the chat, like a question. */
 .panel-card {

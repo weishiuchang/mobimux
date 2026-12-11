@@ -1345,14 +1345,20 @@ the filter is active, including after the field loses focus. `textsearch.ts`
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
   the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
-  and • while `bubbleAtTop` finds a bubble or printout starting above the view (two `elementFromPoint` probes at
-  the view's top edge: left, for replies, and right of centre, clear of the up jumps, for prompts).
+  and • while `bubbleAtTop` finds a bubble's wrapper (its timestamp included) or printout starting
+  above the view (two `elementFromPoint` probes at the view's top edge: left, for replies, and
+  right of centre, clear of the up jumps, for prompts).
   ⇈ and ↑ are stacked at the top right (`.jumps.up`), • and ↓ at the bottom right, over the
-  scroller's content (`z-index` above zoom boxes' buttons). Both stacks are at opacity .5, with no
-  transition; every scroll removes `.idle`, reads the computed opacity (so the style applies .5) and
-  adds it back: opacity .1 with a 2 s transition, so the fade starts at once. `land` puts a message
+  scroller's content (`z-index` above zoom boxes' buttons). Each jump is at opacity .5, with no
+  transition; every scroll removes `.idle`, reads each button's computed opacity (so the style
+  applies .5) and adds it back: `.jumps.idle .jump` is opacity .1 with a 2 s transition, so the fade
+  starts at once. `hasNew` is set when `append` (or new screen blocks) arrives while `following()`
+  is false, and cleared by reaching the bottom or using ↓; `showJumps` toggles `.new` on `toBottom`,
+  whose `new-pulse` animation runs once a second between .5 and .1 until then. `land` puts a
+  message
   `LAND_GAP` (8 px) under the view's top, whatever jumps show: ↑ lands the last `.msg.user` or
-  `.printed` (`PROMPTS`) above the view, • the bubble or printout found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
+  `.printed` (`PROMPTS`) above the view, • the bubble's wrapper (its timestamp included) or
+  printout found. Jumps go through `glideTo`: a `requestAnimationFrame` ease-out
   (cubic) over 220 ms plus 1 ms per 15 px, at most 420 ms; instant under `prefers-reduced-motion`; a
   touch or wheel on the scroller cancels it, a new jump first finishes it (`finishGlide`), and
   `prepend` shifts its ends by the height added. Following new messages stays instant
@@ -1368,6 +1374,16 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   top, whenever something changes size, unless a glide or a `seek` is under way. With no prompt
   above, it sets `seek` and asks for the page before, and `prepend` carries on the jump once it
   arrives; ⇈ asks for pages until the first, then scrolls to 0. A new `reset` drops the jump.
+- **Reopening a chat** (`chat.ts`): a module-level `chatSpots` map, keyed by pane and subagent,
+  remembers what each chat showed when it was last opened (its event count and a hash of its last
+  event) and where it was left (the turn at the top of the view and that turn's offset below the
+  view's top). A fresh view's `chat.reset` compares the count and tail: different means new, so
+  `showEnd(false)` shows the latest (or a long last reply's start, as above); the same means
+  `restorePosition` puts the saved turn back at its offset, asking for older pages until that turn
+  is loaded. A reset while the same view is open (a reconnect or a branch change) keeps the current
+  anchor unless the view was following the end. The map is per page load, not saved to disk, and
+  only the browser changes: the server already sends the hosted conversation's `next` marker, so
+  the last page can be told from the ones before it.
 - **Hands-free** (`handsfree.ts`): a controller the chat feeds its state, latest reply, a send
   and an answer; `changed(state)` is called from the chat's state changes. It reads with
   `speak.ts` (a counter tells its own reading's end from one stopped part way), listens once

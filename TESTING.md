@@ -269,9 +269,12 @@ agents, so no test costs money or touches the user's agents.
   first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
   table's ⤢ under it) puts the next earlier prompt 8 px under the view's top; ⇈ reaches scroll position 0 and
   hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's start 8 px under the view's top, then hides. The jumps show at opacity .5 at a
+  puts that message's wrapper (its timestamp, when it has one) 8 px under the view's top, then
+  hides. The jumps show at opacity .5 at a
   scroll and fade at once: below .5 within a second, .1 after 2 s; they still take a tap there,
-  and are back at .5 on the next scroll.
+  and are back at .5 on the next scroll. Scrolled up, a new reply makes ↓ pulse (1 s, .5 to .1)
+  until the view reaches the bottom or ↓ is tapped; a reply that arrived while at the bottom does
+  not make it pulse when scrolling up afterwards.
 - Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
   hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
   shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
@@ -435,6 +438,10 @@ agents, so no test costs money or touches the user's agents.
   (without `sizes`, 30 and 330 px short); scrolled up, a bubble growing leaves the view where it
   is; a held long reply stays 8 px from the top as the composer area and the bubble before it
   grow.
+- Reopening a chat (a long stand-in transcript): scroll back, go home, reopen with no new events
+  and the same turn and offset are back, including a position in an older page that has to be
+  loaded again; append new transcript events while away and reopening goes to the latest; leave
+  at the latest and reopen with none and it stays there.
 - Long replies (appended to stand-in conversation files at 412 × 860): idle, a 30-paragraph reply
   lands with its start at the top; a short reply after it goes to the bottom; the next long one is
   held too, and opening the chat lands at it; a short last reply leaves the bottom; while the

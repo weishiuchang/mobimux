@@ -743,11 +743,15 @@ and ⌨ to the terminal (for agents in tmux).
   in the "When an agent stops" notification. A turn the user interrupted in pi shows "Interrupted".
 - **Live**: new turns appear as the agent writes them. The view stays at the bottom unless the user
   scrolled up, also as things change size after they appear (suggestions above the composer,
-  reply footers, pictures loading, the keyboard opening); scrolled up, it stays where it is. The header shows the agent's state.
+  reply footers, pictures loading, the keyboard opening); scrolled up, it stays where it is. The
+  header shows the agent's state. Reopening a chat returns to where it was left when the
+  conversation has not gained events since it was last opened; when it has, the chat opens at the
+  latest, or at the start of a long last reply as described below.
   - **A long last reply shows from its start**: when the agent is done (no typing dots) and its
     last reply, or a printout after it (below), is too long to fit on the screen, the view puts the reply's start at the top
     instead of its end at the bottom, so it reads from the beginning: as the reply arrives, as the
-    agent finishes, and when the chat is opened. It stays there until something comes after the
+    agent finishes, and when the chat is opened with something new. It stays there until something
+    comes after the
     reply (a new message, or the typing dots as the agent works again), which shows the bottom as
     usual, or until the user scrolls. While the agent works, the view follows the bottom.
 - **Jumps**: round buttons over the conversation, each shown only when it leads somewhere, above
@@ -757,9 +761,11 @@ and ⌨ to the terminal (for agents in tmux).
   - **↑** (top right, under ⇈): the user's nearest prompt (or command whose printout shows) above
     the screen; each further press goes to the one before, loading earlier parts as needed.
   - **•** (bottom right, above ↓): the start of the message (a prompt, a reply or a printout) the top of the
-    screen is in, shown while that start is above the screen, for reading a long one from the
-    beginning.
-  - **↓** (bottom right, while scrolled up): the latest message.
+    screen is in, shown while that start is above the screen. It puts the message's date and time,
+    when it has one, at the top of the screen, for reading a long one from the beginning.
+  - **↓** (bottom right, while scrolled up): the latest message. While new content has arrived
+    below, it pulses between half and a tenth opacity once a second until the view is at the bottom
+    again or ↓ is tapped.
   The buttons show half see-through as the conversation scrolls and at once start fading, over
   2 s, to faint (a tenth seen), still working when pressed; each scroll brings them back to half.
   A message jumped to is placed at the top of the screen; ⇈ and ↑ may lie faintly over the end of

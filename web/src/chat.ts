@@ -65,6 +65,42 @@ const QUESTION_MARK = "\n\nQuestion: ";
 const PANEL_DELAY_MS = 1500;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+/** Where a chat was left: the turn at the top of the view and how far its top was above it. */
+interface ChatAnchor {
+  /** The turn's prompt event index; null for the synthetic turn before the first prompt. */
+  index: number | null;
+  offset: number;
+}
+
+/** A chat's scroll position, with a fallback when no turn is at the top. */
+interface ChatPosition {
+  anchor: ChatAnchor | null;
+  bottom: boolean;
+  top: number;
+}
+
+/** What a chat looked like when it was last opened, and where it was left. */
+interface ChatSpot {
+  count: number;
+  tail: string;
+  at: ChatPosition | null;
+}
+
+/** Per chat, for reopening it: new content goes to the latest, otherwise back where it was. */
+const chatSpots = new Map<string, ChatSpot>();
+
+/** A short mark of an event, to notice a conversation replaced by one of the same length. */
+function eventMark(ev: Ev | undefined): string {
+  if (!ev) return "";
+  const text = JSON.stringify(ev);
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${ev.k}:${text.length}:${hash >>> 0}`;
+}
+
 /** A bubble's timestamp: "2026 Dec 11, 23:55" in the reader's local time. */
 function bubbleTime(at: number | undefined): HTMLElement | null {
   if (at === undefined) return null;
@@ -339,6 +375,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * change the defaults. */
   let viewKey: string | null = sessionOf(pane)?.key ?? null;
   let view: ChatView = viewOf(viewKey);
+  /** This chat's memory of where it was and what it had shown when last opened. */
+  const spotKey = `${pane}\u0000${sub ?? ""}`;
+  let openMode: "latest" | "restore" | null = null;
+  let openSettled = false;
+  let pendingRestore: { pos: ChatPosition; done: () => void } | null = null;
   const viewBox = h("div", { class: "view-box" });
   const cards = new Map<string, ToolCard>();
   const orphanResults = new Map<string, ResultEv>();
@@ -633,11 +674,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * the conversation from there as it would from the bottom. Let go when something comes after it
    * (a message, or the typing dots), and when the user scrolls. */
   let parked: HTMLElement | null = null;
+  /** New content arrived below while the view was scrolled up: the ↓ jump pulses until it is seen. */
+  let hasNew = false;
   /** Whether new messages should come into view: the chat is at the bottom, or holds a reply. */
   const following = () => parked !== null || atBottom();
   const scrollToBottom = () => {
     seek = null;
     parked = null;
+    hasNew = false;
     stopGlide();
     scroller.scrollTop = scroller.scrollHeight;
     showJumps();
@@ -645,13 +689,15 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const glideToBottom = () => {
     seek = null;
     parked = null;
+    hasNew = false;
+    showJumps();
     glideTo(scroller.scrollHeight);
   };
   /** Shows the conversation's end as it comes in: the start of the last reply, or of a printout
    * after it, when it is too long to fit on the screen and nothing follows it (the agent is done),
    * else the bottom. `glide`
    * eases there; otherwise it is there at once (a chat just opened). */
-  function showEnd(glide: boolean) {
+  function showEnd(glide: boolean, done?: () => void) {
     requestAnimationFrame(() => {
       const reply = typing.hidden ? (lastPrinted ?? lastReply?.el) : null;
       if (reply?.isConnected) {
@@ -665,19 +711,21 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
             scroller.scrollTop = top;
             showJumps();
           }
+          done?.();
           return;
         }
       }
       scrollToBottom();
+      done?.();
     });
   }
   // Each scroll shows the jumps half seen, and they start fading to faint at once (the fade is
-  // `.jumps.idle`'s transition): taking the class off and reading the style puts them back at
-  // half before it goes on again.
+  // `.jumps.idle .jump`'s transition): taking the class off and reading each button's style puts
+  // them back at half before it goes on again.
   function wakeJumps() {
     for (const jumps of [upJumps, downJumps]) {
       jumps.classList.remove("idle");
-      void getComputedStyle(jumps).opacity;
+      for (const b of jumps.querySelectorAll(".jump")) void getComputedStyle(b).opacity;
       jumps.classList.add("idle");
     }
   }
@@ -752,20 +800,26 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function showJumps() {
     const top = first === 0 && scroller.scrollTop < 8;
     const firstPrompt = list.querySelector(PROMPTS);
+    const at = atBottom();
+    if (at) hasNew = false;
     toStart.hidden = top;
     toPrompt.hidden = !(first > 0 || (firstPrompt && below(firstPrompt) < -4));
-    toBottom.hidden = atBottom();
+    toBottom.hidden = at;
+    toBottom.classList.toggle("new", hasNew && !at);
     toBubble.hidden = !bubbleAtTop();
   }
 
-  /** The message bubble the top of the screen is in, when it starts above the screen. Read where
-   * the top edge meets a reply (at the left) or a prompt (at the right, clear of the up jumps):
-   * two lookups, however long the conversation. */
+  /** The message the top of the screen is in, when its start is above the screen. Read where the
+   * top edge meets a reply (at the left) or a prompt (at the right, clear of the up jumps): two
+   * lookups, however long the conversation. A bubble is represented by its wrapper, so the
+   * timestamp above it is part of the message's start. */
   function bubbleAtTop(): HTMLElement | null {
     const r = scroller.getBoundingClientRect();
     for (const x of [r.left + 24, r.right - 90]) {
       const b = document.elementFromPoint(x, r.top + 2)?.closest<HTMLElement>(".msgs .bubble, .msgs .printed");
-      if (b && below(b) < -4) return b;
+      if (!b) continue;
+      const start = b.closest<HTMLElement>(".bubble-wrap") ?? b;
+      if (below(start) < -4) return start;
     }
     return null;
   }
@@ -782,6 +836,62 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * they sit at the right edge and fade to faint, so the whole screen goes to reading. */
   function land(el: Element) {
     glideTo(scroller.scrollTop + below(el) - LAND_GAP);
+  }
+
+  /** The rendered turn for an anchor: a prompt's turn, or the synthetic one before the first. */
+  function findTurn(index: number | null): HTMLElement | null {
+    if (index === null) return syntheticTurn?.el.isConnected ? syntheticTurn.el : null;
+    const t = turns.get(index);
+    return t?.el.isConnected ? t.el : null;
+  }
+
+  /** Puts a turn's top where it was when the chat was left. */
+  function placeTurn(el: HTMLElement, offset: number) {
+    const now = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.scrollTop += now - offset;
+    showJumps();
+  }
+
+  /** The turn at the top of the view now, for reopening it here. */
+  function capturePosition(): ChatPosition {
+    const r = scroller.getBoundingClientRect();
+    let anchor: ChatAnchor | null = null;
+    for (const x of [r.left + 24, r.left + r.width / 2, r.right - 90]) {
+      const el = document.elementFromPoint(x, r.top + 3)?.closest<HTMLElement>(".turn");
+      if (!el || !list.contains(el)) continue;
+      const turn = turnOf.get(el);
+      if (!turn) continue;
+      anchor = { index: turn.index, offset: el.getBoundingClientRect().top - r.top };
+      break;
+    }
+    return { anchor, bottom: atBottom(), top: scroller.scrollTop };
+  }
+
+  /** Restores a saved position, loading earlier pages until its turn is present. */
+  function restorePosition(pos: ChatPosition, done: () => void) {
+    const anchor = pos.anchor;
+    if (!anchor) {
+      if (pos.bottom) scrollToBottom();
+      else scroller.scrollTop = pos.top;
+      showJumps();
+      done();
+      return;
+    }
+    const el = findTurn(anchor.index);
+    if (el) {
+      placeTurn(el, anchor.offset);
+      done();
+      return;
+    }
+    if (first === 0) {
+      if (pos.bottom) scrollToBottom();
+      else scroller.scrollTop = pos.top;
+      showJumps();
+      done();
+      return;
+    }
+    pendingRestore = { pos, done };
+    loadOlder();
   }
 
   /** Scrolls to the user's nearest prompt above the screen, loading earlier pages until one is. */
@@ -823,6 +933,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** Turns by their prompt's event index, for their footers, and by element. */
   const turns = new Map<number, Turn>();
   const turnOf = new WeakMap<Element, Turn>();
+  /** The turn before the first prompt, which has no index of its own. */
+  let syntheticTurn: Turn | null = null;
   /** The agent's replies in view, by event index, each with its footer. */
   const replies = new Map<number, Reply>();
   /** The reply that is the conversation's last event, if the last event is a reply. */
@@ -869,6 +981,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     private startTurn(index: number | null, ev?: Ev): Turn {
       const t = new Turn(index);
       turnOf.set(t.el, t);
+      if (index === null && !this.older) syntheticTurn = t;
       if (meta?.aside) {
         const first = ev?.k === "user" && ev.text.startsWith(ASIDE_PREFIX);
         if (first && !this.older) asideBegun = true;
@@ -1342,13 +1455,22 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * before the conversation has loaded, and in a subagent's (whose indices are its own). */
   const sentAfter = () => (loaded && !sub ? next : undefined);
 
-  function reset(start: number, events: Ev[], lead: { index: number; text: string } | null) {
+  function reset(
+    start: number,
+    events: Ev[],
+    lead: { index: number; text: string } | null,
+    final: boolean,
+  ) {
+    const wasOpen = openMode !== null;
+    const keep = wasOpen && !following() ? capturePosition() : null;
+    pendingRestore = null;
     latestThinking = null;
     noteThinking(events);
     list.replaceChildren();
     cards.clear();
     orphanResults.clear();
     turns.clear();
+    syntheticTurn = null;
     replies.clear();
     tail.turn = null;
     asideBegun = false;
@@ -1371,13 +1493,44 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     loaded = true;
     renderPrinted();
     showEmpty();
-    showEnd(false);
+    if (!wasOpen) {
+      // A hosted conversation arrives a page at a time: wait for its last page before deciding
+      // where the reopened chat belongs.
+      if (!final) {
+        showEnd(false);
+        renderTyping();
+        if (!readOnly) markSeen();
+        return;
+      }
+      const count = start + events.length;
+      const tail = eventMark(events[events.length - 1]);
+      const previous = chatSpots.get(spotKey);
+      const isNew = !previous || count !== previous.count || tail !== previous.tail;
+      chatSpots.set(spotKey, { count, tail, at: previous?.at ?? null });
+      if (isNew || !previous?.at) {
+        openMode = "latest";
+        showEnd(false, () => (openSettled = true));
+      } else {
+        openMode = "restore";
+        restorePosition(previous.at, () => (openSettled = true));
+      }
+    } else if (!final) {
+      showEnd(false);
+    } else if (keep) {
+      // A reset while the chat is open (a branch or a reconnect): keep the reader's place unless
+      // they were following the end.
+      restorePosition(keep, () => (openSettled = true));
+    } else {
+      showEnd(false);
+    }
     renderTyping();
     if (!readOnly) markSeen();
   }
 
   function append(events: Ev[]) {
     const stick = following();
+    if (stick) hasNew = false;
+    else if (events.length) hasNew = true;
     noteThinking(events);
     for (const ev of events) {
       hear(ev, next);
@@ -1413,6 +1566,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       r.turn.events.push(...head.events);
       head.el.remove();
       if (tail.turn === head) tail.turn = r.turn;
+      if (syntheticTurn === head) syntheticTurn = r.turn;
+      if (head.index !== null && turns.get(head.index) === head) turns.set(head.index, r.turn);
     }
     const before = scroller.scrollHeight;
     list.prepend(...Array.from(holder.childNodes));
@@ -1430,6 +1585,30 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (!findBar.hidden) runFind(false);
     // Replies now in view may own asides that a later reply showed until now.
     if (!readOnly) for (const rep of replies.values()) renderReplyFoot(rep);
+    if (pendingRestore) {
+      const pending = pendingRestore;
+      const anchor = pending.pos.anchor;
+      const el = anchor ? findTurn(anchor.index) : null;
+      if (!anchor) {
+        pendingRestore = null;
+        if (pending.pos.bottom) scrollToBottom();
+        else scroller.scrollTop = pending.pos.top;
+        showJumps();
+        pending.done();
+      } else if (el) {
+        pendingRestore = null;
+        placeTurn(el, anchor.offset);
+        pending.done();
+      } else if (first === 0) {
+        pendingRestore = null;
+        if (pending.pos.bottom) scrollToBottom();
+        else scroller.scrollTop = pending.pos.top;
+        showJumps();
+        pending.done();
+      } else {
+        loadOlder();
+      }
+    }
     if (seek === "prompt") jumpToPrompt();
     else if (seek === "start") jumpToStart();
     else showJumps();
@@ -1448,6 +1627,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   function showScreen(blocks: Block[]) {
     const stick = atBottom();
+    if (stick) hasNew = false;
+    else if (blocks.length) hasNew = true;
     screenBox.replaceChildren(
       h("div", { class: "screen-note" }, "Showing the agent's screen: its conversation file could not be identified."),
     );
@@ -1465,6 +1646,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       }
     }
     if (stick) requestAnimationFrame(scrollToBottom);
+    else showJumps();
   }
 
   function renderUsage() {
@@ -2348,7 +2530,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "chat.reset":
         if (!forThisView(m)) break;
         setScreenMode(false);
-        reset(m.start, m.events, m.lead);
+        reset(m.start, m.events, m.lead, m.next === undefined || m.next === null);
         break;
       case "chat.append":
         if (!forThisView(m)) break;
@@ -2444,6 +2626,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   document.addEventListener("visibilitychange", onVisible);
 
   return () => {
+    if (openSettled) {
+      const spot = chatSpots.get(spotKey);
+      if (spot) spot.at = capturePosition();
+    }
     clearTimeout(flashTimer);
     clearTimeout(panelTimer);
     document.removeEventListener("visibilitychange", onVisible);

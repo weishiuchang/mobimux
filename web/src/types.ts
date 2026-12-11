@@ -560,7 +560,7 @@ export interface TurnUsage {
 export type ServerMsg =
   | Tree
   | ChatMeta
-  | { t: "chat.reset"; pane: string; sub: string | null; start: number; events: Ev[]; lead: { index: number; text: string } | null }
+  | { t: "chat.reset"; pane: string; sub: string | null; start: number; events: Ev[]; lead: { index: number; text: string } | null; next?: string | null }
   | { t: "chat.append"; pane: string; sub: string | null; events: Ev[] }
   | { t: "chat.older"; pane: string; sub: string | null; start: number; events: Ev[] }
   | { t: "chat.screen"; pane: string; sub: string | null; blocks: Block[] }
