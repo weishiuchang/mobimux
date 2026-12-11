@@ -684,9 +684,10 @@ and ⌨ to the terminal (for agents in tmux).
 
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
   Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Each bubble has its
-  date and time at the top left, like `2026 Dec 11, 23:55` in the reader's local time: the
-  transcript's time for a recorded prompt, answer or reply, the time it was queued or sent for one
-  still on its way. It is the size of the turn footer's text and scales and zooms with the chat.
+  date and time above it, at its top left, like `2026 Dec 11, 23:55` in the reader's local time:
+  the transcript's time for a recorded prompt, answer or reply, the time it was queued or sent for
+  one still on its way. It is the size of the turn footer's text and scales and zooms with the
+  chat.
   Web addresses are links, also when written as inline code; the browser opens them in a new tab.
 - **What the agent shows in place of its input box**: panels, pickers and views of the agent's own
   that no transcript records (Claude Code's `/usage`, `/status` and detailed transcript, pi's

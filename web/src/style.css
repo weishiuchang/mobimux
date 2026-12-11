@@ -670,10 +670,12 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .earlier { display: block; margin: 4px auto 12px; background: var(--panel2); border: 0; border-radius: 99px; padding: 6px 14px; color: var(--dim); }
 .msg { display: flex; margin: 8px 0; }
 .msg.user { justify-content: flex-end; }
+.bubble-wrap { display: flex; flex-direction: column; max-width: 88%; min-width: 0; }
 .bubble { max-width: 88%; padding: 8px 12px; border-radius: 16px; overflow-wrap: anywhere; min-width: 0; }
-.bubble-time { display: block; margin-bottom: 2px; font-size: .875rem; line-height: 1.2; text-align: left; color: var(--dim); font-variant-numeric: tabular-nums; }
-.msg.user .bubble-time { color: inherit; opacity: .75; }
+.bubble-wrap > .bubble { max-width: 100%; }
+.bubble-time { display: block; flex: none; margin: 0 0 2px; padding: 0 4px; font-size: .875rem; line-height: 1.2; text-align: left; color: var(--dim); font-variant-numeric: tabular-nums; }
 .msg.user .bubble { background: var(--user); border-bottom-right-radius: 4px; white-space: pre-wrap; }
+.msg.agent .bubble-wrap { max-width: 100%; width: 100%; }
 .msg.agent .bubble { background: var(--panel); border: 1px solid var(--line); border-bottom-left-radius: 4px; max-width: 100%; width: 100%; }
 .msg.pending { flex-direction: column; align-items: flex-end; }
 .msg.pending .bubble { opacity: .6; }

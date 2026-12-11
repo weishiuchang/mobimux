@@ -1746,6 +1746,14 @@ mod tests {
             .find(|p| p.session_id == main.session)
             .unwrap()
             .clone();
+        let appeared = until(Duration::from_secs(5), || async {
+            ProcTable::scan()
+                .subtree(main_pane.pane_pid)
+                .into_iter()
+                .any(|p| p.comm == "sleep")
+        })
+        .await;
+        assert!(appeared, "the pane's sleep child did not start");
         let child = ProcTable::scan()
             .subtree(main_pane.pane_pid)
             .into_iter()

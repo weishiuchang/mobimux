@@ -65,13 +65,18 @@ const QUESTION_MARK = "\n\nQuestion: ";
 const PANEL_DELAY_MS = 1500;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/** A bubble's timestamp, at its top left: "2026 Dec 11, 23:55" in the reader's local time. */
+/** A bubble's timestamp: "2026 Dec 11, 23:55" in the reader's local time. */
 function bubbleTime(at: number | undefined): HTMLElement | null {
   if (at === undefined) return null;
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return null;
   const text = `${d.getFullYear()} ${MONTHS[d.getMonth()]} ${d.getDate()}, ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
   return h("time", { class: "bubble-time", datetime: d.toISOString() }, text);
+}
+
+/** A bubble with its timestamp above it, outside the bubble's box. */
+function bubbleWrap(at: number | undefined, bubble: HTMLElement): HTMLElement {
+  return h("div", { class: "bubble-wrap" }, bubbleTime(at), bubble);
 }
 /** A question gone from view and back within this long is the agent redrawing its screen. */
 const REDRAW_MS = 3000;
@@ -845,7 +850,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     return h(
       "div",
       { class: "msg user" },
-      h("div", { class: "bubble" }, bubbleTime(when), h("div", { class: "aside-about" }, "Aside about"), h("blockquote", { class: "turn-quote" }, renderMarkdown(quoted, scrollerOf)), text.slice(at + QUESTION_MARK.length)),
+      bubbleWrap(
+        when,
+        h("div", { class: "bubble" }, h("div", { class: "aside-about" }, "Aside about"), h("blockquote", { class: "turn-quote" }, renderMarkdown(quoted, scrollerOf)), text.slice(at + QUESTION_MARK.length)),
+      ),
     );
   }
 
@@ -929,8 +937,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           return;
         case "assistant": {
           const md = renderMarkdown(ev.text, scrollerOf);
-          const bubble = h("div", { class: "bubble" }, bubbleTime(ev.at), md);
-          const r: Reply = { index, text: ev.text, el: h("div", { class: "msg agent" }, bubble), foot: null, key: "" };
+          const bubble = h("div", { class: "bubble" }, md);
+          const r: Reply = { index, text: ev.text, el: h("div", { class: "msg agent" }, bubbleWrap(ev.at, bubble)), foot: null, key: "" };
           whenSeen(r.el, () => void linkFiles(md, bubble, pane));
           body.append(r.el);
           replies.set(index, r);
@@ -1794,14 +1802,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function bubbleOf(prompt: string, when?: number): HTMLElement {
     const { text: whole, files: named } = splitAttachments(prompt);
     const { text, replaces } = splitEdit(whole);
-    return h(
+    return bubbleWrap(
+    when,
+    h(
       "div",
       { class: "bubble" },
-      bubbleTime(when),
       replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
       text || null,
       named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
-    );
+    ),
+  );
   }
 
   /** The user's answers to the agent's questions: each question small, above its answer. */
@@ -1809,7 +1819,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const el = h(
       "div",
       { class: "msg user answer" },
-      h("div", { class: "bubble" }, bubbleTime(when), ...answers.map((a) => h("div", { class: "answered" }, h("div", { class: "answered-q" }, a.question), h("div", null, a.answer), a.note ? h("div", { class: "answered-note" }, a.note) : null))),
+      bubbleWrap(
+        when,
+        h("div", { class: "bubble" }, ...answers.map((a) => h("div", { class: "answered" }, h("div", { class: "answered-q" }, a.question), h("div", null, a.answer), a.note ? h("div", { class: "answered-note" }, a.note) : null))),
+      ),
     );
     onLongPress(el, () => menuSheet("Your answer", [{ label: "Copy", run: () => copyText(answers.map((a) => [a.answer, a.note].filter(Boolean).join("\n")).join("\n\n"), "Answer copied") }]));
     return el;

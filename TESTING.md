@@ -441,8 +441,8 @@ agents, so no test costs money or touches the user's agents.
   stand-in works, a long reply follows the bottom with the dots in view, and when its receipt says
   idle the dots go and the view moves to the reply's start.
 - Bubble times, with a stand-in transcript whose records carry known timestamps: each user,
-  answer and assistant bubble shows `YYYY Mon D, HH:MM` at its top left in the reader's local
-  time; tool calls, results, thinking, status and error lines show none. The time's computed font
+  answer and assistant bubble shows `YYYY Mon D, HH:MM` above the bubble, at its top left, in the
+  reader's local time; tool calls, results, thinking, status and error lines show none. The time's computed font
   size equals `.turn-foot`'s, A−/A+ and the conversation's pinch change it with the rest of the
   chat, and a queued or just-sent prompt shows its queued/sent time. Unit tests: `stamp` sets the
   time on bubble events only.

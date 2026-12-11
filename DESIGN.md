@@ -1472,9 +1472,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   index; a page of older events that ends mid-turn joins the turn the list starts with. The `user`,
   `answer` and `assistant` events carry the transcript record's `at` (milliseconds since the
   epoch), set by `stamp` as each parser reads a record; queued and pending prompts carry the time
-  they were queued or sent. Each bubble renders it as a `<time>` at its top left in the reader's
-  local time (`2026 Dec 11, 23:55`), in the turn footer's `0.875rem`, so it scales and zooms with
-  the chat's text.
+  they were queued or sent. Each bubble renders it as a `<time>` above the bubble, at its top left,
+  in the reader's local time (`2026 Dec 11, 23:55`), in the turn footer's `0.875rem`, so it scales
+  and zooms with the chat's text.
   `chat.reset` carries `lead`, the index and text of the last prompt before the page, so a page that
   starts mid-turn still gets that turn's status line. Each reply (assistant event) is kept by its
   event index with its own footer of asides and actions. A turn's status line re-renders only when
