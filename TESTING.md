@@ -49,8 +49,10 @@ agents, so no test costs money or touches the user's agents.
   the session and its own agent keep running. Ending the session ends its child processes too.
   Unit tests:
   `subtree_with_depth` is parent-before-child and bounded, pi subagent runner arguments are
-  recognized, and a process can be ended only when it is a live descendant of the pane, not the
-  pane or its agent.
+  recognized, a process can be ended only when it is a live descendant of the pane, not the   pane or its agent, and a zombie is not a live process. Tests that wait for a process to exit,
+  a pasted prompt to arrive, git state to change or a shell prompt to appear poll for the
+  condition with a deadline, rather than asserting after a fixed sleep; the TLS test's network
+  timeout is generous too.
 - Text size, at 412 px wide: at 18 and 26 px the home rows, start/new-session sheet, labels,
   menus, session page, settings, dialogs and lock screen all follow the same per-device size. A
   two-finger pinch on the home page or a sheet changes it, and it is the same on every page,

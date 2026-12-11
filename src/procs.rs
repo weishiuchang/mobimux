@@ -37,7 +37,8 @@ pub struct Proc {
     pub start: u64,
 }
 
-/// Every process on the machine at one moment, with parent-to-children links.
+/// Every live process on the machine at one moment, with parent-to-children links. Zombies have
+/// exited and are left out.
 #[derive(Default)]
 pub struct ProcTable {
     procs: HashMap<u32, Proc>,
@@ -276,13 +277,13 @@ mod tests {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
         use std::process::Command;
         let ended = |child: &mut std::process::Child| {
-            for _ in 0..50 {
-                if let Some(status) = child.try_wait().unwrap() {
-                    return status.signal() == Some(15);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            false
+            crate::testutil::until_sync(std::time::Duration::from_secs(10), || {
+                child
+                    .try_wait()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|status| status.signal() == Some(15))
+            })
         };
         // Leads its own group: the group gets SIGTERM.
         let mut leader = Command::new("sleep")

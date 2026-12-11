@@ -3,11 +3,14 @@
 #[cfg(test)]
 use std::path::PathBuf;
 
-use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{
+    Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind,
+};
 
 use super::Proc;
 
-/// Every process the system lists, named as `ps` names them.
+/// Every live process the system lists, named as `ps` names them; zombies have exited and are
+/// left out.
 pub fn all() -> Vec<Proc> {
     let Ok(mut sys) = System::new() else {
         return Vec::new();
@@ -22,7 +25,7 @@ pub fn all() -> Vec<Proc> {
     );
     sys.processes()
         .values()
-        .filter(|p| p.pid().as_u32() > 0)
+        .filter(|p| p.pid().as_u32() > 0 && p.status() != ProcessStatus::Zombie)
         .map(|p| Proc {
             pid: p.pid().as_u32(),
             ppid: p.parent().map_or(0, Pid::as_u32),

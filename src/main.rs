@@ -28,6 +28,8 @@ mod store;
 mod stuck;
 mod suggest;
 mod system;
+#[cfg(test)]
+mod testutil;
 mod tls;
 mod tmux;
 mod uploads;

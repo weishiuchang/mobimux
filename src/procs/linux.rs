@@ -34,7 +34,11 @@ fn parse_stat(s: &str) -> Option<Proc> {
     let pid = s[..open].trim().parse().ok()?;
     let comm = s[open + 1..close].to_string();
     let rest: Vec<&str> = s[close + 1..].split_whitespace().collect();
-    // rest[0] is field 3 (state), so field N is rest[N - 3].
+    // rest[0] is field 3 (state), so field N is rest[N - 3]. A zombie has exited and is only
+    // waiting to be reaped: it is not a live process and cannot be ended.
+    if matches!(rest.first().copied(), Some("Z" | "X")) {
+        return None;
+    }
     let ppid = rest.get(1)?.parse().ok()?;
     let start = rest.get(19)?.parse().ok()?;
     Some(Proc {
@@ -116,5 +120,11 @@ mod tests {
         assert_eq!(p.comm, "we ird) name");
         assert_eq!(p.ppid, 17);
         assert_eq!(p.start, 987654);
+    }
+
+    #[test]
+    fn a_zombie_is_not_a_live_process() {
+        let s = "4242 (sleep) Z 17 4242 4242 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 987654 1 1";
+        assert!(parse_stat(s).is_none());
     }
 }

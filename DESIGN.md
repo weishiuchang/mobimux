@@ -116,6 +116,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | File | Role |
 |---|---|
 | `main.rs` | command line, refusal to listen on a network address without the explicit flag |
+| `testutil.rs` | tests only: bounded polling for a condition, async or blocking; tests never wait a fixed duration as a pass/fail |
 | `auth.rs` | the passkey lock: setup codes, passkeys, logins by device key, waits after failures ([AUTH.md](AUTH.md)) |
 | `secure.rs` | the secure channel's crypto: mobimux's identity key, the Noise handshake's responder, sealing and opening messages |
 | `channel.rs` | one channel whatever carries it: the handshake, then a page (`server.rs`) or one sealed HTTP request through the router |
@@ -781,7 +782,9 @@ session and opens the run page.
 
 **Subprocesses.** `scan` keeps the scan's `ProcTable` and, for each pane, `subprocess_rows` walks
 `pane_pid` with `subtree_with_depth`: a depth-first, parent-before-child list bounded by
-`MAX_WALK_NODES` (256) and `MAX_WALK_DEPTH` (8), with a truncation flag. The pane process and its
+`MAX_WALK_NODES` (256) and `MAX_WALK_DEPTH` (8), with a truncation flag. A zombie has exited and
+is not a live process, so the platform scans leave it out (Linux `/proc` state `Z`/`X`, macOS
+sysinfo's zombie status). The pane process and its
 own agent are left out. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
 pane's `agent` or a `subagent`; a direct child of the agent is a `tool`, or a `subagent` when its
 arguments name a pi runner, or a `task` when the plugin's `runs_task` matches one of the agent's
@@ -1694,6 +1697,7 @@ Cargo.toml, rust-toolchain.toml, .cargo/config.toml (musl-gcc for aws-lc on musl
 docs/screenshots/    the README's pictures, and make.sh, which renders them from an invented scene
                      (stand-in agents, sessions.py) on a private tmux server and a throwaway mobimux
 src/                 backend (see Modules)
+  testutil.rs        test-only bounded polling for conditions, never fixed sleeps
   render.rs          a web page rendered to a PNG on demand, in memory
   agents/            plugin contract, events and kit; claude/ and pi/, each with mod.rs,
                      transcript.rs, icon.svg and README.md (see src/agents/README.md)

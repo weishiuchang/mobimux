@@ -1746,7 +1746,7 @@ mod tests {
             .find(|p| p.session_id == main.session)
             .unwrap()
             .clone();
-        let appeared = until(Duration::from_secs(5), || async {
+        let appeared = crate::testutil::until(Duration::from_secs(10), async || {
             ProcTable::scan()
                 .subtree(main_pane.pane_pid)
                 .into_iter()
@@ -1807,7 +1807,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!ProcTable::scan().all().any(|p| p.pid == child));
+        let gone = crate::testutil::until(Duration::from_secs(10), async || {
+            !ProcTable::scan().all().any(|p| p.pid == child)
+        })
+        .await;
+        assert!(gone, "the pane's child process is still running");
         assert!(
             server
                 .run(&["has-session", "-t", &reviewer.session])
@@ -1882,8 +1886,11 @@ mod tests {
         deliver_first_prompt(&app, &server, &new.session, &rec.key, 1, &text, false)
             .await
             .unwrap();
-        let got = std::fs::read_to_string(&input).unwrap();
-        assert!(got.contains(&text), "the pasted prompt did not arrive");
+        let arrived = crate::testutil::until(Duration::from_secs(10), async || {
+            std::fs::read_to_string(&input).is_ok_and(|got| got.contains(&text))
+        })
+        .await;
+        assert!(arrived, "the pasted prompt did not arrive");
         let _ = server.run(&["kill-server"]).await;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&sock_dir);

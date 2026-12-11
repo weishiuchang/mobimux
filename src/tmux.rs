@@ -921,18 +921,16 @@ mod tests {
         // tmux answers before the pane's child has exec'd the shell, so wait for the state
         // instead of reading it once. `sleep` and Ctrl-C likewise take a moment to show.
         let wait_for = |want: bool| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let pane = rt.block_on(server.panes()).unwrap().remove(0);
-                if at_shell_prompt(&pane) == want {
-                    return pane;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out waiting for at_shell_prompt={want}: {pane:?}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+            let mut pane = rt.block_on(server.panes()).unwrap().remove(0);
+            let reached = crate::testutil::until_sync(std::time::Duration::from_secs(10), || {
+                pane = rt.block_on(server.panes()).unwrap().remove(0);
+                at_shell_prompt(&pane) == want
+            });
+            assert!(
+                reached,
+                "timed out waiting for at_shell_prompt={want}: {pane:?}"
+            );
+            pane
         };
         let pane = wait_for(true);
         rt.block_on(server.send_literal(&pane.pane_id, "sleep 20"))

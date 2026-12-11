@@ -257,8 +257,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   and the second stops that process and its children; the session and its own agent keep running.
   Ending the session ends them too. The entry updates
   with the page and remembers whether it was opened on that device; a pane with no subprocesses
-  shows none. The walk is bounded (256 processes, 8 levels), and a `+` after the count means the
-  list is partial.
+  shows none. A zombie (exited, not yet reaped) is not live and shows no row. The walk is bounded
+  (256 processes, 8 levels), and a `+` after the count means the list is partial.
 - Panes running something other than a supported agent (a shell, an editor) are folded under "other
   panes", each with its program, its session's name and when it was created, like an agent's; they
   open in terminal mode only.

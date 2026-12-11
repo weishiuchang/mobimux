@@ -212,7 +212,7 @@ mod tests {
         let (cert, key) = certificate(&dir);
         let addr = serve(&cert, &key).await;
         let _silent = TcpStream::connect(addr).await.unwrap();
-        let (_, body) = tokio::time::timeout(Duration::from_secs(3), get(&cert, addr))
+        let (_, body) = tokio::time::timeout(Duration::from_secs(10), get(&cert, addr))
             .await
             .expect("answered while another client sat in its handshake");
         assert!(body.starts_with("HTTP/1.1 200"), "{body}");

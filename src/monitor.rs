@@ -1290,29 +1290,33 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut watch = GitWatch::default();
         let wanted = vec![("default/api".to_string(), dir.clone(), false)];
+        let wait_for = |watch: &mut GitWatch, want: GitState| {
+            rt.block_on(async {
+                let reached = crate::testutil::until(Duration::from_secs(10), async || {
+                    watch.update(&wanted, Instant::now())["default/api"] == want
+                })
+                .await;
+                assert!(reached, "git state did not become {want:?}");
+            });
+        };
         let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
         assert_eq!(states["default/api"], GitState::default());
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
-        let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
-        assert_eq!(
-            states["default/api"],
+        wait_for(
+            &mut watch,
             GitState {
                 repo: true,
-                dirty: false
-            }
+                dirty: false,
+            },
         );
         std::fs::write(dir.join("a.txt"), "uncommitted\n").unwrap();
         // Make the folder due at once rather than waiting out the idle interval.
         watch.entries.get_mut(&dir).unwrap().checked = Instant::now() - GIT_IDLE;
-        rt.block_on(async { watch.update(&wanted, Instant::now()) });
-        rt.block_on(async { tokio::time::sleep(Duration::from_millis(300)).await });
-        let states = rt.block_on(async { watch.update(&wanted, Instant::now()) });
-        assert_eq!(
-            states["default/api"],
+        wait_for(
+            &mut watch,
             GitState {
                 repo: true,
-                dirty: true
-            }
+                dirty: true,
+            },
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
