@@ -512,11 +512,14 @@ impl Server {
             .map(drop)
     }
 
-    /// Ends a session.
+    /// Ends a session. Already being gone is success: ending a session also ends its asides, so a
+    /// caller may name one that another end just took away.
     pub async fn kill_session(&self, session_id: &str) -> Result<()> {
-        self.run(&["kill-session", "-t", session_id])
-            .await
-            .map(drop)
+        let result = self.run(&["kill-session", "-t", session_id]).await;
+        if result.is_ok() || self.run(&["has-session", "-t", session_id]).await.is_err() {
+            return Ok(());
+        }
+        result.map(drop)
     }
 
     /// The window holding `pane`: how many panes it has, whether one is zoomed, mobimux's fit mark

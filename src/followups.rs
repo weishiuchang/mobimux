@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -19,10 +19,6 @@ use crate::monitor::{PaneRec, State};
 use crate::push::{Kind, Note};
 use crate::store::{self, AiAction, FollowupActions, FollowupConfig, SessionFollowups};
 use crate::tmux::{self, FollowupInfo, Server};
-
-/// Longest prompt passed as an argv entry. A process with a very long command line can be killed
-/// at exec on this host, so longer prompts are pasted into the agent's input instead.
-const MAX_ARGV_PROMPT: usize = 1000;
 
 /// The session's configured project folder, resolved from its tmux path (`~` from home, relative
 /// paths from the session's folder). None when it is empty or cannot be resolved.
@@ -799,27 +795,7 @@ async fn spawn_reviewer(
     .await
 }
 
-/// Waits until the monitor sees the new session's agent, so a long prompt can be pasted into its
-/// input rather than passed as argv. The paste itself goes through tmux's stdin buffer.
-async fn wait_for_agent(app: &Arc<App>, pane: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(rec) = app.pane(pane)
-            && rec.agent.is_some()
-        {
-            // Let the TUI draw; confirm_submit presses Enter again if the prompt is still there.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            bail!("the agent did not start");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Starts one marked reviewer or remediation session through the ordinary agent/model path. Long
-/// prompts are pasted after the agent starts, so their text never rides in argv.
+/// Starts one marked reviewer or remediation session through the ordinary agent/model path.
 async fn spawn_followup_session(
     app: &Arc<App>,
     run: &Run,
@@ -839,11 +815,6 @@ async fn spawn_followup_session(
         cwd: run.cwd.clone(),
     };
     let info = serde_json::to_string(&info)?;
-    let (argv_prompt, paste) = if prompt.len() > MAX_ARGV_PROMPT {
-        ("", Some(prompt))
-    } else {
-        (prompt, None)
-    };
     let created = actions::create_on(
         app,
         &server,
@@ -852,25 +823,12 @@ async fn spawn_followup_session(
             dir: &run.cwd,
             name: session_name,
             labels: &[],
-            prompt: argv_prompt,
+            prompt,
             model: &tracked.model,
         },
         &[(tmux::FOLLOWUP_OPTION, &info)],
     )
     .await?;
-    if let Some(text) = paste {
-        let sent = async {
-            wait_for_agent(app, &created.pane).await?;
-            let client = format!("followup-{}-{}", run.id, tracked.id);
-            actions::prompt(app, &created.pane, &client, 0, text).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = sent {
-            let _ = server.run(&["kill-session", "-t", session_name]).await;
-            return Err(e);
-        }
-    }
     Ok(created.pane)
 }
 

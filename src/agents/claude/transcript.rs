@@ -8,7 +8,9 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{Answered, Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
+use crate::agents::{
+    Answered, Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, stamp, utc_millis,
+};
 
 /// Reads Claude Code's JSONL transcript: a tree of records, each naming its parent
 /// (`parentUuid`; a compaction's boundary, `logicalParentUuid`). The conversation is the branch
@@ -93,9 +95,10 @@ impl Transcript for ClaudeTranscript {
             // An alias does not name its context window; the next reply does.
             self.usage.window = None;
         }
-        let events = record_events(&v);
-        // Every branch was paid for and worked on: its turns count.
         let at = str_field(&v, "timestamp").and_then(utc_millis);
+        let mut events = record_events(&v);
+        stamp(&mut events, at);
+        // Every branch was paid for and worked on: its turns count.
         self.turns.saw(at, &events, &self.usage);
         self.turns.fill(&mut self.usage);
         // A record without an id has no place in the tree: it goes on the end.
@@ -413,7 +416,7 @@ fn answers(v: &Value) -> Option<Ev> {
             })
         })
         .collect();
-    (!answers.is_empty()).then_some(Ev::Answer { answers })
+    (!answers.is_empty()).then_some(Ev::Answer { answers, at: None })
 }
 
 fn assistant(out: &mut Vec<Ev>, content: Option<&Value>) {
@@ -424,6 +427,7 @@ fn assistant(out: &mut Vec<Ev>, content: Option<&Value>) {
                 if !text.is_empty() {
                     out.push(Ev::Assistant {
                         text: text.to_string(),
+                        at: None,
                     });
                 }
             }
@@ -462,6 +466,7 @@ fn user_text(out: &mut Vec<Ev>, raw: &str) {
         let shown = format!("{} {}", name.trim(), args.trim());
         out.push(Ev::User {
             text: shown.trim().to_string(),
+            at: None,
         });
         return;
     }
@@ -483,6 +488,7 @@ fn user_text(out: &mut Vec<Ev>, raw: &str) {
     }
     out.push(Ev::User {
         text: text.to_string(),
+        at: None,
     });
 }
 
@@ -704,11 +710,13 @@ mod tests {
             ev,
             vec![
                 Ev::User {
-                    text: "hello".into()
+                    text: "hello".into(),
+                    at: None,
                 },
                 Ev::Thinking { text: "hmm".into() },
                 Ev::Assistant {
-                    text: "Running it.".into()
+                    text: "Running it.".into(),
+                    at: None,
                 },
                 Ev::Tool {
                     id: "t1".into(),
@@ -752,12 +760,13 @@ mod tests {
                         answer: "Small, Large".into(),
                         note: None,
                     },
-                ]
+                ],
+                at: None,
             }]
         );
         // After the call's result, so the call still shows as answered.
         assert!(matches!(ev[1], Ev::Result { .. }) && matches!(ev[2], Ev::Answer { .. }));
-        let Ev::Answer { answers } = &ev[2] else {
+        let Ev::Answer { answers, .. } = &ev[2] else {
             unreachable!()
         };
         assert_eq!(
@@ -777,7 +786,8 @@ mod tests {
             ev,
             vec![
                 Ev::User {
-                    text: "/model opus".into()
+                    text: "/model opus".into(),
+                    at: None,
                 },
                 Ev::Status {
                     text: "Set model to opus".into()
@@ -845,8 +855,8 @@ mod tests {
         t.events()
             .iter()
             .map(|e| match e {
-                Ev::User { text } => format!("you: {text}"),
-                Ev::Assistant { text } => format!("agent: {text}"),
+                Ev::User { text, .. } => format!("you: {text}"),
+                Ev::Assistant { text, .. } => format!("agent: {text}"),
                 Ev::Tool { id, .. } => format!("call {id}"),
                 Ev::Result { id, .. } => format!("result {id}"),
                 Ev::Status { text } => format!("note: {text}"),

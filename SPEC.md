@@ -253,10 +253,12 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   Expanding it shows that pane's live OS process tree, indented parent-before-child: nested agents
   and subagents, direct tools and background tasks are labeled, and every row shows its executable
   and PID. The pane's own agent is not repeated. Full command lines are not shown. A process row
-  swipes left to one button, **End**, which asks first and stops that process and its children;
-  the session and its own agent keep running. The entry updates with the page and remembers
-  whether it was opened on that device; a pane with no subprocesses shows none. The walk is bounded
-  (256 processes, 8 levels), and a `+` after the count means the list is partial.
+  swipes left to one button, **End**. The first tap changes it to **Confirm** (no dialog opens),
+  and the second stops that process and its children; the session and its own agent keep running.
+  Ending the session ends them too. The entry updates
+  with the page and remembers whether it was opened on that device; a pane with no subprocesses
+  shows none. The walk is bounded (256 processes, 8 levels), and a `+` after the count means the
+  list is partial.
 - Panes running something other than a supported agent (a shell, an editor) are folded under "other
   panes", each with its program, its session's name and when it was created, like an agent's; they
   open in terminal mode only.
@@ -270,17 +272,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     agents or child processes, otherwise **Model** and **End**; other panes show only **End subs**
     or **End**. **Model** opens the running session's model picker (the same list as the start
     sheet, without **Default**) and sends `/model <model>` to the agent. **End subs** ends the
-    session's reviewer/remediation sessions and stops its child processes, but leaves the session
-    and its own agent running; **End** ends the session. Both ask first. A tap on a button uses
-    it; a tap anywhere else closes it, and it stays open when the page updates. Pinning and
-    unpinning are not swipe actions; they stay in the row's menu and the selection bar.
+    session's reviewer/remediation sessions and their subprocesses, and stops its child processes,
+    but leaves the session and its own agent running; **End** ends the session. Each End button
+    becomes **Confirm** on the first tap, with a glow that fades over two seconds, and acts on the
+    second, without opening a dialog. A tap on a button uses it; a tap anywhere else closes it, and
+    it stays open when the page updates. Pinning and unpinning are not swipe actions; they stay in
+    the row's menu and the selection bar.
   - **Swipe right**: agent sessions show **Follow-up** and **Rename**; other panes show
     **Rename**. Reviewer sessions have no swipe-right action. A tap on a revealed action uses it;
     a tap anywhere else closes the tray. Follow-ups is also in the row menu.
   - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
     right of each row that has swipe actions opens the same actions in a menu: **Model** (agents),
     **Follow-up** and **Rename** where the row has them, then **End subs** or **End**; a
-    subprocess row's gear has **End**. It is hidden on touch-only screens and in selection mode.
+    subprocess row's gear has **End**. Each End item arms the same way, with the same glow. It is
+    hidden on touch-only screens and in selection mode.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
     rename the session, pick its labels, open its **Follow-ups** (agents), copy the folder path,
@@ -304,8 +309,7 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     replaces those sessions' own reviewer or action settings with the same values. Reviewer and AI
     remediation sessions are left out. Changes are saved to each session as they are made. The
     sheet stays open until dismissed; selection mode stays as it was.
-  - **End** ends them all after one confirmation that names them (and those mobimux did not
-    start).
+  - **End** becomes **Confirm**; a second tap ends them all (and those mobimux did not start).
   - ⋯ offers **Select all shown**, **Archive** (**Unarchive** when all are archived); for
     selected agents, **Send a prompt…** and **Reload harness…**; and for one session, **Rename
     session**, **Copy folder path** and **Continue on the computer**.
@@ -321,8 +325,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - Selection mode ends after Label, Pin, Archive, End or a drop, when the last row is
     unselected or its sessions end, and on ✕ or the phone's back gesture. Two rows of one session
     count as that session once; agent actions reach every selected agent row.
-- **A long press on an aside's row** offers to open it or delete it (ending its session), after a
-  confirmation.
+- **A swipe left on an aside's row** shows **End**, which becomes **Confirm** on the first tap and
+  ends the aside's session and subprocesses on the second. **A long press on an aside's row** offers
+  to open it or delete it; Delete aside becomes **Confirm** on the first tap and acts on the
+  second.
 - A large **+** button at the bottom right opens the start sheet, filled in with the program and
   folder this device started last, to start a new agent or shell with **Start**.
 - **When no agent runs** in the user's tmux (and none outside it), the page says so and what
@@ -410,8 +416,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 ### Renaming sessions
 
 - Any session, owned or attached, can be renamed from its menu, its swipe actions, the selection
-  bar, or by tapping the title at the top of its chat or terminal. Renaming, and the archive mark
-  (which only mobimux reads, and which unarchiving takes away), are the only changes mobimux makes
+  bar, or by tapping the title at the top of its chat or terminal. Renaming a session also gives
+  its pi session, when that pi runs the current extension, the display name
+  `<name>-yyyyMMddHHmmss` (the local date and time of the rename), which pi shows in its footer and
+  session list; other agents keep their own names. Renaming, and the archive mark (which only
+  mobimux reads, and which unarchiving takes away), are the only changes mobimux makes
   to an attached session, and only on request. Names cannot contain a colon or a dot (tmux
   would change them).
 
@@ -459,9 +468,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   every device; a template's labels follow renamed labels and lose deleted ones.
 - The new agent opens in chat mode, and a new shell in terminal mode. A session name already in
   use is refused, saying so.
-- The user can end any session from mobimux, after a confirmation. For a session mobimux did not
-  start, the confirmation says so and that everything running in it stops. mobimux never ends a
-  session on its own.
+- The user can end any session from mobimux, after a confirmation. Ending a session ends its whole
+  tree as the home page shows it: its subprocesses, any asides forked from its conversation, and
+  its follow-up reviewer and remediation sessions. Ending an aside ends that aside's own tree.
+  For a session mobimux did not start, the confirmation says so and that everything running in it
+  stops. mobimux never ends a session on its own.
 
 ## Follow-ups
 
@@ -528,7 +539,7 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   raises the usual **Needs you** notification, and the run waits for it. When every reviewer is
   done, mobimux runs the session's actions and sends one notification; the run page lists each
   reviewer, the remediation outcome if configured, and the action results. Ending the parent
-  session does not end its reviewers, and the run still finishes and notifies.
+  session ends its reviewers and remediation sessions too, so the run finishes with them ended.
 - **Post-actions**, in order, each optional: **AI remediation**, **git branch**, **git add**,
   **git commit**, **git push**, then a **shell command**, then the notification. A failed step
   stops the later ones. Each action's ⚙ offers its options:
@@ -536,8 +547,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     commit, changed files, and the chosen name, agent, model and prompt (the same fields as a
     reviewer). It runs before the git steps, edits the folder, and is waited for until it has
     worked and gone idle; its session is visible and interactive like a reviewer's, and never
-    triggers follow-ups itself. A prompt too long for a safe command line is typed into the new
-    session through tmux's input buffer rather than passed as an argument. The git steps after it
+    triggers follow-ups itself. Prompts of any length are delivered to the new session. The git
+    steps after it
     stage and commit its changes too. A failure or a session that ends first stops the later
     steps. Its prompt lists the live reviewer
     sessions associated with the parent session (from any run), with each one's agent, state,
@@ -672,8 +683,11 @@ and ⌨ to the terminal (for agents in tmux).
 ### What it shows
 
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
-  Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Web addresses are
-  links, also when written as inline code; the browser opens them in a new tab.
+  Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Each bubble has its
+  date and time at the top left, like `2026 Dec 11, 23:55` in the reader's local time: the
+  transcript's time for a recorded prompt, answer or reply, the time it was queued or sent for one
+  still on its way. It is the size of the turn footer's text and scales and zooms with the chat.
+  Web addresses are links, also when written as inline code; the browser opens them in a new tab.
 - **What the agent shows in place of its input box**: panels, pickers and views of the agent's own
   that no transcript records (Claude Code's `/usage`, `/status` and detailed transcript, pi's
   `/settings`, `/model` and `/tree`), and that are not a question the chat offers as buttons. Once
@@ -1011,7 +1025,8 @@ An aside asks about one reply without steering the main conversation.
 - A reply that arrives while the user is elsewhere marks the aside's chip on its reply as unread
   until the user opens the aside, on any of the user's devices.
 - Back from an aside returns to the main conversation. Ending the aside (on its session page) ends
-  its session; its conversation stays on disk like any other.
+  its session and subprocesses; its conversation stays on disk like any other. Ending the main
+  conversation's session ends its asides too.
 - Asides are available only when chat reads the agent's transcript. A copy of a long conversation
   costs as much as continuing it would: the agent re-reads all of it.
 
@@ -1511,9 +1526,11 @@ From the drawer: the devices connected to mobimux, now and lately.
     its Tailscale name.
   - `--allow-funnel`: answer requests from the public internet (see Access and security).
   - `--relay <address>`: also reach phones through the user's relay; `--no-listen` (only with
-    `--relay`): no port of mobimux's own. `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
-    `MOBIMUX_RELAY_ACCESS_CLIENT_SECRET` (both or neither): the Cloudflare Access service token for
-    a relay behind Access.
+    `--relay`): no port of mobimux's own. `--relay-access-stdin`: read the Cloudflare Access
+    service token for a relay behind Access as two lines, the client id then the secret, so it is
+    in neither the environment nor the process list. `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
+    `MOBIMUX_RELAY_ACCESS_CLIENT_SECRET` (both or neither) are also accepted; on macOS the
+    environment is visible to `ps eww`, so prefer stdin.
   - `mobimux enroll [--url <address>]`: prints a one-time code, and a QR code, for setting up a
     device's passkey on the running server.
   - `mobimux relay-key`: prints the public half of mobimux's relay key, for the relay's

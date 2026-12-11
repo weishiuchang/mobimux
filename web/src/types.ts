@@ -372,10 +372,11 @@ export interface Answered {
 }
 
 export type Ev =
-  | { k: "user"; text: string }
+  /** When the transcript recorded it, in milliseconds since the Unix epoch. */
+  | { k: "user"; text: string; at?: number }
   /** The user's answers to the agent's questions, within the turn. */
-  | { k: "answer"; answers: Answered[] }
-  | { k: "assistant"; text: string }
+  | { k: "answer"; answers: Answered[]; at?: number }
+  | { k: "assistant"; text: string; at?: number }
   | { k: "thinking"; text: string }
   | { k: "tool"; id: string; name: string; summary: string; input?: string; diff?: Diff }
   | { k: "result"; id: string; text: string; error: boolean }
@@ -457,6 +458,8 @@ export interface ChatMeta {
 export interface Queued {
   id: number;
   text: string;
+  /** When it was queued, in milliseconds since the epoch; 0 for a queue saved before. */
+  at?: number;
 }
 
 /** What an agent printed on its screen for a command and kept in no conversation file. */

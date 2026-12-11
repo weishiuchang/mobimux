@@ -26,6 +26,7 @@ use super::kit::str_field;
 use super::{AgentPlugin, LocateCtx, Located, Reported, Transcript, Usage};
 use crate::procs::{self, Proc};
 use crate::screen;
+use anyhow::{Context, Result};
 use providers::Providers;
 use transcript::PiTranscript;
 
@@ -105,14 +106,32 @@ impl AgentPlugin for Pi {
         Some("/reload")
     }
 
+    fn rename_session(&self, agent: &crate::connector::Agent, name: &str) -> Result<()> {
+        if !agent.can_rename {
+            return Ok(());
+        }
+        let Some((pid, _)) = agent.process() else {
+            return Ok(());
+        };
+        let Some(transcript) = agent.transcript() else {
+            return Ok(());
+        };
+        let path = write_rename_request(&receipt_dir(), pid, transcript, name)?;
+        let raw = i32::try_from(pid).context("pid out of range")?;
+        let pid = rustix::process::Pid::from_raw(raw).context("pid out of range")?;
+        if rustix::process::kill_process(pid, rustix::process::Signal::USR2).is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        Ok(())
+    }
+
     /// `--fork` copies the session into a new file; only the reading tools are left on.
-    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>> {
+    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>> {
         Some(vec![
             "--fork".into(),
             transcript.to_str()?.to_string(),
             "--tools".into(),
             "read,grep,find,ls".into(),
-            prompt.to_string(),
         ])
     }
 
@@ -131,34 +150,28 @@ impl AgentPlugin for Pi {
         Box::pin(self.catalog.list(dir))
     }
 
-    fn start_args(
-        &self,
-        model: Option<&str>,
-        instructions: Option<&str>,
-        prompt: Option<&str>,
-    ) -> Vec<String> {
+    fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(m) = model {
             args.extend(["--model".to_string(), m.to_string()]);
         }
-        if let Some(i) = instructions {
-            args.extend(["--append-system-prompt".to_string(), i.to_string()]);
-        }
-        if let Some(p) = prompt {
-            // After `--`, a prompt that starts with a dash is still the prompt.
-            if p.starts_with('-') {
-                args.push("--".to_string());
-            }
-            args.push(p.to_string());
+        if let Some(path) = instructions {
+            // pi reads a file named here, so the instructions never ride in argv.
+            args.extend([
+                "--append-system-prompt".to_string(),
+                path.to_string_lossy().into_owned(),
+            ]);
         }
         args
     }
 
     fn locate(&self, ctx: &LocateCtx) -> Located {
         let receipt = from_receipt(ctx.proc.pid, ctx.proc.start);
+        let can_rename = receipt.as_ref().is_some_and(|r| r.rename);
         Located {
             reported: receipt.as_ref().and_then(|r| r.status),
             transcript: receipt.map(|r| r.session_file).or_else(|| from_folder(ctx)),
+            can_rename,
             ..Located::default()
         }
     }
@@ -236,6 +249,38 @@ struct Receipt {
     status: Option<Reported>,
     /// The cheapest model of the selected model's provider that pi can use, as `provider/id`.
     small_model: Option<String>,
+    /// The extension supports renaming its session through a request file and SIGUSR2.
+    rename: bool,
+}
+
+/// Removes rename requests no process picked up (one that exited before its signal).
+fn prune_rename_requests(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "rename")
+            && entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes the request the extension reads when its process gets SIGUSR2.
+fn write_rename_request(dir: &Path, pid: u32, transcript: &Path, name: &str) -> Result<PathBuf> {
+    crate::store::private_dir(dir)?;
+    prune_rename_requests(dir);
+    let path = dir.join(format!("{pid}.rename"));
+    let request = serde_json::json!({ "sessionFile": transcript, "name": name });
+    crate::store::write_private(&path, serde_json::to_string(&request)?.as_bytes())?;
+    Ok(path)
 }
 
 /// The receipt of the process `pid` that started at `start`.
@@ -260,6 +305,7 @@ fn from_receipt(pid: u32, start: u64) -> Option<Receipt> {
             _ => None,
         },
         small_model: str_field(&r, "smallModel").map(String::from),
+        rename: r.get("rename").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -306,20 +352,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn starts_with_instructions_and_a_first_prompt() {
+    fn starts_with_model_and_instruction_file() {
         let pi = Pi::default();
-        assert!(pi.start_args(None, None, None).is_empty());
+        assert!(pi.start_args(None, None).is_empty());
         assert_eq!(
-            pi.start_args(Some("opencode-cf/model"), Some("use pnpm"), Some("review")),
+            pi.start_args(
+                Some("opencode-cf/model"),
+                Some(Path::new("/tmp/instructions.txt"))
+            ),
             [
                 "--model",
                 "opencode-cf/model",
                 "--append-system-prompt",
-                "use pnpm",
-                "review"
+                "/tmp/instructions.txt"
             ]
         );
-        assert_eq!(pi.start_args(None, None, Some("-x")), ["--", "-x"]);
+    }
+
+    #[test]
+    fn rename_requests_name_the_session_file() {
+        let dir = std::env::temp_dir().join(format!("mobimux-pi-rename-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = write_rename_request(
+            &dir,
+            123,
+            Path::new("/tmp/session.jsonl"),
+            "api-20261211010203",
+        )
+        .unwrap();
+        let request: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(request["sessionFile"], "/tmp/session.jsonl");
+        assert_eq!(request["name"], "api-20261211010203");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

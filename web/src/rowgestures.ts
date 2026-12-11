@@ -10,6 +10,8 @@ export interface RowAction {
   icon: Node;
   /** Styles the button: `new`, `pin`, `rename` or `end`. */
   kind: string;
+  /** With this set, the first tap only arms the button, showing this label; the second runs it. */
+  confirm?: string;
   run: () => void;
 }
 
@@ -56,21 +58,30 @@ function actionPopover(anchor: HTMLElement, name: string, items: RowAction[], cl
   const pop = h(
     "div",
     { class: "row-actions", role: "menu", "aria-label": `Actions for ${name}` },
-    ...items.map((a) =>
-      h(
+    ...items.map((a) => {
+      let armed = false;
+      const label = h("span", null, a.label);
+      const button: HTMLButtonElement = h(
         "button",
         {
           class: `row-actions-item ${a.kind}`,
           role: "menuitem",
           onclick: () => {
+            if (a.confirm && !armed) {
+              armed = true;
+              label.textContent = a.confirm;
+              button.classList.add("armed");
+              return;
+            }
             closeActions?.();
             a.run();
           },
         },
         a.icon.cloneNode(true),
-        h("span", null, a.label),
-      ),
-    ),
+        label,
+      );
+      return button;
+    }),
   );
   document.body.append(pop);
   const place = () => {
@@ -136,24 +147,41 @@ export function onRowSettled(fn: () => void): () => void {
 
 /** Wraps `row` (the link that opens it) with its gestures. `key` names it across redraws. */
 export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement {
+  const disarms: (() => void)[] = [];
   const buttons = (items: RowAction[], side: "left" | "right") =>
     h(
       "div",
       { class: `swipe-actions ${side}-actions` },
-      ...items.map((a) =>
-        h(
+      ...items.map((a) => {
+        let armed = false;
+        const label = h("span", null, a.label);
+        const button: HTMLButtonElement = h(
           "button",
           {
             class: `swipe-act ${a.kind}`,
             onclick: () => {
+              if (a.confirm && !armed) {
+                armed = true;
+                label.textContent = a.confirm;
+                button.classList.add("armed");
+                return;
+              }
               close(true);
               a.run();
             },
           },
           a.icon,
-          h("span", null, a.label),
-        ),
-      ),
+          label,
+        );
+        if (a.confirm) {
+          disarms.push(() => {
+            armed = false;
+            label.textContent = a.label;
+            button.classList.remove("armed");
+          });
+        }
+        return button;
+      }),
     );
   const left = o.actions.length ? buttons(o.actions, "left") : null;
   const right = o.rightActions.length ? buttons(o.rightActions, "right") : null;
@@ -203,6 +231,7 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
   };
   function close(animate: boolean) {
     place(0, animate);
+    for (const disarm of disarms) disarm();
     if (openKey === key) {
       openKey = null;
       openSide = null;

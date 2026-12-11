@@ -34,7 +34,8 @@ use crate::channel::{self, Carrier, Frame, Peer};
 const PROOF_PREFIX: &str = "mobimux-relay-v1:";
 
 /// The environment variables holding the Cloudflare Access service token for a relay behind
-/// Access. Environment, not flags, so the secret never shows in the process list.
+/// Access. They are convenient on a service manager, but on macOS `ps eww` shows a process's
+/// environment, so `--relay-access-stdin` is the way to keep a secret out of the process list.
 pub const ACCESS_ID_VAR: &str = "MOBIMUX_RELAY_ACCESS_CLIENT_ID";
 pub const ACCESS_SECRET_VAR: &str = "MOBIMUX_RELAY_ACCESS_CLIENT_SECRET";
 
@@ -78,6 +79,37 @@ impl Access {
             std::env::var(ACCESS_ID_VAR).ok(),
             std::env::var(ACCESS_SECRET_VAR).ok(),
         )
+    }
+
+    /// Reads the token as two lines on stdin: the client id, then the secret. Nothing is put in
+    /// the environment or the argument list, so neither `ps` form can show it.
+    pub fn from_stdin() -> Result<Option<Self>> {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            bail!(
+                "--relay-access-stdin reads the client id and secret as two lines on stdin; pipe them in"
+            );
+        }
+        Self::from_reader(std::io::stdin().lock())
+    }
+
+    fn from_reader(mut reader: impl std::io::BufRead) -> Result<Option<Self>> {
+        let mut id = String::new();
+        let mut secret = String::new();
+        reader
+            .read_line(&mut id)
+            .context("reading the Access client id from stdin")?;
+        reader
+            .read_line(&mut secret)
+            .context("reading the Access client secret from stdin")?;
+        let id = id.trim_end_matches(['\r', '\n']).to_string();
+        let secret = secret.trim_end_matches(['\r', '\n']).to_string();
+        if id.is_empty() && secret.is_empty() {
+            bail!(
+                "--relay-access-stdin needs the client id on the first line and the secret on the second"
+            );
+        }
+        Self::from_vars(Some(id), Some(secret))
     }
 
     fn from_vars(id: Option<String>, secret: Option<String>) -> Result<Option<Self>> {
@@ -533,6 +565,17 @@ mod tests {
         assert!(Access::from_vars(s(""), s("")).unwrap().is_none());
         assert!(Access::from_vars(s("id"), None).is_err());
         assert!(Access::from_vars(None, s("secret")).is_err());
+    }
+
+    #[test]
+    fn an_access_token_reads_two_lines_from_stdin() {
+        assert!(
+            Access::from_reader(&b"id.access\r\nsecret\r\n"[..])
+                .unwrap()
+                .is_some()
+        );
+        assert!(Access::from_reader(&b""[..]).is_err());
+        assert!(Access::from_reader(&b"id.access\n"[..]).is_err());
     }
 
     #[test]

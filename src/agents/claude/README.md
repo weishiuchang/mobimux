@@ -50,10 +50,11 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   agent's process did (a resumed conversation) is gone. Claude Code runs each through
   `bash -c '… eval '<command>' …'` (single quotes inside as `'"'"'`), in a process group of its
   own: `runs_task` finds it by that text.
-- **Aside**: `--resume <sessionId> --fork-session --permission-mode plan <prompt>`. The fork gets a
-  new session id and transcript; plan mode keeps it from editing or running commands. (Claude Code
-  also has a hidden `--resume-session-at <message id>` that truncates at a turn, but only in print
-  mode, so an interactive aside forks the whole conversation and quotes the reply instead.)
+- **Aside**: `--resume <sessionId> --fork-session --permission-mode plan`; mobimux then pastes
+  the question into the new session. The fork gets a new session id and transcript; plan mode
+  keeps it from editing or running commands. (Claude Code also has a hidden
+  `--resume-session-at <message id>` that truncates at a turn, but only in print mode, so an
+  interactive aside forks the whole conversation and quotes the reply instead.)
 - **Subagents**: `<project dir>/<sessionId>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json`
   (`agentType`, `description`, `finished`, `toolUseId`, which links the subagent to the tool call
   that started it). The newest 30 are listed; metadata is cached by modification time.

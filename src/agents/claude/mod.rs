@@ -71,7 +71,7 @@ impl AgentPlugin for Claude {
 
     /// `--fork-session` copies the conversation into a new session; plan mode keeps the copy from
     /// editing files or running commands.
-    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>> {
+    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>> {
         let session = transcript.file_stem()?.to_str()?;
         Some(
             [
@@ -80,7 +80,6 @@ impl AgentPlugin for Claude {
                 "--fork-session",
                 "--permission-mode",
                 "plan",
-                prompt,
             ]
             .map(String::from)
             .to_vec(),
@@ -107,25 +106,17 @@ impl AgentPlugin for Claude {
         })
     }
 
-    fn start_args(
-        &self,
-        model: Option<&str>,
-        instructions: Option<&str>,
-        prompt: Option<&str>,
-    ) -> Vec<String> {
+    fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(m) = model {
             args.extend(["--model".to_string(), m.to_string()]);
         }
-        if let Some(i) = instructions {
-            args.extend(["--append-system-prompt".to_string(), i.to_string()]);
-        }
-        if let Some(p) = prompt {
-            // After `--`, a prompt that starts with a dash is still the prompt.
-            if p.starts_with('-') {
-                args.push("--".to_string());
-            }
-            args.push(p.to_string());
+        if let Some(path) = instructions {
+            // Claude reads a file named here, so the instructions never ride in argv.
+            args.extend([
+                "--append-system-prompt-file".to_string(),
+                path.to_string_lossy().into_owned(),
+            ]);
         }
         args
     }
@@ -166,6 +157,7 @@ impl AgentPlugin for Claude {
             reported,
             subagents,
             tasks,
+            ..Located::default()
         }
     }
 
@@ -453,18 +445,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["opus", "sonnet", "haiku"]
         );
-        assert!(c.start_args(None, None, None).is_empty());
+        assert!(c.start_args(None, None).is_empty());
         assert_eq!(
-            c.start_args(Some("opus"), Some("use pnpm"), Some("review")),
+            c.start_args(Some("opus"), Some(Path::new("/tmp/instructions.txt"))),
             [
                 "--model",
                 "opus",
-                "--append-system-prompt",
-                "use pnpm",
-                "review"
+                "--append-system-prompt-file",
+                "/tmp/instructions.txt"
             ]
         );
-        assert_eq!(c.start_args(None, None, Some("-x")), ["--", "-x"]);
     }
 
     #[test]

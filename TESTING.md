@@ -44,8 +44,10 @@ agents, so no test costs money or touches the user's agents.
   own agent (or nothing) shows no entry. Expanding lists the parent-before-child tree with
   indentation, executable, PID, and agent/subagent/tool/task labels; full command lines are not
   sent. The open state survives a reload on that device, and rows disappear as processes exit.
-  Swiping a process row left shows one **End**; confirming stops that process and its children,
-  its row disappears, and the session and its own agent keep running. Unit tests:
+  Swiping a process row left shows one **End**; the first tap changes it to **Confirm** without
+  opening a sheet, and the second stops that process and its children, its row disappears, and
+  the session and its own agent keep running. Ending the session ends its child processes too.
+  Unit tests:
   `subtree_with_depth` is parent-before-child and bounded, pi subagent runner arguments are
   recognized, and a process can be ended only when it is a live descendant of the pane, not the
   pane or its agent.
@@ -110,12 +112,16 @@ agents, so no test costs money or touches the user's agents.
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
   until Start; the first prompt completes self-named paths; a row's swipe left shows Model and
   End subs when it has nested agents or child processes, else Model and End, with no Rename, New,
-  Pin or Unpin.
+  Pin or Unpin. Each End or End subs becomes Confirm on the first tap, with a glow that fades over
+  two seconds, and acts on the second, without a dialog; a tap elsewhere closes it unarmed.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
 - Labels: filter by them in the chips and the drawer (which has no All sessions or No label
   entries, and ends with Create/edit labels); rename a session and keep its labels. Rename from the
-  menu, a swipe action and the Session name field in the sheet opened from a chat's title.
+  menu, a swipe action and the Session name field in the sheet opened from a chat's title. With a
+  real pi, renaming also sets its session name to `<name>-yyyyMMddHHmmss` (the local date and
+  time), which its footer and session list show; a receipt without `rename` is not signalled, and
+  Claude Code keeps its own name.
 - Label pages: Create/edit labels (drawer and ✎ chip) lists each label with its count and
   instructions; + New label with a name, instructions and two ticked sessions creates it on both in
   one change; a new label with an existing name is refused, saying so; renaming one onto another
@@ -134,10 +140,11 @@ agents, so no test costs money or touches the user's agents.
   rename.
 - Label instructions: instructions saved from the label editor reach the store; the start sheet,
   with that label ticked, says they go along; the stand-in pi started from it gets
-  `--append-system-prompt <instructions>` and the first prompt as its arguments (the stand-in logs
-  them), and the new session has the label; in a running labelled agent's chat, the session page
-  puts the instructions in the message box. The plugins' tests cover the arguments, the store's
-  merging and dropping instructions.
+  `--append-system-prompt <file>` with a private file holding the instructions (the stand-in logs
+  its arguments), its first prompt is pasted into the pane, not passed as an argument, and the
+  new session has the label; in a running labelled agent's chat, the session page puts the
+  instructions in the message box. The plugins' tests cover the arguments, the store's merging and
+  dropping instructions.
 - Label project folders: a label's editor has a **Project folder** field (empty = none), which
   completes folders from the home folder, and an **Apply to sessions** button. Saving a label
   with a folder and adding it to sessions sets their
@@ -192,9 +199,10 @@ agents, so no test costs money or touches the user's agents.
   (including work and idle between scans), fails before the git actions, and is failed rather than
   repeated after a restart. Reviewers from an earlier run are found by their live tmux session
   association; with no associated reviewers, or none with a transcript, AI remediation is skipped
-  without starting a session and the run page says why; the git actions still run. A long remediation prompt is
-  pasted into the new session rather than passed in argv, so it starts and is submitted without a
-  long command line. With a stand-in remediation agent, check its edits land before git branch
+  without starting a session and the run page says why; the git actions still run. A long
+  remediation prompt is pasted into the new session, as every first prompt is, so it starts and is
+  submitted without a long command line. With a stand-in remediation agent, check its edits land
+  before git branch
   and are included by selective git add; never use a real remediation run for this check.
 - Follow-up icons on the home page, with stand-in agents: switching on two reviewers, git commit
   and git push puts an eye with 2, then the commit and push icons, at the end of the session's
@@ -211,16 +219,18 @@ agents, so no test costs money or touches the user's agents.
 - Gestures, with touches sent through CDP: a swipe left shows Model and End subs when the session
   has nested agents or child processes, Model and End otherwise (just End subs or End for a pane
   with no agent), and stays open across a tree update; a tap elsewhere closes it. Model opens the
-  running session's picker (no Default) and Set sends `/model <model>` to the agent; End subs ends
-  the reviewer/remediation sessions and stops the child processes but leaves the session and its
-  own agent running. A swipe right shows Follow-up and Rename for an agent session, Rename for
+  running session's picker (no Default) and Set sends `/model <model>` to the agent; End subs
+  becomes Confirm, then ends the reviewer/remediation sessions and their subprocesses and stops
+  the child processes on the second tap, leaving the session and its own agent running. A swipe
+  right shows Follow-up and Rename for an agent session, Rename for
   another pane, and nothing for a reviewer session; Follow-ups is also in the row menu; a hold
   and drag onto a chip lights it, does not scroll the page, and gives the label. On a touch screen,
   a tap on the revealed right-side **Follow-up** opens the Follow-ups sheet (the tray is not
   closed on pointerdown first). On a desktop (hover/fine-pointer) viewport, every row with swipe
   actions has a gear at its bottom right: it opens the same actions (Model, Follow-up, Rename, End
-  subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End
-  and confirming removes the process while the session stays. The gear is hidden on touch-only
+  subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End,
+  which becomes Confirm on the first tap and removes the process on the second while the session
+  stays. The gear is hidden on touch-only
   screens and in selection mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯;
   Archive is under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides
   apply to every selected agent session, reviewer and remediation sessions left out, and saves
@@ -242,9 +252,12 @@ agents, so no test costs money or touches the user's agents.
   read Unpin and Unarchive once they are); ⋯ Send a prompt… with a saved prompt's chip, edited in
   the box, queued for two stand-ins (one working, one idle) reaches the idle one within 5 s and
   the working one once it stops, and Send now reaches both at once; ⋯ Reload harness… asks once,
-  naming both, and queues each one's reload command; End names both and ends both (on a test
-  server only); no selection entry is left in the history; the bar fits a 412 px wide screen.
-- From the home page's menus: delete an aside, end a session (on a test server only).
+  naming both, and queues each one's reload command; End becomes Confirm and a second tap ends
+  both (on a test server only); no selection entry is left in the history; the bar fits a 412 px
+  wide screen.
+- From the home page's menus: delete an aside, end a session (on a test server only). Ending a
+  session with a child process, a follow-up reviewer and an aside ends them all; ending an aside
+  leaves its main session and sibling asides running; ending the main session ends all its asides.
 - Add a second (test) mobimux server in the mobimux sheet, switch to it and back; both know both,
   and no request carries the list.
 - A session mobimux did not start: after mobimux stops viewing it, its options are as they were
@@ -427,6 +440,12 @@ agents, so no test costs money or touches the user's agents.
   held too, and opening the chat lands at it; a short last reply leaves the bottom; while the
   stand-in works, a long reply follows the bottom with the dots in view, and when its receipt says
   idle the dots go and the view moves to the reply's start.
+- Bubble times, with a stand-in transcript whose records carry known timestamps: each user,
+  answer and assistant bubble shows `YYYY Mon D, HH:MM` at its top left in the reader's local
+  time; tool calls, results, thinking, status and error lines show none. The time's computed font
+  size equals `.turn-foot`'s, A−/A+ and the conversation's pinch change it with the rest of the
+  chat, and a queued or just-sent prompt shows its queued/sent time. Unit tests: `stamp` sets the
+  time on bubble events only.
 - Sending to a working stand-in pi (which never records typed prompts): the bubble shows at once, at
   0.6 opacity, "Sending…"; once confirmed it is opaque, without buttons, while the stand-in works
   and after a reload; when the prompt is appended to the stand-in's conversation file, it shows
@@ -569,7 +588,13 @@ second card; `/settings` is a panel and adds
 
 - Asides (on a stand-in agent, to avoid cost): open a new thread from a reply, ask, see it answer
   quoting that reply, reopen it from the reply's icon, go back and find its chip under the reply,
-  get an unread reply while away, send its last answer to the main composer.
+  get an unread reply while away, send its last answer to the main composer. With a reply long
+  enough to make the question over 1,000 characters, the stand-in still starts: its logged argv
+  holds no prompt, and the question arrives pasted into the pane. Ending the main session ends
+  its aside; ending the aside leaves the main session running. On the home page, swiping an
+  aside's row left shows End, which becomes Confirm on the first tap and removes the aside on the
+  second while the main session keeps running; a long press offers Open aside and Delete aside,
+  which also becomes Confirm before it acts.
 - An aside's end button is a red ✕.
 
 ## Files
@@ -792,12 +817,14 @@ second card; `/settings` is a panel and adds
   tests: the relay key's proof verifies with its public text in the r‖s form WebCrypto checks;
   relay addresses must be `https://` (or `http://localhost`); 10 wrong setup codes through the
   relay end every code, and the same from the tailnet do not. An Access token needs both halves
-  (one alone is refused at start, empty counts as unset); the link's request carries
-  `CF-Access-Client-Id` and `CF-Access-Client-Secret` only when a token is set.
+  (one alone is refused at start, empty counts as unset); two lines on stdin are read as id then
+  secret, and an empty stdin is refused; the link's request carries `CF-Access-Client-Id` and
+  `CF-Access-Client-Secret` only when a token is set.
 - Relay behind Cloudflare Access (a deployed relay whose Access application has the user's login
-  and a Service Auth policy for a service token): with the token's two variables set, mobimux's log
-  says `on the relay`, and `curl` of `<relay>/key` with the token's two headers answers
-  mobimux's key; with them unset, the log says Access turned the link away (HTTP 302).
+  and a Service Auth policy for a service token): with the token's two lines piped to
+  `--relay-access-stdin`, mobimux's log says `on the relay`, `ps eww` shows neither value, and
+  `curl` of `<relay>/key` with the token's two headers answers mobimux's key; with no token, the
+  log says Access turned the link away (HTTP 302).
 - Internet requests, on a test server, with curl adding `Tailscale-Funnel-Request: ?1` as Serve
   does: without `--allow-funnel` the page and `/ws` answer 403 with the reason, and the same
   requests without the header 200; with it, the page answers 200 and a WebSocket opens. Unit test

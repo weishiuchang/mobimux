@@ -11,15 +11,24 @@ pub enum Ev {
     /// A prompt from the user.
     User {
         text: String,
+        /// When the transcript recorded it, in milliseconds since the Unix epoch.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     /// The user's answers to the agent's questions, within the turn: said by the user, but not a
     /// prompt of its own.
     Answer {
         answers: Vec<Answered>,
+        /// When the transcript recorded it, in milliseconds since the Unix epoch.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     /// Agent text, Markdown.
     Assistant {
         text: String,
+        /// When the transcript recorded it, in milliseconds since the Unix epoch.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
     },
     Thinking {
         text: String,
@@ -108,6 +117,19 @@ pub struct Diff {
     pub path: String,
     pub old: String,
     pub new: String,
+}
+
+/// Sets the time on the events of one transcript record that render as bubbles. Records without
+/// a timestamp leave it unknown.
+pub fn stamp(events: &mut [Ev], at: Option<i64>) {
+    for ev in events {
+        match ev {
+            Ev::User { at: t, .. } | Ev::Answer { at: t, .. } | Ev::Assistant { at: t, .. } => {
+                *t = at;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The `Status` text of a turn the user interrupted, the same for every agent.
@@ -328,9 +350,63 @@ mod tests {
     }
 
     #[test]
+    fn stamps_only_the_events_that_are_bubbles() {
+        let mut events = [
+            Ev::User {
+                text: "question".into(),
+                at: None,
+            },
+            Ev::Thinking {
+                text: "thinking".into(),
+            },
+            Ev::Answer {
+                answers: vec![],
+                at: None,
+            },
+            Ev::Assistant {
+                text: "answer".into(),
+                at: None,
+            },
+            Ev::Status {
+                text: "status".into(),
+            },
+        ];
+        stamp(&mut events, Some(1_700_000_000_123));
+        assert!(matches!(
+            events[0],
+            Ev::User {
+                at: Some(1_700_000_000_123),
+                ..
+            }
+        ));
+        assert!(matches!(events[1], Ev::Thinking { .. }));
+        assert!(matches!(
+            events[2],
+            Ev::Answer {
+                at: Some(1_700_000_000_123),
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[3],
+            Ev::Assistant {
+                at: Some(1_700_000_000_123),
+                ..
+            }
+        ));
+        assert!(matches!(events[4], Ev::Status { .. }));
+    }
+
+    #[test]
     fn counts_turns_not_the_time_between_them() {
-        let prompt = [Ev::User { text: "go".into() }];
-        let reply = [Ev::Assistant { text: "ok".into() }];
+        let prompt = [Ev::User {
+            text: "go".into(),
+            at: None,
+        }];
+        let reply = [Ev::Assistant {
+            text: "ok".into(),
+            at: None,
+        }];
         let u = Usage::default();
         let mut turns = Turns::default();
         let secs = |turns: &Turns| {
@@ -356,7 +432,10 @@ mod tests {
 
     #[test]
     fn splits_requests_by_turn() {
-        let prompt = [Ev::User { text: "go".into() }];
+        let prompt = [Ev::User {
+            text: "go".into(),
+            at: None,
+        }];
         let t = |input| Tokens {
             input,
             ..Tokens::default()

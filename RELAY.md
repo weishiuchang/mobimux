@@ -151,9 +151,11 @@ system's certificates), proves itself, and serves each `OPEN_WS` as a channel ex
 through the same router as a direct request. It reconnects after a drop with waits of 1, 2, 4… up
 to 30 seconds, and at once when a `ping` goes unanswered for 10 seconds (a laptop waking from
 sleep). For a relay behind Cloudflare Access it sends a service token's `CF-Access-Client-Id` and
-`CF-Access-Client-Secret` with the upgrade, from `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
-`MOBIMUX_RELAY_ACCESS_CLIENT_SECRET` (environment, so the secret stays out of the process list);
-an upgrade answered 302, 401 or 403 is logged as Access turning the link away.
+`CF-Access-Client-Secret` with the upgrade, from the two lines `--relay-access-stdin` reads (the
+client id, then the secret) or from `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
+`MOBIMUX_RELAY_ACCESS_CLIENT_SECRET`; an upgrade answered 302, 401 or 403 is logged as Access
+turning the link away. Prefer stdin: on macOS `ps eww` shows a process's environment, so an
+environment secret is visible in the process list.
 
 ## Setting up a device through the relay
 
@@ -178,9 +180,10 @@ service worker, as `localhost` is). [TESTING.md](TESTING.md) has the checks.
 **Behind Cloudflare Access.** Access in front of the relay's address adds a login before anything
 reaches the Worker. Its application needs two policies: the user's own login, for phones (the
 browser keeps Access's cookie, so the page, `/ws` and the service worker's requests pass), and
-Service Auth for a service token, for mobimux, which has no browser. mobimux takes the token from
-its two environment variables; on a Mac, the launchd agent in DESIGN.md reads them from the
-Keychain at start, so no file holds the secret.
+Service Auth for a service token, for mobimux, which has no browser. mobimux takes the token on
+stdin with `--relay-access-stdin`, or from its two environment variables; on a Mac, the launchd
+agent in DESIGN.md reads the Keychain at start and pipes the two lines in, so neither a file nor
+the process environment holds the secret.
 
 ## Costs
 

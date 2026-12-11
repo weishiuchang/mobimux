@@ -416,13 +416,40 @@ export function treeView(root: HTMLElement): () => void {
   let selected: Set<string> | null = null;
   const selCount = h("span", { class: "select-count", "aria-live": "polite" });
   /** A selection bar button: its icon over its name. */
-  const selAct = (icon: SVGSVGElement, name: string, run: () => void, cls = "") => {
+  const selAct = (icon: SVGSVGElement, name: string, run: () => void, cls = "", confirm = "") => {
     const text = h("span", null, name);
-    return { el: h("button", { class: `select-act${cls ? ` ${cls}` : ""}`, onclick: run }, icon, text), text };
+    let armed = false;
+    let timer = 0;
+    const disarm = () => {
+      armed = false;
+      window.clearTimeout(timer);
+      text.textContent = name;
+      el.classList.remove("armed");
+    };
+    const el = h(
+      "button",
+      {
+        class: `select-act${cls ? ` ${cls}` : ""}`,
+        onclick: () => {
+          if (confirm && !armed) {
+            armed = true;
+            text.textContent = confirm;
+            el.classList.add("armed");
+            timer = window.setTimeout(disarm, 3000);
+            return;
+          }
+          disarm();
+          run();
+        },
+      },
+      icon,
+      text,
+    );
+    return { el, text, disarm };
   };
   const pinAct = selAct(pinIcon(), "Pin", () => toggleSelected("pin"));
   const followUpAct = selAct(followupsIcon(), "Follow-up", () => followupsSelected());
-  const endAct = selAct(crossIcon(), "End", () => endSelected(), "end");
+  const endAct = selAct(crossIcon(), "End", () => endSelected(), "end", "Confirm");
   const selBar = h(
     "header",
     { class: "select-bar", hidden: true },
@@ -587,6 +614,7 @@ export function treeView(root: HTMLElement): () => void {
 
   /** Selects the row of `key`, or unselects it, entering selection mode if need be. */
   function select(key: string) {
+    endAct.disarm();
     if (!selected) {
       selected = new Set();
       history.pushState({ select: true }, "");
@@ -626,6 +654,7 @@ export function treeView(root: HTMLElement): () => void {
     header.hidden = on;
     selBar.hidden = !on;
     fab.hidden = on;
+    if (!on) endAct.disarm();
     for (const w of body.querySelectorAll<HTMLElement>(".swipe[data-key]")) {
       const sel = !!selected?.has(w.dataset.key ?? "");
       w.classList.toggle("selected", sel);
@@ -638,6 +667,7 @@ export function treeView(root: HTMLElement): () => void {
       pinAct.text.textContent = c.every((x) => x.session.pinned) ? "Unpin" : "Pin";
       followUpAct.el.hidden = !c.every((x) => x.pane.caps?.followups !== false);
       endAct.el.hidden = !c.every((x) => x.pane.caps?.close !== false);
+      if (endAct.el.hidden) endAct.disarm();
     }
   }
 
@@ -655,6 +685,7 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   function labelSelected() {
+    endAct.disarm();
     const targets = chosen().map((c) => ({ pane: c.pane.key, session: c.session }));
     pickLabels(targets, latest?.labels ?? [], () => void endSelect());
   }
@@ -665,6 +696,7 @@ export function treeView(root: HTMLElement): () => void {
 
   /** Pins or archives the selected sessions, or, when all already are, takes it away. */
   function toggleSelected(t: "pin" | "archive") {
+    endAct.disarm();
     const c = chosen();
     const on = !c.every((x) => (t === "pin" ? x.session.pinned : x.session.archived));
     for (const x of c) conn.send({ t, pane: x.pane.key, on });
@@ -777,6 +809,7 @@ export function treeView(root: HTMLElement): () => void {
   /** Follow-ups for every selected agent session: the same reviewer/action switches for all of
    * them at once. */
   function followupsSelected() {
+    endAct.disarm();
     const targets = chosen().flatMap(({ session }) => {
       if (session.reviewer) return [];
       const pane = session.windows
@@ -791,6 +824,7 @@ export function treeView(root: HTMLElement): () => void {
   /** The selection bar's other actions: select every row shown, act on the selected agents, and
    * for one session, what its menu offers besides labels, pins, archiving and ending. */
   function selectMenu() {
+    endAct.disarm();
     const c = chosen();
     const one = c.length === 1 ? c[0] : null;
     const agents = selectedAgents();
@@ -1027,33 +1061,11 @@ export function treeView(root: HTMLElement): () => void {
     return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l))) : null;
   }
 
-  /** Ends sessions, once the user confirms. `done` runs once they are sent. */
+  /** Ends sessions. The caller's button has already armed its confirmation. `done` runs once they
+   * are sent. */
   function endSessions(targets: { pane: Pane; session: Session }[], done: () => void = () => {}) {
-    const kill = () => {
-      for (const t of targets) conn.send({ t: "kill", pane: t.pane.key });
-      done();
-    };
-    if (targets.length === 1) {
-      const { pane, session } = targets[0];
-      const what = pane.agent ? `${pane.agent.kind} and everything else running in it` : "everything running in it";
-      confirmSheet(
-        `End "${session.name}"?`,
-        session.owned
-          ? `This ends the tmux session and stops ${what}.`
-          : `mobimux did not start this session. Ending it closes all its windows and stops ${what}, as if you ran tmux kill-session.`,
-        "End session",
-        kill,
-      );
-      return;
-    }
-    const foreign = targets.filter((t) => !t.session.owned).map((t) => t.session.name);
-    confirmSheet(
-      `End ${targets.length} sessions?`,
-      `This ends ${names(targets.map((t) => t.session.name))}, and stops everything running in them.` +
-        (foreign.length ? ` mobimux did not start ${names(foreign)}: ending ${foreign.length === 1 ? "it closes all its" : "them closes all their"} windows, as if you ran tmux kill-session.` : ""),
-      "End sessions",
-      kill,
-    );
+    for (const t of targets) conn.send({ t: "kill", pane: t.pane.key });
+    done();
   }
 
   /** The menu of a row, for a right click. */
@@ -1081,43 +1093,23 @@ export function treeView(root: HTMLElement): () => void {
         ? [{ label: "Continue on the computer", run: () => continueOnComputer(pane.key) }]
         : []),
       ...(caps?.close !== false
-        ? [{ label: "End session", danger: true, run: () => endSessions([{ pane, session }]) }]
+        ? [{ label: "End session", danger: true, confirm: "Confirm", run: () => endSessions([{ pane, session }]) }]
         : []),
     ]);
   }
 
-  /** Ends one subprocess of a pane after confirmation, leaving the session and its agent. */
+  /** Ends one subprocess of a pane, leaving the session and its agent. The row's End button arms
+   * first, so a second tap is the confirmation. */
   function endProcess(pane: Pane, p: Subprocess) {
-    const what = p.label ? `${p.name} · ${p.label}` : p.name;
-    confirmSheet(
-      `End process "${what}"?`,
-      `This stops pid ${p.pid} and its child processes. The session keeps running.`,
-      "End process",
-      () => {
-        conn.send({ t: "end_process", pane: pane.key, pid: p.pid });
-        toast("Ending process");
-      },
-    );
+    conn.send({ t: "end_process", pane: pane.key, pid: p.pid });
+    toast("Ending process");
   }
 
-  /** Ends a session's nested agents and child processes after confirmation, leaving the session
-   * itself and its own agent running. */
-  function endSubprocesses(pane: Pane, session: Session, agents: number, processes: number) {
-    const what = [
-      agents ? `${agents} subagent session${agents === 1 ? "" : "s"}` : "",
-      processes ? `${processes} child process${processes === 1 ? "" : "es"}` : "",
-    ]
-      .filter(Boolean)
-      .join(" and ");
-    confirmSheet(
-      `End subprocesses of "${session.name}"?`,
-      `This ends ${what}. The session and its agent keep running.`,
-      "End subprocesses",
-      () => {
-        conn.send({ t: "end_subprocesses", pane: pane.key });
-        toast("Ending subprocesses");
-      },
-    );
+  /** Ends a session's nested agents and child processes, leaving the session itself and its own
+   * agent running. The caller's button has already armed its confirmation. */
+  function endSubprocesses(pane: Pane) {
+    conn.send({ t: "end_subprocesses", pane: pane.key });
+    toast("Ending subprocesses");
   }
 
   /** A session's row with its gestures: swipe left for end actions, right for follow-up/rename,
@@ -1145,11 +1137,12 @@ export function treeView(root: HTMLElement): () => void {
               label: "End subs",
               icon: crossIcon(),
               kind: "end",
-              run: () => endSubprocesses(pane, session, agents, subprocesses),
+              confirm: "Confirm",
+              run: () => endSubprocesses(pane),
             },
           ]
         : caps?.close !== false
-          ? [{ label: "End", icon: crossIcon(), kind: "end", run: () => endSessions([{ pane, session }]) }]
+          ? [{ label: "End", icon: crossIcon(), kind: "end", confirm: "Confirm", run: () => endSessions([{ pane, session }]) }]
           : []),
     ];
     const rightActions = session.reviewer
@@ -1185,21 +1178,16 @@ export function treeView(root: HTMLElement): () => void {
     });
   }
 
+  /** Ends an aside after confirmation, from its swipe action or long-press menu. */
+  function endAside(a: AsideRef) {
+    conn.send({ t: "kill", pane: a.pane });
+  }
+
   /** The long-press menu of an aside's row. */
   function asideMenu(a: AsideRef) {
     menuSheet(`Aside: ${a.question}`, [
       { label: "Open aside", run: () => (location.hash = `#/chat/${a.pane}`) },
-      {
-        label: "Delete aside",
-        danger: true,
-        run: () =>
-          confirmSheet(
-            "Delete this aside?",
-            "This ends the aside's session and removes it from the conversation. The main conversation is not affected.",
-            "Delete aside",
-            () => conn.send({ t: "kill", pane: a.pane }),
-          ),
-      },
+      { label: "Delete aside", danger: true, confirm: "Confirm", run: () => endAside(a) },
     ]);
   }
 
@@ -1292,7 +1280,7 @@ export function treeView(root: HTMLElement): () => void {
     );
     return swipeRow(`${pane.key}:process:${p.pid}`, row, {
       name: `${p.name} (pid ${p.pid})`,
-      actions: [{ label: "End", icon: crossIcon(), kind: "end", run: () => endProcess(pane, p) }],
+      actions: [{ label: "End", confirm: "Confirm", icon: crossIcon(), kind: "end", run: () => endProcess(pane, p) }],
       rightActions: [],
       menu: () => {},
       selecting: () => false,
@@ -1363,7 +1351,17 @@ export function treeView(root: HTMLElement): () => void {
         a.unread ? h("span", { class: "state unread" }, "new reply") : a.state === "asking" ? h("span", { class: "state asking" }, "needs you") : null,
       );
       onLongPress(row, () => asideMenu(a));
-      return row;
+      return swipeRow(`aside:${a.pane}`, row, {
+        name: a.question || "Aside",
+        actions: [{ label: "End", confirm: "Confirm", icon: crossIcon(), kind: "end", run: () => endAside(a) }],
+        rightActions: [],
+        menu: () => asideMenu(a),
+        selecting: () => selected !== null,
+        select: () => {},
+        drop: () => {},
+        swiped: () => {},
+        hold: false,
+      });
     };
     const subRow = (s: Agent["subagents"][number]) =>
       h(

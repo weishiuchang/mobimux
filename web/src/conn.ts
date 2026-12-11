@@ -13,6 +13,8 @@ export interface Pending {
   pane: string;
   seq: number;
   text: string;
+  /** When it was sent, in milliseconds since the epoch; absent for an older saved outbox. */
+  at?: number;
   /** Why it was not sent; the user can send it again. */
   error?: string;
   /** Taken back by the user, waiting for the server to agree. */
@@ -429,7 +431,7 @@ class Conn {
   prompt(pane: string, text: string, after?: number) {
     const seq = Number(localStorage.getItem(SEQ_KEY) ?? "0") + 1;
     localStorage.setItem(SEQ_KEY, String(seq));
-    const p: Pending = { pane, seq, text, after };
+    const p: Pending = { pane, seq, text, after, at: Date.now() };
     this.saveOutbox([...this.outbox(), p]);
     this.sendPrompt(p);
   }

@@ -221,6 +221,8 @@ pub struct Agent {
     pub plugin: Option<Arc<dyn AgentPlugin>>,
     /// The harness's own id, for the icon and labels.
     pub harness: String,
+    /// The running process can rename its own session through its plugin.
+    pub can_rename: bool,
     /// Who this agent is, for queues and for telling it from a replacement.
     pub identity: AgentIdentity,
     /// Where its conversation is read from.
@@ -277,6 +279,7 @@ impl Agent {
         Agent {
             harness: plugin.id().to_string(),
             plugin: Some(plugin),
+            can_rename: false,
             identity: AgentIdentity::Process {
                 pid: process.0,
                 start: process.1,

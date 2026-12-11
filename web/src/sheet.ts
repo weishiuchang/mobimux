@@ -80,6 +80,8 @@ interface MenuItem {
   label: string;
   run: () => void;
   danger?: boolean;
+  /** With this set, the first tap changes the item to this label and the second runs it. */
+  confirm?: string;
 }
 
 /** A list of actions under a title. */
@@ -89,16 +91,27 @@ export function menuSheet(title: string, items: MenuItem[]) {
     h(
       "div",
       { class: "menu" },
-      ...items.map((it) =>
-        h(
+      ...items.map((it) => {
+        let armed = false;
+        const label = h("span", null, it.label);
+        const button: HTMLButtonElement = h(
           "button",
           {
             class: `menu-item${it.danger ? " danger" : ""}`,
-            onclick: () => close().then(it.run),
+            onclick: () => {
+              if (it.confirm && !armed) {
+                armed = true;
+                label.textContent = it.confirm;
+                button.classList.add("armed");
+                return;
+              }
+              void close().then(it.run);
+            },
           },
-          it.label,
-        ),
-      ),
+          label,
+        );
+        return button;
+      }),
     ),
   );
 }

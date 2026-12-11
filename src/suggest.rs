@@ -121,7 +121,7 @@ fn folder(app: &App) -> PathBuf {
 /// The latest turn's prompt and reply, when the turn ended with a reply.
 pub fn last_turn(events: &[Ev]) -> Option<(&str, String)> {
     let at = events.iter().rposition(|e| matches!(e, Ev::User { .. }))?;
-    let Ev::User { text: prompt } = &events[at] else {
+    let Ev::User { text: prompt, .. } = &events[at] else {
         return None;
     };
     let after = &events[at + 1..];
@@ -135,7 +135,7 @@ pub fn last_turn(events: &[Ev]) -> Option<(&str, String)> {
     let reply = after
         .iter()
         .filter_map(|e| match e {
-            Ev::Assistant { text } => Some(text.as_str()),
+            Ev::Assistant { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -437,8 +437,14 @@ mod tests {
 
     #[test]
     fn the_last_turn_counts_only_when_it_ended_in_a_reply() {
-        let user = |t: &str| Ev::User { text: t.into() };
-        let reply = |t: &str| Ev::Assistant { text: t.into() };
+        let user = |t: &str| Ev::User {
+            text: t.into(),
+            at: None,
+        };
+        let reply = |t: &str| Ev::Assistant {
+            text: t.into(),
+            at: None,
+        };
         let tool = Ev::Tool {
             id: "1".into(),
             name: "read".into(),

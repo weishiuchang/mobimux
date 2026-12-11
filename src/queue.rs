@@ -43,6 +43,9 @@ const CLIENT: &str = "queue";
 pub struct Queued {
     pub id: u64,
     pub text: String,
+    /// When it was queued, in milliseconds since the Unix epoch.
+    #[serde(default)]
+    pub at: u64,
 }
 
 /// What a chat shows of its pane's queue.
@@ -292,6 +295,10 @@ impl Queues {
         q.items.push_back(Queued {
             id: self.next,
             text: text.to_string(),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
         });
         let id = self.next;
         self.save();
@@ -741,6 +748,7 @@ mod tests {
                         items: vec![Queued {
                             id: 1,
                             text: "x".into(),
+                            at: 0,
                         }],
                         process: P,
                         identity: None,

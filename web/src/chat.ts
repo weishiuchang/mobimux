@@ -61,9 +61,18 @@ const RUN_FOLD = 3;
  * aside_prompt). */
 const ASIDE_PREFIX = "Aside: ";
 const QUESTION_MARK = "\n\nQuestion: ";
-/** How long the agent shows something in place of its input box before the chat shows it too:
- * not for a moment's redraw. */
+/** How long the agent shows something in place of its input box before the chat shows it too: * not for a moment's redraw. */
 const PANEL_DELAY_MS = 1500;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A bubble's timestamp, at its top left: "2026 Dec 11, 23:55" in the reader's local time. */
+function bubbleTime(at: number | undefined): HTMLElement | null {
+  if (at === undefined) return null;
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return null;
+  const text = `${d.getFullYear()} ${MONTHS[d.getMonth()]} ${d.getDate()}, ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return h("time", { class: "bubble-time", datetime: d.toISOString() }, text);
+}
 /** A question gone from view and back within this long is the agent redrawing its screen. */
 const REDRAW_MS = 3000;
 /** The reply a new aside is about, handed to the new-aside page. */
@@ -823,7 +832,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** An aside's first prompt: the reply it is about (the last quote) and the question, without
    * the instructions. */
-  function asideQuestion(text: string): HTMLElement | null {
+  function asideQuestion(text: string, when: number | undefined): HTMLElement | null {
     const at = text.indexOf(QUESTION_MARK);
     if (!text.startsWith(ASIDE_PREFIX) || at < 0) return null;
     const lines = text.slice(0, at).split("\n");
@@ -836,7 +845,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     return h(
       "div",
       { class: "msg user" },
-      h("div", { class: "bubble" }, h("div", { class: "aside-about" }, "Aside about"), h("blockquote", { class: "turn-quote" }, renderMarkdown(quoted, scrollerOf)), text.slice(at + QUESTION_MARK.length)),
+      h("div", { class: "bubble" }, bubbleTime(when), h("div", { class: "aside-about" }, "Aside about"), h("blockquote", { class: "turn-quote" }, renderMarkdown(quoted, scrollerOf)), text.slice(at + QUESTION_MARK.length)),
     );
   }
 
@@ -913,14 +922,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           return;
         }
         case "user":
-          body.append((meta?.aside && asideQuestion(ev.text)) || promptBubble(ev.text));
+          body.append((meta?.aside && asideQuestion(ev.text, ev.at)) || promptBubble(ev.text, ev.at));
           return;
         case "answer":
-          body.append(answerBubble(ev.answers));
+          body.append(answerBubble(ev.answers, ev.at));
           return;
         case "assistant": {
           const md = renderMarkdown(ev.text, scrollerOf);
-          const bubble = h("div", { class: "bubble" }, md);
+          const bubble = h("div", { class: "bubble" }, bubbleTime(ev.at), md);
           const r: Reply = { index, text: ev.text, el: h("div", { class: "msg agent" }, bubble), foot: null, key: "" };
           whenSeen(r.el, () => void linkFiles(md, bubble, pane));
           body.append(r.el);
@@ -1782,12 +1791,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   // ---- prompts: shown with their files, and a long press to edit and send again ----
-  function bubbleOf(prompt: string): HTMLElement {
+  function bubbleOf(prompt: string, when?: number): HTMLElement {
     const { text: whole, files: named } = splitAttachments(prompt);
     const { text, replaces } = splitEdit(whole);
     return h(
       "div",
       { class: "bubble" },
+      bubbleTime(when),
       replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
       text || null,
       named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
@@ -1795,18 +1805,18 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   /** The user's answers to the agent's questions: each question small, above its answer. */
-  function answerBubble(answers: Answered[]): HTMLElement {
+  function answerBubble(answers: Answered[], when?: number): HTMLElement {
     const el = h(
       "div",
       { class: "msg user answer" },
-      h("div", { class: "bubble" }, ...answers.map((a) => h("div", { class: "answered" }, h("div", { class: "answered-q" }, a.question), h("div", null, a.answer), a.note ? h("div", { class: "answered-note" }, a.note) : null))),
+      h("div", { class: "bubble" }, bubbleTime(when), ...answers.map((a) => h("div", { class: "answered" }, h("div", { class: "answered-q" }, a.question), h("div", null, a.answer), a.note ? h("div", { class: "answered-note" }, a.note) : null))),
     );
     onLongPress(el, () => menuSheet("Your answer", [{ label: "Copy", run: () => copyText(answers.map((a) => [a.answer, a.note].filter(Boolean).join("\n")).join("\n\n"), "Answer copied") }]));
     return el;
   }
 
-  function promptBubble(prompt: string): HTMLElement {
-    const el = h("div", { class: "msg user" }, bubbleOf(prompt));
+  function promptBubble(prompt: string, when?: number): HTMLElement {
+    const el = h("div", { class: "msg user" }, bubbleOf(prompt, when));
     if (!readOnly) {
       onLongPress(el, () =>
         menuSheet("Your message", [
@@ -2134,7 +2144,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         h(
           "div",
           { class: "msg user pending queued" },
-          bubbleOf(item.text),
+          bubbleOf(item.text, item.at || undefined),
           h(
             "div",
             { class: "pending-note" },
@@ -2199,7 +2209,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           .delivered()
           .filter((d) => d.pane === pane)
           .sort((a, b) => a.seq - b.seq)
-          .map((d) => h("div", { class: "msg user delivered" }, bubbleOf(d.text)));
+          .map((d) => h("div", { class: "msg user delivered" }, bubbleOf(d.text, d.at)));
     pendingBox.replaceChildren(
       ...delivered,
       ...items
@@ -2208,7 +2218,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           h(
             "div",
             { class: `msg user pending${p.error ? " failed" : ""}` },
-            bubbleOf(p.text),
+            bubbleOf(p.text, p.at),
             h(
               "div",
               { class: "pending-note" },
@@ -2299,7 +2309,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     location.hash = sub ? `#/chat/${pane}` : main ? `#/chat/${main}` : "#/";
   }
   function endSession() {
-    const what = meta?.aside ? "End this aside? Its conversation stays on disk." : `End the tmux session "${meta?.session}"? The agent in it stops.`;
+    const what = meta?.aside
+      ? "End this aside? Its subprocesses stop; its conversation stays on disk."
+      : `End the tmux session "${meta?.session}"? The agent, its subprocesses and any asides stop.`;
     if (confirm(what)) {
       conn.send({ t: "kill", pane });
       goBack();

@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -20,6 +21,8 @@ use crate::tmux::{self, Server};
 const ASIDE_QUOTE: usize = 1500;
 /// The ledger client for corrective prompts mobimux sends itself.
 pub const AUTO_FIX_CLIENT: &str = "mobimux-auto-fix";
+/// The ledger client for first prompts mobimux pastes into new sessions.
+const INITIAL_PROMPT_CLIENT: &str = "mobimux-initial";
 
 /// When to look again whether a prompt was taken, after it was sent. Some agents ignore Enter
 /// for a while after their input box first appears.
@@ -532,6 +535,115 @@ pub struct Created {
     pub pane: String,
 }
 
+/// How long an instruction file outlives its session before it is pruned. A session that has just
+/// started may not have read its file yet.
+const INSTRUCTION_FILE_GRACE: Duration = Duration::from_secs(300);
+
+/// The file name an agent's instructions are kept under, by tmux server and session. Stable for
+/// the life of the session, so a restart finds the same file.
+pub fn instruction_key(server: &Server, session: &str) -> String {
+    format!(
+        "{:016x}",
+        crate::connector::hash_str(&format!("{}\u{0}{session}", server.socket.display()))
+    )
+}
+
+/// The folder holding the instructions files of started agents, beside the state file.
+fn instruction_dir(app: &App) -> PathBuf {
+    app.store.path().with_file_name("agent-instructions")
+}
+
+/// Writes `text` where the new session's agent can read it without a long command line.
+fn instruction_file(app: &App, server: &Server, session: &str, text: &str) -> Result<PathBuf> {
+    let dir = instruction_dir(app);
+    crate::store::private_dir(&dir)?;
+    let path = dir.join(format!("{}.txt", instruction_key(server, session)));
+    crate::store::write_private(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// Removes instruction files of sessions that have ended. `live` holds `instruction_key`s.
+/// Returns whether no orphan is left, so the caller can retry while a young file ages.
+pub fn prune_instruction_files(app: &App, live: &HashSet<String>) -> bool {
+    prune_instruction_dir(&instruction_dir(app), live)
+}
+
+fn prune_instruction_dir(dir: &Path, live: &HashSet<String>) -> bool {
+    let mut clean = true;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if live.contains(stem) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= INSTRUCTION_FILE_GRACE);
+        if old {
+            if std::fs::remove_file(&path).is_err() {
+                clean = false;
+            }
+        } else {
+            clean = false;
+        }
+    }
+    clean
+}
+
+/// Waits until the monitor sees the new session's agent, so its first prompt can be pasted into
+/// the input rather than passed as argv. The paste itself goes through tmux's input buffer.
+async fn wait_for_agent(app: &Arc<App>, pane: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(rec) = app.pane(pane)
+            && rec.agent.is_some()
+        {
+            // Let the TUI draw; confirm_submit presses Enter again if the prompt is still there.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("the agent did not start");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Pastes the first prompt into a new session once its agent is ready. `kill_on_failure` is for
+/// follow-up sessions, whose run must not wait on a session that never took its prompt; a session
+/// the user started is left alone.
+async fn deliver_first_prompt(
+    app: &Arc<App>,
+    server: &Server,
+    session_id: &str,
+    pane: &str,
+    seq: u64,
+    text: &str,
+    kill_on_failure: bool,
+) -> Result<()> {
+    let delivered = async {
+        wait_for_agent(app, pane).await?;
+        prompt(app, pane, INITIAL_PROMPT_CLIENT, seq, text).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if delivered.is_err() && kill_on_failure {
+        let _ = server.kill_session(session_id).await;
+    }
+    delivered
+}
+
 /// Starts an agent (or a shell) through the connector that owns its kind of session.
 pub async fn create(app: &Arc<App>, s: &Start<'_>) -> Result<String> {
     let connector = app
@@ -586,14 +698,23 @@ pub async fn create_on(
     if !dir.is_absolute() || !dir.is_dir() {
         bail!("No such folder: {}", dir.display());
     }
+    let name = session_name(s.name, s.agent, &dir);
+    let first = s.prompt.trim();
+    let kill_on_failure = options
+        .iter()
+        .any(|(option, _)| *option == tmux::FOLLOWUP_OPTION);
     let argv = if s.agent == "shell" {
         vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())]
     } else {
         let plugin = app.plugin(s.agent).context("Unknown agent")?;
         let program = crate::procs::find_program(plugin.command())
             .with_context(|| format!("`{}` is not installed", plugin.command()))?;
-        let instructions = app.store.instructions_for(s.labels);
-        let prompt = Some(s.prompt.trim()).filter(|p| !p.is_empty());
+        let instructions = app
+            .store
+            .instructions_for(s.labels)
+            .as_deref()
+            .map(|text| instruction_file(app, server, &name, text))
+            .transpose()?;
         let model = Some(s.model.trim()).filter(|m| !m.is_empty());
         // Only a model the harness itself offers: no other argument can ride along.
         if let Some(m) = model {
@@ -610,10 +731,9 @@ pub async fn create_on(
             }
         }
         let mut argv = vec![program.to_string_lossy().into_owned()];
-        argv.extend(plugin.start_args(model, instructions.as_deref(), prompt));
+        argv.extend(plugin.start_args(model, instructions.as_deref()));
         argv
     };
-    let name = session_name(s.name, s.agent, &dir);
     let new = server
         .new_owned_session(&name, &dir, &argv, options)
         .await?;
@@ -645,20 +765,45 @@ pub async fn create_on(
             .set_session_labels(&session_key(&server.name(), &name), s.labels)?;
     }
     app.refresh.notify_one();
+    // The prompt goes through tmux's input buffer, never argv: a long one can make the agent's
+    // command line too long for the host to start it. Delivery happens in the background: this
+    // may be called from the monitor's own scan, which the wait depends on.
+    if s.agent != "shell" && !first.is_empty() {
+        let app = app.clone();
+        let server = server.clone();
+        let session_id = new.session.clone();
+        let pane = pane_key(&server, &new.pane);
+        let seq = app.initial_prompt_seq.fetch_add(1, Ordering::Relaxed);
+        let text = first.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = deliver_first_prompt(
+                &app,
+                &server,
+                &session_id,
+                &pane,
+                seq,
+                &text,
+                kill_on_failure,
+            )
+            .await
+            {
+                tracing::warn!(pane, "could not deliver the first prompt: {e:#}");
+            }
+        });
+    }
     Ok(Created {
         pane: pane_key(server, &new.pane),
     })
 }
 
-/// Ends the session's subprocesses, leaving its panes and their agents running. The pane's own
-/// process is never signalled; when it wraps an agent, that agent is spared too.
-pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
-    let parent = pane(app, key)?;
-    let all = app.panes();
+/// Ends the OS processes under the session's panes, leaving the panes and their agents running:
+/// direct children of each pane and of its agent, each with its own subtree. The pane's own process
+/// is never signalled; when it wraps an agent, that agent is spared too.
+async fn end_process_tree(parent: &PaneRec, all: &HashMap<String, PaneRec>) -> usize {
     let panes: Vec<PaneRec> = all
         .values()
         .filter(|r| {
-            r.tmux_pane().server.name() == parent.tmux_pane().server.name()
+            r.tmux_pane().server.socket == parent.tmux_pane().server.socket
                 && r.info.id == parent.info.id
         })
         .cloned()
@@ -695,33 +840,98 @@ pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
             ended += 1;
         }
     }
-    // The session's nested reviewer/remediation sessions are its subagents: end them too, but
-    // never the parent session itself.
+    ended
+}
+
+/// The asides forked from a conversation open in any of `panes`, on any tmux server.
+fn asides_to_end(panes: &[PaneRec], all: &HashMap<String, PaneRec>) -> Vec<PaneRec> {
+    let transcripts: HashSet<PathBuf> = panes
+        .iter()
+        .filter_map(|r| r.agent.as_ref()?.transcript().map(Path::to_path_buf))
+        .collect();
+    if transcripts.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    all.values()
+        .filter(|r| {
+            r.info.aside.as_ref().is_some_and(|a| {
+                a.of.path()
+                    .is_some_and(|transcript| transcripts.contains(transcript))
+            })
+        })
+        .filter(|r| seen.insert(r.info.id.clone()))
+        .cloned()
+        .collect()
+}
+
+/// Ends `parent`'s subprocesses and follow-up reviewer/remediation sessions, and, when `asides`
+/// is set, the asides of the parent and of those reviewer sessions: the whole tree the page shows.
+/// Returns how many processes and sessions it ended.
+async fn end_session_tree(parent: &PaneRec, all: &HashMap<String, PaneRec>, asides: bool) -> usize {
+    let mut ended = end_process_tree(parent, all).await;
+    if asides {
+        ended += end_asides(parent, all).await;
+    }
     let mut subagents = HashSet::new();
     for rec in all.values() {
         let Some(info) = rec.info.followup.as_ref() else {
             continue;
         };
         if info.parent == parent.info.id
-            && rec.tmux_pane().server.name() == parent.tmux_pane().server.name()
+            && rec.tmux_pane().server.socket == parent.tmux_pane().server.socket
         {
             subagents.insert(rec.info.id.clone());
         }
     }
     for session_id in subagents {
         if let Some(rec) = all.values().find(|r| {
-            r.tmux_pane().server.name() == parent.tmux_pane().server.name()
+            r.tmux_pane().server.socket == parent.tmux_pane().server.socket
                 && r.info.id == session_id
-        }) && rec
+        }) {
+            if asides {
+                ended += end_asides(rec, all).await;
+            }
+            ended += end_process_tree(rec, all).await;
+            if rec
+                .tmux_pane()
+                .server
+                .kill_session(&session_id)
+                .await
+                .is_ok()
+            {
+                ended += 1;
+            }
+        }
+    }
+    ended
+}
+
+/// Ends the asides forked from `parent`'s conversation, on any tmux server.
+async fn end_asides(parent: &PaneRec, all: &HashMap<String, PaneRec>) -> usize {
+    let mut ended = 0;
+    for aside in asides_to_end(std::slice::from_ref(parent), all) {
+        ended += end_process_tree(&aside, all).await;
+        if aside
             .tmux_pane()
             .server
-            .kill_session(&session_id)
+            .kill_session(&aside.info.id)
             .await
             .is_ok()
         {
             ended += 1;
         }
     }
+    ended
+}
+
+/// Ends the session's subprocesses and its follow-up reviewer/remediation sessions, leaving the
+/// session's own panes and agents running. The pane's own process is never signalled; when it
+/// wraps an agent, that agent is spared too.
+pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
+    let parent = pane(app, key)?;
+    let all = app.panes();
+    let ended = end_session_tree(&parent, &all, false).await;
     tracing::info!(session = %parent.info.name, ended, "ended subprocesses");
     app.refresh.notify_one();
     Ok(ended)
@@ -793,17 +1003,25 @@ pub fn pin(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
 
 /// Ends a session.
 pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
-    let rec = session(app, key)?;
+    // Ending a session also ends its asides, so a selection that names both may reach one that
+    // is already gone. That is success, not an error.
+    let Some(rec) = app.session(key) else {
+        return Ok(());
+    };
     if !rec.caps().close {
         bail!("This session cannot be ended from mobimux");
     }
     rec.connector.close(app, &rec).await
 }
 
-/// The tmux connector's close: kill the tmux session.
+/// The tmux connector's close: end the whole tree the page shows under the session: its
+/// subprocesses, its reviewer/remediation sessions, and its asides, then the tmux session itself.
 pub(crate) async fn close_tmux(app: &Arc<App>, rec: &Session) -> Result<()> {
     let tmux = rec.tmux().context("That session is not in tmux")?;
+    let all = app.panes();
+    let ended = end_session_tree(rec, &all, true).await;
     tmux.server.kill_session(&tmux.pane.session_id).await?;
+    tracing::info!(session = %rec.info.name, ended, "ended session tree");
     app.refresh.notify_one();
     Ok(())
 }
@@ -815,6 +1033,18 @@ pub async fn rename(app: &Arc<App>, key: &str, name: &str) -> Result<()> {
         bail!("This session cannot be renamed");
     }
     rec.connector.rename(app, &rec, name).await
+}
+
+/// `name` with the date of the rename, for an agent's own session name.
+fn agent_session_name(name: &str) -> String {
+    let format =
+        time::format_description::parse_borrowed::<2>("[year][month][day][hour][minute][second]")
+            .expect("valid timestamp format");
+    let stamp = time::OffsetDateTime::now_local()
+        .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
+        .format(&format)
+        .unwrap_or_default();
+    format!("{name}-{stamp}")
 }
 
 /// The tmux connector's rename, with the same name rules tmux needs.
@@ -841,6 +1071,22 @@ pub(crate) async fn rename_tmux(app: &Arc<App>, rec: &Session, name: &str) -> Re
     app.store.rename_session(&from, &to)?;
     if let Some(push) = &app.push {
         push.rename_session(&from, &to)?;
+    }
+    // A harness may keep its own session name. Give every agent in this tmux session the new
+    // name and the date, through its plugin; a failure does not undo the tmux rename.
+    let agent_name = agent_session_name(name);
+    for rec in app.panes().values().filter(|r| {
+        r.tmux_pane().server.socket == tmux.server.socket && r.info.id == tmux.pane.session_id
+    }) {
+        let Some(agent) = rec.agent.as_ref() else {
+            continue;
+        };
+        let Some(plugin) = agent.plugin.as_ref() else {
+            continue;
+        };
+        if let Err(e) = plugin.rename_session(agent, &agent_name) {
+            tracing::warn!(session = %name, "could not rename the agent's session: {e:#}");
+        }
     }
     app.refresh.notify_one();
     Ok(())
@@ -1047,7 +1293,7 @@ pub(crate) async fn aside_tmux(
     let plugin = agent.plugin.as_ref().context("No agent in that pane")?;
     let first = aside_prompt(prompt, reply, question);
     let args = plugin
-        .aside_args(transcript, &first)
+        .aside_args(transcript)
         .context("This agent cannot copy its conversation")?;
     let program = crate::procs::find_program(plugin.command())
         .with_context(|| format!("`{}` is not installed", plugin.command()))?;
@@ -1083,7 +1329,13 @@ pub(crate) async fn aside_tmux(
         )
         .await?;
     app.refresh.notify_one();
-    Ok(pane_key(&tmux.server, &new.pane))
+    let pane = pane_key(&tmux.server, &new.pane);
+    // The question goes through tmux's input buffer, never argv: it quotes the reply and can be
+    // too long for the host to start the agent with.
+    let seq = app.initial_prompt_seq.fetch_add(1, Ordering::Relaxed);
+    deliver_first_prompt(app, &tmux.server, &new.session, &pane, seq, &first, false).await?;
+    app.refresh.notify_one();
+    Ok(pane)
 }
 
 fn one_line(s: &str, max: usize) -> String {
@@ -1202,6 +1454,26 @@ pub(crate) fn session_name(wanted: &str, agent: &str, dir: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn test_app(dir: &Path) -> Arc<App> {
+        let store = crate::store::Store::open(&dir.join("state.json"));
+        let auth = Arc::new(crate::auth::Auth::open(dir));
+        let devices = crate::devices::Devices::open(dir);
+        let identity = crate::secure::Identity::open(dir).unwrap();
+        App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: vec![],
+                relay: None,
+                identity,
+            },
+            store,
+            None,
+            auth,
+            devices,
+        )
+    }
+
     #[test]
     fn each_prompt_is_settled_once() {
         let mut l = Ledger::default();
@@ -1238,6 +1510,149 @@ mod tests {
     }
 
     #[test]
+    fn agent_session_names_have_a_timestamp() {
+        let name = agent_session_name("api");
+        let suffix = name.strip_prefix("api-").unwrap();
+        assert_eq!(suffix.len(), 14, "{name}");
+        assert!(suffix.chars().all(|c| c.is_ascii_digit()), "{name}");
+    }
+
+    #[test]
+    fn instruction_files_are_keyed_by_server_and_session() {
+        let a = Server {
+            socket: PathBuf::from("/tmp/a"),
+        };
+        let b = Server {
+            socket: PathBuf::from("/tmp/b"),
+        };
+        assert_eq!(instruction_key(&a, "work"), instruction_key(&a, "work"));
+        assert_ne!(instruction_key(&a, "work"), instruction_key(&a, "other"));
+        assert_ne!(instruction_key(&a, "work"), instruction_key(&b, "work"));
+    }
+
+    #[test]
+    fn ending_a_session_finds_only_its_asides() {
+        use crate::connector::{Agent, AsideInfo, ConversationRef, State, Tmux};
+        use crate::tmux::PaneInfo;
+
+        fn rec(
+            session_id: &str,
+            pane_id: &str,
+            transcript: &Path,
+            aside_of: Option<&Path>,
+        ) -> PaneRec {
+            let plugin = crate::agents::registry()
+                .into_iter()
+                .find(|p| p.id() == "pi")
+                .unwrap();
+            let agent = Agent::local(
+                plugin,
+                (1, 1),
+                crate::agents::Located {
+                    transcript: Some(transcript.to_path_buf()),
+                    ..Default::default()
+                },
+                State::Idle,
+            );
+            let pane = PaneInfo {
+                session_name: format!("s{session_id}"),
+                session_id: session_id.into(),
+                owned: true,
+                window_index: 0,
+                window_name: String::new(),
+                pane_index: 0,
+                pane_id: pane_id.into(),
+                pane_pid: 1,
+                command: "pi".into(),
+                path: "/tmp".into(),
+                dead: false,
+                archived: false,
+                created: 0,
+                fitted: false,
+                pane_tty: String::new(),
+                aside: aside_of.map(|of| AsideInfo {
+                    of: ConversationRef::File(of.to_path_buf()),
+                    at: 0,
+                    question: String::new(),
+                    seen: String::new(),
+                }),
+                activity: 0,
+                followups: Default::default(),
+                followup: None,
+            };
+            let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+            crate::connector::tmux::session(
+                connector,
+                format!("tmux:{session_id}"),
+                Server {
+                    socket: PathBuf::from("/tmp/test"),
+                },
+                pane,
+                Some(agent),
+            )
+        }
+
+        let main_path = Path::new("/tmp/main.jsonl");
+        let other_path = Path::new("/tmp/other.jsonl");
+        let main = rec("$1", "%1", main_path, None);
+        let other = rec("$2", "%2", other_path, None);
+        let aside = rec("$3", "%3", Path::new("/tmp/aside.jsonl"), Some(main_path));
+        let sibling = rec("$4", "%4", Path::new("/tmp/aside2.jsonl"), Some(main_path));
+        let unrelated = rec(
+            "$5",
+            "%5",
+            Path::new("/tmp/other-aside.jsonl"),
+            Some(other_path),
+        );
+        let all = HashMap::from([
+            (main.key.clone(), main.clone()),
+            (other.key.clone(), other),
+            (aside.key.clone(), aside),
+            (sibling.key.clone(), sibling),
+            (unrelated.key.clone(), unrelated),
+        ]);
+        let mut found: Vec<String> = asides_to_end(&[main], &all)
+            .into_iter()
+            .map(|r| r.info.id)
+            .collect();
+        found.sort();
+        assert_eq!(found, ["$3", "$4"]);
+        let aside_session = all.get("tmux:$3").unwrap().clone();
+        assert!(asides_to_end(&[aside_session], &all).is_empty());
+    }
+
+    #[test]
+    fn instruction_files_of_ended_sessions_are_pruned_once_old_enough() {
+        use std::time::SystemTime;
+        let dir =
+            std::env::temp_dir().join(format!("mobimux-instructions-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["live", "young", "old"] {
+            std::fs::write(dir.join(format!("{name}.txt")), name).unwrap();
+        }
+        let age = |name: &str| {
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.join(format!("{name}.txt")))
+                .unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        };
+        age("old");
+        let live = HashSet::from(["live".to_string()]);
+        assert!(!prune_instruction_dir(&dir, &live));
+        assert!(dir.join("live.txt").exists());
+        assert!(dir.join("young.txt").exists());
+        assert!(!dir.join("old.txt").exists());
+        age("young");
+        assert!(prune_instruction_dir(&dir, &live));
+        assert!(!dir.join("young.txt").exists());
+        assert!(dir.join("live.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn subprocesses_are_only_the_panes_descendants_not_its_agent() {
         use crate::procs::Proc;
         let mut table = ProcTable::default();
@@ -1262,6 +1677,208 @@ mod tests {
         assert!(check_subprocess(&table, 10, Some(11), 10).is_err());
         assert!(check_subprocess(&table, 10, Some(11), 20).is_err());
         assert!(check_subprocess(&table, 10, Some(11), 99).is_err());
+    }
+
+    #[tokio::test]
+    async fn ending_a_session_ends_its_whole_tree() {
+        use crate::connector::{Agent, Location, State, Tmux};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-close-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_dir = PathBuf::from(format!("/tmp/mobimux-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = Server {
+            socket: sock_dir.join("s"),
+        };
+        let _ = server.run(&["kill-server"]).await;
+        let main = server
+            .new_owned_session(
+                "main",
+                &dir,
+                &["bash".into(), "-c".into(), "sleep 300 & exec bash".into()],
+                &[],
+            )
+            .await
+            .unwrap();
+        let main_transcript = dir.join("main.jsonl");
+        let aside = server
+            .new_owned_session(
+                "aside-main-1",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[
+                    (
+                        tmux::ASIDE_OF_OPTION,
+                        main_transcript.to_string_lossy().as_ref(),
+                    ),
+                    (tmux::ASIDE_AT_OPTION, "0"),
+                    (tmux::ASIDE_QUESTION_OPTION, "test"),
+                ],
+            )
+            .await
+            .unwrap();
+        let reviewer_info = serde_json::to_string(&crate::tmux::FollowupInfo {
+            run: "run".into(),
+            reviewer: "r0".into(),
+            name: "reviewer".into(),
+            parent: main.session.clone(),
+            parent_pane: main.pane.clone(),
+            cwd: dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        let reviewer = server
+            .new_owned_session(
+                "reviewer",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[(tmux::FOLLOWUP_OPTION, &reviewer_info)],
+            )
+            .await
+            .unwrap();
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins.iter().find(|p| p.id() == "pi").unwrap().clone();
+        let panes = server.panes().await.unwrap();
+        let main_pane = panes
+            .iter()
+            .find(|p| p.session_id == main.session)
+            .unwrap()
+            .clone();
+        let child = ProcTable::scan()
+            .subtree(main_pane.pane_pid)
+            .into_iter()
+            .find(|p| p.comm == "sleep")
+            .map(|p| p.pid)
+            .unwrap();
+        let mut sessions = HashMap::new();
+        let mut pane_map = HashMap::new();
+        for pane in panes {
+            let is_main = pane.session_id == main.session;
+            let agent = is_main.then(|| {
+                Agent::local(
+                    plugin.clone(),
+                    (pane.pane_pid, 0),
+                    crate::agents::Located {
+                        transcript: Some(main_transcript.clone()),
+                        ..Default::default()
+                    },
+                    State::Idle,
+                )
+            });
+            let rec = crate::connector::tmux::session(
+                connector.clone(),
+                format!("tmux:{}", pane.pane_id),
+                server.clone(),
+                pane,
+                agent,
+            );
+            sessions.insert(rec.key.clone(), rec.clone());
+            if matches!(rec.location, Location::Tmux(_)) {
+                pane_map.insert(rec.key.clone(), rec);
+            }
+        }
+        app.set_scan(sessions, pane_map, HashMap::new());
+        let main_rec = app
+            .panes()
+            .values()
+            .find(|r| r.info.id == main.session)
+            .unwrap()
+            .clone();
+        close_tmux(&app, &main_rec).await.unwrap();
+        assert!(
+            server
+                .run(&["has-session", "-t", &main.session])
+                .await
+                .is_err()
+        );
+        assert!(
+            server
+                .run(&["has-session", "-t", &aside.session])
+                .await
+                .is_err()
+        );
+        assert!(!ProcTable::scan().all().any(|p| p.pid == child));
+        assert!(
+            server
+                .run(&["has-session", "-t", &reviewer.session])
+                .await
+                .is_err()
+        );
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[tokio::test]
+    async fn a_long_first_prompt_is_pasted_through_tmux() {
+        use crate::connector::{Agent, State, Tmux};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-prompt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_dir = PathBuf::from(format!("/tmp/mobimux-test-{}-p", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = Server {
+            socket: sock_dir.join("s"),
+        };
+        let _ = server.run(&["kill-server"]).await;
+        let input = dir.join("input.txt");
+        let script = format!(
+            "stty raw -echo; exec -a pi /bin/cat > '{}'",
+            input.display()
+        );
+        let new = server
+            .new_owned_session(
+                "long-prompt",
+                &dir,
+                &["bash".into(), "-c".into(), script],
+                &[],
+            )
+            .await
+            .unwrap();
+        let app = test_app(&dir);
+        let pane = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.session_id == new.session)
+            .unwrap();
+        let plugin = app.plugins.iter().find(|p| p.id() == "pi").unwrap().clone();
+        let agent = Agent::local(
+            plugin,
+            (pane.pane_pid, 0),
+            crate::agents::Located {
+                transcript: Some(dir.join("transcript.jsonl")),
+                ..Default::default()
+            },
+            State::Idle,
+        );
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let rec = crate::connector::tmux::session(
+            connector,
+            "tmux:long".into(),
+            server.clone(),
+            pane,
+            Some(agent),
+        );
+        app.set_scan(
+            HashMap::from([(rec.key.clone(), rec.clone())]),
+            HashMap::from([(rec.key.clone(), rec.clone())]),
+            HashMap::new(),
+        );
+        let text = "x".repeat(5000);
+        deliver_first_prompt(&app, &server, &new.session, &rec.key, 1, &text, false)
+            .await
+            .unwrap();
+        let got = std::fs::read_to_string(&input).unwrap();
+        assert!(got.contains(&text), "the pasted prompt did not arrive");
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 
     #[test]

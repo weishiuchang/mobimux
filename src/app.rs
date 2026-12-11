@@ -39,6 +39,9 @@ pub struct App {
     /// What became of each browser's recent prompts: none is typed twice, or after it was taken
     /// back.
     pub prompts: Mutex<Ledger>,
+    /// The instruction files of the live tmux sessions, as `actions::instruction_key` names them.
+    /// `None` until the first scan, which prunes files of sessions that have ended.
+    pub instruction_keys: Mutex<Option<HashSet<String>>>,
     /// Prompts waiting for their agents to finish a turn.
     queues: Mutex<Queues>,
     /// The panes whose agents are being interrupted: a press meanwhile does nothing.
@@ -77,6 +80,8 @@ pub struct App {
     pub stuck: Mutex<crate::stuck::Detector>,
     /// Sequence numbers for corrective prompts mobimux sends itself.
     pub auto_fix_seq: AtomicU64,
+    /// Sequence numbers for the first prompts mobimux pastes into sessions it starts.
+    pub initial_prompt_seq: AtomicU64,
     /// Follow-up runs and the per-session trigger state.
     pub followups: Mutex<crate::followups::Engine>,
     /// Pane keys whose terminal views should clear their local scrollback now.
@@ -137,6 +142,7 @@ impl App {
             tree,
             refresh: Notify::new(),
             prompts: Mutex::default(),
+            instruction_keys: Mutex::new(None),
             // Saved beside the state file, so queued prompts outlive a restart.
             queues: Mutex::new(Queues::open(&store.path().with_file_name("queues.json"))),
             interrupting: Mutex::default(),
@@ -157,6 +163,7 @@ impl App {
             bell_hooks: tokio::sync::Mutex::new(bell_hooks),
             stuck: Mutex::default(),
             auto_fix_seq: AtomicU64::new(1),
+            initial_prompt_seq: AtomicU64::new(1),
             followups: Mutex::new(followups),
             terminal_clears,
             auth,

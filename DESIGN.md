@@ -40,8 +40,11 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   settings, which tmux cannot hold across reboots; see Store), mobimux writes only the passkey
   logins, its identity key (`identity.key`) and relay key (`pki/relay.pem`), the push key and
   subscribers, the last 10 connections (`devices.json`), queued prompts (`queues.json`), uploads,
-  the suggestion runs' empty folder, and follow-up runs (`followups.json`, with their reviewer
-  and remediation states and post-action results). Per-device choices (text size, zoom, the label
+  the suggestion runs' empty folder, the instructions files of running sessions
+  (`agent-instructions/`, pruned when sessions end), pi's rename requests (`<pid>.rename` in the
+  receipt folder, removed by the extension), and follow-up runs (`followups.json`, with their
+  reviewer and remediation states and post-action results). Per-device choices (text size, zoom,
+  the label
   filter, the theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
 
 ## Backend
@@ -228,14 +231,24 @@ follow-up actions stay tmux-only and check the session's capabilities.
   written with control characters replaced by spaces, so they read back on one line.
 - **New sessions** (`new-session -d … -- <argv>`): the program and its arguments as separate argv
   entries, which tmux runs without a shell when there is more than one; session options are set
-  right after. An agent's arguments come from its plugin's `start_args(model, instructions,
-  prompt)`: both plugins put a chosen `--model <model>` first, then `--append-system-prompt
-  <instructions>` and the prompt, after `--` when it starts with a dash. The model must be one the
-  plugin's `start_models` lists, so no other argument can ride along. The instructions are the
-  store's `instructions_for` the labels asked for, which go on the new session's key once it
-  exists. The `created` reply names the model it started with, which is what the device
-  remembers.
-- **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only.
+  right after. An agent's arguments come from its plugin's `start_args(model, instructions_file)`:
+  both plugins put a chosen `--model <model>` first, then the labels' instructions as a file
+  (`--append-system-prompt <file>` for pi, `--append-system-prompt-file <file>` for Claude Code).
+  The model must be one the plugin's `start_models` lists, so no other argument can ride along.
+  The instructions are the store's `instructions_for` the labels asked for; mobimux writes them
+  to `agent-instructions/<key>.txt` beside the state file (folder `0700`, file `0600`), keyed by
+  tmux server and session name, and the monitor prunes files of ended sessions. The first prompt
+  is never an argv entry: `create_on` starts the session and a background task pastes it through
+  tmux's input buffer once the monitor sees the agent. The `created` reply names the model it
+  started with, which is what the device remembers.
+- **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only. Each agent
+  in the session is then offered its own new name through its plugin. pi's plugin writes
+  `<pid>.rename` (the session file and `<name>-<local yyyyMMddHHmmss>`) into the receipt folder
+  and sends the process SIGUSR2; the extension, which advertises `rename` in its receipt, applies
+  it with `pi.setSessionName` for the session file named in the request, updates pi's footer and
+  session list, and removes the file. It is a direct extension call, not typed into the TUI, so it
+  works while pi is busy. Receipts from an older extension are not signalled (SIGUSR2 would
+  otherwise terminate the process). Other plugins do nothing.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
   `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
   for history when a terminal opens.
@@ -324,12 +337,14 @@ trait AgentPlugin: Send + Sync {
     fn start_models<'a>(&'a self, dir: &'a Path) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>;
                                                   // the models for a new session: Claude Code's aliases,
                                                   // pi's `pi --list-models` table; default: none
-    fn start_args(&self, model: Option<&str>, instructions: Option<&str>, prompt: Option<&str>) -> Vec<String>;
-                                                  // model, labels' instructions, first prompt
+    fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String>;
+                                                  // model, file of labels' instructions
     fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents, tasks
     fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
-    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>; // fork, read-only
+    fn rename_session(&self, agent: &Agent, name: &str) -> Result<()>;
+                                                  // the harness's own session name; default: nothing
+    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>>; // fork, read-only; question pasted
     fn suggest_command(&self) -> &'static str;     // the default command line for suggestions
     fn suggest_models(&self, usage: &Usage, process: (u32, u64)) -> (Option<String>, Option<String>); // {model}, {small_model}
     fn suggest_provider_args<'a>(&'a self, models: &'a [&'a str], dir: &'a Path)
@@ -399,8 +414,10 @@ mode, while there are none). Agents outside tmux are listed only once their file
 plugin produces the same events, so the UI never branches on the agent: `user`, `assistant`
 (Markdown), `thinking`, `tool` (id, name, one-line summary, input, diff), `result` (call id, text,
 error), `status` (a note in the flow), `note` (what one of the agent's extensions showed, under its
-name `from`), and `error` (a failed request, shown in red). Long inputs, results, and diffs are
-truncated at a few thousand characters.
+name `from`), and `error` (a failed request, shown in red). The bubble events (`user`, `answer`,
+`assistant`) also carry `at`, the transcript record's time in milliseconds, which each parser
+stamps as it reads the record. Long inputs, results, and diffs are truncated at a few thousand
+characters.
 
 Each agent's own details (where its files are, how they read, its screen, the version checked)
 are in its folder: [Claude Code](src/agents/claude/README.md), [pi](src/agents/pi/README.md).
@@ -753,10 +770,9 @@ session is created. It starts its own session through `spawn_followup_session` a
 `actions::create_on`, with the same plugin model validation as a reviewer and `FollowupInfo` so it
 never triggers follow-ups. `ai_prompt` carries the configured prompt, run and folder, baseline
 commit, changed files, and instructions to read the transcripts and edit without committing,
-pushing or ending the session. A prompt over `MAX_ARGV_PROMPT` (1000 bytes) is not passed in argv:
-the session starts with no prompt, `wait_for_agent` waits for the monitor to see its agent, and
-`actions::prompt` pastes the text through tmux's stdin buffer and submits it, so a long command
-line cannot get the process killed at exec. `Run.ai_baseline`
+pushing or ending the session. Like every new session's first prompt, it is pasted through tmux's
+input buffer once the agent is ready, never passed in argv, so a long command line cannot get the
+process killed at exec. `Run.ai_baseline`
 holds the pre-remediation snapshot; its difference from the final one joins the run's changed files
 for a selective `git add`. `run_actions` repeats the parent guard, then executes git branch, add,
 commit, push and shell in that order. AI and action results are saved on the run, and the
@@ -774,8 +790,23 @@ background tasks. Only direct children have their arguments read (`procs::args`)
 rows ride on `TreePane.subprocesses` with `subprocesses_truncated`; `tree.ts` renders the
 collapsed per-pane entry at the bottom of the agent's group, below its subagents and background
 tasks, and remembers its open state in `mobimux.openGroups`. Each process row swipes left to
-**End**: after confirmation the page sends `end_process`, and the server checks that the pid is a
-live descendant of the pane, not the pane or its agent, before `procs::terminate` signals it.
+**End**: the first tap arms the button (its label becomes **Confirm**) and the second sends
+`end_process`; the server checks that the pid is a live descendant of the pane, not the pane or
+its agent, before `procs::terminate` signals it. No confirmation sheet opens. Every End action
+on the home page uses the same two-tap idiom: the session End and End subs swipe actions, the row
+and gear menus' End items, the selection bar's End, and an aside's End/Delete aside. The selection
+bar's armed button disarms after a few seconds or on another selection action; closing a swipe
+tray or menu disarms its buttons. The armed Confirm label is highlighted by a CSS glow animation
+that fades over two seconds (disabled for reduced motion).
+`end_process_tree` is that walk for a whole session: direct children of each pane and of its
+agent, each subtree signalled, with the pane and its agent spared. **End subs**
+(`end_subprocesses`) runs it for the session and for each reviewer/remediation session of its
+follow-up runs, then kills those sessions. Ending a session (`kill` → the connector's `close`)
+does the same with asides: it ends the asides of the session and of its reviewer/remediation
+sessions, their process trees, those reviewer sessions, then the session itself: the whole tree
+the home page shows. Asides are found by matching their `AsideInfo.of` transcript against the
+transcripts of every pane in the session, on any tmux server. A session that is itself an aside
+or a reviewer has no such children, so ending it leaves its parent and siblings alone.
 
 **Tree and page.** A reviewer or remediation session's `FollowupInfo` gives its parent session id
 and pane; `build_tree` resolves the parent key and marks the session `parent`, `parent_pane`,
@@ -847,8 +878,10 @@ application, so mobimux treats them with the lightest touch, as a reader only:
 An aside is an owned session started with the plugin's `aside_args` in the main agent's folder, on
 the main pane's tmux server, named `aside-<session>-<4 digits>`. Its first prompt, built by the
 server, quotes the reply's prompt and then the reply (each up to 1500 characters) and asks not to
-change files; chat recognises that prompt by its `Aside: ` start and its `Question: ` line, and
-shows its last quote (the reply). The session options name
+change files; it is pasted through tmux's input buffer once the aside's agent is ready, never
+passed in argv, so a long quote cannot make the command line too long to start. Chat recognises
+that prompt by its `Aside: ` start and its `Question: ` line, and shows its last quote (the reply).
+The session options name
 the transcript it was forked from, which identifies the main conversation even if that agent moves
 to another pane, and the reply's index among its events (`at`). `chat.meta` of a main conversation
 lists its asides (pane, at, question, state, unread); chat shows each under the reply at `at`, or,
@@ -908,10 +941,13 @@ is unread.
   checks as `/ws`, `OPEN_HTTP` (GET and HEAD only) goes through the router, answered `HTTP_HEAD`,
   `HTTP_BODY`, `HTTP_END`. It pings every 20 s (answered by the relay's runtime), takes the link
   for dead 10 s after an unanswered ping, and reconnects after 1, 2, 4… up to 30 s.
-  `--no-listen` (requires `--relay`) binds no port. With `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and
-  `_SECRET` set (both or neither, read once at start; `relay::Access` has no `Debug`), the upgrade
-  request carries `CF-Access-Client-Id` and `CF-Access-Client-Secret` for a relay behind Cloudflare
-  Access; a 302, 401 or 403 answer to the upgrade is logged as Access turning the link away.
+  `--no-listen` (requires `--relay`) binds no port. `--relay-access-stdin` reads the Access service
+  token as two lines on stdin (client id, secret), so neither the environment nor the process list
+  holds it; `MOBIMUX_RELAY_ACCESS_CLIENT_ID` and `_SECRET` are also accepted (both or neither),
+  for service managers that can keep an environment private. With a token (read once at start;
+  `relay::Access` has no `Debug`), the upgrade request carries `CF-Access-Client-Id` and
+  `CF-Access-Client-Secret` for a relay behind Cloudflare Access; a 302, 401 or 403 answer to the
+  upgrade is logged as Access turning the link away.
 - **Funnel** (`from_funnel`, first in `guard`): Tailscale Serve sets `Tailscale-Funnel-Request:
   ?1` on requests from Funnel and deletes any client copy, along with the identity headers
   ([serve headers](https://tailscale.com/s/serve-headers); `addTailscaleIdentityHeaders` in
@@ -1221,13 +1257,16 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   swallowed. A tap on either open tray counts as inside the row: the document's outside-tap test
   uses `.swipe-actions`, so a right-hand Follow-up/Rename is not closed on pointerdown before its
   click. A swipe left shows one button: End subs when the session has nested agents or child
-  processes, otherwise End; End subs ends the reviewer/remediation sessions and stops the child
-  processes, leaving the session and its own agent running. A swipe right reveals Follow-up and
-  Rename for agent sessions, Rename for other panes; reviewer sessions have neither. On a
+  processes, otherwise End; End subs ends the reviewer/remediation sessions and their
+  subprocesses and stops the child processes, leaving the session and its own agent running. End
+  and End subs in the swipe tray and the row/gear menus arm on the first tap, showing Confirm,
+  and act on the second. A swipe right reveals Follow-up and Rename for agent sessions, Rename
+  for other panes; reviewer sessions have neither. On a
   hover/fine-pointer screen, a gear at the row's bottom right opens the same actions in a small
   fixed `actionPopover` (right actions, then left ones): it flips above the gear near the bottom,
   closes on an outside tap, Escape, scroll or hash change, and clones the icons so the swipe tray
-  keeps its own. `hold: false` rows (subprocesses) do not select or drag. Follow-ups is also in the row menu; pin/unpin stay in the row
+  keeps its own. `hold: false` rows (subprocesses) do not select or drag. Follow-ups is also in the
+  row menu; pin/unpin stay in the row
   menu and selection bar. While the page is selecting
   (`selecting()`), a tap selects instead and a sideways press scrolls.
 - **Selection mode** (`tree.ts`): the selected rows' pane keys, null when not selecting; each row
@@ -1430,7 +1469,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   `input`, so each field's own handlers (draft, completion, find, counters, growing) run as for
   typing. It carries `icon` so the 8-bit theme leaves it unbevelled.
 - **Turns** (`chat.ts`): events group into turns at each user prompt, keyed by the prompt's event
-  index; a page of older events that ends mid-turn joins the turn the list starts with.
+  index; a page of older events that ends mid-turn joins the turn the list starts with. The `user`,
+  `answer` and `assistant` events carry the transcript record's `at` (milliseconds since the
+  epoch), set by `stamp` as each parser reads a record; queued and pending prompts carry the time
+  they were queued or sent. Each bubble renders it as a `<time>` at its top left in the reader's
+  local time (`2026 Dec 11, 23:55`), in the turn footer's `0.875rem`, so it scales and zooms with
+  the chat's text.
   `chat.reset` carries `lead`, the index and text of the last prompt before the page, so a page that
   starts mid-turn still gets that turn's status line. Each reply (assistant event) is kept by its
   event index with its own footer of asides and actions. A turn's status line re-renders only when
@@ -1591,16 +1635,22 @@ you log in.
 
 For a relay behind Cloudflare Access, keep the service token in the login Keychain
 (`security add-generic-password -U -s mobimux-relay-access -a client-id -w`, then the same with
-`-a client-secret`; each prompts for the value) and let bash read it at start, so the plist holds
-no secret. `ProgramArguments` becomes:
+`-a client-secret`; each prompts for the value) and let bash read it at start and pipe it to
+mobimux on stdin, so neither the plist nor the process environment holds the secret.
+`ProgramArguments` becomes:
 
 ```xml
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>id=$(security find-generic-password -s mobimux-relay-access -a client-id -w) &amp;&amp; secret=$(security find-generic-password -s mobimux-relay-access -a client-secret -w) &amp;&amp; MOBIMUX_RELAY_ACCESS_CLIENT_ID=$id MOBIMUX_RELAY_ACCESS_CLIENT_SECRET=$secret exec /Users/you/.local/bin/mobimux --relay https://your-relay.example.com --no-listen</string>
+    <string>id=$(security find-generic-password -s mobimux-relay-access -a client-id -w) &amp;&amp; secret=$(security find-generic-password -s mobimux-relay-access -a client-secret -w) &amp;&amp; exec /Users/you/.local/bin/mobimux --relay https://your-relay.example.com --no-listen --relay-access-stdin &lt; &lt;(printf '%s\n%s\n' "$id" "$secret")</string>
   </array>
 ```
+
+The values stay in bash variables, never exported, and reach mobimux on stdin. They are not in
+the environment or the argument list, so `ps eww` (which shows a process's environment on macOS)
+cannot show them. The environment variables remain for other service managers, but a macOS service
+should use stdin.
 
 ## Repository layout
 

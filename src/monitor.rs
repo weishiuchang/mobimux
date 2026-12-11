@@ -150,6 +150,32 @@ pub async fn run(app: Arc<App>) {
                 }
             }
         }
+        // Prune instruction files of sessions that have ended, when the set of sessions changes.
+        let live_instructions: HashSet<String> = sessions
+            .values()
+            .filter_map(|s| {
+                let tmux = s.tmux()?;
+                Some(crate::actions::instruction_key(
+                    &tmux.server,
+                    &tmux.pane.session_name,
+                ))
+            })
+            .collect();
+        let instructions_changed = {
+            let last = app
+                .instruction_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            last.as_ref() != Some(&live_instructions)
+        };
+        if instructions_changed && crate::actions::prune_instruction_files(&app, &live_instructions)
+        {
+            let mut last = app
+                .instruction_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *last = Some(live_instructions);
+        }
         app.set_scan(sessions, panes, outside);
         // The app owns the maps now; these are cheap Arc clones for the tree and follow-ups.
         let panes = app.panes();
@@ -1070,6 +1096,7 @@ mod tests {
             agent: Some(Agent {
                 plugin: None,
                 harness: "claude".into(),
+                can_rename: false,
                 identity: AgentIdentity::Remote {
                     connector: "fake".into(),
                     session: "s1".into(),
@@ -1348,7 +1375,8 @@ mod tests {
         );
         assert!(
             latest_thinking(&[Ev::Assistant {
-                text: "done".into()
+                text: "done".into(),
+                at: None,
             }])
             .is_none()
         );

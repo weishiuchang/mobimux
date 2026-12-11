@@ -301,7 +301,7 @@ pub async fn chat(
                             .enumerate()
                             .rev()
                             .find_map(|(i, ev)| match ev {
-                                Ev::User { text } => Some(json!({"index": i, "text": text})),
+                                Ev::User { text, .. } => Some(json!({"index": i, "text": text})),
                                 _ => None,
                             });
                     Some(
@@ -459,11 +459,13 @@ fn markdown(events: &[Ev], agent: &str) -> String {
     let mut out = String::new();
     for ev in events {
         match ev {
-            Ev::User { text } => out.push_str(&format!("**You:**\n\n{}\n\n", text.trim())),
-            Ev::Answer { answers } => {
+            Ev::User { text, .. } => out.push_str(&format!("**You:**\n\n{}\n\n", text.trim())),
+            Ev::Answer { answers, .. } => {
                 out.push_str(&format!("**You:**\n\n{}\n\n", Answered::markdown(answers)))
             }
-            Ev::Assistant { text } => out.push_str(&format!("**{agent}:**\n\n{}\n\n", text.trim())),
+            Ev::Assistant { text, .. } => {
+                out.push_str(&format!("**{agent}:**\n\n{}\n\n", text.trim()))
+            }
             Ev::Tool { name, summary, .. } => out.push_str(&format!("- `{name}` {summary}\n\n")),
             Ev::Status { text } => out.push_str(&format!("_{}_\n\n", text.trim())),
             Ev::Note { from, text } => out.push_str(&format!("_[{from}] {}_\n\n", text.trim())),
@@ -602,6 +604,7 @@ mod tests {
         let events = [
             Ev::User {
                 text: "why?".into(),
+                at: None,
             },
             Ev::Thinking { text: "hmm".into() },
             Ev::Tool {
@@ -622,9 +625,11 @@ mod tests {
                     answer: "That one".into(),
                     note: None,
                 }],
+                at: None,
             },
             Ev::Assistant {
                 text: "Because.".into(),
+                at: None,
             },
         ];
         assert_eq!(

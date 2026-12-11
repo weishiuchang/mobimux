@@ -62,11 +62,17 @@ a shared helper to behave differently writes its own instead of changing the sha
      transcript has none yet; leave it out when the screen names no model.
    - `start_models` lists the models a new session may use, as its command line names them (pi:
      its `pi --list-models` table, Claude Code: its aliases); the start sheet offers them, and
-     mobimux starts only one of them. `start_args` adds the chosen model, its labels' instructions
-     to the agent's own and a first prompt, as its command line allows.
+     mobimux starts only one of them. `start_args` adds the chosen model and a file holding its
+     labels' instructions, as its command line allows. mobimux never puts the first prompt in
+     argv: it pastes it into the new session once the agent is ready, so a long prompt cannot
+     make the command line too long to start.
    - `clear_command` and `reload_command` name the agent's own commands for starting the
      conversation over and for reloading its program (settings, extensions, skills), or None.
-   - `aside_args` starts a read-only copy of a conversation, or None.
+   - `aside_args` starts a read-only copy of a conversation, or None. mobimux pastes the aside's
+     question into it afterwards, as it does a first prompt.
+   - `rename_session` gives the harness's own session a new name after mobimux renames its tmux
+     session, or does nothing. pi writes a request file and signals its extension, which calls
+     `pi.setSessionName`; Claude Code has no such name.
    - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
      its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).
    - `suggest_command` runs the agent's own program headless, with no tools and no saved session,

@@ -15,20 +15,22 @@ screen; the plugin contract is in [../README.md](../README.md).
   `custom_message` with `display: true` is a `note` from its `customType`, as pi labels it; one
   without is for the model only.
 - **Locate**, in order:
-  1. A receipt `<pid>.json` (`procStart`, `sessionFile`, `status`, `smallModel`) in `/run/user/<uid>/mobimux-pi/`
-     (or `/tmp/mobimux-<uid>-pi/` without a runtime directory, as on macOS), written by the companion extension
-     in [extension/](extension/) on every `session_start`, `agent_start` (status `working`),
-     `agent_settled` (`idle`: pi will not go on by itself, after its retries, compactions and
-     follow-ups) and `model_select`. On a `quit` shutdown, the extension instance with a session file
-     removes the receipt; an auxiliary in-memory SDK session has no session file and leaves the active
-     pi process's receipt alone. `procStart` (a number on Linux, `ps -o lstart` text on macOS) is
-     checked like Claude Code's; `status` is
-     the reported state (receipts without it leave the state to the screen).
+  1. A receipt `<pid>.json` (`procStart`, `sessionFile`, `status`, `smallModel`, `rename`) in
+     `/run/user/<uid>/mobimux-pi/` (or `/tmp/mobimux-<uid>-pi/` without a runtime directory, as on
+     macOS), written by the companion extension in [extension/](extension/) on every
+     `session_start`, `agent_start` (status `working`), `agent_settled` (`idle`: pi will not go on
+     by itself, after its retries, compactions and follow-ups) and `model_select`. On a `quit`
+     shutdown, the extension instance with a session file removes the receipt; an auxiliary
+     in-memory SDK session has no session file and leaves the active pi process's receipt alone.
+     `procStart` (a number on Linux, `ps -o lstart` text on macOS) is checked like Claude Code's;
+     `status` is the reported state (receipts without it leave the state to the screen); `rename`
+     says the extension can rename the session.
   2. Without a receipt: the only pi in its folder, with no `PI_CODING_AGENT_SESSION_DIR`, and the
      newest session file in that folder's session directory written since the process started.
   3. Anything else: no transcript, and chat shows the screen.
-- **Aside**: `--fork <session file> --tools read,grep,find,ls <prompt>`. The fork is a new session
-  file in the folder's session directory; the receipt extension reports it like any other.
+- **Aside**: `--fork <session file> --tools read,grep,find,ls`; mobimux then pastes the question
+  into the new session. The fork is a new session file in the folder's session directory; the
+  receipt extension reports it like any other.
 - **Models**: the start sheet's list is `pi --list-models` in the home folder (the user's
   extensions, cached 10 minutes per folder), each row's provider and model as `provider/model`; `--model
   <provider/model>` starts a session on one. Empty when pi cannot list. A running session's model
@@ -74,6 +76,11 @@ screen; the plugin contract is in [../README.md](../README.md).
   `~/.pi/agent/extensions/`. The first that lists the provider is kept for 10 minutes, as is
   "none". Each run takes about 0.3 s. An extension that also registers MCP servers may warn on
   stderr that nothing connects them: expected, since MCP stays off.
+- **Rename**: the receipt's `rename` flag lets mobimux write `<pid>.rename` (the session file and
+  `<tmux name>-<local yyyyMMddHHmmss>`) and send SIGUSR2. The extension's one process-wide listener
+  dispatches it to the instance whose `sessionFile` matches, calls `pi.setSessionName`, and removes
+  the file; the name shows in pi's footer and session list. Without the flag (an older extension),
+  mobimux does not signal, since SIGUSR2 would terminate the process.
 - **Commands**: `/new` starts over; `/reload` reloads pi's settings, extensions and skills, keeping
   the conversation (Reload harness).
 - **The extension** ([extension/](extension/)) is TypeScript that pi loads itself; nothing builds

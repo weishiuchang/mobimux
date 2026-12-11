@@ -262,6 +262,30 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .swipe-act.pin { background: #8a6d3b; color: #fff; }
 .swipe-act.model { background: #3f6f8e; color: #fff; }
 .swipe-act.end { background: var(--bad); color: var(--on-bad); }
+.swipe-act.armed { font-weight: 700; filter: brightness(1.25); }
+.row-actions-item.armed { background: var(--bad); color: var(--on-bad); }
+.swipe-act.armed, .row-actions-item.armed, .select-act.armed, .menu-item.armed {
+  animation: confirm-glow 2s ease-out;
+}
+@keyframes confirm-glow {
+  0% {
+    filter: brightness(1.6);
+    box-shadow:
+      inset 0 0 0 2px rgb(255 255 255 / 85%),
+      inset 0 0 14px 3px rgb(255 255 255 / 55%),
+      0 0 18px 5px color-mix(in srgb, var(--bad) 75%, transparent);
+  }
+  100% {
+    filter: brightness(1);
+    box-shadow:
+      inset 0 0 0 0 transparent,
+      inset 0 0 0 0 transparent,
+      0 0 0 0 transparent;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .swipe-act.armed, .row-actions-item.armed, .select-act.armed, .menu-item.armed { animation: none; }
+}
 .swipe.right-ready .right-actions { font-weight: 700; }
 .swipe.held > .row { box-shadow: 0 0 0 2px var(--accent); }
 .swipe.dragging > .row { opacity: .35; }
@@ -315,6 +339,7 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 .prompt-picks { display: flex; flex-wrap: wrap; gap: 8px; }
 .prompt-picks .label-chip { white-space: normal; height: auto; min-height: 40px; padding: 6px 14px; text-align: left; }
 .select-act.end { color: var(--bad); }
+.select-act.armed { background: var(--bad); color: var(--on-bad); }
 .selecting .swipe.selected > .row { box-shadow: 0 0 0 2px var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
 
 /* The tip on what rows do, and the page when nothing runs. */
@@ -485,6 +510,7 @@ body.dragging-row .label-chip[data-drop-label] { outline: 2px dashed var(--accen
 }
 .menu-item:active { background: var(--panel2); }
 .menu-item.danger, button.danger { color: var(--bad); }
+.menu-item.armed { background: var(--bad); color: var(--on-bad); }
 .menu-item.with-icon { display: flex; align-items: center; justify-content: flex-start; gap: 12px; }
 .menu-item.with-icon .ico { flex: none; color: var(--dim); }
 .menu-item.with-icon.danger .ico { color: inherit; }
@@ -645,6 +671,8 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .msg { display: flex; margin: 8px 0; }
 .msg.user { justify-content: flex-end; }
 .bubble { max-width: 88%; padding: 8px 12px; border-radius: 16px; overflow-wrap: anywhere; min-width: 0; }
+.bubble-time { display: block; margin-bottom: 2px; font-size: .875rem; line-height: 1.2; text-align: left; color: var(--dim); font-variant-numeric: tabular-nums; }
+.msg.user .bubble-time { color: inherit; opacity: .75; }
 .msg.user .bubble { background: var(--user); border-bottom-right-radius: 4px; white-space: pre-wrap; }
 .msg.agent .bubble { background: var(--panel); border: 1px solid var(--line); border-bottom-left-radius: 4px; max-width: 100%; width: 100%; }
 .msg.pending { flex-direction: column; align-items: flex-end; }

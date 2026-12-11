@@ -472,6 +472,7 @@ pub(crate) async fn scan(
                     Agent {
                         plugin: Some(plugin),
                         harness,
+                        can_rename: located.can_rename,
                         identity: AgentIdentity::Process {
                             pid: proc.pid,
                             start: proc.start,
@@ -583,6 +584,7 @@ pub(crate) async fn scan(
                 Some(Agent {
                     plugin: Some(plugin),
                     harness,
+                    can_rename: located.can_rename,
                     identity: AgentIdentity::Process {
                         pid: proc.pid,
                         start: proc.start,
@@ -778,17 +780,17 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
     }
     let events = transcript.events();
     let line = events.iter().rev().find_map(|ev| match ev {
-        Ev::Assistant { text } => Some(one_line(text)),
+        Ev::Assistant { text, .. } => Some(one_line(text)),
         Ev::Error { text } => Some(format!("Error: {}", one_line(text))),
         Ev::Tool { name, summary, .. } => Some(format!("{name} {summary}")),
-        Ev::User { text } => Some(format!("{PROMPT_MARK}{}", one_line(text))),
-        Ev::Answer { answers } => Some(format!("{PROMPT_MARK}{}", Answered::line(answers))),
+        Ev::User { text, .. } => Some(format!("{PROMPT_MARK}{}", one_line(text))),
+        Ev::Answer { answers, .. } => Some(format!("{PROMPT_MARK}{}", Answered::line(answers))),
         _ => None,
     });
     let thinking = latest_thinking(events);
     // What a notification says: the last reply, or why the turn failed after it.
     let reply = events.iter().rev().find_map(|ev| match ev {
-        Ev::Assistant { text } => Some(text.chars().take(REPLY_MAX).collect()),
+        Ev::Assistant { text, .. } => Some(text.chars().take(REPLY_MAX).collect()),
         Ev::Error { text } => Some(format!("Error: {text}").chars().take(REPLY_MAX).collect()),
         _ => None,
     });

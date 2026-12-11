@@ -6,7 +6,7 @@ mod events;
 pub mod kit;
 mod pi;
 
-pub use events::{Answered, Diff, Ev, INTERRUPTED, Tokens, Turns, Usage, utc_millis};
+pub use events::{Answered, Diff, Ev, INTERRUPTED, Tokens, Turns, Usage, stamp, utc_millis};
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ pub struct Located {
     pub subagents: Vec<Subagent>,
     /// Its background tasks, oldest first.
     pub tasks: Vec<Task>,
+    /// Its plugin can rename its own session, and the running process said it supports it.
+    pub can_rename: bool,
 }
 
 /// What a plugin sees of an agent process.
@@ -73,13 +75,10 @@ pub trait AgentPlugin: Send + Sync {
         Box::pin(async { Vec::new() })
     }
     /// The arguments that start this agent with `model` (None for the harness's own), with
-    /// `instructions` added to its own and `prompt` sent first, each when given.
-    fn start_args(
-        &self,
-        model: Option<&str>,
-        instructions: Option<&str>,
-        prompt: Option<&str>,
-    ) -> Vec<String>;
+    /// `instructions` (a file holding them) added to its own, when given. The first prompt is
+    /// never an argument: mobimux pastes it into the new session, so a long one cannot make the
+    /// agent's command line too long for the host to start.
+    fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String>;
     /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
     fn locate(&self, ctx: &LocateCtx) -> Located;
     /// A fresh reader for this agent's transcript format.
@@ -136,10 +135,15 @@ pub trait AgentPlugin: Send + Sync {
     }
     /// The agent's icon, an SVG document.
     fn icon(&self) -> &'static str;
-    /// The arguments that start this agent as a copy of the conversation in `transcript`, asked
-    /// `prompt` first and kept from changing files, so the copy cannot steer the original. None
-    /// when the agent cannot copy that conversation.
-    fn aside_args(&self, transcript: &Path, prompt: &str) -> Option<Vec<String>>;
+    /// Renames the agent's own session to `name` after mobimux renames the tmux session. Only
+    /// plugins whose harness keeps a name of its own do anything.
+    fn rename_session(&self, _agent: &crate::connector::Agent, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// The arguments that start this agent as a copy of the conversation in `transcript`, kept
+    /// from changing files, so the copy cannot steer the original. The question is pasted into
+    /// the new session afterwards. None when the agent cannot copy that conversation.
+    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>>;
     /// The default command line that suggests next prompts: given the conversation on stdin, it
     /// writes the suggestions. `{model}` and `{small_model}` stand for `suggest_models`,
     /// `{provider_args}` for `suggest_provider_args`.

@@ -9,7 +9,7 @@ use crate::agents::kit::{
     api_error, content_text, diff, first_string, one_line, pretty_input, result, str_field,
     truncate,
 };
-use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, utc_millis};
+use crate::agents::{Ev, INTERRUPTED, Tokens, Transcript, Turns, Usage, stamp, utc_millis};
 
 struct Entry {
     parent: Option<String>,
@@ -57,7 +57,9 @@ impl Transcript for PiTranscript {
             return;
         }
         let parent = str_field(&v, "parentId").map(str::to_string);
-        let events = entry_events(&v);
+        let at = str_field(&v, "timestamp").and_then(utc_millis);
+        let mut events = entry_events(&v);
+        stamp(&mut events, at);
         let reply = reply_usage(&v);
         let new = !self.entries.contains_key(&id);
         // Every branch was paid for, and worked on; a file read again from the start is not.
@@ -108,7 +110,6 @@ impl Transcript for PiTranscript {
             self.rebuild();
         }
         if let Some(events) = turn_events {
-            let at = str_field(&v, "timestamp").and_then(utc_millis);
             self.turns.saw(at, &events, &self.usage);
             self.turns.fill(&mut self.usage);
         }
@@ -283,7 +284,7 @@ fn message_events(m: &Value) -> Vec<Ev> {
             if text.is_empty() {
                 Vec::new()
             } else {
-                vec![Ev::User { text }]
+                vec![Ev::User { text, at: None }]
             }
         }
         Some("assistant") => {
@@ -296,6 +297,7 @@ fn message_events(m: &Value) -> Vec<Ev> {
                         let text = str_field(b, "text").unwrap_or("").trim();
                         (!text.is_empty()).then(|| Ev::Assistant {
                             text: text.to_string(),
+                            at: None,
                         })
                     }
                     Some("thinking") => {
@@ -468,10 +470,12 @@ mod tests {
             t.events(),
             &[
                 Ev::User {
-                    text: "first".into()
+                    text: "first".into(),
+                    at: None,
                 },
                 Ev::Assistant {
-                    text: "answer two".into()
+                    text: "answer two".into(),
+                    at: None,
                 }
             ]
         );
@@ -558,7 +562,8 @@ mod tests {
                     text: "429 rate limit error: Slow down.".into()
                 },
                 Ev::Assistant {
-                    text: "part".into()
+                    text: "part".into(),
+                    at: None,
                 },
                 Ev::Status {
                     text: INTERRUPTED.into()
