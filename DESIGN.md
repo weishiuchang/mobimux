@@ -1497,7 +1497,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   Reviewer and action options use `openSheetClass("options-sheet")`, sized 24px shorter than the
   sheet that opened them (78dvh when opened from Settings, where there is no sheet).
 - **Long press** (`dom.ts`): 500 ms without moving 10 px; it suppresses the browser's own menu and
-  the click that follows. Session rows use `rowgestures.ts` instead.
+  the click that follows. Document-level touch tracking tells every long press about a second
+  finger, wherever it lands, so a pinch never opens one and the click after it is suppressed.
+  Session rows use `rowgestures.ts` instead.
 - **Clearing a text box** (`dom.ts` `clearable`): every text field goes into the page wrapped, in
   its place, in a `.clearable` span with a `.clear-field` button laid over its end. The stylesheet
   hides the button while the field's placeholder shows (a field without one gets `" "`), so a
@@ -1555,7 +1557,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   - One finger: the first direction past a 10 px slop decides. Sideways pans the box (with
     `preventDefault`); up or down is left to the browser (`touch-action: pan-y`), or scrolls the
     terminal's scrollback. In full screen and the terminal, content taller than the box pans freely.
-  - Two fingers: zoom around their midpoint and pan; the page never sees them.
+  - Two fingers: the second touch switches the box to `touch-action: none` for the rest of the
+    gesture, so the browser cannot pan underneath; the zoomer restores the inline value on
+    `touchend`/`touchcancel`, and one-finger scrolling stays native. Zoom and pan around their
+    midpoint: an auto-height box is laid out at its new height first, then the page scrolls so the
+    content point stays under the current midpoint, which also pans with the fingers.
   - Double tap: readable scale ↔ whole width. A 3 px accent bar at an edge (`more-left`, `more-right`) shows content beyond it; no fade, which hid the text under it.
   - Text size is one per-device setting (`textsize.ts`, kept under the existing `mobimux.chatFont`
     key): `--chat-font` (12–32 px, default 18) for chat, and `--ui-font` (a percentage of the
@@ -1563,7 +1569,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     menus, settings, dialogs and the lock screen scale with it; icon pictograms stay as they are.
     `textSizeGestures()` on `document` handles a two-finger pinch outside
     `.chat` (its own pinch), `.zbox`/`.zoom-box`, form fields, `.term-box` and `.keybar`:
-    `touchstart` takes the size, `touchmove` previews it, and the end saves it. Applying a size
+    `touchstart` takes the size, `touchmove` previews it, and the end saves it. Chat's own pinch
+    captures the caret or element under the midpoint (`captureFocal` in `zoom.ts`), switches the
+    scroller to `touch-action: none` and `overflow-anchor: none`, and after each size change scrolls
+    it back under the current midpoint; the size observer leaves the view alone while it is active.
+    End or cancel restores both styles and saves the rounded size. Applying a size
     dispatches `mobimux:textsize`, which an open chat hears to refit its message box and update the
     Chat card's readout, and Settings to update its own; zoom boxes re-measure through their
     `ResizeObserver`. A−/A+/Reset in Settings and the session page's Chat card change the same

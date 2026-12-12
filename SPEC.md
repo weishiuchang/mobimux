@@ -853,9 +853,9 @@ unreadable size by default.
   size. A thin coloured bar at the box's edge shows there is more to the side; it covers no text.
 - **One finger dragged sideways pans the box**; dragged up or down it keeps scrolling the
   conversation.
-- **Two fingers inside a box pinch to zoom it and pan around it**, independently of the rest of the
-  conversation, down to its whole width. A double tap switches between full text size and the whole
-  width.
+- **Two fingers inside a box pinch to zoom it and pan around it**, keeping the content between the
+  fingers under them, independently of the rest of the conversation, down to its whole width. A
+  double tap switches between full text size and the whole width.
 - A tap on the box's expand button opens it full screen, where one finger pans and two fingers zoom.
   The phone's back gesture closes it.
 - **A swipe right on the conversation goes to the home page** (from an aside's or subagent's chat
@@ -867,6 +867,7 @@ unreadable size by default.
   settings, change the device's text size for the whole app: chat, message box, the agent's
   questions, and every other page, remembered on that device; **Reset** returns to the default,
   which is large enough to read comfortably on a phone. The same control is on the settings page.
+  As the text reflows during a pinch, the line at its midpoint stays under the fingers.
 
 ### Turns
 
@@ -1046,7 +1047,7 @@ An aside asks about one reply without steering the main conversation.
 ### Talking to the agent
 
 - A composer at the bottom sends a prompt to the agent, the same as typing it in the terminal and
-  pressing Enter. Multi-line prompts arrive as one prompt.
+  pressing Enter. Its empty field is blank. Multi-line prompts arrive as one prompt.
 - What the user has typed but not sent stays in the composer, per pane, on that device: after
   leaving the chat, reloading, or closing the app. Sending clears it; it is dropped when the pane
   closes.
@@ -1103,7 +1104,8 @@ An aside asks about one reply without steering the main conversation.
     meanwhile. It ends when turned off or the chat is left, and is never on when a chat opens.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
-  holds a draft), or to copy it. The agent still has the earlier prompt in its conversation, often
+  holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
+  earlier prompt in its conversation, often
   answered already, so the edit goes with a short note before it, in the agent's own message: it
   replaces the earlier message (quoting its first 100 characters) and is to be answered even if
   that one was. Without it agents point out that the user sent much the same thing twice.

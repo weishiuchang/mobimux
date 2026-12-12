@@ -32,12 +32,23 @@ import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queue
 import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
-import { zoomBox } from "./zoom";
+import { captureFocal, type FocalAnchor, keepFocal, zoomBox } from "./zoom";
 import { zoomControl, zoomLocked } from "./zoomlock";
 
 /** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
  * stop. */
 const STOP_REST_MS = 10000;
+
+/** A conversation text-size pinch: its starting distance and size, the point to keep under the
+ * fingers, and the scroller styles to give back when it ends. */
+interface FontPinch {
+  d0: number;
+  f0: number;
+  anchor: FocalAnchor | null;
+  mid: { x: number; y: number };
+  touchAction: string;
+  overflowAnchor: string;
+}
 
 /** How long an agent idles after a prompt was delivered before the chat stops waiting for its
  * conversation to show it. */
@@ -620,7 +631,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const dialogBox = h("div", { class: "dialog", hidden: true });
   const alertBox = h("div", { class: "alert-box", hidden: true });
   const panelBox = h("div", { class: "panel-card", hidden: true });
-  const input = h("textarea", { rows: 1, placeholder: readOnly ? "" : "Message the agent", enterkeyhint: "enter" });
+  const input = h("textarea", { rows: 1, enterkeyhint: "enter" });
   const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
   onLongPress(sendBtn, () => sendChoice());
   const picker = h("input", { type: "file", multiple: true, hidden: true });
@@ -749,6 +760,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   scheduleJumps();
   /** Whether the view was at the bottom as of its latest scroll (a glide's counts once it ends). */
   let pinned = true;
+  /** The text-size pinch under way, if any; the size observer must not fight its anchoring. */
+  let fontPinch: FontPinch | null = null;
   scroller.addEventListener("scroll", () => {
     if (!glide) pinned = atBottom();
     scrolling = true;
@@ -760,7 +773,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // file links, pictures loading, the keyboard) keep the view where it was following: at the
   // bottom, or at the start of a held reply. Read further up, it stays put.
   const sizes = new ResizeObserver(() => {
-    if (glide || seek) return;
+    if (glide || seek || fontPinch) return;
     if (parked?.isConnected) scroller.scrollTop += below(parked) - LAND_GAP;
     else if (pinned) scroller.scrollTop = scroller.scrollHeight;
   });
@@ -1770,7 +1783,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderAsideBar();
     renderQueue();
     renderFooter();
-    input.placeholder = readOnly ? "" : m.agent && m.state !== "idle" ? "Hold ➤ to queue" : "Message the agent";
+    input.placeholder = !readOnly && m.agent && m.state !== "idle" ? "Hold ➤ to queue" : " ";
     if (!readOnly && m.state !== "working") markSeen();
     renderDialog();
     renderAlert();
@@ -2465,31 +2478,68 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   // ---- text size: the A−/A+ bar, or a pinch outside zoomable boxes ----
-  let fontPinch: { d0: number; f0: number } | null = null;
   const dist = (e: TouchEvent) =>
     Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY) || 1;
+  const midpoint = (e: TouchEvent) => ({
+    x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+    y: (e.touches[0].clientY + e.touches[1].clientY) / 2,
+  });
+  /** Ends the text-size pinch, keeping the text under its midpoint there through the last reflow. */
+  function endFontPinch(save: boolean) {
+    const p = fontPinch;
+    if (!p) return;
+    if (save && !zoomLocked()) {
+      setTextPx(textPx());
+      keepFocal(scroller, p.anchor, p.mid.y);
+    }
+    scroller.style.touchAction = p.touchAction;
+    scroller.style.overflowAnchor = p.overflowAnchor;
+    fontPinch = null;
+    pinned = atBottom();
+  }
   scroller.addEventListener("touchstart", (e) => {
-    if (zoomLocked()) return;
-    if (e.touches.length === 2 && !(e.target as Element).closest(".zbox")) {
-      fontPinch = { d0: dist(e), f0: textPx() };
+    if (zoomLocked()) {
+      endFontPinch(false);
+      return;
+    }
+    const onZoomBox = [...e.touches].some((t) => (t.target as Element).closest(".zbox"));
+    if (e.touches.length === 2 && !onZoomBox) {
+      const mid = midpoint(e);
+      fontPinch = {
+        d0: dist(e),
+        f0: textPx(),
+        anchor: captureFocal(scroller, mid.x, mid.y),
+        mid,
+        touchAction: scroller.style.touchAction,
+        overflowAnchor: scroller.style.overflowAnchor,
+      };
+      // The second touch claims the gesture: the browser must not scroll or anchor underneath the
+      // text-size change, and the scroller must not follow the bottom while it reflows.
+      scroller.style.touchAction = "none";
+      scroller.style.overflowAnchor = "none";
+      pinned = false;
+      parked = null;
+      stopGlide();
     }
   }, { passive: true });
   scroller.addEventListener("touchmove", (e) => {
     if (zoomLocked()) {
-      fontPinch = null;
+      endFontPinch(false);
       return;
     }
     if (!fontPinch || e.touches.length < 2) return;
     if (e.cancelable) e.preventDefault();
+    fontPinch.mid = midpoint(e);
     previewTextPx(fontPinch.f0 * (dist(e) / fontPinch.d0));
     grow();
+    if (!keepFocal(scroller, fontPinch.anchor, fontPinch.mid.y)) {
+      fontPinch.anchor = captureFocal(scroller, fontPinch.mid.x, fontPinch.mid.y);
+    }
   }, { passive: false });
   scroller.addEventListener("touchend", (e) => {
-    if (fontPinch && e.touches.length < 2) {
-      setTextPx(textPx());
-      fontPinch = null;
-    }
+    if (fontPinch && e.touches.length < 2) endFontPinch(true);
   });
+  scroller.addEventListener("touchcancel", () => endFontPinch(true));
 
   // ---- swipes over the conversation: right to the home page, left to the session page ----
   // The chat follows the finger a little, and springs back if let go short. Left alone: a swipe from

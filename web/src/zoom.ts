@@ -40,6 +40,57 @@ interface Point {
   y: number;
 }
 
+/** What was under a point, to keep it there while the page around it changes size. A text anchor
+ * follows its caret through rewrapping; an element anchor follows the element's top left. */
+export type FocalAnchor =
+  | { kind: "text"; node: Text; offset: number; dy: number }
+  | { kind: "element"; el: HTMLElement; dy: number };
+
+function caretAt(x: number, y: number): { node: Node; offset: number } | null {
+  const pos = document.caretPositionFromPoint?.(x, y);
+  if (pos) return { node: pos.offsetNode, offset: pos.offset };
+  const range = document.caretRangeFromPoint?.(x, y);
+  return range ? { node: range.startContainer, offset: range.startOffset } : null;
+}
+
+function focalRect(anchor: FocalAnchor): DOMRect | null {
+  if (anchor.kind === "element") return anchor.el.isConnected ? anchor.el.getBoundingClientRect() : null;
+  if (!anchor.node.isConnected) return null;
+  const range = document.createRange();
+  range.setStart(anchor.node, Math.min(anchor.offset, anchor.node.data.length));
+  range.collapse(true);
+  const rect = range.getBoundingClientRect();
+  return rect.width || rect.height ? rect : null;
+}
+
+/** Captures the text caret or element under (`x`, `y`) inside `root`, for `keepFocal`. */
+export function captureFocal(root: HTMLElement, x: number, y: number): FocalAnchor | null {
+  const caret = caretAt(x, y);
+  if (caret?.node.nodeType === Node.TEXT_NODE && root.contains(caret.node)) {
+    const range = document.createRange();
+    range.setStart(caret.node, caret.offset);
+    range.collapse(true);
+    const rect = range.getBoundingClientRect();
+    if (rect.width || rect.height) {
+      return { kind: "text", node: caret.node as Text, offset: caret.offset, dy: rect.top - y };
+    }
+  }
+  const hit = document.elementFromPoint(x, y);
+  if (!(hit instanceof HTMLElement) || hit === root || !root.contains(hit)) return null;
+  const el = hit.closest<HTMLElement>(".turn") ?? hit;
+  const rect = el.getBoundingClientRect();
+  return { kind: "element", el, dy: rect.top - y };
+}
+
+/** Scrolls `scroller` so the captured point stays at the same height under `y`. False when it has gone away. */
+export function keepFocal(scroller: HTMLElement, anchor: FocalAnchor | null, y: number): boolean {
+  if (!anchor) return false;
+  const rect = focalRect(anchor);
+  if (!rect) return false;
+  scroller.scrollTop += rect.top - (y + anchor.dy);
+  return true;
+}
+
 export class Zoomer {
   scale = 1;
   x = 0;
@@ -145,15 +196,15 @@ export class Zoomer {
   private zoomTo(scale: number, from: { scale: number; x: number; y: number }, at: Point, to: Point) {
     const cx = (at.x - from.x) / from.scale;
     const cy = (at.y - from.y) / from.scale;
-    const oldScale = this.scale;
     this.scale = Math.min(MAX_SCALE, Math.max(Math.min(this.fit, this.opts.minScale ?? this.fit), scale));
     this.x = to.x - cx * this.scale;
     this.y = to.y - cy * this.scale;
-    if (this.opts.autoHeight && this.opts.onVerticalShift) {
-      // The box grows downward; scroll the page so the pinched point stays put.
-      this.opts.onVerticalShift(cy * (this.scale - oldScale));
-    }
+    // Lay the box out at its new height first: scrolling before that can clamp against the old
+    // height. The midpoint is in box coordinates, so this also pans with the fingers.
     this.apply();
+    if (this.opts.autoHeight && this.opts.onVerticalShift) {
+      this.opts.onVerticalShift(cy * this.scale - to.y);
+    }
   }
 
   private local(t: { clientX: number; clientY: number }): Point {
@@ -167,11 +218,24 @@ export class Zoomer {
     let single: { start: Point; last: Point; time: number; moved: boolean; axis: Axis } | null = null;
     let lastTap = 0;
     let wheelEnd = 0;
+    // The inline touch-action before a pinch took the gesture away from the browser. One finger
+    // keeps the browser's native scrolling; a second finger claims the gesture for the zoomer.
+    let claimedTouch: string | null = null;
 
     const two = (e: TouchEvent) => {
       const a = this.local(e.touches[0]);
       const b = this.local(e.touches[1]);
       return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, m: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } };
+    };
+    const claimTouch = () => {
+      if (claimedTouch !== null) return;
+      claimedTouch = this.box.style.touchAction;
+      this.box.style.touchAction = "none";
+    };
+    const releaseTouch = () => {
+      if (claimedTouch === null) return;
+      this.box.style.touchAction = claimedTouch;
+      claimedTouch = null;
     };
 
     this.box.addEventListener(
@@ -181,11 +245,13 @@ export class Zoomer {
           if (zoomLocked()) {
             pinch = null;
             single = null;
+            releaseTouch();
             return;
           }
           const { d, m } = two(e);
           pinch = { d0: d, m0: m, s0: this.scale, x0: this.x, y0: this.y };
           single = null;
+          claimTouch();
           if (e.cancelable) e.preventDefault();
         } else if (e.touches.length === 1) {
           const p = this.local(e.touches[0]);
@@ -201,6 +267,7 @@ export class Zoomer {
         if (pinch && e.touches.length >= 2) {
           if (zoomLocked()) {
             pinch = null;
+            releaseTouch();
             return;
           }
           if (e.cancelable) e.preventDefault();
@@ -241,7 +308,10 @@ export class Zoomer {
     this.box.addEventListener("touchend", (e) => {
       if (pinch && e.touches.length < 2) {
         pinch = null;
+        releaseTouch();
         if (!zoomLocked()) this.opts.onZoomEnd?.(this.scale);
+      } else if (e.touches.length < 2) {
+        releaseTouch();
       }
       if (e.touches.length === 0 && single && !single.moved && Date.now() - single.time < 250) {
         const now = Date.now();
@@ -254,6 +324,12 @@ export class Zoomer {
         }
       }
       if (e.touches.length === 0) single = null;
+    });
+    this.box.addEventListener("touchcancel", () => {
+      if (pinch && !zoomLocked()) this.opts.onZoomEnd?.(this.scale);
+      pinch = null;
+      single = null;
+      releaseTouch();
     });
 
     this.box.addEventListener(

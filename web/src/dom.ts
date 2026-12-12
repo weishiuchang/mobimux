@@ -121,18 +121,54 @@ export function shortPath(path: string, home: string, max = 40): string {
   return p;
 }
 
+// A second finger anywhere starts a pinch, not a long press on whichever element the first finger
+// touched. Tracked for the document because the two touches can have different targets.
+let touchGesture = 0;
+let multiTouch = false;
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length === 1) multiTouch = false;
+      else if (e.touches.length > 1) {
+        multiTouch = true;
+        touchGesture++;
+      }
+    },
+    { capture: true, passive: true },
+  );
+  document.addEventListener("touchcancel", () => (multiTouch = false), { capture: true, passive: true });
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      // A primary pointer starts a new gesture; a second finger's pointerdown is not primary.
+      if (e.pointerType !== "touch" || e.isPrimary) multiTouch = false;
+    },
+    true,
+  );
+}
+
 /** Calls `fn` after the user holds a finger or the mouse on `el` for half a second without
- * moving it. */
+ * moving it, and not when the hold is part of a two-finger gesture. */
 export function onLongPress(el: HTMLElement, fn: () => void) {
   let timer = 0;
   let fired = false;
+  let gesture = 0;
   let start = { x: 0, y: 0 };
   const cancel = () => clearTimeout(timer);
   el.addEventListener("pointerdown", (e) => {
     fired = false;
+    cancel();
+    if (multiTouch) {
+      // Suppress the click that may follow the gesture, but never open the menu.
+      fired = true;
+      return;
+    }
+    gesture = touchGesture;
     start = { x: e.clientX, y: e.clientY };
     timer = window.setTimeout(() => {
       fired = true;
+      if (multiTouch || gesture !== touchGesture) return;
       navigator.vibrate?.(15);
       fn();
     }, 500);
@@ -145,9 +181,9 @@ export function onLongPress(el: HTMLElement, fn: () => void) {
   el.addEventListener("pointerleave", cancel);
   // The browser's own long-press menu (for links) would cover ours.
   el.addEventListener("contextmenu", (e) => e.preventDefault());
-  // A long press is not also a tap.
+  // A long press, or a two-finger gesture, is not also a tap.
   el.addEventListener("click", (e) => {
-    if (fired) {
+    if (fired || multiTouch) {
       e.preventDefault();
       e.stopPropagation();
     }

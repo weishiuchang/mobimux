@@ -302,10 +302,13 @@ agents, so no test costs money or touches the user's agents.
   subagent, a question, a permission prompt, a prompt sent while the agent is working, and a prompt
   sent while offline.
 - Gestures: tables and code open at full text size with an edge fade; one-finger sideways pan inside
-  them; one-finger scroll past them; pinch and pan inside them; double tap switches to the whole
-  width and back; pinch outside them and the A− / A+ buttons change the device's text size, on
-  every page. At 18 and 26 px, in the light and 8-bit themes, the agent's question card (its
-  question and options) is at the chat's size.
+  them; one-finger scroll past them; pinch and pan inside them; an asymmetric pinch with one finger
+  still keeps the content between the fingers under them, near the bottom of the conversation too;
+  after a pinch, one-finger scrolling is native again; double tap switches to the whole width and
+  back; pinch outside them and the A− / A+ buttons change the device's text size, on every page;
+  an asymmetric text-size pinch on the conversation keeps the line at its midpoint in place as it
+  rewraps, and one-finger scrolling is native again afterwards. At 18 and 26 px, in the light and
+  8-bit themes, the agent's question card (its question and options) is at the chat's size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
 - Typing dots, by touch: the dots expand the same bubble to the latest thinking and a second tap
@@ -564,8 +567,9 @@ second card; `/settings` is a panel and adds
 - Queue, on a test server with a stand-in pi that reports working and idle as the extension does,
   takes a while on "slow" and fails on "fail", using touch holds: holding ➤ while idle offers Send
   now and Add to saved prompts; adding puts in the chip and keeps the text, and adding it again says
-  it is there already; while working it offers the three choices, and queueing clears the composer
-  and shows the bubble; Edit takes one back into the composer and Remove drops one, neither ever
+  it is there already; the empty composer has no placeholder text, and while working its hint says
+  "Hold ➤ to queue" and it offers the three choices; queueing clears the composer and shows the
+  bubble; Edit takes one back into the composer and Remove drops one, neither ever
   sent; the queued prompt is not sent while the agent works and is sent after the turn; a turn that
   fails holds the queue with its error, nothing is sent while held, and Resume sends it; Send now on
   a queued prompt sends at once. Unit tests: a pause between tool calls sends nothing, one prompt
@@ -743,7 +747,8 @@ second card; `/settings` is a panel and adds
   back with a bar quoting the message it replaces; the draft and the bar survive leaving the chat;
   the prompt the agent receives starts with the note and quote, then the new text; the chat shows
   only the new text marked ✎ Edited; the bar is gone once sent; editing the edit gives its own
-  text and still replaces the first message; ✕ on the bar sends a plain message; no page errors.
+  text and still replaces the first message; ✕ on the bar sends a plain message; a two-finger pinch
+  on the prompt opens no menu, and a single long press still does afterwards; no page errors.
 - Connected devices, on a test server with two browsers (a phone's user agent and a Mac's): the
   drawer leads to the page; the phone is connected, marked this device, named "Chrome 131 on
   Android" with its address; the laptop shows within a refresh as "Safari 18 on macOS"; when it
