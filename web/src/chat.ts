@@ -57,9 +57,6 @@ const DELIVERED_IDLE_MS = 15000;
 /** How far below the top of the screen a message jumped to starts, in pixels. */
 const LAND_GAP = 8;
 
-/** The prompt last sent from this device, in any chat: offered again above the composer. */
-const LAST_PROMPT_KEY = "mobimux.lastPrompt";
-
 /** A swipe from this close to the screen's side is the phone's back gesture, not the chat's. */
 const SWIPE_EDGE = 24;
 /** How far a finger moves before a swipe is taken as sideways or a scroll. */
@@ -2235,11 +2232,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function renderQuick() {
     const prompts = readOnly ? [] : (currentTree()?.settings.prompts ?? []);
     const suggested = readOnly || screenMode ? [] : suggestions;
-    // The last prompt sent from this device, unless a chip offers it already.
-    const lastSent = readOnly ? "" : (localStorage.getItem(LAST_PROMPT_KEY) ?? "");
-    const last = lastSent && !prompts.includes(lastSent) && !suggested.includes(lastSent) ? lastSent : "";
-    quickBox.hidden = (!prompts.length && !suggested.length && !last) || input.value.trim() !== "" || files.length > 0;
-    const key = JSON.stringify([suggested, last, prompts]);
+    quickBox.hidden = (!prompts.length && !suggested.length) || input.value.trim() !== "" || files.length > 0;
+    const key = JSON.stringify([suggested, prompts]);
     if (key === quickKey) return;
     quickKey = key;
     /** Puts `p` in the message box, to change or send. */
@@ -2252,17 +2246,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       input.setSelectionRange(p.length, p.length);
     };
     quickBox.replaceChildren(
-      // The last prompt sent, maybe to another chat: first; a tap puts it in the box.
-      ...(last
-        ? [
-            h(
-              "button",
-              { class: "quick-prompt last-sent", title: `Last sent: put "${last}" in the message box`, onclick: fill(last) },
-              h("span", { class: "suggested-mark", "aria-label": "Last sent" }, "↺"),
-              last,
-            ),
-          ]
-        : []),
       // Suggestions are model output: a tap puts one in the box, to change or send.
       ...suggested.map((p) =>
         h(
@@ -2328,8 +2311,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const text = withAttachments(typed, files.filter((f) => f.path) as Attachment[]);
     if (later) conn.send({ t: "queue_add", pane, text });
     else conn.prompt(pane, text, sentAfter());
-    // Offered again above the composer: what was typed, without files or an edit's wrapping.
-    if (input.value.trim()) localStorage.setItem(LAST_PROMPT_KEY, input.value.trim());
     input.value = "";
     setDraft(pane, "");
     setEditing(null);

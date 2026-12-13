@@ -552,14 +552,7 @@ impl Push {
             .post(&sub.endpoint)
             .headers(parts.headers)
             .header("Authorization", self.vapid(&uri)?)
-            .header(
-                "Urgency",
-                if note.kind == Kind::Asking {
-                    "high"
-                } else {
-                    "normal"
-                },
-            )
+            .header("Urgency", urgency(note.kind))
             // A newer push about the same pane replaces one still waiting for the phone.
             .header("Topic", topic(&note.pane))
             .body(body)
@@ -602,6 +595,12 @@ impl Push {
             self.public
         ))
     }
+}
+
+/// How urgently the push service should deliver a note. Every note is for the user now, so a
+/// dozing phone is asked to deliver it at once rather than hold it until the phone wakes.
+fn urgency(_kind: Kind) -> &'static str {
+    "high"
 }
 
 /// A push `Topic` for a pane: up to 32 characters of the base64url alphabet.
@@ -800,6 +799,21 @@ mod tests {
             serde_json::from_slice(&decode(input.split('.').nth(1).unwrap()).unwrap()).unwrap();
         assert_eq!(claims["aud"], "https://fcm.googleapis.com");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_note_is_urgent() {
+        for kind in [
+            Kind::Asking,
+            Kind::Reply,
+            Kind::Stopped,
+            Kind::Bell,
+            Kind::Held,
+            Kind::Followup,
+            Kind::Test,
+        ] {
+            assert_eq!(urgency(kind), "high");
+        }
     }
 
     #[test]

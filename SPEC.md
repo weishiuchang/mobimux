@@ -1194,10 +1194,6 @@ An aside asks about one reply without steering the main conversation.
   agent does not have is typed all the same, and the agent says so). Each default has its own
   switch in Settings, on at first: switching one off takes it out of the list on every device
   until it is switched on again. A default added later starts on too.
-- **The last prompt sent** from this device, in any chat, is offered among those chips, marked ↺,
-  first, before the suggested ones (not when a chip offers the same text). A tap puts it in the
-  composer, to send as is or change: it may have been meant for another session. It is what the user
-  typed (sent or queued), without files; tapped chips do not count. It is kept on the device only.
 - mobimux confirms each prompt reached the agent, and retries the submit if the agent did not take
   it. A prompt typed while offline is held and sent once, when the connection returns.
 
@@ -1325,7 +1321,8 @@ An aside asks about one reply without steering the main conversation.
   session and opens the run page, with the reviewers' replies and the post-action results.
 - They arrive with the phone locked and mobimux closed, and without the private network: they go
   through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
-  read them. Opening one needs the private network, as usual.
+  read them. Each is sent at high urgency, so a dozing phone is asked to show it at once rather
+  than hold it until the phone wakes. Opening one needs the private network, as usual.
 - Each session has one notification at a time: a newer message replaces it and alerts again.
   Tapping it opens that chat, or a shell bell's terminal; opening the chat or terminal clears it.
   None is shown on a device that has that session's chat (or one of its subagents'), or its

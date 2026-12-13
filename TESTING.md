@@ -428,9 +428,6 @@ agents, so no test costs money or touches the user's agents.
 ## Talking to the agent
 
 - A draft survives leaving the chat and reloading, and clears on sending.
-- The last prompt sent: no ↺ chip before anything is sent; after a typed prompt, a ↺ chip with it
-  first, before the suggested and saved prompts; in another chat a tap fills the composer and sends nothing; a typed
-  "continue" (a saved prompt) is not offered twice; the chip stays after a reload.
 - Saved prompts, on a test server: a fresh list is the defaults in order; a list saved before a
   new default was added gains it after a restart, with `/compact` before `/model` among the
   defaults; the user's own prompts come first, kept once however many times they are saved;
@@ -780,6 +777,8 @@ second card; `/settings` is a panel and adds
 - Notifications, end to end through the real push service (headless Chrome, with its background
   networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
   arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
+  Unit test: every kind of note is sent at high urgency, so a dozing phone is asked to deliver it
+  at once.
 - The home page's bell, through the real push service (an on-disk profile: Chrome refuses push in
   incognito-like contexts): off, dimmed and struck through at first; a tap subscribes
   ("Notifications on for this device") and fills the bell green; a tap pauses (dimmed, struck

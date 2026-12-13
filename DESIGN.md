@@ -603,8 +603,9 @@ every page sees it.
   subscriber.
 - **Sending**: the payload is JSON `{kind, pane, title, body, agent, at}` (body cut to 300
   characters, Markdown marks dropped, table rows as cells joined by " · "), encrypted with
-  `aes128gcm` for the browser, posted with `TTL` 12 h, `Urgency` high for asking, a `Topic` per
-  pane (a newer push replaces one still waiting), and `Authorization: vapid t=<ES256 JWT>, k=<key>`
+  `aes128gcm` for the browser, posted with `TTL` 12 h, `Urgency` high for every note (so a dozing
+  phone is asked to deliver it at once), a `Topic` per pane (a newer push replaces one still
+  waiting), and `Authorization: vapid t=<ES256 JWT>, k=<key>`
   (`aud` the endpoint's origin, `exp` 12 h, `sub` the project's address). Sends run in their own
   task.
 - **What notifies** (`notify.rs`, after each monitor scan): a pane's first sighting only sets the
@@ -1299,10 +1300,6 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   trims, drops empties, repeats and the defaults (they are merged on read), and holds at most 12
   of the user's own, each at most 500 characters. The tree also carries `default_prompts`, so the
   page can show every default's switch and how many of the user's own are left.
-- **The last prompt sent** (`chat.ts`): `send` keeps the composer's trimmed text (before files and
-  an edit's wrapping are added) in `localStorage` as `mobimux.lastPrompt`; `renderQuick` adds it as
-  a `.quick-prompt.last-sent` chip (↺) first, before the suggestions and the saved prompts, unless
-  one of those is the same text, and a tap fills the composer as a suggestion does.
 - **Read aloud** (`speak.ts`): `speechSynthesis` with the reply's rendered text (code blocks, tables
   and images named instead), in pieces of about 220 characters at sentence ends, since Chrome on
   Android cuts long utterances. One reader at a time; leaving the chat cancels it. Desktop browsers
