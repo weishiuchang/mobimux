@@ -2,7 +2,7 @@
 // it is still there after leaving the chat or closing the app. Drafts of panes that are gone are
 // dropped.
 
-import type { Attachment } from "./attach";
+import type { DraftFile } from "./attach";
 
 const PREFIX = "mobimux.draft.";
 const FILES = "mobimux.draftFiles.";
@@ -35,16 +35,33 @@ export function takeFilled(pane: string): boolean {
   return true;
 }
 
-/** Files uploaded for a pane's draft, not yet sent. */
-export function getDraftFiles(pane: string): Attachment[] {
+/** Files attached to a pane's draft, not yet sent: their bytes are in IndexedDB, or on the server
+ * already when the draft is an edit of a sent message. */
+export function getDraftFiles(pane: string): DraftFile[] {
   try {
-    return JSON.parse(localStorage.getItem(FILES + pane) ?? "[]") as Attachment[];
+    const saved: unknown = JSON.parse(localStorage.getItem(FILES + pane) ?? "[]");
+    if (!Array.isArray(saved)) return [];
+    return saved.flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const f = item as Record<string, unknown>;
+      if (typeof f.name !== "string") return [];
+      const id = typeof f.id === "string" ? f.id : "";
+      const path = typeof f.path === "string" ? f.path : null;
+      if (!id && !path) return [];
+      return [{
+        id,
+        name: f.name,
+        type: typeof f.type === "string" ? f.type : "",
+        size: typeof f.size === "number" ? f.size : 0,
+        path,
+      }];
+    });
   } catch {
     return [];
   }
 }
 
-export function setDraftFiles(pane: string, files: Attachment[]) {
+export function setDraftFiles(pane: string, files: DraftFile[]) {
   if (files.length) localStorage.setItem(FILES + pane, JSON.stringify(files));
   else localStorage.removeItem(FILES + pane);
 }

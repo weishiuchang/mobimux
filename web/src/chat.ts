@@ -5,6 +5,7 @@ import { dialogView } from "./dialog";
 import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
+import { deleteFile, getFile, putFile } from "./filestore";
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
@@ -2082,7 +2083,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       input.value = text;
       setDraft(pane, text);
       setEditing(replaces ?? (reached ? quoteOf(text) : null));
-      setFiles(named.map((a) => ({ ...a, thumb: null, job: null, error: "" })));
+      setFiles(named.map(fromPath));
       grow();
       input.focus();
     };
@@ -2110,25 +2111,61 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   // ---- files attached to the next prompt ----
   interface Pick {
+    /** IndexedDB key while the bytes are on this device; empty for a server path. */
+    id: string;
     name: string;
-    /** Where the server saved it, once uploaded. */
+    type: string;
+    size: number;
+    /** Where the server saved it, once uploaded (on send, or a sent message being edited). */
     path: string | null;
-    /** A picture of it, for images picked on this page. */
+    /** The bytes while they are on this device. */
+    blob: Blob | null;
+    /** A picture of it, for images. */
     thumb: string | null;
     job: Promise<void> | null;
+    jobKind: "save" | "upload" | null;
     error: string;
+    errorStage: "save" | "upload" | null;
   }
   let files: Pick[] = [];
+  let filesClosed = false;
+
+  /** A file already on the server, as a sent message names it. */
+  function fromPath(a: Attachment): Pick {
+    return {
+      id: "",
+      name: a.name,
+      type: "",
+      size: 0,
+      path: a.path,
+      blob: null,
+      thumb: null,
+      job: null,
+      jobKind: null,
+      error: "",
+      errorStage: null,
+    };
+  }
 
   function setFiles(next: Pick[]) {
-    for (const f of files) if (f.thumb && !next.includes(f)) URL.revokeObjectURL(f.thumb);
+    for (const f of files) {
+      if (next.includes(f)) continue;
+      if (f.thumb) URL.revokeObjectURL(f.thumb);
+      if (f.id) void deleteFile(f.id).catch(() => {});
+    }
     files = next;
     saveFiles();
     renderFiles();
   }
 
   function saveFiles() {
-    if (!readOnly) setDraftFiles(pane, files.filter((f) => f.path).map((f) => ({ name: f.name, path: f.path! })));
+    if (readOnly) return;
+    setDraftFiles(
+      pane,
+      files
+        .filter((f) => (f.id || f.path) && f.errorStage !== "save")
+        .map((f) => ({ id: f.id, name: f.name, type: f.type, size: f.size, path: f.path })),
+    );
   }
 
   function renderFiles() {
@@ -2140,7 +2177,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           "div",
           { class: `attachment${f.error ? " failed" : ""}` },
           f.thumb ? h("img", { src: f.thumb, alt: "" }) : fileIcon(),
-          h("span", { class: "attachment-name" }, h("div", null, f.name), h("div", { class: "hint" }, f.error ? `Not uploaded: ${f.error}` : f.job ? "Uploading…" : "Ready")),
+          h(
+            "span",
+            { class: "attachment-name" },
+            h("div", null, f.name),
+            h(
+              "div",
+              { class: "hint" },
+              f.error || (f.jobKind === "save" ? "Saving…" : f.jobKind === "upload" ? "Uploading…" : "Ready"),
+            ),
+          ),
           h("button", { class: "icon", title: `Remove ${f.name}`, "aria-label": `Remove ${f.name}`, onclick: () => setFiles(files.filter((x) => x !== f)) }, "✕"),
         ),
       ),
@@ -2154,20 +2200,84 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         toast(`${name} is larger than ${MAX_BYTES / 1024 / 1024} MB`, "error");
         continue;
       }
-      const f: Pick = { name, path: null, thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : null, job: null, error: "" };
-      f.job = upload(file, name)
-        .then(
-          (path) => void (f.path = path),
-          (e: unknown) => void (f.error = e instanceof Error ? e.message : String(e)),
-        )
+      const id = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+      const f: Pick = {
+        id,
+        name,
+        type: file.type,
+        size: file.size,
+        path: null,
+        blob: file,
+        thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+        job: null,
+        jobKind: "save",
+        error: "",
+        errorStage: null,
+      };
+      files.push(f);
+      saveFiles();
+      f.job = putFile({ id, pane, name, type: file.type, size: file.size, blob: file, createdAt: Date.now() })
+        .catch((e: unknown) => {
+          f.error = `Not saved: ${e instanceof Error ? e.message : String(e)}`;
+          f.errorStage = "save";
+        })
         .finally(() => {
           f.job = null;
+          f.jobKind = null;
           saveFiles();
           renderFiles();
         });
-      files.push(f);
     }
     renderFiles();
+  }
+
+  /** The draft's files: bytes from IndexedDB for the ones not uploaded yet, and a fresh preview
+   * for images. A file saved by an earlier page is read once, then shown. */
+  async function loadFiles() {
+    const picks = await Promise.all(
+      getDraftFiles(pane).map(async (m): Promise<Pick> => {
+        const base: Pick = {
+          id: m.path ? "" : m.id,
+          name: m.name,
+          type: m.type,
+          size: m.size,
+          path: m.path,
+          blob: null,
+          thumb: null,
+          job: null,
+          jobKind: null,
+          error: "",
+          errorStage: null,
+        };
+        if (m.path) {
+          if (m.id) void deleteFile(m.id).catch(() => {});
+          return base;
+        }
+        if (!m.id) return { ...base, error: "File is no longer on this device", errorStage: "save" };
+        try {
+          const stored = await getFile(m.id);
+          if (!stored) return { ...base, error: "File is no longer on this device", errorStage: "save" };
+          return {
+            ...base,
+            type: stored.type,
+            size: stored.size,
+            blob: stored.blob,
+            thumb: stored.type.startsWith("image/") ? URL.createObjectURL(stored.blob) : null,
+          };
+        } catch {
+          return { ...base, error: "Could not read the file on this device", errorStage: "save" };
+        }
+      }),
+    );
+    if (filesClosed) {
+      for (const f of picks) if (f.thumb) URL.revokeObjectURL(f.thumb);
+      return;
+    }
+    // Files added while IndexedDB was read stay; a loaded copy of the same file does not repeat it.
+    const key = (f: Pick) => (f.id ? `id:${f.id}` : `path:${f.path}`);
+    const have = new Set(files.map(key));
+    for (const f of picks) if (have.has(key(f)) && f.thumb) URL.revokeObjectURL(f.thumb);
+    setFiles([...picks.filter((f) => !have.has(key(f))), ...files]);
   }
 
   // ---- speaking a prompt: what is said goes into the composer, after what was typed ----
@@ -2185,6 +2295,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     listening = listen(
       (said) => {
         input.value = lead + said.trimStart();
+        input.setSelectionRange(input.value.length, input.value.length);
         setDraft(pane, input.value);
         grow();
       },
@@ -2211,12 +2322,19 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   // ---- composer ----
   /** Fits the message box to its text, up to 160px. Its height includes its borders and
-   * scrollHeight does not: without them the box is always 2px short and shows a scrollbar. */
+   * scrollHeight does not: without them the box is always 2px short and shows a scrollbar.
+   * Setting the height back resets the textarea's scroll, so put the caret back in view:
+   * at the end (typing, dictation) that means the latest text, not the top of a long draft. */
   const grow = () => {
+    const start = input.selectionStart;
+    const end = input.selectionEnd;
+    const atEnd = end === input.value.length;
     input.style.height = "auto";
     const borders = input.offsetHeight - input.clientHeight;
     // At most the box's own max-height, which follows the text size.
     input.style.height = `${Math.min(input.scrollHeight + borders, parseFloat(getComputedStyle(input).maxHeight) || Infinity)}px`;
+    if (atEnd) input.scrollTop = input.scrollHeight;
+    else if (document.activeElement === input) input.setSelectionRange(start, end);
     renderQuick();
   };
   const textSizeChanged = () => {
@@ -2289,35 +2407,101 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       void send();
     }
   });
-  /** Sends the composer's prompt now, or queues it for when the agent finishes its turn. */
+  /** Sends the composer's prompt now, or queues it for when the agent finishes its turn. Files
+   * are uploaded here, not when they are attached, so an unsent draft's bytes stay on this device. */
+  let sending = false;
   async function send(later = false) {
-    listening?.stop();
-    completion?.hide();
-    if (later && !conn.online) {
-      toast("Not connected: nothing was queued", "error");
-      return;
-    }
-    if (files.some((f) => f.job)) {
-      sendBtn.disabled = true;
-      await Promise.all(files.map((f) => f.job));
+    if (sending) return;
+    sending = true;
+    sendBtn.disabled = true;
+    try {
+      listening?.stop();
+      completion?.hide();
+      if (later && !conn.online) {
+        toast("Not connected: nothing was queued", "error");
+        return;
+      }
+      // An upload can be retried by sending again; a file that could not be saved cannot.
+      for (const f of files) {
+        if (f.errorStage === "upload") {
+          f.error = "";
+          f.errorStage = null;
+        }
+      }
+      if (files.some((f) => f.job)) await Promise.all(files.map((f) => f.job));
+      if (files.some((f) => f.error)) {
+        toast(
+          files.some((f) => f.errorStage === "save")
+            ? "Remove the files that could not be saved, then send"
+            : "Remove the files that did not upload, then send",
+          "error",
+        );
+        return;
+      }
+      const local = files.filter((f) => !f.path);
+      if (local.length) {
+        await Promise.all(
+          local.map(async (f) => {
+            if (!f.blob) {
+              f.error = "Not uploaded: the file is missing";
+              f.errorStage = "upload";
+              return;
+            }
+            f.jobKind = "upload";
+            f.job = upload(f.blob, f.name)
+              .then(
+                (path) => {
+                  f.path = path;
+                  if (f.id) {
+                    const id = f.id;
+                    void deleteFile(id).then(
+                      () => {
+                        f.id = "";
+                        saveFiles();
+                      },
+                      () => {},
+                    );
+                  }
+                },
+                (e: unknown) => {
+                  f.error = `Not uploaded: ${e instanceof Error ? e.message : String(e)}`;
+                  f.errorStage = "upload";
+                },
+              )
+              .finally(() => {
+                f.job = null;
+                f.jobKind = null;
+                saveFiles();
+                renderFiles();
+              });
+            await f.job;
+          }),
+        );
+      }
+      if (files.some((f) => f.error)) {
+        toast("Some files did not upload. Send again to retry, or remove them.", "error");
+        return;
+      }
+      if (files.some((f) => !f.path)) {
+        toast("A file is not ready; try again", "error");
+        return;
+      }
+      if (!input.value.trim() && !files.length) return;
+      const typed = editing ? asEdit(editing, input.value) : input.value;
+      const text = withAttachments(typed, files.map((f) => ({ name: f.name, path: f.path! })));
+      if (later) conn.send({ t: "queue_add", pane, text });
+      else conn.prompt(pane, text, sentAfter());
+      input.value = "";
+      setDraft(pane, "");
+      setEditing(null);
+      setFiles([]);
+      grow();
+      renderQuick();
+      requestAnimationFrame(scrollToBottom);
+    } finally {
+      sending = false;
       sendBtn.disabled = false;
     }
-    if (files.some((f) => f.error)) {
-      toast("Remove the files that did not upload, then send", "error");
-      return;
-    }
-    if (!input.value.trim() && !files.length) return;
-    const typed = editing ? asEdit(editing, input.value) : input.value;
-    const text = withAttachments(typed, files.filter((f) => f.path) as Attachment[]);
-    if (later) conn.send({ t: "queue_add", pane, text });
-    else conn.prompt(pane, text, sentAfter());
-    input.value = "";
-    setDraft(pane, "");
-    setEditing(null);
-    setFiles([]);
-    grow();
-    renderQuick();
-    requestAnimationFrame(scrollToBottom);
   }
 
   /** Holding ➤: send now; while the agent works, send when it finishes; or save the text as a
@@ -2672,7 +2856,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   conn.open({ t: "chat", pane, sub });
   if (!sub) clearNotifications(pane);
   if (!readOnly) {
-    setFiles(getDraftFiles(pane).map((a) => ({ ...a, thumb: null, job: null, error: "" })));
+    void loadFiles();
     input.value = getDraft(pane);
     setEditing(getDraftEdit(pane));
     if (input.value) requestAnimationFrame(grow);
@@ -2695,6 +2879,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   document.addEventListener("visibilitychange", onVisible);
 
   return () => {
+    filesClosed = true;
+    for (const f of files) if (f.thumb) URL.revokeObjectURL(f.thumb);
     if (openSettled) {
       const spot = chatSpots.get(spotKey);
       if (spot) spot.at = capturePosition();

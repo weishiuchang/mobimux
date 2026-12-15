@@ -1,6 +1,6 @@
-// Files and screenshots sent with a prompt. Each is uploaded to the server, which keeps it in
-// mobimux's data folder; the prompt then names it on a line of its own, and the agent reads it
-// with its own tools.
+// Files and screenshots sent with a prompt. Unsent files stay in this browser's IndexedDB; when
+// the prompt is sent, each is uploaded to the server, which keeps it in mobimux's data folder, and
+// the prompt names it on a line of its own for the agent to read with its own tools.
 
 import { sealedFetch } from "./channel";
 
@@ -15,6 +15,19 @@ export interface Attachment {
   name: string;
   /** Where the server saved it. */
   path: string;
+}
+
+/** A file attached to a draft: bytes in IndexedDB until it is sent, or a server path already. */
+export interface DraftFile {
+  /** IndexedDB key for the bytes; empty once the file is on the server. */
+  id: string;
+  /** The file's name as the user knows it. */
+  name: string;
+  /** Its media type and size, for the preview and the upload. */
+  type: string;
+  size: number;
+  /** Where the server saved it, once uploaded; null while it is only on this device. */
+  path: string | null;
 }
 
 /** Uploads a file and returns where the server saved it. */

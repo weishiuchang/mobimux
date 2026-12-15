@@ -17,6 +17,7 @@ import { chatView } from "./chat";
 import { devicesView } from "./devices";
 import { followupsView } from "./followups";
 import { pruneDrafts } from "./drafts";
+import { pruneFiles } from "./filestore";
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import "./install";
@@ -122,9 +123,16 @@ conn.on((m: ServerMsg) => {
     else location.hash = to;
   }
 });
+let prunedPanes = "";
 watchTree((t) => {
   nameHere(t.host);
-  pruneDrafts(new Set(t.servers.flatMap((s) => s.sessions.flatMap((se) => se.windows.flatMap((w) => w.panes.map((p) => p.key))))));
+  const panes = new Set(t.servers.flatMap((s) => s.sessions.flatMap((se) => se.windows.flatMap((w) => w.panes.map((p) => p.key)))));
+  pruneDrafts(panes);
+  // Opening IndexedDB and walking its keys is only needed when the set of panes changes.
+  const key = [...panes].sort().join("\n");
+  if (key === prunedPanes) return;
+  prunedPanes = key;
+  void pruneFiles(panes).catch(() => {});
 });
 takeHandoff();
 // Through the relay, while mobimux's computer is away: say so, and since when. The page connects

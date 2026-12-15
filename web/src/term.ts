@@ -229,6 +229,9 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let lineSnapshot: string[] = [];
   let lineEchoed = true;
   let suggestKey = "";
+  /** A tap on the suggestion row fills the line but keeps the whole list, rather than filtering
+   * it to the line just typed. The next manual key starts filtering again. */
+  let showAllSuggestions = false;
 
   function atPrompt(): boolean {
     for (const server of currentTree()?.servers ?? []) {
@@ -262,7 +265,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
 
   /** Follows what is typed well enough to suggest it later. Keys sent to a program that is not a
    * shell prompt are not a line: they are not recorded, and the next line starts fresh. */
-  function noteInput(data: string) {
+  function noteInput(data: string, fromSuggestion = false) {
+    if (!fromSuggestion) showAllSuggestions = false;
     const standaloneEnter = data === "\r" || data === "\n";
     for (const ch of data) {
       if (ch === "\r" || ch === "\n") {
@@ -310,18 +314,18 @@ export function termView(root: HTMLElement, pane: string): () => void {
     renderSuggestions();
   }
 
-  function sendKeys(data: string) {
+  function sendKeys(data: string, fromSuggestion = false) {
     followCursorUntil = performance.now() + 1000;
     if (ctrl && data.length === 1) {
       const c = data.toLowerCase().charCodeAt(0);
       if (c >= 97 && c <= 122) data = String.fromCharCode(c - 96);
       setCtrl(false);
     }
-    noteInput(data);
+    noteInput(data, fromSuggestion);
     term.scrollToBottom();
     conn.send({ t: "keys", pane, data });
   }
-  term.onData(sendKeys);
+  term.onData((data) => sendKeys(data));
 
   const zoomer = new Zoomer(box, inner, {
     autoHeight: false,
@@ -513,7 +517,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
   /** The suggestion row: recent lines typed at a shell prompt on this device, newest first, up to
    * ten, filtered by what is being typed. A tap sends Ctrl+U and the line, without Enter: at a
    * shell prompt that replaces the line; in another program the keys go to that program. The row
-   * stays in a shell terminal, so showing it never resizes the window. */
+   * stays in a shell terminal, so showing it never resizes the window. A tap keeps the whole list
+   * showing; the next manual key filters it again. */
   function renderSuggestions() {
     const shell = meta?.agent === null;
     const atShell = shell && atPrompt();
@@ -523,7 +528,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
       typedClean = true;
     }
     const all = loadHistory();
-    const filtering = atShell && lineEchoed && typedClean && !!typed;
+    const filtering = !showAllSuggestions && atShell && lineEchoed && typedClean && !!typed;
     const items = (filtering ? all.filter((x) => x.startsWith(typed)) : all).slice(0, HISTORY_MAX);
     const hint = !shell
       ? ""
@@ -543,7 +548,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
               class: "quick-prompt",
               title: `Insert: ${text}`,
               onclick: () => {
-                sendKeys(`\x15${text}`);
+                showAllSuggestions = true;
+                sendKeys(`\x15${text}`, true);
                 term.focus();
               },
             },

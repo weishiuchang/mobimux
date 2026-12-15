@@ -45,7 +45,8 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   receipt folder, removed by the extension), and follow-up runs (`followups.json`, with their
   reviewer and remediation states and post-action results). Per-device choices (text size, zoom,
   the label
-  filter, the theme, unsent drafts, the list of mobimux servers) live in the browser's local storage.
+  filter, the theme, unsent drafts (their text in local storage, their file bytes in IndexedDB),
+  the list of mobimux servers) live in the browser.
 
 ## Backend
 
@@ -1463,6 +1464,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
 - **Drafts** (`drafts.ts`): the composer's text, saved per pane in local storage on every input and
   cleared on sending; each tree drops the drafts of panes no longer in it. Text sent back from an
   aside is appended to the main pane's draft, with a session-storage flag that asks for a review.
+  Unsent attachments' bytes are in IndexedDB (`filestore.ts`: database `mobimux-files`, store
+  `files`, keyed by id and indexed by pane), with their names, types, sizes and any server path
+  beside the draft in local storage. `send` uploads the ones with no path, then names the paths in
+  the prompt, and the records are deleted on send, on removal, and when their pane leaves the tree.
+  Editing a sent message reuses its server paths without uploading again.
 - **Servers** (`servers.ts`): the phone's list of mobimux servers, in local storage as
   `[{url, name}]` (each origin, and the host name its tree reports). Storage is per origin, so
   switching opens `<url>#/servers=<encoded list>`; the new page merges the list into its own and
@@ -1513,6 +1519,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   keeps the focus and the phone's keyboard in the field, and on click empties it and dispatches
   `input`, so each field's own handlers (draft, completion, find, counters, growing) run as for
   typing. It carries `icon` so the 8-bit theme leaves it unbevelled.
+- **Composer sizing** (`chat.ts`): `grow` fits the textarea to its text up to its six-line
+  max-height. Resetting the height resets its scroll, so after resizing it puts the caret back in
+  view: at the end (typing, dictation) that is the bottom, and in the middle of a draft it is the
+  caret, not the bottom. A manual scroll is left alone until the next input.
 - **Turns** (`chat.ts`): events group into turns at each user prompt, keyed by the prompt's event
   index; a page of older events that ends mid-turn joins the turn the list starts with. The `user`,
   `answer` and `assistant` events carry the transcript record's `at` (milliseconds since the
@@ -1549,7 +1559,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   The suggestion row is a `quick-prompts` row above the key bar, kept at a fixed height in shell
   terminals (so showing it never resizes tmux) and absent from agent terminals. It holds at most 10
   lines from `localStorage` `mobimux.termHistory`, newest first and de-duplicated, filtered by the
-  line typed so far; a tap sends Ctrl+U and the line, without Enter. Input is tracked only while
+  line typed so far; a tap sends Ctrl+U and the line, without Enter, and keeps the whole list
+  showing until the next manual key. Input is tracked only while
   `Pane.at_prompt` says the pane's shell is in the foreground. A line is remembered only if its
   text was seen on changed screen rows while it was typed (its echo); the same text in old
   scrollback or in a program's later output is not an echo, so hidden input (`read -s`) is not
@@ -1752,7 +1763,8 @@ web/                 frontend (Vite)
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
-                     chatview.ts (what chats show), install.ts, update.ts, drafts.ts, servers.ts, notifications.ts,
+                     chatview.ts (what chats show), install.ts, update.ts, drafts.ts, filestore.ts
+                     (unsent attachments' bytes in IndexedDB), servers.ts, notifications.ts,
                      passkey.ts, attach.ts, files.ts, pathcomplete.ts, speech.ts (speech to
                      text), speak.ts (reading aloud), handsfree.ts, share.ts (sharing in),
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),

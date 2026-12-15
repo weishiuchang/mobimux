@@ -430,7 +430,10 @@ agents, so no test costs money or touches the user's agents.
 
 ## Talking to the agent
 
-- A draft survives leaving the chat and reloading, and clears on sending.
+- A draft survives leaving the chat and reloading, and clears on sending. Long composer text on a
+  phone profile: typing 20 lines keeps the last line visible, a programmatic value update (as
+  speech makes) shows the end, scrolling the box up leaves it there, and typing in the middle keeps
+  the caret in view without jumping to the bottom.
 - Saved prompts, on a test server: a fresh list is the defaults in order; a list saved before a
   new default was added gains it after a restart, with `/compact` before `/model` among the
   defaults; the user's own prompts come first, kept once however many times they are saved;
@@ -496,10 +499,11 @@ agents, so no test costs money or touches the user's agents.
   agents, `/comp` and `read proj` list nothing, `read ~/pro` lists `~/projects/` and a tap lists
   inside it, and an absolute path completes. In a label's instructions, `~/…` and an absolute path
   complete the same way, while a command-like `/comp` lists nothing.
-- Attach two files from the picker and paste a screenshot; they upload, stay with the draft after
-  leaving the chat, and arrive in one prompt on a stand-in, saved privately; the sent prompt shows
-  its files; a long press puts it back in the composer with them. An upload from another origin, or
-  with none, is refused.
+- Attach two files from the picker and paste a screenshot; they stay in IndexedDB with the draft
+  after leaving the chat, with no upload before sending, and arrive in one prompt on a stand-in,
+  saved privately; the sent prompt shows its files; a long press puts it back in the composer with
+  them. Sending uploads them; removing a draft file deletes its IndexedDB record. An upload from
+  another origin, or with none, is refused.
 - Prompts and quick actions, on a test server with a stand-in Claude Code that shows a permission
   prompt: the home page's Needs you group shows its question and three choices, and a tap answers it
   (the stand-in sees 1) and disables the buttons; the card's ✕ closes it (the stand-in sees Escape)
@@ -662,7 +666,8 @@ second card; `/settings` is a panel and adds
   is refused, so a keyboard's suggestion cannot change the line xterm diffs into typed input.
 - Terminal recent input, on a test shell: the row above the key bar starts with a hint; a command
   typed and Enter appears in it and in `localStorage` `mobimux.termHistory`; typing a prefix
-  filters it; a tap replaces the current line with the command and does not press Enter; the list
+  filters it; a tap replaces the current line with the command and does not press Enter, and the
+  row keeps every suggestion until the next manual key filters it again; the list
   holds at most 10, newest first, without repeats, and survives a reload. Input to another
   program is not recorded, and hidden input such as a shell `read -s` is not recorded either, even
   when it equals a word the command prints (`done`); old scrollback matching the text does not

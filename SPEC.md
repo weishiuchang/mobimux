@@ -620,7 +620,8 @@ The real terminal of the pane, in the browser.
   bar scrolls sideways only on a screen too narrow for that).
 - **Recent input**: a shell terminal has a row above the key bar with up to 10 lines typed at a
   shell prompt on this device, newest first, filtered by what is being typed. A tap replaces the
-  current line with one, without pressing Enter. It is kept only in this browser (never on the
+  current line with one, without pressing Enter, and leaves the whole list showing until you type
+  again. It is kept only in this browser (never on the
   server), and only lines that were echoed on screen are remembered: input to another program, and
   hidden input such as a password, is not. Agent terminals have no such row. The row stays in a
   shell terminal whatever runs there, so the terminal does not resize; a tap sends the line to the
@@ -1067,19 +1068,24 @@ An aside asks about one reply without steering the main conversation.
   pressing Enter. Its empty field is blank. Multi-line prompts arrive as one prompt.
 - What the user has typed but not sent stays in the composer, per pane, on that device: after
   leaving the chat, reloading, or closing the app. Sending clears it; it is dropped when the pane
-  closes.
+  closes. The message box grows with its text up to about six lines; while typing or dictating, the
+  latest text stays in view, and scrolling the box up to read an earlier part is not pulled back
+  down until you type again.
 - **Files and screenshots**: the paper clip beside the composer picks files (the phone offers its
   photos, camera and files), and pasting a copied image into the composer attaches it. Each is
-  uploaded at once and shows above the composer with a picture of it (for images), whether it is
-  ready, and ✕ to remove it. Sending puts a line `Attached: <path>` per file after the text, and the
-  agent reads them with its own tools (both Claude Code and pi read images). A prompt may be files
-  alone. In the conversation, a prompt's files show as chips with their names.
-  - Files are kept on the server where only the user can read them, and deleted after 14 days.
-    Each is at most 25 MB.
+  kept on this device and shows above the composer with a picture of it (for images), whether it is
+  ready, and ✕ to remove it. Sending uploads each, puts a line `Attached: <path>` per file after
+  the text, and the agent reads them with its own tools (both Claude Code and pi read images). A
+  prompt may be files alone. In the conversation, a prompt's files show as chips with their names.
+  - Unsent files stay on this device, in the browser's IndexedDB, and are not on the server. Once
+    sent, files are kept on the server where only the user can read them, and deleted after 14
+    days. Each is at most 25 MB.
   - An agent may ask permission before reading a file outside its project folder; the question
     appears as usual.
-  - Files attached but not yet sent stay with the draft.
-  - A file that could not be uploaded says why; the prompt cannot be sent until it is removed.
+  - Files attached but not yet sent stay with the draft, on this device, after leaving the chat,
+    reloading, or closing the app.
+  - A file that could not be saved on this device says why and must be removed before sending. An
+    upload that fails says why; sending again retries it, or it can be removed.
 - **Sharing into mobimux**: installed as an app, mobimux is offered in the phone's share sheet. A
   screenshot, file, link or text shared from another app opens a **Share to an agent** page: what
   was shared, and the agents in tmux by name. Picking one opens its chat with the text in the
