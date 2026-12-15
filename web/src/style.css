@@ -1097,6 +1097,10 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .keybar button.on { background: var(--accent); color: var(--on-accent); }
 /* Symbols the monospace font draws small. */
 .keybar button.glyph { font-size: 22px; }
+/* The terminal's suggestion row keeps its height whether or not it has suggestions, so showing
+   them never resizes the shell. */
+.term-suggestions { min-height: 54px; align-items: center; padding-bottom: 6px; }
+.term-suggestions .hint { padding: 6px 8px; white-space: nowrap; }
 
 /* ---- toasts ---- */
 #toasts { position: fixed; left: 0; right: 0; bottom: 90px; display: flex; flex-direction: column; align-items: center; gap: 6px; z-index: 40; pointer-events: none; }

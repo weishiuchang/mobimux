@@ -251,7 +251,8 @@ follow-up actions stay tmux-only and check the session's capabilities.
   works while pi is busy. Receipts from an older extension are not signalled (SIGUSR2 would
   otherwise terminate the process). Other plugins do nothing.
 - **Screens**: `capture-pane -p -J` (plain, joined lines) for screen reading and change detection;
-  `capture-pane -p -e` plus the cursor position for terminal mode; `capture-pane -S -<n> -E -1`
+  `capture-pane -p -e -N` plus the cursor position for terminal mode (`-N` keeps trailing blanks, so
+  the cursor's column can be compared with the line's visible width); `capture-pane -S -<n> -E -1`
   for history when a terminal opens.
 - **Sizing** (measured on tmux 3.6): sessions mobimux starts are created at tmux's size
   (`default-size`, or that of attached clients). Every window whose terminal a page shows is fitted
@@ -1114,7 +1115,15 @@ is unread.
   it), sends the last 150 events, then appends; earlier events in pages on request. Without a
   transcript it sends the screen's blocks when they change.
 - **Terminal view** (every 100 ms): sends 2000 lines of history once, then the screen with colours.
-  After the first frame only changed rows are sent.
+  After the first frame only changed rows are sent. For a shell, the page also compares tmux's
+  cursor column with the visible width of the cursor's row (colour sequences removed; tabs, combining
+  marks and wide characters counted). When the cursor is past the text (bash/readline miscounts a
+  coloured prompt that wraps more than twice), it raises a minimum tty width and refits, by the
+  amount of the gap plus one column, up to 500, until the cursor is back on the text. A manually
+  applied size is left alone, as is a tmux mode (copy, choose, clock): `#{pane_in_mode}` rides on
+  every frame as `mode`. A tty wider than the screen is shown at the cursor, like any window
+  larger than the screen, so pinch and panning still work. The minimum is per page and starts at
+  zero when the terminal opens.
 
 ### Performance
 
@@ -1531,6 +1540,24 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   page's policy blocks.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
 - **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
+  xterm's helper textarea also gets `autocomplete=off`, `writingsuggestions=false` and Grammarly's
+  off flags, and refuses `beforeinput` of `insertReplacementText`: a phone keyboard's suggestion
+  must not change the textarea's line, which xterm would otherwise diff into typed input. A
+  keystroke opens a one-second follow window; a frame in it reveals the cursor at the current scale
+  (`Zoomer.reveal`, which pans only when the cursor is out of view), while a full frame still
+  centres it at scale 1. Output on its own does not move a view the user is reading.
+  The suggestion row is a `quick-prompts` row above the key bar, kept at a fixed height in shell
+  terminals (so showing it never resizes tmux) and absent from agent terminals. It holds at most 10
+  lines from `localStorage` `mobimux.termHistory`, newest first and de-duplicated, filtered by the
+  line typed so far; a tap sends Ctrl+U and the line, without Enter. Input is tracked only while
+  `Pane.at_prompt` says the pane's shell is in the foreground. A line is remembered only if its
+  text was seen on changed screen rows while it was typed (its echo); the same text in old
+  scrollback or in a program's later output is not an echo, so hidden input (`read -s`) is not
+  kept. Editing keys that cannot be followed (arrows, Tab, escape sequences) make the line
+  unrecordable. Nothing about it goes to the server. The row stays in a
+  shell terminal whatever runs there, so showing it never resizes the window; a tap sends Ctrl+U
+  and the line to the pane, which at a shell prompt replaces the line and in a pager or editor
+  goes to that program.
   A terminal's fit is the box, less xterm's padding, over the cell: as wide as a run of the
   font's characters (`.term-probe`, as xterm measures it; the screen's width is rounded to the
   pixel), as tall as the screen over its rows. Its text size is `mobimux.termFont` (6–40 px,
@@ -1551,6 +1578,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
     translate). It opens at a readable scale (natural size in chat, a remembered scale in the
     terminal), never below the whole-width scale. Clamped so content cannot be lost off-screen.
+    `view` centres a point at a given scale; `reveal` pans only when the point is outside the box,
+    keeping the scale.
   - One finger: the first direction past a 10 px slop decides. Sideways pans the box (with
     `preventDefault`); up or down is left to the browser (`touch-action: pan-y`), or scrolls the
     terminal's scrollback. In full screen and the terminal, content taller than the box pans freely.

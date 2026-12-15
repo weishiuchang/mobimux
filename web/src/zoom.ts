@@ -153,6 +153,19 @@ export class Zoomer {
     this.apply();
   }
 
+  /** Pans just enough to bring the content point (`cx`, `cy`) into view, keeping the scale and a
+   * view that already shows it. */
+  reveal(cx: number, cy: number) {
+    const px = cx * this.scale;
+    const py = cy * this.scale;
+    const w = this.box.clientWidth;
+    const h = this.box.clientHeight;
+    if (px + this.x >= 0 && px + this.x <= w && py + this.y >= 0 && py + this.y <= h) return;
+    this.x = w / 2 - px;
+    this.y = h / 2 - py;
+    this.apply();
+  }
+
   private overflowsX() {
     return this.natural().w * this.scale > this.box.clientWidth + 1;
   }

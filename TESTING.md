@@ -16,7 +16,10 @@ agents, so no test costs money or touches the user's agents.
   holding only the toolchain's paths. The shell-prompt test starts tmux on a socket in its own
   folder under `/tmp` and removes the folder, so even without `TMUX_TMPDIR` it leaves nothing in
   the user's socket folder; `at_shell_prompt` runs `ps`; no test starts an agent or touches the
-  user's tmux servers. CI
+  user's tmux servers. Test folders are named `/tmp/mobimux-test-*`, and cleanup removes only the
+  exact folder the test made. Never `rm -rf /tmp/tmux-*`: it matches `/tmp/tmux-<uid>`, the user's
+  live socket folder, and removing that disconnects new tmux clients (mobimux included) while the
+  server and its agents keep running. CI
   installs tmux on the macOS runner and uses no secrets beyond GitHub's own token for publishing a
   release.
 
@@ -654,7 +657,31 @@ second card; `/settings` is a panel and adds
 - Terminal key bar at 412 px wide (the stand-in release session in terminal mode): all ten keys
   on screen, each at least 34 px wide, ⏎ and ⌨ drawn large; ⏎ presses. Before, ⏎ and ⌨ were past
   the right edge.
+- Terminal input, on a phone profile: the helper textarea has `autocomplete=off`,
+  `writingsuggestions=false` and Grammarly's flags off, and an `insertReplacementText` `beforeinput`
+  is refused, so a keyboard's suggestion cannot change the line xterm diffs into typed input.
+- Terminal recent input, on a test shell: the row above the key bar starts with a hint; a command
+  typed and Enter appears in it and in `localStorage` `mobimux.termHistory`; typing a prefix
+  filters it; a tap replaces the current line with the command and does not press Enter; the list
+  holds at most 10, newest first, without repeats, and survives a reload. Input to another
+  program is not recorded, and hidden input such as a shell `read -s` is not recorded either, even
+  when it equals a word the command prints (`done`); old scrollback matching the text does not
+  count. An agent terminal has no row. The row keeps its height and its suggestions while an
+  ordinary command and a full-screen `less` run.
 - Terminal mode: opens fitted; resizing with rotation; pinch; scrollback by dragging; key bar.
+- Cursor in a window larger than the screen: resized from outside to 100×40, 40 typed characters
+  keep the cursor inside the box and bring it back after it leaves; typing does not reset a pinch's
+  scale. Fitting back to the phone leaves the cursor visible.
+- Cursor with a long coloured shell prompt: at 31 columns a 74-character prompt with ANSI colour
+  markers wraps three times and bash/readline itself puts the cursor at column 21 while the visible
+  text ends at 15; typed characters appear there too. At 37 columns (two lines), or with
+  `PROMPT_DIRTRIM=1`, the cursor is at the text's end. In mobimux's shell terminal, at a 20 px font
+  (33 columns on the phone), the page notices the cursor past the text, widens the tty (43 columns
+  in the test) until the cursor is on the text, shows the wider tty at the cursor, and typing
+  appears there. Pinching that wider tty still changes the text size (20 to 40 px in the test)
+  while its column count stays put. A 150-character prompt stays correct too, whether or not it needs
+  widening. Applying **Terminal size** by hand leaves that size alone. In tmux copy mode the
+  page does not widen the tty for the cursor, since the cursor is tmux's there.
 - Sizing, on the test's own tmux servers: a shell started from mobimux opens fitted to a 412 px
   phone (44×41, fewer columns than tmux's 80, `window-size` manual) with the screen inside the box;
   pinching in makes the text 9 px, remembered, and fits 74×74; leaving the page unsets

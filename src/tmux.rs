@@ -318,6 +318,7 @@ impl Server {
                 "capture-pane",
                 "-p",
                 "-e",
+                "-N",
                 "-t",
                 pane,
                 ";",
@@ -325,7 +326,7 @@ impl Server {
                 "-p",
                 "-t",
                 pane,
-                "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height} #{cursor_flag}",
+                "#{cursor_x} #{cursor_y} #{pane_width} #{pane_height} #{cursor_flag} #{pane_in_mode}",
             ])
             .await?;
         let mut lines: Vec<&str> = out.split('\n').collect();
@@ -339,16 +340,17 @@ impl Server {
             .split_whitespace()
             .filter_map(|n| n.parse().ok())
             .collect();
-        let [cx, cy, w, h, cursor] = nums[..] else {
+        if nums.len() < 5 {
             bail!("bad pane metadata: {meta}");
-        };
+        }
         Ok(Frame {
             rows: lines.into_iter().map(str::to_string).collect(),
-            cursor_x: cx,
-            cursor_y: cy,
-            width: w,
-            height: h,
-            cursor_visible: cursor == 1,
+            cursor_x: nums[0],
+            cursor_y: nums[1],
+            width: nums[2],
+            height: nums[3],
+            cursor_visible: nums[4] == 1,
+            in_mode: nums.get(5) == Some(&1),
         })
     }
 
@@ -634,6 +636,8 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub cursor_visible: bool,
+    /// tmux is showing one of its own modes (copy, choose, clock), where the cursor is tmux's.
+    pub in_mode: bool,
 }
 
 /// A shell's program name, as tmux reports it. A login shell's leading dash is ignored.

@@ -39,7 +39,10 @@ Shows coding agents running in tmux as web pages, with a chat mode built for pho
   private folder such as `/run/user/<uid>/mobimux-test`, for every tmux command and every test
   server. The user's running mobimux watches every server in `/tmp/tmux-<uid>`: a stand-in asking a
   question there sends the user's phone a real notification. Socket paths are limited to 108
-  characters, so a deep scratch folder will not do.
+  characters, so a deep scratch folder will not do. Name these folders `/tmp/mobimux-test-*`, and
+  clean up only the exact folder the test made (`rm -rf "$tmp"`). Never a glob such as
+  `/tmp/tmux-*`: it matches `/tmp/tmux-<uid>`, the user's live socket folder, and removing that
+  disconnects new tmux clients (mobimux included) while the server and its agents keep running.
 - Agent output is untrusted: render it as text or sanitized HTML, never run it.
 - License hygiene: MIT. Codeman (MIT) may be reused with attribution. ChatMux and handmux are
   AGPL-3.0: read them for ideas, never copy their code.

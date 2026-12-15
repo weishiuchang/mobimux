@@ -492,6 +492,8 @@ export interface TermFrame {
   w: number;
   h: number;
   cursor: boolean;
+  /** tmux is in one of its own modes (copy, choose, clock), so the cursor is tmux's. */
+  mode: boolean;
 }
 
 /** The tokens of requests to the model, as the agent recorded them. */

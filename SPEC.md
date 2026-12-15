@@ -612,10 +612,26 @@ The real terminal of the pane, in the browser.
 - Shows exactly what tmux shows, colours and all, updating live, with scrollback the user can scroll
   through (one finger up and down), including up to 2,000 lines of history from before the page
   was opened.
-- Typing goes straight to the pane. On a phone, a key bar above the keyboard offers the keys a phone
-  lacks: Esc, Tab, Shift+Tab, Ctrl (which applies to the next key), the four arrows and Enter, and
-  ⌨ to bring the phone's keyboard up. The keys share the bar's width, so all of them fit a phone
-  held upright (the bar scrolls sideways only on a screen too narrow for that).
+- Typing goes straight to the pane. The terminal's input opts out of the phone keyboard's
+  autocomplete, autocorrect and writing suggestions, so a suggestion cannot replace or add to what
+  was typed. On a phone, a key bar above the keyboard offers the keys a phone lacks: Esc, Tab,
+  Shift+Tab, Ctrl (which applies to the next key), the four arrows and Enter, and ⌨ to bring the
+  phone's keyboard up. The keys share the bar's width, so all of them fit a phone held upright (the
+  bar scrolls sideways only on a screen too narrow for that).
+- **Recent input**: a shell terminal has a row above the key bar with up to 10 lines typed at a
+  shell prompt on this device, newest first, filtered by what is being typed. A tap replaces the
+  current line with one, without pressing Enter. It is kept only in this browser (never on the
+  server), and only lines that were echoed on screen are remembered: input to another program, and
+  hidden input such as a password, is not. Agent terminals have no such row. The row stays in a
+  shell terminal whatever runs there, so the terminal does not resize; a tap sends the line to the
+  pane, so in a pager or editor those keys go to that program.
+- The cursor is where tmux says it is. A shell whose own prompt wraps badly can put it away from
+  the visible text: bash/readline miscounts a long prompt with colour markers once it wraps more
+  than twice, and the shell echoes typed text there too. For a shell terminal, mobimux notices a
+  cursor past the end of the visible line and widens the tty until the shell puts it back on the
+  text, so typing follows the prompt at any length. The tty can end up wider than the screen; the
+  terminal then shows it at the cursor, as for any window larger than the screen, and panning and
+  pinch-to-resize still work. A size set with **Terminal size** is left alone.
 - The header: back (‹), which returns to the agent's chat (or the home page, for a pane with no
   agent); the session's name, which a tap renames; **⤡ Fit** (see Fitting the terminal to the
   screen); ⚙ for a shell session (see Shell session settings); and 💬 to the agent's chat (for an
@@ -631,8 +647,9 @@ Every terminal, an agent's or a shell's, whoever started its session, is fitted 
   or resizes, even with a computer's terminal attached to the session (which meanwhile shows the
   phone-sized window). A window split into panes has the viewed one zoomed, so it fills the screen.
   With several viewers, the last one to open or resize sets the size; while the window is not this
-  screen's size (another device set it), the terminal shows at the cursor, and the header shows
-  **⤡ Fit**, which takes it back.
+  screen's size (another device set it), the terminal shows at the cursor and follows it as you
+  type, and the header shows **⤡ Fit**, which takes it back. A shell tty widened for a long prompt
+  is such a larger window: it shows at the cursor, and pinch and pan work as usual.
 - **Pinch to resize**: pinching changes the text size, and the window is resized to fill the
   screen at the new size. The text size is remembered on that device for every terminal.
 - **Given back on leaving**: when no mobimux page shows the terminal any more, the window is as if

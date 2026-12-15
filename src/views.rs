@@ -567,6 +567,7 @@ fn frame_message(prev: Option<&crate::tmux::Frame>, f: &crate::tmux::Frame) -> s
         "w": f.width,
         "h": f.height,
         "cursor": f.cursor_visible,
+        "mode": f.in_mode,
     });
     match prev {
         Some(p) if (p.width, p.height, p.rows.len()) == (f.width, f.height, f.rows.len()) => {
@@ -596,6 +597,7 @@ mod tests {
             width: 10,
             height: rows.len() as u32,
             cursor_visible: true,
+            in_mode: false,
         }
     }
 

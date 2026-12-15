@@ -5,6 +5,8 @@
   <img src="docs/screenshots/chat.png" width="320" alt="A chat: a prompt, folded tool calls, and a reply with a table">
 </p>
 
+Extend your agents as chat views on your phone, securely!
+
 I wanted to be able to interact with my agents running on my home servers from my phone. I prefer
 TUIs so I run numerous instances of claude-code and pi in tmuxes already, and I just need something
 to present those agents in a chat-like format and form factor with easy to zoom gestures. I tried

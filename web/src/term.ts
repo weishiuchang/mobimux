@@ -10,13 +10,17 @@ import { h, toast } from "./dom";
 import { gearIcon } from "./icons";
 import { clearNotifications } from "./notifications";
 import { openShellSettings, type ShellSize } from "./shellpage";
-import { renameSession, sessionOf } from "./tree";
+import { currentTree, renameSession, sessionOf } from "./tree";
 import type { ServerMsg, TermFrame, TermMeta } from "./types";
 import { Zoomer } from "./zoom";
 import { zoomLocked } from "./zoomlock";
 
 const FONT_SIZE = 15;
 const FONT_FAMILY = "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace";
+/** Lines typed at a shell prompt, kept on this device for the terminal's suggestion row. */
+const HISTORY_KEY = "mobimux.termHistory";
+const HISTORY_MAX = 10;
+const HISTORY_TEXT_MAX = 1000;
 /** Pixels of finger travel per line of scrollback. */
 const DRAG_LINE = 18;
 /** Characters measured for the width of a cell. */
@@ -31,6 +35,77 @@ function fittedFont(): number {
   return px >= MIN_FONT && px <= MAX_FONT ? px : FONT_SIZE;
 }
 
+/** The lines typed at shell prompts on this device, most recent first. Client-side only. */
+function loadHistory(): string[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(HISTORY_KEY) ?? "[]");
+    return Array.isArray(saved)
+      ? saved
+          .filter((x): x is string => typeof x === "string" && x.length <= HISTORY_TEXT_MAX)
+          .slice(0, HISTORY_MAX)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(items: string[]) {
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(items.slice(0, HISTORY_MAX)));
+  } catch {
+    // Storage can be unavailable (private mode, quota): suggestions are a convenience.
+  }
+}
+
+/** Screen rows without their colour sequences, for comparing what a line looked like. */
+function plainRows(rows: string[]): string[] {
+  return rows.map((r) => r.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, ""));
+}
+
+/** A string's width in terminal cells: combining marks take none, wide characters two. */
+function cellWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    if (cp === 9) {
+      width += 8 - (width % 8);
+      continue;
+    }
+    if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) continue;
+    if (
+      (cp >= 0x300 && cp <= 0x36f) ||
+      (cp >= 0x1ab0 && cp <= 0x1aff) ||
+      (cp >= 0x1dc0 && cp <= 0x1dff) ||
+      (cp >= 0x20d0 && cp <= 0x20ff) ||
+      (cp >= 0xfe00 && cp <= 0xfe0f) ||
+      (cp >= 0xfe20 && cp <= 0xfe2f) ||
+      (cp >= 0x200b && cp <= 0x200f) ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2060 && cp <= 0x206f) ||
+      cp === 0xfeff ||
+      (cp >= 0x1f3fb && cp <= 0x1f3ff)
+    ) {
+      continue;
+    }
+    const wide =
+      cp >= 0x1100 &&
+      (cp <= 0x115f ||
+        cp === 0x2329 ||
+        cp === 0x232a ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe30 && cp <= 0xfe4f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1f64f) ||
+        (cp >= 0x1f900 && cp <= 0x1f9ff) ||
+        (cp >= 0x20000 && cp <= 0x3fffd));
+    width += wide ? 2 : 1;
+  }
+  return width;
+}
+
 /** How long after asking for a fit the window's size is judged again. */
 const FIT_SETTLE_MS = 1000;
 
@@ -38,6 +113,10 @@ export function termView(root: HTMLElement, pane: string): () => void {
   let meta: TermMeta | null = null;
   let ctrl = false;
   let rows: string[] = [];
+  /** A tty width that keeps the shell's cursor on its text (0 until a wrapped prompt needs
+   * more). */
+  let promptCols = 0;
+  let tmuxMode = false;
 
   const title = h("div", { class: "title" }, "…");
   const subtitle = h("div", { class: "subtitle" }, "terminal");
@@ -82,6 +161,12 @@ export function termView(root: HTMLElement, pane: string): () => void {
   const keyBtn = (label: string, data: string, title?: string, cls?: string) =>
     h("button", { class: cls, title: title ?? label, onclick: () => sendKeys(data) }, label);
   const ctrlBtn = h("button", { class: "toggle", title: "Ctrl: applies to the next key", onclick: () => setCtrl(!ctrl) }, "Ctrl");
+  const suggestBox = h("div", {
+    class: "quick-prompts term-suggestions",
+    hidden: true,
+    role: "toolbar",
+    "aria-label": "Recent shell input",
+  });
   const keybar = h(
     "div",
     { class: "keybar" },
@@ -96,7 +181,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     keyBtn("⏎", "\r", "Enter", "glyph"),
     h("button", { class: "glyph", title: "Keyboard", onclick: () => term.focus() }, "⌨"),
   );
-  root.append(header, box, keybar);
+  root.append(header, box, suggestBox, keybar);
 
   const term = new Terminal({
     fontSize: FONT_SIZE,
@@ -107,6 +192,22 @@ export function termView(root: HTMLElement, pane: string): () => void {
     theme: { background: "#0d0f14" },
   });
   term.open(inner);
+  // A phone keyboard must not complete, correct or suggest over raw terminal input. xterm sets
+  // autocorrect/autocapitalize/spellcheck off; the rest are for Chrome's autofill and inline
+  // writing suggestions, and for Grammarly-style extensions.
+  const input = term.textarea;
+  if (input) {
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("writingsuggestions", "false");
+    input.setAttribute("data-gramm", "false");
+    input.setAttribute("data-gramm_editor", "false");
+    input.setAttribute("data-enable-grammarly", "false");
+    // A keyboard replacing a word would otherwise leave xterm's textarea changed; xterm's next
+    // keystroke diff can then send the whole line as if it were typed.
+    input.addEventListener("beforeinput", (e) => {
+      if ((e as InputEvent).inputType === "insertReplacementText") e.preventDefault();
+    });
+  }
   const probe = h("span", { class: "term-probe", "aria-hidden": "true" }, "W".repeat(PROBE_CHARS));
   probe.style.fontFamily = FONT_FAMILY;
   inner.append(probe);
@@ -116,12 +217,108 @@ export function termView(root: HTMLElement, pane: string): () => void {
     ctrlBtn.classList.toggle("on", on);
   }
 
+  /** Keep the cursor in view for a moment after the user types, even while the window is larger
+   * than this screen. Output alone must not move a view the user is reading or has panned. */
+  let followCursorUntil = 0;
+  /** The line being typed, for the suggestion row. `clean` is false once the line has editing
+   * keys (arrows, Tab, an escape sequence) whose effect is not worth guessing. */
+  let typed = "";
+  let typedClean = true;
+  let typedAtPrompt = false;
+  /** The screen when the line began: a line is only remembered if it was echoed on it. */
+  let lineSnapshot: string[] = [];
+  let lineEchoed = true;
+  let suggestKey = "";
+
+  function atPrompt(): boolean {
+    for (const server of currentTree()?.servers ?? []) {
+      for (const session of server.sessions) {
+        for (const win of session.windows) {
+          const found = win.panes.find((p) => p.key === pane);
+          if (found) return found.at_prompt;
+        }
+      }
+    }
+    return false;
+  }
+
+  function addHistory(line: string) {
+    const text = line.trim();
+    if (!text || text.length > HISTORY_TEXT_MAX) return;
+    saveHistory([text, ...loadHistory().filter((x) => x !== text)]);
+    suggestKey = "";
+    renderSuggestions();
+  }
+
+  /** Whether `text` is on screen: the echo check. A line typed at a shell prompt is echoed, while
+   * a password read with echo off is not. Only rows that changed since the line began count, so
+   * text that happens to be in the scrollback is not taken for an echo. */
+  function echoed(p: { text: string; snapshot: string[] }): boolean {
+    const now = plainRows(rows);
+    const changed = now.length === p.snapshot.length ? now.filter((r, i) => r !== p.snapshot[i]) : now;
+    // Joined as well as separately, so a command that wrapped onto the next row still counts.
+    return changed.some((r) => r.includes(p.text)) || changed.join("").includes(p.text);
+  }
+
+  /** Follows what is typed well enough to suggest it later. Keys sent to a program that is not a
+   * shell prompt are not a line: they are not recorded, and the next line starts fresh. */
+  function noteInput(data: string) {
+    const standaloneEnter = data === "\r" || data === "\n";
+    for (const ch of data) {
+      if (ch === "\r" || ch === "\n") {
+        const text = typed.trim();
+        if (standaloneEnter && typedClean && typedAtPrompt && text) {
+          // Only an echo seen while the line was being typed counts. A program's later output may
+          // contain the same text (a password that equals a word the command prints), and that is
+          // not an echo.
+          if (lineEchoed || echoed({ text, snapshot: lineSnapshot })) addHistory(text);
+        }
+        typed = "";
+        typedClean = true;
+        typedAtPrompt = false;
+        lineEchoed = true;
+      } else if (ch === "\x7f" || ch === "\b") {
+        if (typedClean) typed = typed.slice(0, -1);
+      } else if (ch === "\x03" || ch === "\x15") {
+        // Ctrl+C, Ctrl+U: the line starts over.
+        typed = "";
+        typedClean = true;
+        typedAtPrompt = atPrompt();
+        lineEchoed = true;
+      } else if (ch === "\x1b" || ch === "\t") {
+        // An escape sequence (arrows, function keys) or shell completion: the line is no longer
+        // what was typed, so it is not recorded.
+        typedClean = false;
+      } else if (ch >= " " && ch !== "\x7f") {
+        const prompt = atPrompt();
+        // Back at a shell prompt after keys went to a program: start a new line.
+        if (prompt && !typedAtPrompt && typed) {
+          typed = "";
+          typedClean = true;
+        }
+        if (!typed) {
+          typedAtPrompt = prompt;
+          lineSnapshot = plainRows(rows);
+          lineEchoed = false;
+        }
+        typedAtPrompt = typedAtPrompt || prompt;
+        if (typedClean) typed += ch;
+      } else if (ch < " ") {
+        typedClean = false;
+      }
+    }
+    renderSuggestions();
+  }
+
   function sendKeys(data: string) {
+    followCursorUntil = performance.now() + 1000;
     if (ctrl && data.length === 1) {
       const c = data.toLowerCase().charCodeAt(0);
       if (c >= 97 && c <= 122) data = String.fromCharCode(c - 96);
       setCtrl(false);
     }
+    noteInput(data);
+    term.scrollToBottom();
     conn.send({ t: "keys", pane, data });
   }
   term.onData(sendKeys);
@@ -199,8 +396,13 @@ export function termView(root: HTMLElement, pane: string): () => void {
     // padding (which would make the fit the size it already is).
     const padX = xterm && screen ? Math.max(0, xterm.offsetWidth - screen.offsetWidth) : 0;
     const padY = xterm && screen ? Math.max(0, xterm.offsetHeight - screen.offsetHeight) : 0;
-    const cols = Math.floor((box.clientWidth - padX) / cell.w);
+    const fitCols = Math.floor((box.clientWidth - padX) / cell.w);
     const rows = Math.floor((box.clientHeight - padY) / cell.h);
+    // A shell prompt with colour markers can be miscounted by bash/readline when it wraps, leaving
+    // the cursor past the visible text. Keep at least the width that put it back, and let the
+    // zoomer scale a tty wider than the screen to fit.
+    const shell = meta?.agent === null;
+    const cols = shell ? Math.max(fitCols, promptCols) : fitCols;
     return cols > 0 && rows > 0 ? { cols, rows } : null;
   }
 
@@ -272,6 +474,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     zoomer.opts.minScale = MIN_FONT / fittedFont();
     header.querySelector<HTMLElement>(".chat-link")!.hidden = !m.agent;
     term.reset();
+    renderSuggestions();
     if (m.history) {
       term.write(m.history.replace(/\n/g, "\r\n"));
       // Push the history above the screen, where the first frame cannot overwrite it.
@@ -280,14 +483,90 @@ export function termView(root: HTMLElement, pane: string): () => void {
     setTimeout(fitToScreen, 200);
   }
 
+  /** Widens the tty when the shell's cursor is past the end of the visible text. bash/readline
+   * miscounts a coloured prompt that wraps more than twice and puts the cursor there; a wider
+   * tty wraps it fewer times, which is the only thing that puts it back. Any prompt length is
+   * handled, a few columns at a time, and a prompt that is already right changes nothing. */
+  function followCursorWidth() {
+    if (manualSize || tmuxMode || meta?.agent !== null || !atPrompt()) return;
+    if (cursorY < 0 || cursorY >= rows.length) return;
+    const line = plainRows(rows)[cursorY] ?? "";
+    const width = cellWidth(line);
+    if (cursorX <= width || term.cols >= 500) return;
+    const need = Math.min(500, term.cols + (cursorX - width) + 1);
+    if (need <= promptCols) return;
+    promptCols = need;
+    requestAnimationFrame(fitToScreen);
+  }
+
   /** Shows the screen around the cursor: all of it once fitted, and while another terminal has set
-   * a larger size, the part with the cursor. */
+   * a larger size, the part with the cursor. A tty kept wide for a shell's prompt is a larger
+   * window too, so it shows at the cursor and the user can pan and pinch as usual. */
   function focusCursor() {
     zoomer.layout();
     const cell = cellSize();
     if (!cell) return;
     const last = rows.length ? rows.length - 1 : 0;
     zoomer.view(1, (cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
+  }
+
+  /** The suggestion row: recent lines typed at a shell prompt on this device, newest first, up to
+   * ten, filtered by what is being typed. A tap sends Ctrl+U and the line, without Enter: at a
+   * shell prompt that replaces the line; in another program the keys go to that program. The row
+   * stays in a shell terminal, so showing it never resizes the window. */
+  function renderSuggestions() {
+    const shell = meta?.agent === null;
+    const atShell = shell && atPrompt();
+    // Keys typed into a program are not a shell line: drop them once the prompt is back.
+    if (atShell && !typedAtPrompt && typed) {
+      typed = "";
+      typedClean = true;
+    }
+    const all = loadHistory();
+    const filtering = atShell && lineEchoed && typedClean && !!typed;
+    const items = (filtering ? all.filter((x) => x.startsWith(typed)) : all).slice(0, HISTORY_MAX);
+    const hint = !shell
+      ? ""
+      : items.length
+        ? ""
+        : filtering
+          ? "No matching command"
+          : "Commands you type appear here";
+    const key = JSON.stringify([shell, items, hint]);
+    if (key !== suggestKey) {
+      suggestKey = key;
+      suggestBox.replaceChildren(
+        ...items.map((text) =>
+          h(
+            "button",
+            {
+              class: "quick-prompt",
+              title: `Insert: ${text}`,
+              onclick: () => {
+                sendKeys(`\x15${text}`);
+                term.focus();
+              },
+            },
+            text,
+          ),
+        ),
+      );
+      if (hint) suggestBox.append(h("span", { class: "hint" }, hint));
+    }
+    const hidden = !shell;
+    if (suggestBox.hidden !== hidden) {
+      suggestBox.hidden = hidden;
+      requestAnimationFrame(fitToScreen);
+    }
+  }
+
+  /** Brings the cursor back into view after typing, without changing a pinch's scale or disturbing
+   * a view that already shows it. */
+  function revealCursor() {
+    const cell = cellSize();
+    if (!cell) return;
+    const last = rows.length ? rows.length - 1 : 0;
+    zoomer.reveal((cursorX + 0.5) * cell.w, Math.min(cursorY, last) * cell.h);
   }
 
   let cursorX = 0;
@@ -311,9 +590,16 @@ export function termView(root: HTMLElement, pane: string): () => void {
     }
     cursorX = f.cx;
     cursorY = f.cy;
+    tmuxMode = f.mode;
+    followCursorWidth();
     out += `\x1b[${f.cy + 1};${f.cx + 1}H${f.cursor ? "\x1b[?25h" : ""}`;
     term.write(out);
+    if (typed && typedClean && !lineEchoed && echoed({ text: typed, snapshot: lineSnapshot })) {
+      lineEchoed = true;
+      renderSuggestions();
+    }
     if (resized || f.rows) requestAnimationFrame(focusCursor);
+    else if (performance.now() < followCursorUntil) requestAnimationFrame(revealCursor);
   }
 
   const off = conn.on((m: ServerMsg) => {
@@ -325,6 +611,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
         subtitle.textContent = `${session.name} · terminal`;
         if (!meta.agent?.title) title.textContent = session.name;
       }
+      renderSuggestions();
     }
     else if (m.t === "term.frame") showFrame(m);
     else if (m.t === "term.clear" && m.pane === pane) {
@@ -338,6 +625,7 @@ export function termView(root: HTMLElement, pane: string): () => void {
     }
   });
   conn.open({ t: "term", pane });
+  renderSuggestions();
   // Opening the terminal reads its bells, as opening a chat reads its messages.
   clearNotifications(pane);
 
