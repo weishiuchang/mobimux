@@ -193,6 +193,7 @@ pub fn args(pid: u32) -> Option<Vec<String>> {
 
 /// The process's full command line as text, where argument boundaries cannot be trusted.
 /// Linux reads `/proc/<pid>/cmdline` exactly and does not need this.
+#[cfg(target_os = "macos")]
 pub fn command_line(pid: u32) -> Option<String> {
     platform::command_line(pid)
 }
