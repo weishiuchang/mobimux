@@ -91,6 +91,22 @@
 :root[data-theme="8bit"] .group-name { color: var(--text); letter-spacing: .08em; }
 :root[data-theme="8bit"] .swipe { margin-bottom: 8px; }
 :root[data-theme="8bit"] .swipe > .row { margin-bottom: 0; }
+/* Drop targets need their own bright frame: the ordinary accent outline disappears into the
+   pastel pixels, and the state shadows replace the generic hover ring. */
+:root[data-theme="8bit"] body.dragging-row .label-chip[data-drop-label],
+:root[data-theme="8bit"] body.moving-screen .swipe[data-drop-pane] {
+  outline: 3px dashed var(--bad);
+  outline-offset: 3px;
+}
+:root[data-theme="8bit"] .swipe.drop-over > .row {
+  background: var(--butter);
+  box-shadow: var(--drop), 0 0 0 4px var(--bad);
+}
+:root[data-theme="8bit"] .label-chip.drop-over {
+  background-color: var(--butter) !important;
+  color: var(--text) !important;
+  box-shadow: var(--bevel), 3px 3px 0 var(--line), 0 0 0 3px var(--bad) !important;
+}
 :root[data-theme="8bit"] .card h3, :root[data-theme="8bit"] .sheet h2 { color: var(--head); }
 :root[data-theme="8bit"] .tool { background: var(--panel2); }
 :root[data-theme="8bit"] .tool-name { color: var(--accent); }

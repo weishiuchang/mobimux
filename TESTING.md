@@ -142,6 +142,10 @@ agents, so no test costs money or touches the user's agents.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
+  Drag/drop in 8-bit, with a shell dragged: the agent row and label chip targets carry a 3px
+  dashed `--bad` outline at 3px offset; the hovered agent row keeps its hard shadow with a
+  `--bad` ring and a butter fill, and the hovered chip a `--bad` ring, so neither is lost against
+  the pastel styling or state shadows. The same drop-target checks pass in every holiday palette.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
   until Start; the first prompt completes self-named paths; a row's swipe left shows Model and
