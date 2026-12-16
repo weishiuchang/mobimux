@@ -80,8 +80,11 @@ agents, so no test costs money or touches the user's agents.
   opening a sheet, and the second stops that process and its children, its row disappears, and
   the session and its own agent keep running. Ending the session ends its child processes too.
   Unit tests:
-  `subtree_with_depth` is parent-before-child and bounded, pi subagent runner arguments are
-  recognized, a process can be ended only when it is a live descendant of the pane, not the   pane or its agent, and a zombie is not a live process. Tests that wait for a process to exit,
+  `subtree_with_depth` is parent-before-child and bounded, sibling processes keep a stable order
+  by start time then pid across different insertion orders (`subtree_order_is_stable_and_nested_by_start_then_pid`),
+  pi subagent runner arguments are recognized, a process can be ended only when it is a live
+  descendant of the pane, not the pane or its agent, and a zombie is not a live process. Tests
+  that wait for a process to exit,
   a pasted prompt to arrive, git state to change or a shell prompt to appear poll for the
   condition with a deadline, rather than asserting after a fixed sleep; the TLS test's network
   timeout is generous too.

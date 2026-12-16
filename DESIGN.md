@@ -807,7 +807,10 @@ session and opens the run page.
 
 **Subprocesses.** `scan` keeps the scan's `ProcTable` and, for each pane, `subprocess_rows` walks
 `pane_pid` with `subtree_with_depth`: a depth-first, parent-before-child list bounded by
-`MAX_WALK_NODES` (256) and `MAX_WALK_DEPTH` (8), with a truncation flag. A zombie has exited and
+`MAX_WALK_NODES` (256) and `MAX_WALK_DEPTH` (8), with a truncation flag. Both process walks order
+each parent's children with `children_by_age`, by `(start, pid)`, so platform hash-map iteration
+cannot reshuffle sibling rows between scans; a new process sorts after its older siblings and a
+pid breaks equal start times. A zombie has exited and
 is not a live process, so the platform scans leave it out (Linux `/proc` state `Z`/`X`, macOS
 sysinfo's zombie status). The pane process and its
 own agent are left out. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the

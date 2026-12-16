@@ -265,7 +265,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   of its row's group, below the subagents and background tasks (per pane for a multi-pane session).
   Expanding it shows that pane's live OS process tree, indented parent-before-child: nested agents
   and subagents, direct tools and background tasks are labeled, and every row shows its executable
-  and PID. The pane's own agent is not repeated. Full command lines are not shown. A process row
+  and PID. The order is stable while processes live: siblings appear by when they started, oldest
+  first, with the PID as the tie-breaker, and a new process appears after its older siblings.
+  The pane's own agent is not repeated. Full command lines are not shown. A process row
   swipes left to one button, **End**. The first tap changes it to **Confirm** (no dialog opens),
   and the second stops that process and its children; the session and its own agent keep running.
   Ending the session ends them too. The entry updates

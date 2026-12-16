@@ -84,6 +84,25 @@ impl ProcTable {
         true
     }
 
+    /// A process's children in a stable order: by start time, then pid, so a new process
+    /// appends after its older siblings and the order does not depend on the platform's process
+    /// map iteration. All are from the same scan, so every child is in `procs`.
+    fn children_by_age(&self, pid: u32) -> Vec<u32> {
+        let mut children: Vec<u32> = self
+            .children
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        children.sort_unstable_by_key(|child| {
+            self.procs
+                .get(child)
+                .map_or((u64::MAX, *child), |p| (p.start, p.pid))
+        });
+        children
+    }
+
     /// The process and its descendants, breadth first (nearest first), within the walk bounds.
     pub fn subtree(&self, root: u32) -> Vec<&Proc> {
         let mut out = Vec::new();
@@ -97,7 +116,7 @@ impl ProcTable {
             };
             out.push(p);
             if depth < MAX_WALK_DEPTH {
-                for &child in self.children.get(&pid).into_iter().flatten() {
+                for child in self.children_by_age(pid) {
                     queue.push_back((child, depth + 1));
                 }
             }
@@ -120,13 +139,7 @@ impl ProcTable {
                 continue;
             };
             out.push((p, depth));
-            let children: Vec<u32> = self
-                .children
-                .get(&pid)
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
+            let children = self.children_by_age(pid);
             if depth < MAX_WALK_DEPTH {
                 for &child in children.iter().rev() {
                     stack.push((child, depth + 1));
@@ -248,6 +261,53 @@ mod tests {
         let depths: Vec<(u32, usize)> = with_depth.iter().map(|(p, d)| (p.pid, *d)).collect();
         assert_eq!(depths, vec![(1, 0), (2, 1), (3, 2), (4, 1)]);
         assert!(!truncated);
+    }
+
+    #[test]
+    fn subtree_order_is_stable_and_nested_by_start_then_pid() {
+        let mk = |pid, ppid, start| Proc {
+            pid,
+            ppid,
+            comm: format!("p{pid}"),
+            start,
+        };
+        let build = |order: &[u32]| {
+            let mut t = ProcTable::default();
+            for &pid in order {
+                let (ppid, start) = match pid {
+                    1 => (0, 0),
+                    10 => (1, 10),
+                    30 => (1, 10),
+                    40 => (1, 20),
+                    20 => (30, 11),
+                    50 => (20, 5),
+                    _ => unreachable!(),
+                };
+                t.insert(mk(pid, ppid, start));
+            }
+            t
+        };
+        let expected = vec![(1, 0), (10, 1), (30, 1), (20, 2), (50, 3), (40, 1)];
+        for order in [
+            &[1, 10, 30, 40, 20, 50],
+            &[40, 50, 20, 30, 10, 1],
+            &[30, 1, 50, 10, 40, 20],
+        ] {
+            let t = build(order);
+            let depth: Vec<(u32, usize)> = t
+                .subtree_with_depth(1)
+                .0
+                .into_iter()
+                .map(|(p, depth)| (p.pid, depth))
+                .collect();
+            assert_eq!(depth, expected, "insertion order {order:?}");
+            let ids: Vec<u32> = t.subtree(1).into_iter().map(|p| p.pid).collect();
+            assert_eq!(
+                ids,
+                vec![1, 10, 30, 40, 20, 50],
+                "insertion order {order:?}"
+            );
+        }
     }
 
     #[test]
