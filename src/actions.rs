@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
 
 use crate::agents::AgentPlugin;
 use crate::app::App;
@@ -950,6 +951,71 @@ fn check_subprocess(table: &ProcTable, pane_pid: u32, agent: Option<u32>, pid: u
         bail!("That process is no longer running under this pane");
     }
     Ok(())
+}
+
+/// What the page asks for when it expands a subprocess: the process's identity and full
+/// argument vector, read at that moment rather than carried by every scan. Environment variables
+/// are never included, and the working directory is deliberately not read.
+#[derive(Debug, Serialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    /// The parent's executable, when it is still in the process table.
+    pub parent_name: Option<String>,
+    pub started: u64,
+    /// Descendants found within the same bounded walk the subprocess list uses.
+    pub descendants: usize,
+    pub descendants_truncated: bool,
+    /// The complete argument vector, including argv[0], when its boundaries are reliable.
+    pub args: Vec<String>,
+    /// False when the platform cannot prove the argument boundaries; the page then shows no
+    /// argument list rather than a guess or environment values.
+    pub args_available: bool,
+}
+
+/// A live subprocess of the pane, with its full arguments, for the expanded process row.
+pub fn process_info(app: &App, key: &str, pid: u32) -> Result<ProcessInfo> {
+    let rec = pane(app, key)?;
+    let table = ProcTable::scan();
+    let agent = rec.agent.as_ref().and_then(|a| a.process()).map(|p| p.0);
+    check_subprocess(&table, rec.tmux_pane().pane.pane_pid, agent, pid)?;
+    let process = table
+        .subtree(rec.tmux_pane().pane.pane_pid)
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .context("That process is no longer running under this pane")?
+        .clone();
+    let args = procs::args(pid).context("That process's arguments are no longer readable")?;
+    #[cfg(target_os = "macos")]
+    let (args, args_available) = {
+        let line = procs::command_line(pid);
+        if line.is_some_and(|line| args.join(" ") == line) {
+            (args, true)
+        } else {
+            // sysinfo can drop empty arguments and read environment entries into cmd. Show no
+            // argument list rather than a guess or environment values.
+            (Vec::new(), false)
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let args_available = true;
+    let parent_name = table
+        .all()
+        .find(|p| p.pid == process.ppid)
+        .map(|p| p.comm.clone());
+    let (descendants, descendants_truncated) = table.subtree_with_depth(pid);
+    Ok(ProcessInfo {
+        pid: process.pid,
+        ppid: process.ppid,
+        name: process.comm,
+        parent_name,
+        started: procs::start_unix_secs(process.start) as u64,
+        descendants: descendants.len().saturating_sub(1),
+        descendants_truncated,
+        args,
+        args_available,
+    })
 }
 
 /// Ends one subprocess of the pane and its children, leaving the session and its agent.
@@ -1962,6 +2028,15 @@ mod tests {
             .find(|r| r.info.id == main.session)
             .unwrap()
             .clone();
+        let info = process_info(&app, &main_rec.key, child).unwrap();
+        assert_eq!(info.pid, child);
+        assert_eq!(info.ppid, main_rec.tmux_pane().pane.pane_pid);
+        assert!(info.parent_name.is_some());
+        assert!(info.started > 0);
+        assert_eq!(info.args, vec!["sleep", "300"]);
+        assert_eq!(info.descendants, 0);
+        assert!(!info.descendants_truncated);
+        assert!(process_info(&app, &main_rec.key, std::process::id()).is_err());
         close_tmux(&app, &main_rec).await.unwrap();
         assert!(
             server
@@ -2445,6 +2520,125 @@ mod tests {
         assert_eq!(app.viewing_count(&primary_rec), 1);
         drop(primary_view);
         assert_eq!(app.viewing_count(&primary_rec), 0);
+    }
+
+    #[tokio::test]
+    async fn process_info_never_mixes_environment_into_unverifiable_arguments() {
+        use crate::connector::{Agent, State, Tmux};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-args-test-{}", std::process::id()));
+        let socket_dir = PathBuf::from(format!("/tmp/mobimux-test-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&socket_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let server = Server {
+            socket: socket_dir.join("s"),
+        };
+        struct Cleanup {
+            state: PathBuf,
+            sockets: PathBuf,
+            server: Server,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("-u")
+                    .arg("-S")
+                    .arg(&self.server.socket)
+                    .arg("kill-server")
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.state);
+                let _ = std::fs::remove_dir_all(&self.sockets);
+            }
+        }
+        let _cleanup = Cleanup {
+            state: dir.clone(),
+            sockets: socket_dir.clone(),
+            server: server.clone(),
+        };
+        let session = server
+            .new_owned_session(
+                "args",
+                &dir,
+                &[
+                    "bash".into(),
+                    "-c".into(),
+                    "python3 -c 'import time; time.sleep(300)' 'argument with spaces' '' 'third argument' & exec bash"
+                        .into(),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins.iter().find(|p| p.id() == "pi").unwrap().clone();
+        let mut sessions = HashMap::new();
+        let mut pane_map = HashMap::new();
+        for pane in server.panes().await.unwrap() {
+            let agent = (pane.pane_id == session.pane).then(|| {
+                Agent::local(
+                    plugin.clone(),
+                    (pane.pane_pid, 0),
+                    Default::default(),
+                    State::Idle,
+                )
+            });
+            let rec = crate::connector::tmux::session(
+                connector.clone(),
+                crate::monitor::pane_key(&server, &pane.pane_id),
+                server.clone(),
+                pane,
+                agent,
+            );
+            sessions.insert(rec.key.clone(), rec.clone());
+            pane_map.insert(rec.key.clone(), rec);
+        }
+        app.set_scan(sessions, pane_map, HashMap::new());
+        let pane_pid = app
+            .panes()
+            .get(&crate::monitor::pane_key(&server, &session.pane))
+            .unwrap()
+            .tmux_pane()
+            .pane
+            .pane_pid;
+        let mut inner = None;
+        let found = crate::testutil::until_sync(Duration::from_secs(10), || {
+            inner = ProcTable::scan()
+                .subtree(pane_pid)
+                .into_iter()
+                .find(|p| {
+                    procs::args(p.pid)
+                        .is_some_and(|args| args.iter().any(|a| a == "argument with spaces"))
+                })
+                .map(|p| p.pid);
+            inner.is_some()
+        });
+        assert!(found, "the child with an empty argument did not start");
+        let inner = inner.unwrap();
+        let rec = app
+            .panes()
+            .get(&crate::monitor::pane_key(&server, &session.pane))
+            .unwrap()
+            .clone();
+        let info = process_info(&app, &rec.key, inner).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!info.args_available);
+            assert!(info.args.is_empty());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(info.args_available);
+            assert!(info.args.iter().any(|a| a == "argument with spaces"));
+            assert!(info.args.iter().any(|a| a.is_empty()));
+            assert!(info.args.iter().any(|a| a == "third argument"));
+        }
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(!json.contains("SHELL="));
+        assert!(!json.contains("PATH="));
+        assert!(!json.contains("HOME="));
     }
 
     #[tokio::test]

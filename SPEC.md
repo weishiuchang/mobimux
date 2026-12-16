@@ -267,8 +267,17 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   and subagents, direct tools and background tasks are labeled, and every row shows its executable
   and PID. The order is stable while processes live: siblings appear by when they started, oldest
   first, with the PID as the tie-breaker, and a new process appears after its older siblings.
-  The pane's own agent is not repeated. Full command lines are not shown. A process row
-  swipes left to one button, **End**. The first tap changes it to **Confirm** (no dialog opens),
+  The pane's own agent and any launcher processes between it and the pane are not repeated; the
+  agent's own descendants and other work started under the pane are shown. A tap on a process row expands it in place, and another
+  tap collapses it. The details show `PID: …`, `Parent: …` (its PID and executable), `Program: …`,
+  `Started: …` (the time and how long ago), and `Descendants: …` (with a `+` when the bounded
+  walk cut the list short), each on its own line, then the complete arguments one per line so
+  spaces stay visible where the platform provides reliable boundaries. When macOS cannot prove those boundaries, the details omit the
+  argument section rather than show a guess or environment values. The arguments are read only
+  when the row opens, not in every scan; environment variables are never shown, and the process's
+  working directory is not read. The expanded state is
+  remembered on that device while the process is listed. A process row swipes left to one button,
+  **End**. The first tap changes it to **Confirm** (no dialog opens),
   and the second stops that process and its children; the session and its own agent keep running.
   Ending the session ends them too. The entry updates
   with the page and remembers whether it was opened on that device; a pane with no subprocesses

@@ -635,11 +635,17 @@ pub(crate) async fn scan(
 fn subprocess_rows(app: &App, table: &ProcTable, rec: &Session) -> (Vec<TreeProcess>, bool) {
     let (walk, truncated) = table.subtree_with_depth(rec.tmux_pane().pane.pane_pid);
     let agent = rec.agent.as_ref();
+    // A wrapper that launched the agent (a shell script, npm, a supervisor) is not work the
+    // agent spawned. Hide the agent and every process between it and the pane; siblings and the
+    // agent's own descendants stay.
+    let launchers = agent
+        .and_then(|a| a.process())
+        .map(|proc| table.ancestor_pids(proc.0))
+        .unwrap_or_default();
     let mut inspected = 0;
     let mut rows = Vec::new();
     for (p, depth) in walk.into_iter().skip(1) {
-        // The session's own agent is not a subprocess of itself, even when a shell wraps it.
-        if agent.is_some_and(|a| a.process().is_some_and(|proc| proc.0 == p.pid)) {
+        if launchers.contains(&p.pid) {
             continue;
         }
         let direct = agent.is_some_and(|a| a.process().is_some_and(|proc| p.ppid == proc.0));

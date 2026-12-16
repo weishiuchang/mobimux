@@ -467,11 +467,24 @@ body.moving-screen .swipe[data-drop-pane] { outline: 2px dashed var(--accent); o
 .pin-mark .ico { width: 16px; height: 16px; }
 .sub-toggle { margin-left: 22px; }
 /* A pane's OS subprocess tree, indented by parent/child depth; swipe a row left to end it. */
-.row.sub.process { cursor: default; }
+.row.sub.process { cursor: pointer; }
 .row.sub.process .row-title { font-family: var(--mono); font-size: 0.875rem; }
 .row.sub.process .sub-state { color: var(--dim); }
 .row.sub.process.k-agent .sub-state, .row.sub.process.k-subagent .sub-state { color: var(--accent); }
 .row.sub.process.k-tool .sub-state, .row.sub.process.k-task .sub-state { color: var(--warn); }
+.process-details {
+  margin: 4px 11px 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--panel2); color: var(--dim); font-size: 0.8125rem;
+}
+.process-info-meta {
+  display: flex; flex-direction: column; gap: 2px; margin-bottom: 6px;
+  font-family: var(--mono); overflow-wrap: anywhere;
+}
+.process-args { margin: 0; padding-left: 2.2em; display: flex; flex-direction: column; gap: 4px; }
+.process-args code {
+  font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text);
+  user-select: text; -webkit-user-select: text;
+}
 .sub-note { margin: 4px 0 0 22px; color: var(--dim); font-size: 0.8125rem; }
 /* A background task: its description over what it said last, a stop button at the end. */
 .row.sub.task { text-decoration: none; color: inherit; }

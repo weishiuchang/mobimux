@@ -83,6 +83,10 @@ pub fn env_var(pid: u32, key: &str) -> Option<String> {
 }
 
 /// Clock ticks since boot, in seconds since the Unix epoch.
+pub fn command_line(_pid: u32) -> Option<String> {
+    None
+}
+
 pub fn start_unix_secs(start: u64) -> f64 {
     boot_time() as f64 + start as f64 / clock_ticks_per_sec() as f64
 }

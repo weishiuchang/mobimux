@@ -75,16 +75,26 @@ agents, so no test costs money or touches the user's agents.
   at the bottom of its group, below the subagents and background tasks, and a pane with only its
   own agent (or nothing) shows no entry. Expanding lists the parent-before-child tree with
   indentation, executable, PID, and agent/subagent/tool/task labels; full command lines are not
-  sent. The open state survives a reload on that device, and rows disappear as processes exit.
+  in the tree. A tap on a process row expands it in place: PID, Parent, Program, Started and
+  Descendants each take their own `Key: value` line, and full arguments appear one per line where
+  boundaries are reliable, with no count heading; another tap collapses it, and the expanded
+  state survives a reload while the process lives. Details arrive only on expansion,
+  not on every scan; a process that ends reports that its details can no longer be read.
+  Environment and working directory are not shown. The open subprocess section survives a reload
+  on that device, and rows disappear as processes exit.
   Swiping a process row left shows one **End**; the first tap changes it to **Confirm** without
   opening a sheet, and the second stops that process and its children, its row disappears, and
-  the session and its own agent keep running. Ending the session ends its child processes too.
-  Unit tests:
+  the session and its own agent keep running. On macOS, a child started with an empty argument
+  shows no argument section at all, with no command line or environment values; a child with
+  ordinary arguments shows one argument per line, including arguments with spaces. Ending the
+  session ends its child processes too. Unit tests:
   `subtree_with_depth` is parent-before-child and bounded, sibling processes keep a stable order
   by start time then pid across different insertion orders (`subtree_order_is_stable_and_nested_by_start_then_pid`),
   pi subagent runner arguments are recognized, a process can be ended only when it is a live
-  descendant of the pane, not the pane or its agent, and a zombie is not a live process. Tests
-  that wait for a process to exit,
+  descendant of the pane, not the pane or its agent, a launcher between the pane and its agent
+  is not listed as a subprocess (`ancestor_pids` includes the agent, its wrappers and the pane),
+  a zombie is not a live process, `process_info` returns full arguments and identity for a live
+  descendant and rejects a process outside the pane. Tests that wait for a process to exit,
   a pasted prompt to arrive, git state to change or a shell prompt to appear poll for the
   condition with a deadline, rather than asserting after a fixed sleep; the TLS test's network
   timeout is generous too.

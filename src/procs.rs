@@ -1,7 +1,7 @@
 //! A snapshot of the process table, and what mobimux reads about one process. The readings are
 //! the platform's: `/proc` on Linux, sysinfo on macOS.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]
@@ -63,6 +63,23 @@ impl ProcTable {
     /// Every process.
     pub fn all(&self) -> impl Iterator<Item = &Proc> {
         self.procs.values()
+    }
+
+    /// The process and its ancestors, nearest first, within `MAX_ANCESTORS` levels.
+    pub fn ancestor_pids(&self, pid: u32) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        let mut at = pid;
+        for _ in 0..MAX_ANCESTORS {
+            let Some(p) = self.procs.get(&at) else {
+                break;
+            };
+            out.insert(at);
+            if p.ppid == 0 || p.ppid == at {
+                break;
+            }
+            at = p.ppid;
+        }
+        out
     }
 
     /// Whether the process, or one of its ancestors up to `MAX_ANCESTORS` levels up, is `wanted`.
@@ -172,6 +189,12 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
 /// A process's arguments, as it was started.
 pub fn args(pid: u32) -> Option<Vec<String>> {
     platform::args(pid)
+}
+
+/// The process's full command line as text, where argument boundaries cannot be trusted.
+/// Linux reads `/proc/<pid>/cmdline` exactly and does not need this.
+pub fn command_line(pid: u32) -> Option<String> {
+    platform::command_line(pid)
 }
 
 /// Ends a process and what it started, with SIGTERM: its whole process group when it leads one,
@@ -330,6 +353,9 @@ mod tests {
         assert!(!t.has_ancestor(21, tmux));
         assert!(t.has_ancestor(21, |p| p.pid == 21));
         assert!(!t.has_ancestor(99, tmux));
+        assert_eq!(t.ancestor_pids(12), HashSet::from([12, 11, 10, 1]));
+        assert_eq!(t.ancestor_pids(21), HashSet::from([21, 20, 1]));
+        assert!(t.ancestor_pids(99).is_empty());
     }
 
     #[test]

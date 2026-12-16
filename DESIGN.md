@@ -813,15 +813,30 @@ cannot reshuffle sibling rows between scans; a new process sorts after its older
 pid breaks equal start times. A zombie has exited and
 is not a live process, so the platform scans leave it out (Linux `/proc` state `Z`/`X`, macOS
 sysinfo's zombie status). The pane process and its
-own agent are left out. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
+own agent are left out, as is every ancestor between the agent and the pane (`ancestor_pids`): a
+wrapper that launched the agent is not its subprocess, while the agent's own descendants and
+sibling work under the pane stay. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
 pane's `agent` or a `subagent`; a direct child of the agent is a `tool`, or a `subagent` when its
 arguments name a pi runner, or a `task` when the plugin's `runs_task` matches one of the agent's
 background tasks. Only direct children have their arguments read (`procs::args`), at most
-`MAX_INSPECT_CHILDREN` (64) per pane per scan; full command lines never leave the server. The
+`MAX_INSPECT_CHILDREN` (64) per pane per scan; full command lines are not part of the tree. The
 rows ride on `TreePane.subprocesses` with `subprocesses_truncated`; `tree.ts` renders the
 collapsed per-pane entry at the bottom of the agent's group, below its subagents and background
-tasks, and remembers its open state in `mobimux.openGroups`. Each process row swipes left to
-**End**: the first tap arms the button (its label becomes **Confirm**) and the second sends
+tasks, and remembers its open state in `mobimux.openGroups`.
+A tap on a process row sends `process_info {pane, pid}`; `actions::process_info` revalidates the
+pid with `check_subprocess`, scans the process table and reads that one process's arguments, then
+returns its identity, parent name, start time, bounded descendant count and full arguments as
+`process_info`. Linux reads `/proc/<pid>/cmdline`, whose NUL-separated argument boundaries are
+exact. On macOS, sysinfo's `KERN_PROCARGS2` reader skips empty arguments and can shift environment
+entries into `cmd`; the server compares its argv with `/bin/ps -ww -o args=` and, when they
+differ, marks the argument list unavailable instead of sending false boundaries or environment
+values. The page keeps answers in a map pruned to the subprocesses in the current tree on every
+render, so an open row is not evicted and a departed process cannot grow it; it renders each exact
+argument as its own text node and omits the argument section entirely when the boundaries are not
+trustworthy. The process's working directory is never read, and environment values are never shown. The
+details put each identity fact on its own `Key: value` line above the arguments. No timer polls
+for details; each expansion fetches once, and an error stays with the row. Each process row swipes left to **End**: the
+first tap arms the button (its label becomes **Confirm**) and the second sends
 `end_process`; the server checks that the pid is a live descendant of the pane, not the pane or
 its agent, before `procs::terminate` signals it. No confirmation sheet opens. Every End action
 on the home page uses the same two-tap idiom: the session End and End subs swipe actions, the row

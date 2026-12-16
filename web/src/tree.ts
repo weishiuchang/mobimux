@@ -27,7 +27,7 @@ import {
 import { freeableShell, movableScreen, sessionPanes } from "./sessionpanes";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
-import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
+import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
 
 const OPEN_KEY = "mobimux.openGroups";
 /** Set once the user has swiped a row or put the tip away. */
@@ -384,6 +384,18 @@ function timed(tag: "span", cls: string, kind: string, since: number): HTMLEleme
 }
 
 export function treeView(root: HTMLElement): () => void {
+  /** Expanded subprocess details, by pane and pid; refreshed only when the row is opened. */
+  const processInfo = new Map<string, ProcessInfo | string>();
+  const processInfoPending = new Set<string>();
+  const processInfoKey = (pane: string, pid: number) => `${pane}:${pid}`;
+  const processDetailsId = (pane: string, pid: number) => `${pane}:process:${pid}:details`;
+  const requestProcessInfo = (pane: string, pid: number) => {
+    if (!conn.online) return;
+    const key = processInfoKey(pane, pid);
+    if (processInfo.has(key) || processInfoPending.has(key)) return;
+    processInfoPending.add(key);
+    conn.send({ t: "process_info", pane, pid });
+  };
   const connection = connectionDot();
   const dot = connection.el;
   const bell = notifyBell();
@@ -499,6 +511,7 @@ export function treeView(root: HTMLElement): () => void {
     }
     waiting = false;
     const keys = new Set<string>();
+    const liveProcesses = new Set<string>();
     const label = chosenLabel(t.labels);
     const anySessions =
       t.servers.some((s) => s.sessions.some((session) => session.windows.some((w) => w.panes.length > 0))) ||
@@ -521,6 +534,7 @@ export function treeView(root: HTMLElement): () => void {
         const sessionMatch = matchesSession(session);
         for (const { window, pane } of layout.all) {
           keys.add(pane.key);
+          for (const process of pane.subprocesses ?? []) liveProcesses.add(processInfoKey(pane.key, process.pid));
           if (session.parent) continue;
           if (pane.agent && !session.aside) agentsInTmux++;
           if (!shown(session, label)) continue;
@@ -541,6 +555,8 @@ export function treeView(root: HTMLElement): () => void {
         }
       }
     }
+    for (const key of processInfo.keys()) if (!liveProcesses.has(key)) processInfo.delete(key);
+    for (const key of processInfoPending) if (!liveProcesses.has(key)) processInfoPending.delete(key);
     const sort = sortChoice();
     const agents = listed(t, label, sort).filter((l) => matchesSession(l.session));
     const outside = t.outside.filter((o) => matchesCard(o.name, 0, o.agent.preview));
@@ -1344,8 +1360,66 @@ export function treeView(root: HTMLElement): () => void {
     return out;
   }
 
-  /** One OS process below a pane, indented by its place in the process tree. Swiping it left
-   * offers to end that process and its children; the pane's own agent is never in this list. */
+  /** Opens or closes a subprocess's details, fetching its full arguments the first time. */
+  function toggleProcess(pane: Pane, p: Subprocess) {
+    const id = processDetailsId(pane.key, p.pid);
+    const opening = !openGroups().has(id);
+    toggleGroup(id);
+    if (opening && typeof processInfo.get(processInfoKey(pane.key, p.pid)) === "string") {
+      processInfo.delete(processInfoKey(pane.key, p.pid));
+    }
+    if (opening) requestProcessInfo(pane.key, p.pid);
+    render();
+  }
+
+  /** Full arguments and identity of an expanded subprocess, read on demand. */
+  function processDetails(pane: Pane, p: Subprocess): HTMLElement | null {
+    if (!openGroups().has(processDetailsId(pane.key, p.pid))) return null;
+    const info = processInfo.get(processInfoKey(pane.key, p.pid));
+    const box = h("div", {
+      class: "process-details",
+      style: `margin-left: ${22 + p.depth * 16}px`,
+    });
+    if (info === undefined) {
+      requestProcessInfo(pane.key, p.pid);
+      box.append("Reading process…");
+    } else if (typeof info === "string") {
+      box.append(info);
+    } else {
+      const started = info.started ? createdText(info.started, conn.serverNow()) : "unknown";
+      const parent = info.parent_name ? `${info.parent_name} (${info.ppid})` : `${info.ppid}`;
+      box.append(
+        h(
+          "div",
+          { class: "process-info-meta" },
+          h("div", null, `PID: ${info.pid}`),
+          h("div", null, `Parent: ${parent}`),
+          h("div", null, `Program: ${info.name}`),
+          h("div", null, `Started: ${started}`),
+          info.descendants
+            ? h(
+                "div",
+                null,
+                `Descendants: ${info.descendants}${info.descendants_truncated ? "+" : ""}`,
+              )
+            : null,
+        ),
+      );
+      if (info.args_available && info.args.length) {
+        box.append(
+          h(
+            "ol",
+            { class: "process-args" },
+            ...info.args.map((arg) => h("li", null, h("code", null, arg))),
+          ),
+        );
+      }
+    }
+    return box;
+  }
+
+  /** One OS process below a pane, indented by its place in the process tree. A tap expands its
+   * full argument list; swiping left offers to end it and its children. */
   function processRow(pane: Pane, p: Subprocess): HTMLElement {
     const marks: Record<Subprocess["kind"], string> = {
       agent: "●",
@@ -1355,19 +1429,31 @@ export function treeView(root: HTMLElement): () => void {
       process: "·",
     };
     const label = p.label ? `${p.name} · ${p.label}` : p.name;
+    const expanded = openGroups().has(processDetailsId(pane.key, p.pid));
     const row = h(
       "div",
       {
         class: `row sub process k-${p.kind}`,
         style: `margin-left: ${22 + p.depth * 16}px`,
         title: `pid ${p.pid}, parent ${p.ppid}`,
+        role: "button",
+        tabindex: "0",
+        "aria-expanded": `${expanded}`,
+        onclick: () => toggleProcess(pane, p),
+        onkeydown: (e: Event) => {
+          const key = (e as KeyboardEvent).key;
+          if (key === "Enter" || key === " ") {
+            e.preventDefault();
+            toggleProcess(pane, p);
+          }
+        },
       },
       h("span", { class: "sub-state", "aria-hidden": "true" }, marks[p.kind]),
       h("span", { class: "kind" }, p.kind === "process" ? "proc" : p.kind),
       h("span", { class: "row-title" }, label),
       h("span", { class: "row-label" }, `#${p.pid}`),
     );
-    return swipeRow(`${pane.key}:process:${p.pid}`, row, {
+    const swipe = swipeRow(`${pane.key}:process:${p.pid}`, row, {
       name: `${p.name} (pid ${p.pid})`,
       actions: [{ label: "End", confirm: "Confirm", icon: crossIcon(), kind: "end", run: () => endProcess(pane, p) }],
       rightActions: [],
@@ -1378,6 +1464,7 @@ export function treeView(root: HTMLElement): () => void {
       swiped: () => {},
       hold: false,
     });
+    return h("div", { class: "process-entry" }, swipe, processDetails(pane, p));
   }
 
   function agentRow(
@@ -1805,8 +1892,17 @@ export function treeView(root: HTMLElement): () => void {
 
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") render();
+    if (m.t === "process_info") {
+      const key = processInfoKey(m.pane, m.pid);
+      processInfoPending.delete(key);
+      processInfo.set(key, m.info ?? m.error ?? "No details");
+      if (openGroups().has(processDetailsId(m.pane, m.pid))) render();
+    }
     // A prompt sent to several agents' queues that one of them refused.
     if (m.t === "queue.failed") toast(`${sessionOf(m.pane)?.name ?? "A session"}: ${m.error}`, "error");
+  });
+  const offStatus = conn.onStatus((online) => {
+    if (online) processInfoPending.clear();
   });
   const offSettled = onRowSettled(() => {
     if (waiting) render();
@@ -1820,6 +1916,7 @@ export function treeView(root: HTMLElement): () => void {
   render();
   return () => {
     off();
+    offStatus();
     offSettled();
     connection.stop();
     bell.stop();

@@ -121,6 +121,24 @@ pub fn env_var(pid: u32, key: &str) -> Option<String> {
     )
 }
 
+/// The full command line as text. `KERN_PROCARGS2` can drop empty arguments and shift the
+/// environment into `cmd`, so the details view uses this when argument boundaries are unreliable.
+/// `ps` prints the kernel's argument bytes without environment entries.
+pub fn command_line(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string(),
+    )
+}
+
 /// Seconds since the Unix epoch, already.
 pub fn start_unix_secs(start: u64) -> f64 {
     start as f64

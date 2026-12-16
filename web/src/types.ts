@@ -110,6 +110,24 @@ export interface Subprocess {
   label: string | null;
 }
 
+/** A subprocess's full details, read on demand when its row is expanded. */
+export interface ProcessInfo {
+  pid: number;
+  ppid: number;
+  name: string;
+  /** The parent's executable, when it was in the same scan. */
+  parent_name: string | null;
+  /** Seconds since the epoch, by the server's clock. */
+  started: number;
+  /** Descendants in the same bounded walk as the subprocess list. */
+  descendants: number;
+  descendants_truncated: boolean;
+  /** The complete argument vector, including argv[0], when boundaries are reliable. */
+  args: string[];
+  /** False when the platform cannot prove the argument boundaries. */
+  args_available: boolean;
+}
+
 export interface Pane {
   key: string;
   /** The connector that owns the session. */
@@ -608,6 +626,8 @@ export type ServerMsg =
   | { t: "auth_code"; code: string }
   /** Files and folders completing `text`, a word typed in `pane`'s composer. */
   | { t: "completions"; pane: string | null; text: string; items: { text: string; dir: boolean }[] }
+  /** Full details for an expanded subprocess row, or why they could not be read. */
+  | { t: "process_info"; pane: string; pid: number; info?: ProcessInfo; error?: string }
   /** Which paths asked about with `look` are files (null: not a file, or not readable). */
   | { t: "found"; pane: string; files: Record<string, FileInfo | null> };
 

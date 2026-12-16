@@ -76,7 +76,8 @@
 :root[data-theme="8bit"] .zbox,
 :root[data-theme="8bit"] .attachment,
 :root[data-theme="8bit"] .dialog-opt,
-:root[data-theme="8bit"] .aside-chip {
+:root[data-theme="8bit"] .aside-chip,
+:root[data-theme="8bit"] .process-details {
   border: var(--px) solid var(--line); box-shadow: var(--drop);
 }
 :root[data-theme="8bit"] .row { margin-bottom: 8px; background: var(--panel); }

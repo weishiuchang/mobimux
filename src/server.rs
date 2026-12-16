@@ -800,6 +800,11 @@ enum In {
         pane: String,
         pid: u32,
     },
+    /// Reads a subprocess's full arguments for its expanded row, on demand.
+    ProcessInfo {
+        pane: String,
+        pid: u32,
+    },
     /// Moves a screen's tmux window into an agent session on the same tmux server.
     MoveScreen {
         pane: String,
@@ -1688,6 +1693,28 @@ async fn handle(
             if let Err(e) = actions::end_process(app, &pane, pid).await {
                 reply(failed(e)).await;
             }
+        }
+        In::ProcessInfo { pane, pid } => {
+            let app = app.clone();
+            let out = out.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking({
+                    let app = app.clone();
+                    let pane = pane.clone();
+                    move || actions::process_info(&app, &pane, pid)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("reading process: {e}")));
+                let msg = match result {
+                    Ok(info) => {
+                        json!({"t": "process_info", "pane": pane, "pid": pid, "info": info})
+                    }
+                    Err(e) => {
+                        json!({"t": "process_info", "pane": pane, "pid": pid, "error": e.to_string()})
+                    }
+                };
+                let _ = out.send(msg.to_string()).await;
+            });
         }
         In::MoveScreen { pane, target } => {
             if let Err(e) = actions::move_screen(app, &pane, &target).await {
