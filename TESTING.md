@@ -23,6 +23,61 @@ agents, so no test costs money or touches the user's agents.
   installs tmux on the macOS runner and uses no secrets beyond GitHub's own token for publishing a
   release.
 
+### Linux checks on macOS
+
+macOS does not compile `cfg(target_os = "linux")` code, and its rustdoc can differ from CI's.
+Run the Linux test job's commands in a container (Docker or another Linux-container runtime)
+concurrently with the macOS and web checks, not after them. Build `web/` first because the server
+embeds `web/dist`, then start the container and run the macOS checks while it works. Its target
+volumes and container-local tmux share no test state with the host; the first run also pulls the
+image and builds a separate target, so later runs are quicker:
+
+```sh
+(
+  set -e
+  msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+  mkdir -p "$HOME/temp"
+  ca=$(mktemp "$HOME/temp/mobimux-ca.XXXXXX")
+  trap 'rm -f "$ca"' EXIT
+  security find-certificate -a -p /Library/Keychains/System.keychain > "$ca"
+  docker run --rm --tmpfs /tmp:exec \
+    -v "$PWD":/src:ro -w /src \
+    -v mobimux-linux-target:/target \
+    -v mobimux-cargo-registry:/usr/local/cargo/registry \
+    -v mobimux-rustup-downloads:/usr/local/rustup/downloads \
+    -v "$ca":/tmp/mobimux-ca.pem:ro \
+    -e CARGO_TARGET_DIR=/target \
+    -e CARGO_HTTP_CAINFO=/tmp/mobimux-ca.pem \
+    -e CURL_CA_BUNDLE=/tmp/mobimux-ca.pem \
+    -e SSL_CERT_FILE=/tmp/mobimux-ca.pem \
+    -e RUSTUP_USE_CURL=1 \
+    "rust:$msrv-bookworm" bash -c '
+      set -e
+      apt-get update
+      apt-get install -y --no-install-recommends cmake clang tmux
+      RUSTUP_TOOLCHAIN=$(cd / && rustup toolchain list | sed -n "1s/-.*//p")
+      export RUSTUP_TOOLCHAIN
+      rustup component add rustfmt clippy
+      cargo fmt --check
+      cargo clippy --all-targets --locked -- -D warnings
+      cargo test --locked
+      RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+    '
+)
+```
+
+The command uses the MSRV from Cargo.toml and selects the toolchain already in the image, so it
+does not download rustup's `stable` channel. `rustup component add` supplies the lint tools the
+image omits. macOS's system certificates go to the container because a corporate proxy may
+re-sign HTTPS; the temporary file lives under `~/temp` because some Docker VMs do not share
+`/tmp`, and the subshell removes it on exit. Named volumes keep the Linux target, Cargo registry
+and rustup downloads across runs, and `CARGO_TARGET_DIR` keeps Linux artifacts out of the macOS
+`target/`. On Apple silicon the container is ARM64 unless x86_64 emulation is selected; this
+check catches Linux compile, lint, test and rustdoc failures, but it does not replace CI's macOS
+test job or its x86_64/ARM64 release builds. The tmpfs `/tmp` keeps the socket tests off
+overlayfs, which can give a recreated socket the same inode and timestamps and make it look like
+the old one.
+
 ## Connectors
 
 - `cargo test` covers the connector contract without a network: the registry has tmux, a tmux

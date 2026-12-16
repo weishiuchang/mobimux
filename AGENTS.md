@@ -74,6 +74,10 @@ Shows coding agents running in tmux as web pages, with a chat mode built for pho
 Before finishing any change:
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- On macOS, start the Linux container checks in TESTING.md's "Linux checks on macOS" first, then
+  run the macOS and web checks while it builds, rather than adding a serial wait. macOS does not
+  compile Linux-only `cfg` code, and its rustdoc can differ from CI's; the container catches those
+  failures before a push. It does not replace CI's macOS or release jobs.
 - In `web/`: `npm run check` (type check), `npm run build`
 - Behaviour against real tmux: on a private socket, with real agent processes or recorded
   transcripts and screens.

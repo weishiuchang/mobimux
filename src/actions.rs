@@ -967,7 +967,7 @@ pub struct ProcessInfo {
     /// Descendants found within the same bounded walk the subprocess list uses.
     pub descendants: usize,
     pub descendants_truncated: bool,
-    /// The complete argument vector, including argv[0], when its boundaries are reliable.
+    /// The complete argument vector, including `argv[0]`, when its boundaries are reliable.
     pub args: Vec<String>,
     /// False when the platform cannot prove the argument boundaries; the page then shows no
     /// argument list rather than a guess or environment values.
