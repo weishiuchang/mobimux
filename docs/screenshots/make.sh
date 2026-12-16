@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 bin="$repo/target/debug/mobimux"
 port=7899
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /tmp/mobimux-test-screenshots.XXXXXX)
 home="$tmp/home"
 export TMUX_TMPDIR="$tmp/tmux"
 mkdir -p "$TMUX_TMPDIR" "$tmp/state/mobimux" "$tmp/sessions" "$home/.pi/agent" "$tmp/bin"
@@ -40,6 +40,7 @@ pi="HOME=$home $tmp/bin/pi"
 claude="HOME=$home $tmp/bin/claude"
 t -f /dev/null new-session -d -s config-parser -x 100 -y 40 -c "$home/projects/mobimux" "SESSION=$tmp/sessions/parser.jsonl $pi"
 t new-session -d -s release -x 100 -y 40 -c "$home/projects/mobimux" "$claude"
+t new-window -t release -n tools -c "$home/projects/mobimux" "TOOL=1 SESSION=$tmp/sessions/tools.jsonl $pi"
 t new-session -d -s api-docs -x 100 -y 40 -c "$home/projects/docs" "WORK=1 SESSION=$tmp/sessions/docs.jsonl $pi"
 t new-session -d -s garden -x 100 -y 40 -c "$home/projects/garden" "SESSION=$tmp/sessions/garden.jsonl $pi"
 # Follow-ups switched on, for the rows' follow-up icons: neither agent stops, so none runs.

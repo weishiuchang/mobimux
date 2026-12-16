@@ -46,6 +46,10 @@ p.text(9, """Found it. `parse` took the first line with `unwrap()`, and an empty
 
 All 6 config tests pass, including the new `an_empty_file_is_the_default`. Want me to check the other parsers for the same `unwrap()`?""", 310000)
 
+t = S("tools", f"{work}/mobimux")
+t.user(6, "Check the release notes against the changelog.")
+t.text(5, "The release notes include every changelog entry; no corrections are needed.", 80000)
+
 d = S("docs", f"{work}/docs")
 d.user(3, "Regenerate the API reference and check every link.")
 d.tool(2, "bash", {"command": "cargo doc --no-deps"}, "Finished `dev` profile in 41.2s", 95000)

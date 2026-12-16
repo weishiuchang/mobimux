@@ -1001,6 +1001,103 @@ pub fn pin(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Moves a screen (the tmux window holding `source_key`) into the agent session holding
+/// `target_key`: every pane and process in that window moves intact. The target must be the first
+/// agent pane of an ordinary session on the same tmux server. A source window that holds its
+/// session's primary agent cannot move, so a session with agents keeps that agent; a shell-only
+/// source may move all its windows, ending when its last one leaves.
+pub async fn move_screen(app: &Arc<App>, source_key: &str, target_key: &str) -> Result<()> {
+    let source = session(app, source_key)?;
+    let target = session(app, target_key)?;
+    if !source.caps().rename || !target.caps().rename {
+        bail!("This session cannot be moved from mobimux");
+    }
+    let source_tmux = source.tmux().context("The dropped screen is not in tmux")?;
+    let target_tmux = target.tmux().context("The target session is not in tmux")?;
+    if source_tmux.server.socket != target_tmux.server.socket {
+        bail!("Screens can move only between sessions on the same tmux server");
+    }
+    if source.info.id == target.info.id {
+        bail!("That screen is already in this agent session");
+    }
+    if target.info.aside.is_some() || target.info.followup.is_some() {
+        bail!("Choose an ordinary agent session, not an aside or reviewer");
+    }
+    if source.info.aside.is_some() || source.info.followup.is_some() {
+        bail!("An auxiliary agent session cannot be moved this way");
+    }
+    let all = app.panes();
+    let source_session = |rec: &&PaneRec| {
+        rec.tmux_pane().server.socket == source_tmux.server.socket && rec.info.id == source.info.id
+    };
+    let source_window = source_tmux.pane.window_index;
+    let source_panes: Vec<&PaneRec> = all.values().filter(source_session).collect();
+    if source_panes.is_empty() {
+        bail!("The dropped session has no live window");
+    }
+    // A session with agents keeps its primary agent. Shell-only sessions may move every window.
+    let primary_window = source_panes
+        .iter()
+        .filter(|rec| rec.agent.is_some())
+        .min_by_key(|rec| {
+            (
+                rec.tmux_pane().pane.window_index,
+                rec.tmux_pane().pane.pane_index,
+            )
+        })
+        .map(|rec| rec.tmux_pane().pane.window_index);
+    if primary_window == Some(source_window) {
+        bail!("The primary agent's window cannot move; drag a secondary screen");
+    }
+    let target_primary = all
+        .values()
+        .filter(|rec| {
+            rec.tmux_pane().server.socket == target_tmux.server.socket
+                && rec.info.id == target.info.id
+                && rec.agent.is_some()
+        })
+        .min_by_key(|rec| {
+            (
+                rec.tmux_pane().pane.window_index,
+                rec.tmux_pane().pane.pane_index,
+            )
+        })
+        .map(|rec| rec.key.as_str());
+    if target_primary != Some(target_key) {
+        bail!("Drop it on the agent session's first agent pane");
+    }
+    let moving_panes = source_panes
+        .iter()
+        .filter(|rec| rec.tmux_pane().pane.window_index == source_window)
+        .count();
+    let server_name = source_tmux.server.name();
+    let followup_active = {
+        let engine = app.followups.lock().unwrap_or_else(|e| e.into_inner());
+        engine.active_for_session(&server_name, &source.info.id)
+            || engine.active_for_session(&server_name, &target.info.id)
+    };
+    if followup_active {
+        bail!("Wait for the session's follow-up run to finish before moving a screen");
+    }
+    let source_pane = source_tmux.pane.pane_id.as_str();
+    let target_session = target_tmux.pane.session_id.as_str();
+    let index = source_tmux
+        .server
+        .move_window(source_pane, target_session)
+        .await?;
+    app.move_window_viewers(&source, &target, index);
+    tracing::info!(
+        source = %source.info.name,
+        target = %target.info.name,
+        source_pane,
+        window = source_window,
+        panes = moving_panes,
+        "moved screen into agent session"
+    );
+    app.refresh.notify_one();
+    Ok(())
+}
+
 /// Ends a session.
 pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
     // Ending a session also ends its asides, so a selection that names both may reach one that
@@ -1413,6 +1510,77 @@ pub async fn seen(app: &Arc<App>, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Frees a nested shell pane into a top-level tmux session of its own, keeping the shell's
+/// labels. The source session and every sibling pane stay where they are.
+pub async fn free_screen(app: &Arc<App>, key: &str) -> Result<()> {
+    let rec = session(app, key)?;
+    if !rec.caps().rename {
+        bail!("This session cannot be changed from mobimux");
+    }
+    let tmux = rec.tmux().context("That shell is not in tmux")?;
+    if rec.agent.is_some() {
+        bail!("Only a shell can be freed");
+    }
+    if rec.info.aside.is_some() || rec.info.followup.is_some() {
+        bail!("An auxiliary session cannot be freed this way");
+    }
+    let all = app.panes();
+    let source_has_agent = all.values().any(|other| {
+        other.tmux_pane().server.socket == tmux.server.socket
+            && other.info.id == rec.info.id
+            && other.agent.is_some()
+    });
+    if !source_has_agent {
+        bail!("This shell is already in a session of its own");
+    }
+    let server_name = tmux.server.name();
+    if app
+        .followups
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .active_for_session(&server_name, &rec.info.id)
+    {
+        bail!("Wait for this session's follow-up run to finish before freeing a shell");
+    }
+    let labels = app.store.session_labels(&rec.info.labels_key);
+    let base = session_name(
+        &format!(
+            "{}-{}-{}",
+            rec.info.name, tmux.pane.window_index, tmux.pane.pane_index
+        ),
+        "shell",
+        Path::new(&tmux.pane.path),
+    );
+    let mut name = base.clone();
+    let mut n = 2;
+    while tmux.server.run(&["has-session", "-t", &name]).await.is_ok() {
+        let suffix = format!("-{n}");
+        let prefix: String = base
+            .chars()
+            .take(32usize.saturating_sub(suffix.chars().count()))
+            .collect();
+        name = format!("{prefix}{suffix}");
+        n += 1;
+    }
+    let freed = tmux
+        .server
+        .free_pane(
+            &tmux.pane.session_id,
+            &tmux.pane.pane_id,
+            &name,
+            Path::new(&tmux.pane.path),
+        )
+        .await?;
+    app.move_pane_viewers(&rec, &freed.session, freed.window);
+    let key = session_key(&server_name, &name);
+    if let Err(e) = app.store.set_session_labels(&key, &labels) {
+        tracing::warn!(session = %name, "could not copy labels to the freed shell: {e:#}");
+    }
+    tracing::info!(from = %rec.info.name, session = %name, pane = %tmux.pane.pane_id, "freed shell");
+    app.refresh.notify_one();
+    Ok(())
+}
+
 /// Characters safe in a tmux session name, at most `max` of them.
 fn clean_name(s: &str, max: usize) -> String {
     s.chars()
@@ -1821,6 +1989,462 @@ mod tests {
         let _ = server.run(&["kill-server"]).await;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[tokio::test]
+    async fn moving_a_screen_into_an_agent_preserves_the_panes() {
+        use crate::connector::{Agent, State, Tmux};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-move-test-{}", std::process::id()));
+        let socket_dir = PathBuf::from(format!("/tmp/mobimux-test-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&socket_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let server = Server {
+            socket: socket_dir.join("main"),
+        };
+        let other = Server {
+            socket: socket_dir.join("other"),
+        };
+        struct Cleanup {
+            state: PathBuf,
+            sockets: PathBuf,
+            servers: Vec<Server>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for server in &self.servers {
+                    let _ = std::process::Command::new("tmux")
+                        .arg("-u")
+                        .arg("-S")
+                        .arg(&server.socket)
+                        .arg("kill-server")
+                        .output();
+                }
+                let _ = std::fs::remove_dir_all(&self.state);
+                let _ = std::fs::remove_dir_all(&self.sockets);
+            }
+        }
+        let _cleanup = Cleanup {
+            state: dir.clone(),
+            sockets: socket_dir.clone(),
+            servers: vec![server.clone(), other.clone()],
+        };
+        for server in [&server, &other] {
+            let _ = server.run(&["kill-server"]).await;
+        }
+        let target = server
+            .new_owned_session("agent", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let nested_target = server
+            .run(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &target.session,
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        let target_windows: HashSet<u32> = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|pane| pane.session_id == target.session)
+            .map(|pane| pane.window_index)
+            .collect();
+        let active_window = server
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target.session,
+                "#{window_index}",
+            ])
+            .await
+            .unwrap();
+        let shell = server
+            .new_owned_session("shell", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let source_agent = server
+            .new_owned_session("source-agent", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let source_nested = server
+            .run(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &source_agent.session,
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        let source_nested_pid = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|pane| pane.pane_id == source_nested)
+            .unwrap()
+            .pane_pid;
+        let agent = server
+            .new_owned_session("agentless", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let cross = other
+            .new_owned_session("cross-agent", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins.iter().find(|p| p.id() == "pi").unwrap().clone();
+        let mut sessions = HashMap::new();
+        let mut pane_map = HashMap::new();
+        for (on_server, panes) in [
+            (&server, server.panes().await.unwrap()),
+            (&other, other.panes().await.unwrap()),
+        ] {
+            for pane in panes {
+                let agent = [
+                    target.session.as_str(),
+                    source_agent.session.as_str(),
+                    cross.session.as_str(),
+                ]
+                .contains(&pane.session_id.as_str())
+                .then(|| {
+                    Agent::local(
+                        plugin.clone(),
+                        (pane.pane_pid, 0),
+                        Default::default(),
+                        State::Idle,
+                    )
+                });
+                let rec = crate::connector::tmux::session(
+                    connector.clone(),
+                    crate::monitor::pane_key(on_server, &pane.pane_id),
+                    on_server.clone(),
+                    pane,
+                    agent,
+                );
+                sessions.insert(rec.key.clone(), rec.clone());
+                pane_map.insert(rec.key.clone(), rec);
+            }
+        }
+        app.set_scan(sessions, pane_map, HashMap::new());
+        let get = |server: &Server, pane: &str| crate::monitor::pane_key(server, pane);
+        let reject = |source: String, target: String, expected: &'static str| {
+            let app = app.clone();
+            async move {
+                let error = move_screen(&app, &source, &target).await.map_or_else(
+                    |error| error,
+                    |()| panic!("move {source} into {target} unexpectedly succeeded"),
+                );
+                assert!(
+                    error.to_string().contains(expected),
+                    "move {source} into {target} should fail with {expected:?}: {error:#}"
+                );
+            }
+        };
+        reject(
+            get(&server, &shell.pane),
+            get(&other, &cross.pane),
+            "same tmux server",
+        )
+        .await;
+        reject(
+            get(&server, &shell.pane),
+            get(&server, &shell.pane),
+            "already in this agent session",
+        )
+        .await;
+        reject(
+            get(&server, &shell.pane),
+            get(&server, &agent.pane),
+            "first agent pane",
+        )
+        .await;
+        reject(
+            get(&server, &shell.pane),
+            get(&server, &nested_target),
+            "first agent pane",
+        )
+        .await;
+        reject(
+            get(&server, &source_agent.pane),
+            get(&server, &target.pane),
+            "primary agent's window",
+        )
+        .await;
+        assert!(
+            server
+                .run(&["has-session", "-t", &shell.session])
+                .await
+                .is_ok()
+        );
+        assert!(
+            server
+                .run(&["has-session", "-t", &source_agent.session])
+                .await
+                .is_ok()
+        );
+        assert!(
+            other
+                .run(&["has-session", "-t", &cross.session])
+                .await
+                .is_ok()
+        );
+
+        let source_rec = app.panes().get(&get(&server, &shell.pane)).unwrap().clone();
+        let _viewing = app.viewing(&source_rec);
+        move_screen(
+            &app,
+            &get(&server, &shell.pane),
+            &get(&server, &target.pane),
+        )
+        .await
+        .unwrap();
+        assert!(
+            server
+                .run(&["has-session", "-t", &shell.session])
+                .await
+                .is_err()
+        );
+        let moved = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|pane| pane.pane_id == shell.pane)
+            .unwrap();
+        assert_eq!(moved.session_id, target.session);
+        assert_eq!(moved.pane_pid, source_rec.tmux_pane().pane.pane_pid);
+        assert!(!target_windows.contains(&moved.window_index));
+        let moved_rec = crate::connector::tmux::session(
+            connector.clone(),
+            get(&server, &shell.pane),
+            server.clone(),
+            moved,
+            None,
+        );
+        assert_eq!(app.viewing_count(&moved_rec), 1);
+        assert_eq!(app.viewing_count(&source_rec), 0);
+
+        let nested_rec = app
+            .panes()
+            .get(&get(&server, &source_nested))
+            .unwrap()
+            .clone();
+        let _nested_viewing = app.viewing(&nested_rec);
+        move_screen(
+            &app,
+            &get(&server, &source_nested),
+            &get(&server, &target.pane),
+        )
+        .await
+        .unwrap();
+        assert!(
+            server
+                .run(&["has-session", "-t", &source_agent.session])
+                .await
+                .is_ok()
+        );
+        let panes = server.panes().await.unwrap();
+        let primary = panes
+            .iter()
+            .find(|pane| pane.pane_id == source_agent.pane)
+            .unwrap();
+        assert_eq!(primary.session_id, source_agent.session);
+        let moved_nested = panes
+            .iter()
+            .find(|pane| pane.pane_id == source_nested)
+            .unwrap();
+        assert_eq!(moved_nested.session_id, target.session);
+        assert_eq!(moved_nested.pane_pid, source_nested_pid);
+        assert!(!target_windows.contains(&moved_nested.window_index));
+        let moved_nested_rec = crate::connector::tmux::session(
+            connector,
+            get(&server, &source_nested),
+            server.clone(),
+            moved_nested.clone(),
+            None,
+        );
+        assert_eq!(app.viewing_count(&moved_nested_rec), 1);
+        assert_eq!(app.viewing_count(&nested_rec), 0);
+        let active_after = server
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                &target.session,
+                "#{window_index}",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(active_after, active_window);
+    }
+
+    #[tokio::test]
+    async fn freeing_a_nested_shell_makes_a_top_level_session() {
+        use crate::connector::{Agent, State, Tmux};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-free-test-{}", std::process::id()));
+        let socket_dir = PathBuf::from(format!("/tmp/mobimux-test-free-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&socket_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let server = Server {
+            socket: socket_dir.join("s"),
+        };
+        struct Cleanup {
+            state: PathBuf,
+            sockets: PathBuf,
+            server: Server,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("-u")
+                    .arg("-S")
+                    .arg(&self.server.socket)
+                    .arg("kill-server")
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.state);
+                let _ = std::fs::remove_dir_all(&self.sockets);
+            }
+        }
+        let _cleanup = Cleanup {
+            state: dir.clone(),
+            sockets: socket_dir.clone(),
+            server: server.clone(),
+        };
+        let source = server
+            .new_owned_session("source", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let shell_pane = server
+            .run(&[
+                "split-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &format!("{}:0", source.session),
+                "--",
+                "sleep",
+                "301",
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        let standalone = server
+            .new_owned_session("standalone", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let app = test_app(&dir);
+        app.store
+            .set_session_labels(
+                &session_key(&server.name(), "source"),
+                &["work".into(), "home".into()],
+            )
+            .unwrap();
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins.iter().find(|p| p.id() == "pi").unwrap().clone();
+        let mut sessions = HashMap::new();
+        let mut pane_map = HashMap::new();
+        for pane in server.panes().await.unwrap() {
+            let primary = pane.pane_id == source.pane;
+            let agent = primary.then(|| {
+                Agent::local(
+                    plugin.clone(),
+                    (pane.pane_pid, 0),
+                    Default::default(),
+                    State::Idle,
+                )
+            });
+            let rec = crate::connector::tmux::session(
+                connector.clone(),
+                crate::monitor::pane_key(&server, &pane.pane_id),
+                server.clone(),
+                pane,
+                agent,
+            );
+            sessions.insert(rec.key.clone(), rec.clone());
+            pane_map.insert(rec.key.clone(), rec);
+        }
+        app.set_scan(sessions, pane_map, HashMap::new());
+        let get = |pane: &str| crate::monitor::pane_key(&server, pane);
+        let shell_rec = app.panes().get(&get(&shell_pane)).unwrap().clone();
+        let primary_rec = app.panes().get(&get(&source.pane)).unwrap().clone();
+        let shell_view = app.viewing(&shell_rec);
+        let primary_view = app.viewing(&primary_rec);
+
+        let already_free = free_screen(&app, &get(&standalone.pane)).await.unwrap_err();
+        assert!(already_free.to_string().contains("already in a session"));
+
+        free_screen(&app, &get(&shell_pane)).await.unwrap();
+
+        let panes = server.panes().await.unwrap();
+        let primary = panes
+            .iter()
+            .find(|pane| pane.pane_id == source.pane)
+            .unwrap();
+        assert_eq!(primary.session_id, source.session);
+        assert_eq!(primary.pane_pid, primary_rec.tmux_pane().pane.pane_pid);
+        let moved = panes
+            .iter()
+            .find(|pane| pane.pane_id == shell_pane)
+            .unwrap();
+        assert_ne!(moved.session_id, source.session);
+        assert_ne!(moved.session_name, "source");
+        assert!(
+            moved.session_name.starts_with("source-"),
+            "{}",
+            moved.session_name
+        );
+        assert!(!moved.session_name.contains(':'));
+        assert!(!moved.session_name.contains('.'));
+        assert!(moved.owned);
+        assert!(
+            server
+                .run(&["has-session", "-t", &source.session])
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            app.store
+                .session_labels(&session_key(&server.name(), &moved.session_name)),
+            vec!["home".to_string(), "work".to_string()]
+        );
+        let moved_rec = crate::connector::tmux::session(
+            connector,
+            get(&shell_pane),
+            server.clone(),
+            moved.clone(),
+            None,
+        );
+        assert_eq!(app.viewing_count(&primary_rec), 1);
+        assert_eq!(app.viewing_count(&moved_rec), 1);
+        drop(shell_view);
+        assert_eq!(app.viewing_count(&moved_rec), 0);
+        assert_eq!(app.viewing_count(&primary_rec), 1);
+        drop(primary_view);
+        assert_eq!(app.viewing_count(&primary_rec), 0);
     }
 
     #[tokio::test]

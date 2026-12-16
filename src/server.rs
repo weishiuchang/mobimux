@@ -800,6 +800,15 @@ enum In {
         pane: String,
         pid: u32,
     },
+    /// Moves a screen's tmux window into an agent session on the same tmux server.
+    MoveScreen {
+        pane: String,
+        target: String,
+    },
+    /// Frees a nested shell into a top-level tmux session of its own.
+    FreeScreen {
+        pane: String,
+    },
     /// Renames the session holding the pane.
     Rename {
         pane: String,
@@ -1677,6 +1686,16 @@ async fn handle(
         }
         In::EndProcess { pane, pid } => {
             if let Err(e) = actions::end_process(app, &pane, pid).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::MoveScreen { pane, target } => {
+            if let Err(e) = actions::move_screen(app, &pane, &target).await {
+                reply(failed(e)).await;
+            }
+        }
+        In::FreeScreen { pane } => {
+            if let Err(e) = actions::free_screen(app, &pane).await {
                 reply(failed(e)).await;
             }
         }

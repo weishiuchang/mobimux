@@ -163,6 +163,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 ▸ 2 other panes
 ```
 
+- **Panes of one tmux session stay together**: the first pane in tmux's window/pane order that runs
+  an agent is the session's primary, top-level row, named with just the session's name. Every
+  other pane, however many and whether it runs an agent or another program, nests under that row
+  in tmux order with its qualified name. For example, `mobimux:1.0` nests under `mobimux`. This
+  includes panes before the primary one. If the primary agent ends, the next remaining agent pane
+  becomes primary. A nested pane keeps its own state, preview, questions, chat or terminal,
+  gestures, subagents, background tasks, asides and subprocesses. Its child work is indented
+  beneath that nested agent again, never lifted to the primary agent or moved beside a sibling
+  pane. Sessions with no agent have no primary row and stay under **other panes**.
 - **Pinned** sessions come first: at the top of the list, or of their group when grouped, marked by
   a pin left of their icon and a stripe of the accent colour down the row's left edge (beside the
   state's, in themes that mark the state there). Pins are kept on the server for every device and
@@ -177,7 +186,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - **Sort**: a small **Sort: …** button above the list picks one of five, kept on that device:
   - **Name** (the default): one list, A to Z (numbers in order: "s2" before "s10"), so rows stay
     where they are as agents change state.
-  - **Recent change**: one list, the agent that changed state most recently first.
+  - **Recent change**: one list, the session with the latest agent state change in any of its
+    panes first.
   - **Created**: one list, the newest tmux session first.
   - **What needs you**: the groups below.
   - **Label**: a group per label, in the labels' order, each with its count and its sessions by
@@ -188,17 +198,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - **Search**: a field at the left of the row, with **Sort** at its right, filters the session
   cards on this device as the user types, by the name shown, the creation date shown, and the
   last message shown in the card.
-  Every whitespace-separated term must match, ignoring case. The ✕ clears it. The filter applies
-  to agents, other panes, archived sessions and agents outside tmux, and group counts follow it;
-  label counts do not change. While the field holds text, a strong red outline rings it and its
+  Every whitespace-separated term must match, ignoring case. A match on any pane shows the whole
+  session, with its primary and every nested pane. The ✕ clears it. The filter applies to agents,
+  other panes, archived sessions and agents outside tmux, and group counts follow it; label
+  counts do not change. While the field holds text, a strong red outline rings it and its
   text is red and bold. No search request goes to the server. When nothing matches, the page says so.
-- **Groups** (sorting by what needs you), in this order, each with its count, hidden when empty:
-  - **Needs you**: agents waiting on a question or permission prompt (on any server, whatever
-    label is chosen), each with the question and one button per choice under its row, answered
+- **Groups** (sorting by what needs you), in this order, each with its session count, hidden when
+  empty. A session belongs to the first group that any of its agent panes matches; each pane still
+  shows its own state:
+  - **Needs you**: an agent waiting on a question or permission prompt (on any server, whatever
+    label is chosen), each with the question and one button per choice under its own row, answered
     from there as in its chat.
-  - **Finished, unread**: idle agents with a reply the user has not seen. Their name is bold.
+  - **Finished, unread**: an idle agent with a reply the user has not seen. Its own name is bold.
   - **Working**, then **Idle** (at its prompt, its latest reply seen).
-  - Within a group, the agent that changed state most recently comes first.
+  - Within a group, the session with the latest agent state change in any pane comes first.
 - **Unread**: a reply counts as seen once its chat has shown it while the page was in view, on any
   of the user's devices. A conversation mobimux meets for the first time (every conversation, the
   first time mobimux runs) counts as read up to its latest reply. Subagents, asides (which have
@@ -259,9 +272,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   with the page and remembers whether it was opened on that device; a pane with no subprocesses
   shows none. A zombie (exited, not yet reaped) is not live and shows no row. The walk is bounded
   (256 processes, 8 levels), and a `+` after the count means the list is partial.
-- Panes running something other than a supported agent (a shell, an editor) are folded under "other
-  panes", each with its program, its session's name and when it was created, like an agent's; they
-  open in terminal mode only.
+- Panes running something other than a supported agent (a shell, an editor) nest under their
+  session's primary agent when it has one. Those in sessions with no supported agent fold under
+  **other panes**, each with its program, its session's name and when it was created, like an
+  agent's; they open in terminal mode only.
 - The page updates live as agents start, change state, and exit, and as subagents come and go,
   except while a finger is on a row: it catches up when the finger lifts. Times count on between
   updates.
@@ -278,9 +292,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     second, without opening a dialog. A tap on a button uses it; a tap anywhere else closes it, and
     it stays open when the page updates. Pinning and unpinning are not swipe actions; they stay in
     the row's menu and the selection bar.
-  - **Swipe right**: agent sessions show **Follow-up** and **Rename**; other panes show
-    **Rename**. Reviewer sessions have no swipe-right action. A tap on a revealed action uses it;
-    a tap anywhere else closes the tray. Follow-ups is also in the row menu.
+  - **Swipe right**: agent sessions show **Follow-up** and **Rename**; free-standing shells show
+    **Rename**. A shell nested in an agent session shows **Free** instead: after a confirmation,
+    the shell becomes a top-level tmux session of its own, keeping its processes and the labels
+    shown on its old row. The source session and every other pane stay as they were. The new
+    session has its own name, derived from the source and screen, and can be renamed like any
+    free-standing shell. Free works even when the shell shares its window with the primary agent;
+    it never moves that agent. Reviewer and remediation sessions have no swipe-right action. A tap
+    on a revealed action uses it; a tap anywhere else closes the tray. Follow-ups is also in the
+    row menu. Free is refused while that session has a follow-up run in progress.
   - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
     right of each row that has swipe actions opens the same actions in a menu: **Model** (agents),
     **Follow-up** and **Rename** where the row has them, then **End subs** or **End**; a
@@ -294,6 +314,20 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     when the row is selected). The chips are outlined while a row is dragged, the one under the
     finger lights up, and the row's name rides above the finger. Dropping it elsewhere does
     nothing.
+  - **Hold and drag a screen onto an agent session**: moves its whole tmux window, with every
+    pane and process in it, after a confirmation. A shell-only session can move any of its
+    windows; an agent session can move a window that does not hold its primary agent. The primary
+    agent's own window stays put: a nested row in that same window is not movable on its own.
+    Asides and reviewer/remediation sessions cannot move this way. The destination must be the
+    ordinary primary agent row of a session on the same tmux server. While a screen that can move
+    is dragged, those destination rows outline, and the list scrolls to bring them under the
+    finger. The confirmation names the screen and destination, says how many panes move, and
+    whether the source session remains with its other windows or disappears because it becomes
+    empty. The moved screen takes on the destination's labels and session settings, and its pane
+    ids and running processes stay intact; only its tmux session and window number change. Moving
+    is refused while either session has a follow-up run in progress. What was selected beforehand
+    does not move; the confirmation applies to the one screen dropped. Label-chip drops keep
+    their original behaviour and no move occurs there, or when a screen is dropped anywhere else.
   - A swipe that starts at the screen's very edge is left to the phone's back gesture.
   - Until the user swipes a row or taps **Got it**, a tip above the groups says what these do.
 - **Selection mode**, for acting on several sessions at once: a selected row is outlined and tinted;

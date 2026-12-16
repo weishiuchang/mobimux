@@ -102,6 +102,9 @@ export const tagIcon = () => icon(["M3 12V4h8l10 10 -8 8z"], [[7.5, 8.5, 1.5]]);
 /** A pencil: rename. */
 export const pencilIcon = () => icon(["M4 20h4L19 9l-4 -4L4 16z"]);
 
+/** An arrow out into a frame: free a nested shell into its own session. */
+export const freeIcon = () => icon(["M4 12h11", "M11 7l5 5-5 5", "M18 4v16"]);
+
 /** A cross: end. */
 export const crossIcon = () => icon(["M6 6l12 12M18 6L6 18"]);
 

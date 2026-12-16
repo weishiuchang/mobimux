@@ -49,7 +49,9 @@ pub struct App {
     /// Web pages rendered to pictures on demand, one at a time.
     pub render: crate::render::Renderer,
     /// How many pages show each window's terminal, fitting it to their screens.
-    viewers: Mutex<HashMap<WindowKey, usize>>,
+    /// Window key -> pane key -> pages showing that pane's terminal. Per-pane counts let a
+    /// single pane be freed into another session without moving its neighbours' views.
+    viewers: Mutex<HashMap<WindowKey, HashMap<String, usize>>>,
     /// Held while a window is fitted or given back, so no two of those interleave.
     fitting: tokio::sync::Mutex<()>,
     /// What agents printed on their screens for commands from a chat and kept nowhere, by pane.
@@ -319,7 +321,7 @@ impl App {
         self.printed_mut().retain(|key, _| panes.contains_key(key));
     }
 
-    fn viewers(&self) -> MutexGuard<'_, HashMap<WindowKey, usize>> {
+    fn viewers(&self) -> MutexGuard<'_, HashMap<WindowKey, HashMap<String, usize>>> {
         self.viewers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -328,10 +330,16 @@ impl App {
     /// back to tmux as mobimux found it.
     pub fn viewing(self: &Arc<Self>, rec: &PaneRec) -> Viewing {
         let key = window_key(rec);
-        *self.viewers().entry(key.clone()).or_default() += 1;
+        *self
+            .viewers()
+            .entry(key.clone())
+            .or_default()
+            .entry(rec.key.clone())
+            .or_default() += 1;
         Viewing {
             app: self.clone(),
             key,
+            pane_key: rec.key.clone(),
             pane: rec.tmux_pane().pane.pane_id.clone(),
         }
     }
@@ -340,15 +348,59 @@ impl App {
 /// A window, by its tmux server, session id and index.
 type WindowKey = (Server, String, u32);
 
+fn window_key_at(rec: &PaneRec, session: &str, index: u32) -> WindowKey {
+    (rec.tmux_pane().server.clone(), session.into(), index)
+}
+
 fn window_key(rec: &PaneRec) -> WindowKey {
-    (
-        rec.tmux_pane().server.clone(),
-        rec.info.id.clone(),
-        rec.tmux_pane().pane.window_index,
-    )
+    window_key_at(rec, &rec.info.id, rec.tmux_pane().pane.window_index)
 }
 
 impl App {
+    /// Keeps terminal viewers attached through a window's move to another session on the same
+    /// tmux server, so the next refresh does not give the window back while it is still watched.
+    pub fn move_window_viewers(&self, source: &PaneRec, target: &PaneRec, index: u32) {
+        let from = window_key(source);
+        let to = window_key_at(target, &target.info.id, index);
+        let mut viewers = self.viewers();
+        if let Some(panes) = viewers.remove(&from) {
+            let dest = viewers.entry(to).or_default();
+            for (pane, count) in panes {
+                *dest.entry(pane).or_default() += count;
+            }
+        }
+    }
+
+    /// Keeps the pages showing one freed pane attached when it becomes a window of its own in
+    /// another session. Other panes of the old window keep their own counts.
+    pub fn move_pane_viewers(&self, source: &PaneRec, session: &str, index: u32) {
+        let from = window_key(source);
+        let to = window_key_at(source, session, index);
+        let mut viewers = self.viewers();
+        let Some(panes) = viewers.get_mut(&from) else {
+            return;
+        };
+        let Some(count) = panes.remove(&source.key) else {
+            return;
+        };
+        if panes.is_empty() {
+            viewers.remove(&from);
+        }
+        *viewers
+            .entry(to)
+            .or_default()
+            .entry(source.key.clone())
+            .or_default() += count;
+    }
+
+    #[cfg(test)]
+    pub fn viewing_count(&self, rec: &PaneRec) -> usize {
+        self.viewers()
+            .get(&window_key(rec))
+            .map(|panes| panes.values().sum())
+            .unwrap_or(0)
+    }
+
     /// Fits the window of `rec` to a page's screen of `cols` by `rows`.
     pub async fn fit(&self, rec: &PaneRec, cols: u32, rows: u32) -> anyhow::Result<()> {
         let _fitting = self.fitting.lock().await;
@@ -388,21 +440,53 @@ impl App {
 pub struct Viewing {
     app: Arc<App>,
     key: WindowKey,
+    /// The stable pane key, so a pane that moved while its page was open is found in its new
+    /// window when the page lets go.
+    pane_key: String,
     pane: String,
 }
 
 impl Drop for Viewing {
     fn drop(&mut self) {
+        let mut viewers = self.app.viewers();
+        // Normally the pane is still under the key this view registered. If a move changed it,
+        // find the pane in its new window before decrementing.
+        if !viewers
+            .get(&self.key)
+            .is_some_and(|panes| panes.contains_key(&self.pane_key))
         {
-            let mut viewers = self.app.viewers();
-            match viewers.get_mut(&self.key) {
+            let found = viewers
+                .iter()
+                .find(|(_, panes)| panes.contains_key(&self.pane_key))
+                .map(|(key, _)| key.clone());
+            let Some(found) = found else {
+                return;
+            };
+            self.key = found;
+        }
+        let release;
+        {
+            let Some(panes) = viewers.get_mut(&self.key) else {
+                return;
+            };
+            match panes.get_mut(&self.pane_key) {
                 Some(n) if *n > 1 => {
                     *n -= 1;
                     return;
                 }
-                Some(_) => drop(viewers.remove(&self.key)),
+                Some(_) => {
+                    panes.remove(&self.pane_key);
+                }
                 None => return,
             }
+            release = panes.is_empty();
+        }
+        if release {
+            viewers.remove(&self.key);
+        }
+        drop(viewers);
+        if !release {
+            return;
         }
         // Dropped as the page's view ends, often by its task being aborted: release from a task
         // of its own, unless another page has come to show the window meanwhile.

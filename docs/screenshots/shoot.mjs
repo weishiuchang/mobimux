@@ -38,6 +38,14 @@ await page.locator(".row", { hasText: "garden" }).first().click();
 await sleep(2000);
 await page.goto(`${url}/#/`);
 await sleep(3000);
+// A nested agent's work belongs to that nested agent, not its primary or a sibling pane.
+const nested = page.locator(".pane-nest").filter({ hasText: "release:1.0" }).first();
+await nested.getByRole("button", { name: /Subprocesses/ }).click();
+const tool = nested.locator(".row.sub.process.k-tool", { hasText: "sleep" });
+await tool.waitFor();
+const owner = await tool.evaluate((el) => el.closest(".agent-group")?.querySelector(":scope > .swipe > .row .row-title")?.textContent);
+if (owner !== "release:1.0") throw new Error(`Nested tool belongs to ${owner ?? "no agent"}`);
+await page.locator(".tree").evaluate((el) => { el.scrollTop = 0; });
 await shot(`${out}/home.png`);
 await page.locator(".row", { hasText: "config-parser" }).first().click();
 await sleep(2500);

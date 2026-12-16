@@ -53,6 +53,13 @@ pub struct NewSession {
     pub pane: String,
 }
 
+/// A pane freed into a session of its own: the session id and its new window index.
+#[derive(Clone, Debug)]
+pub struct FreedPane {
+    pub session: String,
+    pub window: u32,
+}
+
 /// One pane, with what `list-panes` reports about it.
 #[derive(Clone, Debug)]
 pub struct PaneInfo {
@@ -512,6 +519,88 @@ impl Server {
         self.run(&["rename-session", "-t", session_id, "--", name])
             .await
             .map(drop)
+    }
+
+    /// Breaks `pane` out of its window into a new session named `name`, leaving every other
+    /// pane where it was. A short-lived placeholder makes the session; it is removed once the
+    /// freed pane is in. The shell is never killed.
+    pub async fn free_pane(
+        &self,
+        source_session: &str,
+        pane: &str,
+        name: &str,
+        dir: &Path,
+    ) -> Result<FreedPane> {
+        let placeholder = self
+            .new_owned_session(name, dir, &["sleep".into(), "300".into()], &[])
+            .await?;
+        let target = format!("{}:", placeholder.session);
+        let broken = self
+            .run(&["break-pane", "-d", "-s", pane, "-t", &target])
+            .await;
+        let panes = self
+            .run(&[
+                "list-panes",
+                "-s",
+                "-t",
+                &placeholder.session,
+                "-F",
+                "#{pane_id} #{window_index}",
+            ])
+            .await;
+        let window = panes.ok().and_then(|panes| {
+            panes.lines().find_map(|line| {
+                let (id, index) = line.split_once(' ')?;
+                (id == pane).then(|| index.parse().ok())?
+            })
+        });
+        let Some(window) = window else {
+            // Clean up the placeholder only when the break failed and the shell is still in its
+            // source session. If anything is uncertain, the shell is left alone.
+            if broken.is_err() {
+                let still_in_source = self
+                    .run(&["list-panes", "-s", "-t", source_session, "-F", "#{pane_id}"])
+                    .await
+                    .is_ok_and(|panes| panes.lines().any(|id| id == pane));
+                if still_in_source {
+                    let _ = self.kill_session(&placeholder.session).await;
+                }
+            }
+            return Err(match broken {
+                Err(e) => e,
+                Ok(_) => anyhow::anyhow!("tmux did not move the shell into its new session"),
+            });
+        };
+        if let Err(e) = broken {
+            tracing::warn!(session = %name, "tmux reported an error after freeing a pane: {e:#}");
+        }
+        if let Err(e) = self.run(&["kill-pane", "-t", &placeholder.pane]).await {
+            tracing::warn!(session = %name, "could not remove the new session's placeholder: {e:#}");
+        }
+        Ok(FreedPane {
+            session: placeholder.session,
+            window,
+        })
+    }
+
+    /// Moves the window holding `pane` into `session_id`, at the next free window index. The
+    /// pane keeps running. Returns its index in the destination session.
+    pub async fn move_window(&self, pane: &str, session_id: &str) -> Result<u32> {
+        self.run(&[
+            "move-window",
+            "-d",
+            "-s",
+            pane,
+            "-t",
+            &format!("{session_id}:"),
+        ])
+        .await?;
+        let out = self
+            .run(&["display-message", "-p", "-t", pane, "#{window_index}"])
+            .await?;
+        out.trim()
+            .parse()
+            .context("tmux did not report the moved window")
     }
 
     /// Ends a session. Already being gone is success: ending a session also ends its asides, so a

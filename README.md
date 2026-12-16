@@ -1,7 +1,7 @@
 # mobimux
 
 <p align="center">
-  <img src="docs/screenshots/home.png" width="320" alt="The home page: one agent asking to proceed, one working, two idle">
+  <img src="docs/screenshots/home.png" width="320" alt="The home page: one agent asking to proceed, another tmux screen nested beneath it, one working, two idle">
   <img src="docs/screenshots/chat.png" width="320" alt="A chat: a prompt, folded tool calls, and a reply with a table">
 </p>
 

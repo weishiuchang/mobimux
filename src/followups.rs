@@ -334,6 +334,11 @@ impl Engine {
         self.runs.view()
     }
 
+    /// A run for this parent session is still working or finishing, so its panes must stay put.
+    pub fn active_for_session(&self, server: &str, session_id: &str) -> bool {
+        self.runs.active_for_parent(server, session_id)
+    }
+
     /// The same stop as a "When an agent stops" notification (`notify::STOP_QUIET`): after the
     /// agent worked, once it has been idle for four seconds. A question resets the work, and an
     /// agent met already idle is not news. A session with reviewers or actions switched on starts

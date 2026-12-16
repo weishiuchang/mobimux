@@ -131,7 +131,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), helpers they share (`kit.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
 | `views.rs` | chat and terminal view tasks, one per open view; chat reads a session through its connector, and a terminal through tmux |
-| `actions.rs` | connector operations (prompt, answer, interrupt, start, close, rename, archive, labels, aside, stop task), the exactly-once prompt ledger, and tmux-only terminal/subprocess actions |
+| `actions.rs` | connector operations (prompt, answer, interrupt, start, close, rename, archive, labels, aside, stop task), the exactly-once prompt ledger, tmux-only terminal/subprocess actions, moving screens between sessions, and freeing nested shells |
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
 | `notify.rs` | which agent changes make a notification |
@@ -243,6 +243,28 @@ follow-up actions stay tmux-only and check the session's capabilities.
   is never an argv entry: `create_on` starts the session and a background task pastes it through
   tmux's input buffer once the monitor sees the agent. The `created` reply names the model it
   started with, which is what the device remembers.
+- **Freeing a nested shell**: `free_screen` (`actions.rs`) makes a shell pane in an agent session
+  a top-level session. It needs a shell pane whose session has an agent, no aside/reviewer role,
+  and no active follow-up run. `tmux::Server::free_pane` creates a short-lived placeholder session
+  with a direct `sleep` argv, `break-pane -d -s <pane> -t <session id>:` moves just that pane into
+  it (leaving siblings and the primary agent), and the placeholder window is removed. A failed
+  break removes the placeholder only when the source pane is confirmed still in its source
+  session, so an uncertain state can never kill the user's shell. The new session name derives
+  from the source session/window/pane with a numeric suffix when needed, and the source session's
+  labels are copied to it. `App::move_pane_viewers` moves only that pane's terminal-view count.
+  Viewer counts are per window and pane key, so freeing one split pane does not disturb its
+  neighbours; a `Viewing` dropped after a move finds its pane under the new window key.
+- **Moving a screen between sessions**: `move_screen` (`actions.rs`) moves the whole tmux window
+  holding the source pane. A shell-only source may move any window; an agent source may move any
+  window except the one holding its first agent pane. The source must not be an aside or reviewer
+  session, and neither source nor destination may have a follow-up run in progress
+  (`Engine::active_for_session`). The target must be an ordinary session's first agent pane on
+  the same server, so a nested row is not a target. It runs tmux `move-window -d -s <pane> -t
+  <session id>:` through argv, which moves every pane in the window without selecting it in the
+  target. The panes and processes are not restarted; tmux discards a source session when its last
+  window leaves. `App::move_window_viewers` rekeys the old session/window's `Viewing` count to the
+  moved   window's session/index, keeping terminal views counted until their pages leave. Both moves
+  keep the per-pane viewer map's other entries intact.
 - **Rename**: `rename-session -t <session id> -- <name>`, on the user's request only. Each agent
   in the session is then offered its own new name through its plugin. pi's plugin writes
   `<pid>.rename` (the session file and `<name>-<local yyyyMMddHHmmss>`) into the receipt folder
@@ -1216,17 +1238,29 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
   on Android either cancels a held press.
-- **Home page** (`tree.ts`): `mobimux.sort` in localStorage picks the order (no key: `name`).
-  `status`: rows go into groups by `state` and `unread`, each sorted by `since`, newest first.
+- **Home page** (`tree.ts`, `sessionpanes.ts`): each session's panes are flattened in the tree's
+  tmux window/pane order. The first with an agent is the primary, using the bare session name at
+  the top level; every other pane nests beneath it, agents and other programs alike, with its
+  qualified name. `agentRow` renders the same hierarchy in ordinary, archived and reviewer rows;
+  a shell-only session has no primary and stays in other panes. Ending the primary promotes the
+  next agent on the next tree. The nesting wrapper contains the pane's whole `agent-group`, so
+  its subagents, tasks, asides and `subprocessSection(pane)` remain below that pane rather than
+  escaping to the primary or a sibling. The backend keys subprocess rows by the same pane key.
+  `mobimux.sort` in localStorage picks the order (no key: `name`).
+  `status`: a session goes into the first group any of its agent panes matches, ordered by the
+  panes' latest `since`, newest first. Each pane keeps its own state display and dialog.
   `label`: a section per label of `tree.labels` holding the agents with it (a row per label, so a
   session with several shows under each; the copies share a `data-key`, so selection marks them
   all), then "No label", each by name. Otherwise one list: by name (`Intl.Collator`, numeric), by
-  `since` (`recent`), or by the tree session's `created`, newest first (`created`). Pinned sessions
-  (`session.pinned`) come first in a list or group. `listed` gives the agents in that order, leaving
+  any pane's latest `since` (`recent`), or by the tree session's `created`, newest first
+  (`created`). Pinned sessions
+  (`session.pinned`) come first in a list or group. `listed` gives the primary sessions in that order, leaving
   out archived sessions (`session.archived`), whose rows go under the `archived` fold (kept open in
   `mobimux.openGroups`, like the others). Agents in state `asking` show their `dialog` under their
   row (asides asking get a row of their own too); a tap sends `answer`. Signatures answered are kept
-  until that prompt leaves the tree, so a repaint does not offer it again. Times are elements with
+  until that prompt leaves the tree, so a repaint does not offer it again. `sessionpanes.test.ts`
+  covers choosing the first agent, nesting all panes around it and leaving shell-only sessions
+  unnested. Times are elements with
   `data-kind` and `data-since`, re-texted every second from `conn.serverNow()`. A tree that arrives
   while a finger is on a row waits until it lifts (`rowBusy`, `onRowSettled`), since redrawing would
   take the row from under the gesture. The label chips (`.label-bar`) sit between the header and the
@@ -1245,10 +1279,11 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `clearable` gives the field its ✕, and typing re-renders only the rows, never the field itself.
   A non-empty query adds the `searching` class, for a red outline and bold red text that stay while
 the filter is active, including after the field loses focus. `textsearch.ts`
-  matches every whitespace-separated term, ignoring case, over the session name,
-  `createdText(session.created, conn.serverNow())` and the card's `agent.preview`; the same filter
-  applies to agents, archived sessions, other panes and agents outside tmux (name and preview).
-  Group counts follow the filter, and a no-match line replaces the list. Nothing is sent.
+  matches every whitespace-separated term, ignoring case, over every pane's qualified name,
+  `createdText(session.created, conn.serverNow())` and its `agent.preview`; a match on any pane
+  shows the whole primary/nested hierarchy. The same filter applies to archived sessions, other
+  panes and agents outside tmux (name and preview). Group counts follow the filter, and a
+  no-match line replaces the list. Nothing is sent.
 - **Settings search** (`settingssearch.ts`): a search input above the Settings page's scrolling
   cards. Controls carry `data-settings-search` text (`switchRow` gets its label and hint
   automatically; `searchItem` adds values and prompts, including reviewer/action prompts from the
@@ -1268,9 +1303,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   is a swipe, otherwise past 10 px a scroll left to the browser (rows are `touch-action: pan-y`);
   450 ms still is a hold. Once swiped, held or dragged, a non-passive `touchmove` cancels the
   page's scrolling. Released: a swipe left past half the actions' width stays open (its key kept
-  across redraws), right past 96 px replies; a hold selects; a drag drops on the element
-  under the finger with `data-drop-label` (`elementFromPoint`, the ghost being
-  `pointer-events: none`), and scrolls the chips near their ends. The click after any of these is
+  across redraws), right past 96 px replies; a hold selects; a drag drops on the element under
+  the finger with either `data-drop-label` or, for a movable screen, `data-drop-pane`
+  (`elementFromPoint`, the ghost being `pointer-events: none`). `movableScreen` marks shell-only
+  windows and secondary windows that do not hold the primary agent; only a target session's
+  primary agent gets `data-drop-pane`. Label chips and agent rows highlight for their respective
+  drags, and the list or chips auto-scroll near their own edges. `tree.ts` opens the move
+  confirmation only for a pane target, stating how many panes move and whether the source session
+  remains; a label target keeps the existing label path. Hover state is cleared at each drag start so a chip cannot stay a
+  target while the finger is over an agent. The click after any of these is
   swallowed. A tap on either open tray counts as inside the row: the document's outside-tap test
   uses `.swipe-actions`, so a right-hand Follow-up/Rename is not closed on pointerdown before its
   click. A swipe left shows one button: End subs when the session has nested agents or child
@@ -1278,7 +1319,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   subprocesses and stops the child processes, leaving the session and its own agent running. End
   and End subs in the swipe tray and the row/gear menus arm on the first tap, showing Confirm,
   and act on the second. A swipe right reveals Follow-up and Rename for agent sessions, Rename
-  for other panes; reviewer sessions have neither. On a
+  for free-standing shells, and Free for a shell nested in an agent session; reviewer sessions
+  have none. Free confirms, then `free_screen` makes the shell top-level and its labels follow. On a
   hover/fine-pointer screen, a gear at the row's bottom right opens the same actions in a small
   fixed `actionPopover` (right actions, then left ones): it flips above the gear near the bottom,
   closes on an outside tap, Escape, scroll or hash change, and clones the icons so the swipe tray
@@ -1774,7 +1816,8 @@ web/                 frontend (Vite)
                      dot), settingssearch.ts (client-side Settings search), modelselect.ts and
                      modelsearch.ts (the searchable model picker and its filter), modelaction.ts
                      (the running session's model command), sessionstate.ts (one follow-up
-                     config per session, shared by every editor), projectfolder.ts (the
+                     config per session, shared by every editor), sessionpanes.ts (primary and
+                     nested panes of one session, with sessionpanes.test.ts), projectfolder.ts (the
                      project-folder input and shared explanation), textsearch.ts
                      (shared client-side term matching), markdown.ts, diff.ts, dom.ts, types.ts,
                      style.css, theme-lcars.css, theme-8bit.css

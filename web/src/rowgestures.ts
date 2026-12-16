@@ -15,6 +15,8 @@ export interface RowAction {
   run: () => void;
 }
 
+export type DropTarget = { kind: "label"; label: string } | { kind: "pane"; pane: string };
+
 interface Options {
   /** What the row is called, shown under the finger while it is dragged. */
   name: string;
@@ -32,8 +34,12 @@ interface Options {
   /** Selects the row, or unselects it if it was: for a hold that does not move, and a tap while
    * selecting. */
   select: () => void;
-  /** Gives the row's session the label it was dropped on (an element with `data-drop-label`). */
-  drop: (label: string) => void;
+  /** Whether this screen can move into an agent session on a drop. */
+  movable?: boolean;
+  /** Accepts a shell dropped on this agent row (the target pane's key). */
+  dropPane?: string;
+  /** Labels a chip, or moves this shell into the agent row it was dropped on. */
+  drop: (target: DropTarget) => void;
   /** The user swiped a row open or used its right-hand action. */
   swiped: () => void;
 }
@@ -185,7 +191,7 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     );
   const left = o.actions.length ? buttons(o.actions, "left") : null;
   const right = o.rightActions.length ? buttons(o.rightActions, "right") : null;
-  const wrap = h("div", { class: "swipe", "data-key": key }, right, left, row);
+  const wrap = h("div", { class: "swipe", "data-key": key, "data-drop-pane": o.dropPane }, right, left, row);
   // A mouse has no swipe: a small gear at the bottom right opens the same actions.
   const gearItems = [...o.rightActions, ...o.actions];
   if (gearItems.length) {
@@ -257,12 +263,23 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
   let over: HTMLElement | null = null;
   let eatClick = false;
 
-  const dropTarget = (e: PointerEvent) => document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-drop-label]") ?? null;
+  const dropTarget = (e: PointerEvent) => {
+    const el = document.elementFromPoint(e.clientX, e.clientY)?.closest<HTMLElement>("[data-drop-label], [data-drop-pane]") ?? null;
+    if (el?.dataset.dropPane && (!o.movable || el.dataset.dropPane === key)) return null;
+    return el;
+  };
 
+  const clearOver = () => {
+    // A new gesture can start over the last drop target, before the first pointermove.
+    document.querySelectorAll<HTMLElement>(".drop-over").forEach((el) => el.classList.remove("drop-over"));
+    over = null;
+  };
   const startDrag = (e: PointerEvent) => {
+    clearOver();
     ghost = h("div", { class: "drag-ghost", "aria-hidden": "true" }, tagIcon(), o.name);
     document.body.append(ghost);
     document.body.classList.add("dragging-row");
+    document.body.classList.toggle("moving-screen", !!o.movable);
     wrap.classList.add("dragging");
     moveDrag(e);
   };
@@ -281,17 +298,26 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
       const b = bar.getBoundingClientRect();
       if (e.clientX < b.left + 40) bar.scrollLeft -= 8;
       else if (e.clientX > b.right - 40) bar.scrollLeft += 8;
+    } else {
+      const list = wrap.closest<HTMLElement>(".tree");
+      const bounds = list?.getBoundingClientRect();
+      if (bounds) {
+        const margin = Math.min(96, bounds.height / 4);
+        if (e.clientY < bounds.top + margin) list?.scrollBy({ top: -18 });
+        else if (e.clientY > bounds.bottom - margin) list?.scrollBy({ top: 18 });
+      }
     }
   };
   const endDrag = (drop: boolean) => {
     const label = drop ? over?.dataset.dropLabel : undefined;
-    over?.classList.remove("drop-over");
-    over = null;
+    const paneKey = drop ? over?.dataset.dropPane : undefined;
+    clearOver();
     ghost?.remove();
     ghost = null;
-    document.body.classList.remove("dragging-row");
+    document.body.classList.remove("dragging-row", "moving-screen");
     wrap.classList.remove("dragging");
-    if (label !== undefined) o.drop(label);
+    if (label !== undefined) o.drop({ kind: "label", label });
+    else if (paneKey !== undefined) o.drop({ kind: "pane", pane: paneKey });
   };
 
   const onMove = (e: PointerEvent) => {

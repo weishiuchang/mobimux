@@ -1,12 +1,13 @@
-// The main page: every agent in the user's tmux, sorted (by name, latest change, or creation) or
-// grouped (by what it needs from the user, or by label), pinned sessions first, with their
-// subagents and asides, filtered by the label chosen in the chips under the header or the drawer;
-// archived sessions fold at the end. Its + button starts agents, from a form or a saved template.
+// The main page: every agent session in the user's tmux, sorted (by name, latest change, or
+// creation) or grouped (by what it needs from the user, or by label), pinned sessions first. The
+// first agent pane is primary; every other pane nests beneath it with its own subagents and
+// asides. The label chips and drawer filter sessions, archived sessions fold at the end, and the
+// + button starts agents from a form or a saved template.
 
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, gitDirtyIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { changeAgentModel, modelLabel } from "./modelaction";
 import { modelSelect } from "./modelselect";
@@ -23,6 +24,7 @@ import {
   renameSessionFollowups,
   syncSessionFollowups,
 } from "./sessionstate";
+import { freeableShell, movableScreen, sessionPanes } from "./sessionpanes";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
 import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
@@ -259,28 +261,41 @@ interface Listed {
   server: string;
   name: string;
   group: Group;
+  changed: number;
 }
 
-/** The agents the home page lists, in its order, under the chosen label and sort. Questions show
- * whatever the label; an aside shows only when it asks (it is otherwise under its conversation). */
+/** The agent sessions the home page lists, in its order, under the chosen label and sort. The
+ * first agent pane represents the session; its other panes nest under it. Questions show whatever
+ * the label; an aside shows only when it asks (it is otherwise under its conversation). */
 function listed(t: Tree, label: string | null, sort: Sort): Listed[] {
   const out: Listed[] = [];
+  const rank = (g: Group) => GROUPS.findIndex((x) => x.id === g);
   for (const server of t.servers) {
     for (const session of server.sessions) {
       if (session.archived || session.parent) continue;
-      for (const win of session.windows) {
-        for (const pane of win.panes) {
-          const agent = pane.agent;
-          if (!agent) continue;
-          const group = groupOf(agent);
-          const show = group === "asking" ? !session.aside || !!agent.dialog : shown(session, label);
-          if (show) out.push({ pane: { ...pane, agent }, session, server: server.name, name: paneLabel(session, win.index, pane), group });
-        }
+      const layout = sessionPanes(session);
+      const primary = layout.primary;
+      const agent = primary?.pane.agent;
+      if (!primary || !agent) continue;
+      const agents = layout.all.flatMap(({ pane }) => (pane.agent ? [pane.agent] : []));
+      const group = agents.reduce<Group>((best, a) => {
+        const next = groupOf(a);
+        return rank(next) < rank(best) ? next : best;
+      }, "idle");
+      const show = group === "asking" ? !session.aside || agents.some((a) => a.dialog) : shown(session, label);
+      if (show) {
+        out.push({
+          pane: { ...primary.pane, agent },
+          session,
+          server: server.name,
+          name: session.name,
+          group,
+          changed: Math.max(...agents.map((a) => a.since)),
+        });
       }
     }
   }
-  const rank = (g: Group) => GROUPS.findIndex((x) => x.id === g);
-  const recent = (a: Listed, b: Listed) => b.pane.agent.since - a.pane.agent.since;
+  const recent = (a: Listed, b: Listed) => b.changed - a.changed;
   // Pinned sessions first: in the list, or within their group.
   const pin = (a: Listed, b: Listed) => Number(b.session.pinned) - Number(a.session.pinned);
   const order: Record<Sort, (a: Listed, b: Listed) => number> = {
@@ -493,6 +508,8 @@ export function treeView(root: HTMLElement): () => void {
     const open = openGroups();
     const servers = t.servers.filter((s) => s.sessions.some((x) => !x.aside && !x.parent));
     const manyServers = servers.length > 1;
+    const matchesSession = (session: Session) =>
+      sessionPanes(session).all.some(({ window, pane }) => matchesCard(paneLabel(session, window.index, pane), session.created, pane.agent?.preview ?? null));
     const others: HTMLElement[] = [];
     // Archived sessions' rows, and whether one of their agents needs the user.
     const archived: HTMLElement[] = [];
@@ -500,25 +517,32 @@ export function treeView(root: HTMLElement): () => void {
     let agentsInTmux = 0;
     for (const server of t.servers) {
       for (const session of server.sessions) {
-        for (const win of session.windows) {
-          for (const pane of win.panes) {
-            keys.add(pane.key);
-            if (session.parent) continue;
-            if (pane.agent && !session.aside) agentsInTmux++;
-            if (!shown(session, label)) continue;
-            const name = paneLabel(session, win.index, pane);
-            if (!matchesCard(name, session.created, pane.agent?.preview ?? null)) continue;
-            const where = manyServers ? server.name : null;
-            if (session.archived) {
-              if (pane.agent?.state === "asking") archivedAsking++;
-              archived.push(pane.agent ? agentRow(pane, pane.agent, name, session, where) : otherRow(pane, name, session, where));
-            } else if (!pane.agent) others.push(otherRow(pane, name, session, where));
+        const layout = sessionPanes(session);
+        const sessionMatch = matchesSession(session);
+        for (const { window, pane } of layout.all) {
+          keys.add(pane.key);
+          if (session.parent) continue;
+          if (pane.agent && !session.aside) agentsInTmux++;
+          if (!shown(session, label)) continue;
+          const name = paneLabel(session, window.index, pane);
+          const match = layout.primary ? sessionMatch : matchesCard(name, session.created, pane.agent?.preview ?? null);
+          if (!match) continue;
+          if (session.archived && pane.agent?.state === "asking") archivedAsking++;
+          const where = manyServers ? server.name : null;
+          if (layout.primary) {
+            if (session.archived && pane.key === layout.primary.pane.key) {
+              archived.push(agentRow(pane, pane.agent!, session.name, session, where));
+            }
+          } else if (session.archived) {
+            archived.push(otherRow(pane, name, session, where));
+          } else {
+            others.push(otherRow(pane, name, session, where));
           }
         }
       }
     }
     const sort = sortChoice();
-    const agents = listed(t, label, sort).filter((l) => matchesCard(l.name, l.session.created, l.pane.agent.preview));
+    const agents = listed(t, label, sort).filter((l) => matchesSession(l.session));
     const outside = t.outside.filter((o) => matchesCard(o.name, 0, o.agent.preview));
     const row = (l: Listed) =>
       l.session.aside && l.pane.agent.dialog
@@ -1068,6 +1092,39 @@ export function treeView(root: HTMLElement): () => void {
     done();
   }
 
+  /** Moves one screen (its whole tmux window) into an agent, after the user confirms how the
+   * sessions combine. */
+  function moveInto(pane: Pane, session: Session, targetKey: string) {
+    if (selected) {
+      if (selected.size !== 1 || !selected.has(pane.key)) {
+        toast("Move one screen at a time", "error");
+        return;
+      }
+      void endSelect().then(() => moveInto(pane, session, targetKey));
+      return;
+    }
+    const target = sessionOf(targetKey);
+    if (!target) return toast("That target session is gone", "error");
+    if (target.key === session.key) return toast("This screen is already in that session", "error");
+    if (!movableScreen(session, pane)) return toast("This screen cannot move to another session", "error");
+    if (sessionPanes(target).primary?.pane.key !== targetKey) {
+      return toast("Drop it on the target session's primary agent", "error");
+    }
+    const sourceWindow = session.windows.find((w) => w.panes.some((p) => p.key === pane.key));
+    if (!sourceWindow) return toast("That screen is gone", "error");
+    const sourceName = paneLabel(session, sourceWindow.index, pane);
+    const panes = sourceWindow.panes.length;
+    const remains = session.windows.length > 1;
+    const count = panes === 1 ? "Its window and processes move intact." : `Its whole window (${panes} panes) and all their processes move intact.`;
+    const source = remains ? `${session.name} keeps its other windows.` : `${session.name} disappears as a separate session because it becomes empty.`;
+    confirmSheet(
+      `Move ${sourceName} into ${target.name}?`,
+      `${count} ${source} The moved screen takes on ${target.name}'s labels and session settings.`,
+      "Move screen",
+      () => conn.send({ t: "move_screen", pane: pane.key, target: targetKey }),
+    );
+  }
+
   /** The menu of a row, for a right click. */
   function rowMenu(pane: Pane, session: Session) {
     const caps = pane.caps;
@@ -1098,6 +1155,20 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
+  /** Frees a nested shell into a top-level tmux session. Its labels follow it; every other pane
+   * stays in the session it came from. */
+  function freeShell(pane: Pane, session: Session) {
+    const sourceWindow = session.windows.find((w) => w.panes.some((p) => p.key === pane.key));
+    if (!sourceWindow) return toast("That shell is gone", "error");
+    const name = paneLabel(session, sourceWindow.index, pane);
+    confirmSheet(
+      `Free ${name}?`,
+      `It becomes its own top-level tmux session, with this shell and its processes and the labels shown here. Everything else stays in ${session.name}.`,
+      "Free",
+      () => conn.send({ t: "free_screen", pane: pane.key }),
+    );
+  }
+
   /** Ends one subprocess of a pane, leaving the session and its agent. The row's End button arms
    * first, so a second tap is the confirmation. */
   function endProcess(pane: Pane, p: Subprocess) {
@@ -1113,9 +1184,11 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   /** A session's row with its gestures: swipe left for end actions, right for follow-up/rename,
-   * hold to select it, drag onto a label chip. Reviewer sessions have no right-side actions. */
+   * Free for a nested shell, hold to select it, drag onto a label or a movable screen onto an
+   * agent. Reviewers have no right-side actions. */
   function gestures(row: HTMLElement, pane: Pane, session: Session): HTMLElement {
     const agents = reviewersOf(session, pane).length;
+    const nestedShell = freeableShell(session, pane);
     const subprocesses = session.windows
       .flatMap((w) => w.panes)
       .reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0);
@@ -1152,23 +1225,39 @@ export function treeView(root: HTMLElement): () => void {
             ? [{ label: "Follow-up", icon: followupsIcon(), kind: "new", run: () => openFollowups(pane, session) }]
             : []),
           ...(caps?.rename !== false
-            ? [{ label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) }]
+            ? [
+                nestedShell
+                  ? { label: "Free", icon: freeIcon(), kind: "free", run: () => freeShell(pane, session) }
+                  : { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
+              ]
             : []),
         ];
     return swipeRow(pane.key, row, {
       name: session.name,
       actions,
       rightActions,
+      movable: movableScreen(session, pane) && pane.caps?.terminal !== false,
+      dropPane:
+        pane.agent &&
+        pane.caps?.terminal !== false &&
+        !session.aside &&
+        !session.reviewer &&
+        !session.parent &&
+        sessionPanes(session).primary?.pane.key === pane.key
+          ? pane.key
+          : undefined,
       menu: () => rowMenu(pane, session),
       selecting: () => selected !== null,
       select: () => select(pane.key),
       // A selected row dropped on a label gives it to every session selected.
-      drop: (l) => {
+      drop: (target) => {
+        if (target.kind === "pane") return moveInto(pane, session, target.pane);
+        const label = target.label;
         const targets = selected?.has(pane.key) ? chosen() : [{ pane, session }];
-        const without = targets.filter((t) => !t.session.labels.includes(l));
-        for (const t of without) conn.send({ t: "labels", pane: t.pane.key, labels: [...t.session.labels, l] });
+        const without = targets.filter((t) => !t.session.labels.includes(label));
+        for (const t of without) conn.send({ t: "labels", pane: t.pane.key, labels: [...t.session.labels, label] });
         const what = targets.length === 1 ? session.name : `${targets.length} sessions`;
-        toast(without.length ? `Labelled ${what}: ${l}` : `${what} already ${targets.length === 1 ? "has" : "have"} the label ${l}`);
+        toast(without.length ? `Labelled ${what}: ${label}` : `${what} already ${targets.length === 1 ? "has" : "have"} the label ${label}`);
         if (selected?.has(pane.key)) void endSelect();
       },
       swiped: () => {
@@ -1308,6 +1397,8 @@ export function treeView(root: HTMLElement): () => void {
     const tasksId = `${pane.key}:tasks`;
     const working = agent.state === "working";
     const model = modelLabel(agent);
+    const layout = sessionPanes(session);
+    const children = layout.primary?.pane.key === pane.key ? layout.nested : [];
     const main = h(
       "a",
       { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
@@ -1377,6 +1468,11 @@ export function treeView(root: HTMLElement): () => void {
       gestures(main, pane, session),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
+      ...children.map(({ window, pane: child }) =>
+        child.agent
+          ? agentRow(child, child.agent, paneLabel(session, window.index, child), session, server, true)
+          : otherRow(child, paneLabel(session, window.index, child), session, server, true),
+      ),
       ...reviewersOf(session, pane).map((r) => reviewerRows(r, server)),
       ...running.map(subRow),
       ...tasksRunning.map((t) => taskRow(pane.key, t, true)),
@@ -1399,7 +1495,7 @@ export function treeView(root: HTMLElement): () => void {
       ...(open.has(tasksId) ? tasksEnded.map((t) => taskRow(pane.key, t, true)) : []),
       ...subprocessSection(pane),
     );
-    return nested ? h("div", { class: "reviewer-nest" }, group) : group;
+    return nested ? h("div", { class: "pane-nest" }, group) : group;
   }
 
   /** The reviewer sessions that belong under this pane: their parent pane, or the session's first
@@ -1419,12 +1515,12 @@ export function treeView(root: HTMLElement): () => void {
 
   /** A reviewer session, nested under the agent that started it. */
   function reviewerRows(session: Session, server: string | null): HTMLElement {
-    const rows = session.windows.flatMap((w) =>
-      w.panes
-        .filter((p) => p.agent)
-        .map((p) => agentRow(p, p.agent!, paneLabel(session, w.index, p), session, server, true)),
+    const primary = sessionPanes(session).primary;
+    return h(
+      "div",
+      { class: "reviewer-session" },
+      primary?.pane.agent ? agentRow(primary.pane, primary.pane.agent, session.name, session, server, true) : null,
     );
-    return h("div", { class: "reviewer-session" }, ...rows);
   }
 
   /** A background task under its agent: what it is, how long it has run or how it ended, what it
@@ -1487,7 +1583,7 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
-  function otherRow(pane: Pane, label: string, session: Session, server: string | null): HTMLElement {
+  function otherRow(pane: Pane, label: string, session: Session, server: string | null, nested = false): HTMLElement {
     const row = h(
       "a",
       { class: `row other${session.pinned ? " pinned" : ""}`, href: `#/term/${pane.key}` },
@@ -1495,7 +1591,8 @@ export function treeView(root: HTMLElement): () => void {
       h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)), server ? h("span", { class: "row-label" }, `tmux: ${server}`) : null),
       chips(session),
     );
-    return h("div", { class: "agent-group" }, gestures(row, pane, session), ...subprocessSection(pane));
+    const group = h("div", { class: "agent-group" }, gestures(row, pane, session), ...subprocessSection(pane));
+    return nested ? h("div", { class: "pane-nest" }, group) : group;
   }
 
   /** A template's one-tap start: its name, agent, folder and labels. A hold offers to edit or

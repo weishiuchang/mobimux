@@ -92,6 +92,13 @@ static void list_models(void) {
 static void pi(void) {
   const char *session = getenv("SESSION");
   if (session) write_receipt(session);
+  if (getenv("TOOL")) {
+    pid_t child = fork();
+    if (child == 0) {
+      execl("/bin/sleep", "sleep", "3600", (char *)NULL);
+      _exit(1);
+    }
+  }
   printf("\033[2J\033[H");
   printf("────────────────────────────────────────────────────────────\n> \n");
   printf("────────────────────────────────────────────────────────────\n");

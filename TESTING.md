@@ -41,6 +41,35 @@ agents, so no test costs money or touches the user's agents.
   its activity line and running time counting by the second, one that answered while its chat was
   closed in Finished, unread until its chat is opened, an agent found idle in Idle. A transcript
   whose usage nears the window shows a red "nearly full" bar.
+- Multiple screens in one tmux session, with shells and several stand-in agents on a private
+  server: the first agent pane in window/pane order is the only top-level row and uses the bare
+  session name. Every other pane, including a shell before it and any number of agent or shell
+  panes after it, nests in tmux order with its `session:window.pane` name; none also appears at
+  the top level or in other panes. Nested agents open their own chats and nested shells their own
+  terminals, with their own gestures. A nested agent's question puts the session in Needs you and
+  answers there, nested previews match search without separating the hierarchy, and archiving
+  keeps it together. Ending the primary promotes the next agent pane. A shell-only session stays
+  in other panes. `sessionpanes.test.ts` covers primary selection, all panes before and after it,
+  and shell-only sessions. The screenshot scene's nested `release:1.0` has a live `sleep` tool:
+  the screenshot driver expands its **Subprocesses** section and requires the tool row's closest
+  agent group to be `release:1.0`, not `release`, before taking the picture. Its subagents,
+  background tasks and asides must stay inside that same group, indented beneath their agent.
+- Moving screens by drag/drop, on a private tmux server with stand-in agents: hold a shell,
+  drag it to a label chip and check the label still applies; then drag it into a primary agent row
+  and check the confirmation names the screen, destination, pane count, source removal and
+  inherited labels. Accept: the pane key and process survive, the source session is gone when its
+  last window left, and the shell appears as a nested screen under the destination's labels.
+  Cancel and drop elsewhere move nothing. Also drag a secondary window containing an agent from
+  one multi-window agent session onto another: its pane key, process and viewer survive, the
+  source session and primary agent stay, the screen nests under the destination, and the
+  destination's active tmux window is unchanged. A primary agent's own window is not draggable
+  (neither is another pane in that window), reviewers, asides, self-drops and targets on another
+  tmux server are refused, and an active follow-up run blocks the move. On a phone-size touch
+  browser, drag auto-scroll brings the agent into the list's visible area, and a moved shell
+  leaves "other panes" for its agent; label chips remain targets for every session.
+  `moving_a_screen_into_an_agent_preserves_the_panes` checks pane/process identity, viewer-key
+  remapping, the source session/primary surviving, the target's active window, and rejection
+  cases. `sessionpanes.test.ts` covers which windows are movable.
 - Subprocesses, on a private tmux server with stand-in agents that have `sleep` and
   `node … pi-subagents` children: each pane with child work shows a collapsed **Subprocesses · N**
   at the bottom of its group, below the subagents and background tasks, and a pane with only its
@@ -227,8 +256,9 @@ agents, so no test costs money or touches the user's agents.
   running session's picker (no Default) and Set sends `/model <model>` to the agent; End subs
   becomes Confirm, then ends the reviewer/remediation sessions and their subprocesses and stops
   the child processes on the second tap, leaving the session and its own agent running. A swipe
-  right shows Follow-up and Rename for an agent session, Rename for
-  another pane, and nothing for a reviewer session; Follow-ups is also in the row menu; a hold
+  right shows Follow-up and Rename for an agent session, Rename for a free-standing shell, Free
+  for a shell nested in an agent session, and nothing for a reviewer session; Follow-ups is also
+  in the row menu; a hold
   and drag onto a chip lights it, does not scroll the page, and gives the label. On a touch screen,
   a tap on the revealed right-side **Follow-up** opens the Follow-ups sheet (the tray is not
   closed on pointerdown first). On a desktop (hover/fine-pointer) viewport, every row with swipe
@@ -240,6 +270,13 @@ agents, so no test costs money or touches the user's agents.
   Archive is under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides
   apply to every selected agent session, reviewer and remediation sessions left out, and saves
   each one, replacing its own overrides.
+- Freeing a nested shell, on a private tmux server with an agent and a shell split into its
+  window: the shell's swipe right shows **Free**, not Rename; a free-standing shell's shows
+  Rename. Free confirms, then the shell and its processes become a top-level session while the
+  primary agent and every other pane stay, and the new row has the source's labels. The pane key
+  is unchanged, and terminal viewers split from any sibling viewers. The source session remains.
+  `freeing_a_nested_shell_makes_a_top_level_session` covers the source/primary and labels, pane
+  identity, and per-pane viewer counts; `sessionpanes.test.ts` covers which shells are freeable.
 - Running model and session sheet, on a test server with a real pi in a private tmux socket (no
   prompt sent): the home card shows pi's `provider/model` from its footer before any transcript;
   the swipe-left **Model** picker lists pi's models with no Default, and **Set** sends
