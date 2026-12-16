@@ -146,6 +146,8 @@ agents, so no test costs money or touches the user's agents.
   dashed `--bad` outline at 3px offset; the hovered agent row keeps its hard shadow with a
   `--bad` ring and a butter fill, and the hovered chip a `--bad` ring, so neither is lost against
   the pastel styling or state shadows. The same drop-target checks pass in every holiday palette.
+  A nested shell's **Free** swipe action is sky with dark text in 8-bit, not the generic white on
+  the button background.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
   until Start; the first prompt completes self-named paths; a row's swipe left shows Model and

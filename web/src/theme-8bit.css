@@ -150,11 +150,12 @@
 /* A swiped row's actions keep their own colours: the main action is blue, the rest mint, butter,
    lilac, and End in the danger pink. Each takes the text colour that reads on its own fill. */
 :root[data-theme="8bit"] .swipe-act { color: var(--on-accent) !important; }
-:root[data-theme="8bit"] .swipe-act:is(.new, .pin, .model, .rename, .end) { color: var(--text) !important; }
+:root[data-theme="8bit"] .swipe-act:is(.new, .pin, .model, .rename, .free, .end) { color: var(--text) !important; }
 :root[data-theme="8bit"] .swipe-act.new { background-color: var(--mint) !important; }
 :root[data-theme="8bit"] .swipe-act.pin { background-color: var(--butter) !important; }
 :root[data-theme="8bit"] .swipe-act.model { background-color: var(--mint) !important; }
 :root[data-theme="8bit"] .swipe-act.rename { background-color: var(--lilac) !important; }
+:root[data-theme="8bit"] .swipe-act.free { background-color: var(--sky) !important; }
 :root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }
 /* A label that is on (picked in the start sheet, chosen in the chips) is pressed in and blue. */
 :root[data-theme="8bit"] .label-chip.on {
