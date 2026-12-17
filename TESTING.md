@@ -485,10 +485,12 @@ the old one.
   dictates without sending until Send. On the asking stand-in, "yes", "always", "deny", "no",
   "option two", ordinals and option labels answer the matching choice; multiple-question forms
   advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
-  permission speech, prompt prefix round-tripping, exact stop phrases and pronunciation cleanup;
+  permission speech, prompt prefix round-tripping, exact stop phrases, barge-in stop/exit matching
+  (including speaker-echo and negation guards and multi-word cut-through), and pronunciation cleanup;
   `handsfreechanges.test.ts` covers consecutive `asking` dialogs and silence rearming/rapid-refusal
   cutoff; `speech.test.ts` verifies that `cancel()` (used when tapping Send while dictating)
-  ignores late final recognition results instead of repopulating the cleared composer.
+  ignores late final recognition results instead of repopulating the cleared composer and that
+  `latest` tracks only the active `resultIndex` segment in continuous mode.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
   server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
   checks those fields and that the start URL and icons survive.

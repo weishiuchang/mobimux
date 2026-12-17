@@ -111,7 +111,11 @@ export function stopSpeaking() {
 }
 
 /** Speaks one sentence-sized piece at a time, with a short pause and the device voice/rate. */
-export function speak(text: string, ended: (problem: string | null) => void) {
+export function speak(
+  text: string,
+  ended: (problem: string | null) => void,
+  opts: { onStart?: () => void; onPiece?: (piece: string) => void } = {},
+) {
   if (current || speechSynthesis.speaking || speechSynthesis.pending) stopSpeaking();
   const queue = pieces(pronounce(text));
   if (!queue.length) return ended(null);
@@ -136,10 +140,17 @@ export function speak(text: string, ended: (problem: string | null) => void) {
     const next = () => {
       if (current !== finish) return;
       if (document.visibilityState !== "visible") return finish(null);
-      const u = new SpeechSynthesisUtterance(queue[index]);
+      const piece = queue[index];
+      opts.onPiece?.(piece);
+      const u = new SpeechSynthesisUtterance(piece);
       u.lang = navigator.language || document.documentElement.lang;
       u.rate = voiceRate();
-      u.onstart = () => (started = true);
+      u.onstart = () => {
+        if (!started) {
+          started = true;
+          opts.onStart?.();
+        }
+      };
       u.onend = () => {
         index++;
         if (index === queue.length) finish(null);

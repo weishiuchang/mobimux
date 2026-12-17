@@ -53,13 +53,15 @@ function trouble(error: string): string | null {
 }
 
 /** Listens until `stop()` (or, with `once`, the first pause), calling `text` with what was said
- * so far (final words, then the words still being guessed), and `done` once it stops, with a
- * problem to show if any. `cancel()` aborts immediately and suppresses any trailing final result
- * the browser would otherwise flush after `stop()`. */
+ * so far (`said`: all results, or only the active `resultIndex` segment when `latestOnly` is set;
+ * `latest`: only the results from `event.resultIndex` onward so continuous callers never
+ * re-evaluate older finalized segments), and `done` once it stops, with a problem to show if any.
+ * `cancel()` aborts immediately and suppresses any trailing final result the browser would
+ * otherwise flush after `stop()`. */
 export function listen(
-  text: (said: string) => void,
+  text: (said: string, latest: string) => void,
   done: (problem: string | null) => void,
-  opts: { once?: boolean } = {},
+  opts: { once?: boolean; latestOnly?: boolean } = {},
 ): { stop(): void; cancel(): void } {
   const R = recognitionClass();
   if (!R) {
@@ -72,6 +74,8 @@ export function listen(
   r.interimResults = true;
   let problem: string | null = null;
   let finished = false;
+  let finalPrefix = "";
+  let finalCount = 0;
   const finish = (p: string | null) => {
     if (finished) return;
     finished = true;
@@ -79,9 +83,24 @@ export function listen(
   };
   r.onresult = (e) => {
     if (finished) return;
-    let said = "";
-    for (let i = 0; i < e.results.length; i++) said += e.results[i][0].transcript;
-    text(said);
+    let latest = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      latest += e.results[i][0].transcript;
+    }
+    if (opts.latestOnly) {
+      text(latest, latest);
+      return;
+    }
+    // Cache finalized prefix so long dictations do not rescan every prior result on each interim word.
+    if (e.resultIndex < finalCount) {
+      finalPrefix = "";
+      finalCount = 0;
+    }
+    while (finalCount < e.resultIndex && finalCount < e.results.length) {
+      finalPrefix += e.results[finalCount][0].transcript;
+      finalCount++;
+    }
+    text(finalPrefix + latest, latest);
   };
   r.onerror = (e) => {
     if (!finished) problem = trouble(e.error);

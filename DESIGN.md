@@ -1526,7 +1526,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   drop immediate replacements), resumes a paused engine, and retries speech with neither a start
   event nor `speaking` within 3 s once. Settings' **Hands-free voice** popup changes
   `mobimux.voiceRate` and offers Test voice. `voiceinput.ts` matches yes/always/no/deny, ordinals,
-  labels and exact hands-free exit phrases (`isStopHandsFree`), and shortens permission questions.
+  labels, exact hands-free exit phrases (`isStopHandsFree`), and echo/negation-guarded barge-in
+  commands (`bargeInAction`), and shortens permission questions. `speak.ts` accepts optional
+  `onStart` and `onPiece` hooks so hands-free tracks the current and previous spoken pieces for
+  echo guarding; `speech.ts` supplies both the full transcript and the active `resultIndex`
+  segment (`latest`) so continuous barge-in never re-evaluates older finalized words.
   Read aloud shows a problem as a toast, hands-free in its panel with Talk. Tapping the Hands-free
   microphone button on the session page prompts for confirmation; confirming **Start** enables
   hands-free inside the tap gesture and closes the session page back to the chat.
@@ -1640,7 +1644,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   status produces delayed, rate-limited loss/restoration cues. Free-text options use the spoken
   text, and forms advance while a step remains undone. New dialog signatures notify the controller
   even while state remains `asking`; renderDialog's signature check suppresses redraws, and
-  `handsfreechanges.ts` owns delayed advances.
+  `handsfreechanges.ts` owns delayed advances. While reading aloud (started from `speak`'s
+  `onStart`) or while `state === "working"`, `handsfree.ts` runs best-effort continuous
+  `SpeechRecognition` barge-in (`watchBargeIn`) matching `bargeInAction` against `latest` and the
+  sliding two-piece spoken window: `"stop"` cancels TTS (or interrupts the working agent with
+  `suppressNextRead`) and hands off to `hear()` after a short release pause (`BARGE_HANDOFF_MS` /
+  `AFTER_BARGE_MS`) so Android Chrome's recognizer releases cleanly; `"exit"` closes hands-free;
+  and mic errors or repeated fast-ends during playback degrade silently without disturbing TTS.
+  `conn.onLocked` suspends hands-free cleanly (cancelling speech, recognition, and timers without
+  forgetting the session preference) so the microphone never stays active behind the lock screen.
   A wake lock is held only while active and every timer/listener is removed when the chat closes.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers

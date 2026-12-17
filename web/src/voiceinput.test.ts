@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { asHandsFreePrompt, isStopHandsFree, optionSaid, splitHandsFreePrompt, voiceQuestion } from "./voiceinput.ts";
+import { asHandsFreePrompt, bargeInAction, isStopHandsFree, optionSaid, splitHandsFreePrompt, voiceQuestion } from "./voiceinput.ts";
 import { pronounce } from "./speak.ts";
 
 const options = [
@@ -46,4 +46,37 @@ test("stop hands-free voice commands match exact exit phrases and ignore normal 
   for (const phrase of ["stop", "fix the stop hands-free button", "don't stop hands free yet", "hello"]) {
     assert.equal(isStopHandsFree(phrase), false, phrase);
   }
+});
+
+test("bargeInAction matches stop and exit commands while ignoring speaker echo and negations", () => {
+  // Clean single-word and tail barge-in during playback without echo overlap.
+  assert.equal(bargeInAction("stop", "The migration succeeded cleanly"), "stop");
+  assert.equal(bargeInAction("migration succeeded stop", "The migration succeeded cleanly"), "stop");
+  assert.equal(bargeInAction("stop cleanly", "The migration succeeded cleanly"), "stop");
+  assert.equal(bargeInAction("cancel", "Checking all unit tests"), "stop");
+
+  // Echo guard: ignore a single word when it is part of the currently spoken sentence.
+  assert.equal(bargeInAction("the server will stop", "The server will stop listening"), null);
+  assert.equal(bargeInAction("cancel", "I will cancel the timer"), null);
+
+  // Multi-word commands cut through even when the spoken text contains "stop".
+  assert.equal(bargeInAction("stop talking", "The server will stop listening"), "stop");
+  assert.equal(bargeInAction("be quiet", "The server will stop listening"), "stop");
+  assert.equal(bargeInAction("stop stop", "The server will stop listening"), "stop");
+
+  // Exit hands-free takes precedence over plain stop, including with trailing speaker bleed
+  // and whole-token echo checking ("nonstop hands free" must not suppress "stop hands free").
+  assert.equal(bargeInAction("stop hands free", "The server will stop listening"), "exit");
+  assert.equal(bargeInAction("stop hands free", "nonstop hands free mode"), "exit");
+  assert.equal(bargeInAction("migration succeeded exit hands free", "The migration succeeded"), "exit");
+
+  // Working mode (empty spoken text): explicit stop works, single & multi-word negations and chatter are ignored.
+  assert.equal(bargeInAction("stop", ""), "stop");
+  assert.equal(bargeInAction("abort", ""), "stop");
+  assert.equal(bargeInAction("never mind", ""), "stop");
+  assert.equal(bargeInAction("don't stop", ""), null);
+  assert.equal(bargeInAction("do not cancel", ""), null);
+  assert.equal(bargeInAction("don't stop talking", ""), null);
+  assert.equal(bargeInAction("don't stop hands free", ""), null);
+  assert.equal(bargeInAction("grab some coffee", ""), null);
 });

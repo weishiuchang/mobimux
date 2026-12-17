@@ -1291,6 +1291,16 @@ An aside asks about one reply without steering the main conversation.
     options. **yes**, **always**, **no**, **deny**, option numbers and ordinals, and option labels
     answer by voice. Multi-question forms advance through their questions. Acting on an answer stops
     speech at once.
+  - **Audible barge-in**: while hands-free is reading aloud or waiting for a working agent, it keeps
+    best-effort background listening open for stop phrases (such as **stop**, **cancel**,
+    **be quiet**, **stop talking**, **hold on**, or **abort**) and hands-free exit phrases. Saying
+    a stop phrase during audio playback cuts speech off immediately and opens the microphone for
+    your next prompt; saying one while the agent is working interrupts the agent turn, skips reading
+    the interrupted partial output aloud, and opens the microphone for your next prompt. Single-word
+    stop commands present in the sentence currently being read aloud, and negated phrases such as
+    **don't stop**, are ignored to prevent speaker echo and false triggers (multi-word phrases like
+    **stop talking** or **be quiet** still cut through). If a browser blocks microphone capture
+    while audio is playing, playback continues uninterrupted without error popups.
   - The composer is replaced by a panel with a large status and microphone control, the heard and
     spoken text, **Say again**, **Stop / Cancel**, and **Off** (✕). While active and waiting for
     you, silent pauses automatically rearm listening so you do not have to tap the microphone again

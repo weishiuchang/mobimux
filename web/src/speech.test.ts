@@ -95,4 +95,58 @@ describe("listen", () => {
       assert.equal(doneCount, 1);
     });
   });
+
+  it("reports only the active resultIndex segment as latest in continuous mode", () => {
+    withFakeSpeech(() => {
+      let full = "";
+      let recent = "";
+      const h = listen(
+        (said, latest) => {
+          full = said;
+          recent = latest;
+        },
+        () => {},
+        { once: false },
+      );
+      const r = FakeRecognition.latest!;
+      r.onresult?.({
+        resultIndex: 1,
+        results: [
+          { isFinal: true, 0: { transcript: "old stop echo " } },
+          { isFinal: false, 0: { transcript: "new words" } },
+        ],
+      });
+      assert.equal(full, "old stop echo new words");
+      assert.equal(recent, "new words");
+      h.cancel();
+    });
+  });
+
+  it("latestOnly skips prior finalized segments completely", () => {
+    withFakeSpeech(() => {
+      let seenSaid = "";
+      let seenLatest = "";
+      const h = listen(
+        (said, latest) => {
+          seenSaid = said;
+          seenLatest = latest;
+        },
+        () => {},
+        { once: false, latestOnly: true },
+      );
+      const r = FakeRecognition.latest!;
+      // Index 0 intentionally throws if accessed, proving latestOnly never scans prior segments.
+      const results = {
+        length: 2,
+        get 0(): never {
+          throw new Error("should not read prior results");
+        },
+        1: { isFinal: false, 0: { transcript: "stop" } },
+      };
+      r.onresult?.({ resultIndex: 1, results });
+      assert.equal(seenSaid, "stop");
+      assert.equal(seenLatest, "stop");
+      h.cancel();
+    });
+  });
 });
