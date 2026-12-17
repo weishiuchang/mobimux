@@ -1352,12 +1352,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   reading. 8 bit also reshapes things (square
   corners, outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in
   its own `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
-  `data-holiday` for the week ending on Christmas Day or Halloween, which swaps the 8 bit variables
-  and shows the CSS snow with the local transparent-PNG reindeer, pixel-art Santa sleigh, crescent
-  moon and snowflake button, or the Halloween moon, cat, witch and jack-o'-lantern button; a midnight timer and the page's next
-  return to the foreground keep it current. Decorations sit below translucent app surfaces and take
-  no pointer input. The reindeer and witch are local PNGs with their backgrounds removed; the
-  other decorations are CSS and inline SVG, so no external font or image is fetched.
+  `data-holiday` from 1 through 25 December and throughout October (1–31 October), which swaps the 8 bit variables
+  and shows the CSS snow (two background depths behind `#app`, plus a sparser, slightly faster
+  `pointer-events: none` foreground `.snow-front` layer over the page below the lock screen) with
+  the local transparent-PNG reindeer, pixel-art Santa sleigh, crescent moon and snowflake button,
+  or the Halloween moon, cat, witch and jack-o'-lantern button; a midnight timer and the page's next
+  return to the foreground keep it current. Scene decorations sit below translucent app surfaces
+  (and `.snow-front` above them), taking no pointer input. The reindeer and witch are local PNGs
+  with their backgrounds removed; the other decorations are CSS and inline SVG, so no external font
+  or image is fetched.
 - **Name completion** (`pathcomplete.ts`, [src/complete.rs](src/complete.rs)): each field names its
   `Scope`: `{pane}` (the composer, a new aside's question, an answer's box in `dialog.ts`, View
   file), `{rooted}` (Send a prompt to several agents, a label's instructions, the start sheet's

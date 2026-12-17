@@ -202,7 +202,7 @@
 :root[data-theme="8bit"] .choice.on { box-shadow: var(--bevel), 3px 3px 0 var(--line), 0 0 0 3px var(--butter); }
 
 /* Secret seasonal versions, selected by theme.ts from the device's date. The setting stays
-   "8 bit"; only its colours and the scene behind the page change. */
+   "8 bit"; only its colours and seasonal decorations change. */
 :root[data-theme="8bit"][data-holiday="christmas"] {
   --bg: #a9cfe8;
   --panel: #fffdf4cc;
@@ -266,8 +266,8 @@
 :root[data-theme="8bit"][data-holiday="halloween"] header .subtitle { color: #e9ddff; }
 :root[data-theme="8bit"][data-holiday="halloween"] header .icon:not(.danger) { color: #fff3c4; }
 
-/* Decorations sit behind the page's translucent surfaces and never take a touch. */
-.season-scene, .christmas-cat { display: none; }
+/* Scene decorations sit behind translucent surfaces; .snow-front floats above the page. Neither takes touches. */
+.season-scene, .snow-front, .christmas-cat { display: none; }
 :root[data-theme="8bit"][data-holiday] .season-scene {
   display: block; position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
 }
@@ -339,6 +339,34 @@
   background-position: 10px 0, 50px 40px;
   animation: holiday-snow-near 18s linear infinite;
 }
+/* Fewer, slightly faster foreground flurries drifting above the page (never taking touches).
+   Oversized pseudo-elements animate via compositor-only transform so phone GPUs never repaint. */
+:root[data-theme="8bit"][data-holiday="christmas"] .snow-front {
+  display: block; position: fixed; inset: 0; z-index: 60; overflow: hidden; pointer-events: none;
+  opacity: .9;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .snow-front::before,
+:root[data-theme="8bit"][data-holiday="christmas"] .snow-front::after {
+  content: ""; position: absolute; will-change: transform;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .snow-front::before {
+  inset: -260px 0 0 -260px;
+  background-image:
+    radial-gradient(circle at 50% 50%, #fff 0 3px, rgb(36 76 58 / .3) 3.4px, transparent 3.9px),
+    radial-gradient(circle at calc(50% + 2px) calc(50% + 3px), rgb(20 46 34 / .28) 0 2.8px, transparent 4.6px);
+  background-size: 260px 260px;
+  background-position: 30px 20px;
+  animation: holiday-snow-front-a 20s linear infinite;
+}
+:root[data-theme="8bit"][data-holiday="christmas"] .snow-front::after {
+  inset: -210px 0 0 -210px;
+  background-image:
+    radial-gradient(circle at 50% 50%, #fff 0 2.2px, rgb(36 76 58 / .24) 2.6px, transparent 3.1px),
+    radial-gradient(circle at calc(50% + 1.5px) calc(50% + 2.5px), rgb(20 46 34 / .24) 0 2px, transparent 3.6px);
+  background-size: 210px 210px;
+  background-position: 140px 110px;
+  animation: holiday-snow-front-b 20s linear infinite;
+}
 :root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon {
   display: block; position: absolute; top: 66px; right: 10px; width: 150px; height: 150px;
 }
@@ -393,6 +421,12 @@
 @keyframes holiday-snow-near {
   to { background-position: 160px 150px, 160px 150px; }
 }
+@keyframes holiday-snow-front-a {
+  to { transform: translate3d(260px, 260px, 0); }
+}
+@keyframes holiday-snow-front-b {
+  to { transform: translate3d(210px, 210px, 0); }
+}
 @keyframes holiday-cloud {
   to { transform: translateX(7px); }
 }
@@ -402,5 +436,7 @@
   :root[data-theme="8bit"] .state.asking,
   :root[data-theme="8bit"][data-holiday="christmas"] .snow,
   :root[data-theme="8bit"][data-holiday="christmas"] .snow::before,
+  :root[data-theme="8bit"][data-holiday="christmas"] .snow-front::before,
+  :root[data-theme="8bit"][data-holiday="christmas"] .snow-front::after,
   :root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon .cloud-front { animation: none; }
 }

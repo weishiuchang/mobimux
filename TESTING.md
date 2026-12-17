@@ -982,17 +982,20 @@ second card; `/settings` is a panel and adds
   reading text stays in the system face. No external font or image is fetched.
 - Seasonal 8 bit: `holiday.test.ts` covers the exact local-date boundaries. In a phone-sized
   browser with the date set in each window, 8 bit keeps its name and shows the Christmas palette
-  and drifting snow at two depths with the supplied reindeer picture, its colours and detail unchanged and its
-  background removed, in the bottom left corner, above the suggestion row and message box in a
-  chat, an 8-bit pixel-art Santa-on-a-sleigh silhouette where the Halloween witch rides, a
-  pixelated white crescent moon where Halloween's full moon hangs and a pixel-art snowflake
-  prompt submit button, or the Halloween dusk palette, pixelated full moon with clouds crossing it
-  and an 8-bit pixel-art cat in a witch's hat in the same spot. The supplied pixel-art
+  and drifting snow at two background depths plus a sparser, slightly faster foreground snow layer
+  over the page (never taking touches) with the supplied reindeer picture, its colours and detail
+  unchanged and its background removed, in the bottom left corner, above the suggestion row and
+  message box in a chat, an 8-bit pixel-art Santa-on-a-sleigh silhouette where the Halloween witch
+  rides, a pixelated white crescent moon where Halloween's full moon hangs and a pixel-art
+  snowflake prompt submit button, or the Halloween dusk palette, pixelated full moon with clouds
+  crossing it and an 8-bit pixel-art cat in a witch's hat in the same spot. The supplied pixel-art
   witch-on-a-broom picture, the broom's tip toward the moon, sits a quarter of the chat's width
-  from the left and a third of its height from the top; the prompt submit button is an 8-bit jack-o'-lantern with a stem and leaf. Only the active holiday's decorations appear: no Halloween witch,
-  cat, moon or pumpkin in Christmas, and no Christmas character, sleigh or snowflake in Halloween.
-  Other themes and dates outside the windows show no decorations. The scene stays behind the
-  controls and takes no touch, and reduced motion stills the snow and clouds. Text fields,
+  from the left and a third of its height from the top; the prompt submit button is an 8-bit
+  jack-o'-lantern with a stem and leaf. Only the active holiday's decorations appear: no Halloween
+  witch, cat, moon or pumpkin in Christmas, and no Christmas character, sleigh, snow or snowflake
+  in Halloween. Other themes and dates outside the windows show no decorations. Background scene
+  decorations stay behind the controls and foreground snow stays non-interactive (`pointer-events:
+  none`), and reduced motion stills all snow layers and clouds. Text fields,
   including the project-folder field, keep a light background and readable text in both seasonal
   palettes. A page left open across a window boundary changes on the next local midnight, or when
   it returns to the foreground.

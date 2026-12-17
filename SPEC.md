@@ -1462,13 +1462,14 @@ has a current one-line summary and **›**.
   with white, pink and butter specks, white boxes, prompts in text-message green, a periwinkle
   header over a pastel rainbow, butter-yellow buttons, mint, peach and lilac labels, square corners
   and chunky soft-navy outlines with hard shadows, bevelled buttons that press in, coloured blocks
-  for "working"; text stays large, dark navy and plain). During the week ending on Christmas Day
-  (19–25 December, local time) it quietly becomes a red, green and gold Christmas theme, with
-  light snow drifting down behind the page at two depths and the supplied reindeer picture, unchanged apart from its
+  for "working"; text stays large, dark navy and plain). From 1 through 25 December (local time)
+  it quietly becomes a red, green and gold Christmas theme, with
+  light snow drifting down behind the page at two depths plus a sparser, slightly faster snow layer
+  with a soft drop shadow drifting over the page, and the supplied reindeer picture, unchanged apart from its
   removed background, in the bottom left corner, above the message box and suggestions in a chat.
   An 8-bit pixel-art silhouette of Santa on a sleigh sits where the Halloween witch rides, a
   pixelated white crescent moon hangs where Halloween's full moon does, and the chat's prompt
-  submit button is a pixel-art snowflake. During the week ending on Halloween (25–31 October,
+  submit button is a pixel-art snowflake. Throughout October (1–31 October,
   local time) it becomes a purple and orange dusk theme, with a pixelated full moon crossed by
   clouds and an 8-bit pixel-art cat in a witch's hat in the bottom left corner, above the message
   box and suggestions in a chat. The supplied pixel-art picture of a witch riding a broom, its tip
