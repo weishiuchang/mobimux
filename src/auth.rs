@@ -290,6 +290,20 @@ impl Auth {
         }
     }
 
+    /// Marks `device` as unlocked in unit tests without running a WebAuthn ceremony.
+    #[cfg(test)]
+    pub(crate) fn unlock_for_test(&self, device: &str) {
+        let t = now();
+        let mut data = lock(&self.data);
+        data.device_logins.retain(|l| l.device != device);
+        data.device_logins.push(Login {
+            device: device.to_string(),
+            key: "test-key".to_string(),
+            verified: t,
+            last_seen: t,
+        });
+    }
+
     /// A page of this device came into sight.
     pub fn connected(&self, device: &str) {
         *lock(&self.sockets).entry(device.to_string()).or_default() += 1;

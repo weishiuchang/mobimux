@@ -161,7 +161,7 @@ the old one.
   way with an ellipsis. Raising the browser's default font size scales the pages too, while chat
   keeps its own size. Lock sits immediately right of Reset in Settings, is off by default and is
   remembered on the device: on, A− / A+, Reset, page and chat pinches, zoom-box and full-screen
-  pinch/double-tap, and terminal pinch/font scaling do nothing, and the Settings/Chat card
+  pinch/double-tap, and terminal pinch/font scaling do nothing, and the Settings/Quick controls
   controls are disabled; scrolling, one-finger panning and automatic fitting still work; the Lock
   button itself unlocks. Browser/OS font and zoom settings are not changed.
 - Start sheet models, on a test server on a private tmux socket whose `PATH` starts with a
@@ -207,6 +207,43 @@ the old one.
   Typing sends no search request.
 - Text search: `textsearch.test.ts` covers empty queries and case-insensitive terms across the
   name, creation date and preview text.
+- Past sessions, with hand-written pi and Claude transcripts under scratch config homes: Search
+  has no **Past** button, filters live cards client-side, and never sends a server request while
+  typing or pressing Enter. When **Past sessions** is collapsed, typing in Search filters live
+  cards only. Expanding **▸ Past sessions (30d)** sends one `past_sessions` request, shows a
+  subtle loading spinner while transcripts load, excludes sessions already live above, and
+  displays each conversation's remembered tmux name (when known), title (including pi
+  `session_info` names and Claude custom/AI titles), agent, time, and folder. While expanded,
+  Search also filters only the rendered past cards client-side within the currently loaded scope;
+  **Show all (slower)** loads older transcripts (`all`), updates the scope to **(all)**, and
+  client-side Search immediately filters across the full loaded list. Tapping a row or swiping
+  right (**Resume**) prompts for confirmation and resumes into its original folder (reusing its
+  remembered tmux name or transcript title when free, or opening the existing session if it became
+  live); swiping left (**Delete**) prompts before permanently deleting the transcript. Unit tests
+  cover plugin session summaries (including pi `session_info` set/clear), cutoff skipping and full
+  scans, resume args, incremental appends, tool-result exclusion, equal-size and larger atomic
+  replacements, oversized newline-less line resynchronization, and symlink-safe discovery and
+  deletion (both symlinked files and symlinked group folders). `restore` tests canonical
+  symlink/live matching, deduped newest-first non-live listing, title fallback naming, opening an
+  already-live session on resume, live/resuming deletion refusal, and resume-registry cleanup;
+  `server` tests that locking aborts in-flight unlocked background tasks and delivers no late
+  replies.
+- Recovery, with a mobimux on a private tmux socket and invented sessions: create two windows,
+  splits, an agent with a hand-written transcript, an ordinary shell, an aside and a follow-up
+  reviewer. The first non-empty topology writes `snapshots.json` after five quiet seconds; further
+  snapshots save at most once an hour and only when the topology changed, keeping only the 20 most
+  recent, and an empty scan leaves the last useful snapshot intact. Kill only this private test
+  server and invoke Settings → Session recovery or the home banner. Choosing a snapshot from the
+  list shows its sessions without a date/time picker or redundant name header; asides do not
+  appear, reviewers start unchecked, live transcripts say Already running, and collisions offer an
+  editable `<name>-restored`. **Recover selected** prompts for confirmation before restoring.
+  Restore recreates every window/split and exact layout, applies
+  labels/pins/archive/follow-up metadata, resumes verified agents in their original folders, and
+  starts plain shells (never the old commands) in other panes. A transcript already live inside or
+  outside tmux opens/skips rather than duplicates. Opening an agent goes to chat and a plain shell
+  to terminal. Unit tests cover hourly gating, unchanged-layout skipping, the 20-snapshot cap,
+  empty scan preservation, release of registered resumes on every failed recovery, and usage resume
+  validation.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
@@ -379,6 +416,38 @@ the old one.
 - A session mobimux did not start: after mobimux stops viewing it, its options are as they were
   and tmux sizes it again.
 
+## Usage limits and idle re-prompting
+
+- Usage-limit detection, with made-up screens and structured errors only: Claude's 5-hour,
+  weekly, Opus/extra-usage and raw `usage limit reached|<epoch>` messages yield only explicit
+  matches; ordinary prose about a limit yields none. IANA-zone reset times and retry-after are
+  checked. pi's 429/`rate_limit_error` reads nested reset/retry-after or generic backoff, while
+  401/403, invalid keys and insufficient quota without reset never match. Transcript-tail integration
+  tests preserve raw nested reset data while formatting display text.
+- Usage schedules, with a stand-in on a private tmux socket: a known reset writes its due time
+  two minutes later, generic retries use two minutes/five minutes/one hour and stop after three.
+  The 0600 schedule survives a mobimux restart, with no write on an unchanged scan. Queued prompts
+  and follow-ups stay held. Before continuing, an identity/transcript/progress change, a working
+  state, a closed pane, a browser prompt, or a changed screen-only terminal turn cancels rather
+  than sending. A recognized dialog's dismiss keys run before one exact-once `continue`; the screen
+  remaining unchanged cannot arm the same completed sequence again. Cancel and Resume now share
+  those guards, and home/chat countdowns update without rebuilding the touched row.
+  `usage::timed_reset_is_persisted_and_progress_reopens_the_turn` covers due-time persistence and
+  progress, the generic lifecycle test keeps two-minute/five-minute/one-hour attempts through three
+  automatic failures and rejects a later user turn, and the queue test proves queue retention.
+- Idle re-prompting, with short stand-in delays on a private tmux socket: new global defaults are
+  off/60 seconds/`continue`/three/no-tools-stop. The Settings popup saves each field. A session's
+  Settings and home row menu change its tmux-local config and show a tappable ≠ default reset.
+  Only work followed by uninterrupted configured idleness fires; startup/already-idle toggles,
+  questions, failures/interruption, queues, usage waits, asides, reviewers and outside-tmux
+  agents do not fire. A follow-up starts first, and idle prompting waits for it. Consecutive
+  attempts stop at the configured maximum, a no-tools reply stops when configured, and the next
+  user prompt resets both. The home/chat indicator shows countdown/count and Off.
+  `idleconfig.test.ts` covers independent overrides; engine tests cover startup, arming and the
+  no-tools circuit breaker, fresh ledger sequences across two user-reset cycles, and a stable
+  absolute deadline across scans. The frontend decrements that deadline locally without a tree
+  redraw every second. No real paid prompt is needed for these checks.
+
 ## Chat
 
 - Jumps, with four prompts in a stand-in's chat: at the bottom, ⇈ and ↑ show at the top right, ⇈
@@ -399,11 +468,27 @@ the old one.
   (1 s, .5 to .1, or .6 to .8 in the dark, contrast and LCARS themes) until the view reaches the
   bottom or ↓ is tapped; the arrow stays readable against the fill in every theme. A reply that
   arrived while at the bottom does not fill or pulse it when scrolling up afterwards.
-- Hands-free, with stand-in speech (an init script replacing `SpeechRecognition` with one that
-  hears queued phrases, and `speechSynthesis.speak` with a recorder): the session page's switch
-  shows the bar; it hears and sends a prompt, reads the reply aloud, then, hearing nothing, offers
-  Talk; ✕ turns it off. On the asking stand-in Claude it reads the question with its numbered
-  answers, and a spoken "yes" answers 1.
+- Hands-free, with stand-in speech: tapping the session page's Quick controls microphone button
+  prompts for confirmation, and confirming **Start** enables hands-free and returns straight to the
+  chat (with the large panel replacing the composer). It hears and sends a prompt prefixed for brief
+  spoken replies (rendered in chat with a **Hands-free** mark and stripped on copy/edit), speaks the
+  cleaned reply at turn end, then listens again. Saying an exact exit phrase ("stop hands free",
+  "turn off hands free", "exit hands free", "hands free off") speaks "Hands-free off" and closes
+  the panel without sending to the agent; closing hands-free restores the composer at its normal
+  full height. Say again repeats the last spoken text, Stop/Cancel stops current speech or work, ✕
+  turns it off, and silent pauses automatically rearm listening without requiring another tap
+  (pausing with Talk only after explicit Stop/mute, errors, or repeated rapid browser refusals).
+  Reloading with the session flag on restores the panel silently until its first tap. Only a
+  visible tab speaks, and returning speaks only the current question or latest reply. A connection
+  loss longer than four seconds and its restoration are announced at most every 30 seconds.
+  Settings → Hands-free voice changes speed and Test voice uses it. The ordinary composer mic still
+  dictates without sending until Send. On the asking stand-in, "yes", "always", "deny", "no",
+  "option two", ordinals and option labels answer the matching choice; multiple-question forms
+  advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
+  permission speech, prompt prefix round-tripping, exact stop phrases and pronunciation cleanup;
+  `handsfreechanges.test.ts` covers consecutive `asking` dialogs and silence rearming/rapid-refusal
+  cutoff; `speech.test.ts` verifies that `cancel()` (used when tapping Send while dictating)
+  ignores late final recognition results instead of repopulating the cleared composer.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
   server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
   checks those fields and that the start URL and icons survive.
@@ -469,7 +554,8 @@ the old one.
 - A failed request (a made-up rate-limit entry appended to a stand-in pi's session file): a red box
   with the readable reason in chat, in dark and light themes; "Error: …" on the home page; the turn
   says it stopped by an error.
-- The session page's Chat card: text size (A+ grows the chat's text and every other page's); What to show follows the
+- The session page's Quick controls: text size (A+ grows the chat's text and every other page's).
+  The What to show popup follows the
   defaults (thinking and footer shown, tool calls and notes hidden; with notes off, a pi
   extension's note is not in the chat and Find does not match it). Turning tool calls on there
   shows them at once, marks that switch "≠ default", and says the session has its own settings,
@@ -484,17 +570,24 @@ the old one.
   stand-in (Clear asks first, and Cancel types nothing); renaming from the title changes the chat's
   title and the tree's.
 - Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
-  and ⚙ does too; its cards come in order (Project folder, Chat, Actions, Asides, Labels and
-  instructions), with no Stats card. Project folder is the same value as Follow-ups and the chat
+  and ⚙ does too. Project folder, Quick controls (Hands-free and text size) and Actions stay
+  inline and first, with no Stats card. The popup rows then appear in order: Asides, What to show,
+  Notifications, Follow-ups, Idle re-prompting, Labels & instructions. Their one-line summaries
+  update with the session: aside count/unread badge, What to show and Notifications ≠ default
+  marks, follow-up choices, idle on/off, and label/instruction counts. Each › opens its own sheet
+  and Back returns to the session page; closing the long-press New aside mode menu returns to
+  Asides first, not directly to chat. Opening and closing a nested Follow-ups editor also leaves
+  its parent sheet and Session page open. A shell still has only its existing single compact sheet.
+  Project folder is the same value as Follow-ups and the chat
   title's session sheet, with the shared explanation; clearing it switches off the session's
   reviewers and actions. Every action has an icon, left-aligned with its name, Find first and
   Reload harness just before Clear session, and neither Pin nor Compact is among them; Reload
   harness asks first,
-  then queues `/reload` (a dashed queued bubble while the stand-in works, typed once it stops);
-  Asides says none yet, and **+ New** opens a new aside about the latest reply; Labels and
-  instructions shows the label with its instructions, Edit label opens the editor, and its button
-  fills the message box; Share the conversation is there, and the chat's header has no share
-  button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+  then queues `/reload` (a dashed queued bubble while the stand-in works, typed once it stops).
+  Asides starts with none, and its popup's **+ New** opens a new aside about the latest reply;
+  Labels & instructions shows the label with its instructions, Edit label opens the editor, and
+  its button fills the message box; Share the conversation is there, and the chat's header has no
+  share button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
 - Context and tokens (412 × 915), after two turns with growing context and costs are appended to
   the stand-in pi garden's conversation: "101k of 1M tokens" and "Room for about 39 more turns like
   the last"; Latest turn "1m 20s", 2 requests, context "+23k" over "78k → 101k", sent "192k" over
@@ -545,9 +638,9 @@ the old one.
   phone profile: typing 20 lines keeps the last line visible, a programmatic value update (as
   speech makes) shows the end, scrolling the box up leaves it there, and typing in the middle keeps
   the caret in view without jumping to the bottom.
-- Saved prompts, on a test server: a fresh list is the defaults in order; a list saved before a
-  new default was added gains it after a restart, with `/compact` before `/model` among the
-  defaults; the user's own prompts come first, kept once however many times they are saved;
+- Saved prompts, on a test server: a fresh list is the defaults in order, beginning `continue`,
+  `yes`, `no`, `run the tests`, and with `/compact` before `/model`; a list saved before a new
+  default was added gains it after a restart; the user's own prompts come first, kept once however many times they are saved;
   defaults have no ✕, each default has its own on/off switch (on at first), and switching one off
   removes it from the merged list on this device and after a restart until it is switched on;
   adding a 13th of the user's own is refused while the defaults are not counted. Unit test: own
@@ -612,7 +705,13 @@ the old one.
   complete the same way, while a command-like `/comp` lists nothing.
 - Attach two files from the picker and paste a screenshot; they stay in IndexedDB with the draft
   after leaving the chat, with no upload before sending, and arrive in one prompt on a stand-in,
-  saved privately; the sent prompt shows its files; a long press puts it back in the composer with
+  saved privately. An EXIF-bearing JPEG, PNG and WebP is decoded and re-encoded before IndexedDB,
+  with orientation baked in and no EXIF/GPS/XMP/IPTC/MakerNotes bytes left; an animated GIF keeps
+  every frame. PWA Share follows the same addFiles path. An undecodable HEIC/HEIF/DNG/TIFF/RAW/AVIF
+  image warns that location data may remain: Cancel drops it and only Attach without stripping keeps
+  it. A draft saved without a stripped mark is processed before upload too. `imagemeta.test.ts`
+  covers MIME/extension recognition and animated GIF detection. The sent prompt shows its files; a
+  long press puts it back in the composer with
   them. Sending uploads them; removing a draft file deletes its IndexedDB record. An upload from
   another origin, or with none, is refused.
 - Prompts and quick actions, on a test server with a stand-in Claude Code that shows a permission
@@ -668,8 +767,8 @@ second card; `/settings` is a panel and adds
   sends typed text (and replaces text given before), checkboxes turn on and off (also with the
   cursor left in the text box), **Next ›** moves on, and the review's **Submit answers** ends with
   the answers Claude Code records (`toolUseResult.answers`). No notification buttons for a form. The
-  plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap sends one to the
-  agent, they hide while typing, a long press fills the composer; removing and adding one in
+  plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap fills the composer
+  without sending, and they hide while typing; removing and adding one in
   Settings changes the chips. Read aloud speaks a reply with its table named and stops on a second
   tap. With a stand-in speech engine (an init script): one that drops what is queued within 100 ms
   of a cancel still reads a reply read again straight after stopping; one that never starts is tried
@@ -695,43 +794,47 @@ second card; `/settings` is a panel and adds
   the submit check once) and the next waits out the 15 s, and another agent there holds it. Live:
   two prompts queued for a working stand-in are in `queues.json`, and after the test server
   restarts the chat shows both, not held.
-- Suggested prompts, on a test server with a stand-in pi that logs each suggestion run (its
-  command line, folder and stdin) and answers with four lines, one a saved prompt: Settings shows
-  the switch on with its warning, and the ⚙ both default commands, whose editor completes
-  self-named paths; the idle agent's chat shows 3 suggestions first in the row, the saved one
-  left out; the run had pi's default flags, the
-  receipt's `smallModel`, and `-e` with the stand-in's extension folder for `{provider_args}` (the
-  stand-in names that folder in `pi list` and lists the conversation's provider for
-  `--list-models` only with that `-e`; with the provider listed without it, nothing), ran in the
-  state folder's `suggest`, and got the turn and the saved
-  prompts on stdin, not in its arguments; a tap fills the composer, hides the chips and sends
-  nothing; emptying the composer brings them back; reopening the chat runs nothing; a changed
-  command (with a quoted argument and `{model}`) runs as written for the next turn, with no
-  chips while the agent works; Reset to default restores it; switched off, no chips and the
-  saved prompts stay. Checked once for real with tiny prompts: both default command lines answer
-  in about 2 s and save no session (Claude Code makes an empty `memory` folder for the suggestion
-  folder, once); with a pi provider that an installed package adds, the receipt's `smallModel` is
-  a priced model of it, and the lookup finds that package (well under 1 s, then remembered).
-  Unit tests: command lines split like a shell's, quotes and escapes, errors; the defaults hold
-  their flags, `{provider_args}` an argument of its own; placeholders filled, `{provider_args}`
-  expanded to none or several arguments and refused inside one; `pi list` package folders and
-  `--list-models` providers read; suggestions read from an answer (list marks, quotes, repeats,
-  saved prompts, at most 3); the last turn counts only when it ended in a reply.
+- Suggested prompts, on a test server with a stand-in pi RPC script: Settings → Suggested prompts
+  shows the switch on with its warning and the Number of suggestions (1–10, default 3) input; the
+  idle agent's chat shows the requested number of suggestions first in the row, saved ones left out;
+  the second turn reuses the same warm `pi --mode rpc` PID via `new_session` + `set_model` +
+  `set_thinking_level`; a tap fills the composer, hides the chips and sends nothing; emptying the
+  composer brings them back; reopening the chat runs nothing; changing the count persists and
+  fetches the new number of suggestions; switched off, no chips and the saved prompts stay.
+  Unit tests: every registered plugin provides a structured `headless_command` and `aside_session`;
+  `pi list` package folders and `--list-models` providers read; warm RPC worker reuse across turns
+  (`new_session` + `set_model` + `set_thinking_level` on the same PID), small-model 404 fallback +
+  caching, non-JSON stdout noise immunity, dialog auto-cancel, and shutdown cleanup; suggestion
+  count validation and persistence (1–10, default 3); suggestions read from an answer up to the
+  configured count (list marks, quotes, repeats, saved prompts); the last turn counts only when it
+  ended in a reply.
 - Restart mobimux mid-turn and drop the network mid-turn: nothing lost, nothing sent twice, agents
   unaffected.
 
 ## Asides
 
-- Asides (on a stand-in agent, to avoid cost): open a new thread from a reply, ask, see it answer
-  quoting that reply, reopen it from the reply's icon, go back and find its chip under the reply,
-  get an unread reply while away, send its last answer to the main composer. With a reply long
-  enough to make the question over 1,000 characters, the stand-in still starts: its logged argv
-  holds no prompt, and the question arrives pasted into the pane. Ending the main session ends
-  its aside; ending the aside leaves the main session running. On the home page, swiping an
-  aside's row left shows End, which becomes Confirm on the first tap and removes the aside on the
-  second while the main session keeps running; a long press offers Open aside and Delete aside,
-  which also becomes Confirm before it acts.
-- An aside's end button is a red ✕.
+- Asides (with stand-in JSONL and headless agents, to avoid cost): a tap opens the latest aside,
+  or New Aside with This turn only selected. Long-press the reply icon and Session Asides + New to
+  choose all three modes; the composer selector changes mode before sending. Turn-only starts an
+  ephemeral read-only subprocess with the parent's provider/model and no resume/fork argument, and
+  no tmux session. Its first prompt contains the whole prompt and every assistant reply in that
+  turn with no truncation, plus compact tool calls/results and the question, delivered over stdin
+  JSONL (never argv). Summarize shows Summarizing the conversation…, records a small-model
+  full-conversation summary (goal, decisions, files, current state), then shows Starting the
+  aside… and starts the same fresh read-only aside; a summary failure creates none. Full
+  conversation copy forks from the parent transcript into a private scratch folder (deleted on
+  close) or uses `--no-session-persistence`. All three attach to the same parent transcript, reply
+  event and question, so chips/unread/ending work identically. Unit tests in
+  `src/agents/pi/aside.rs`, `src/agents/claude/aside.rs`, and `src/connectors/aside.rs` cover
+  command flags, streaming thinking deltas, O(1) incremental appends, prompt/steer/interrupt/model
+  encoding, auto-cancel/deny of unexpected dialogs, unread seen-marking, subprocess shutdown, and
+  scratch cleanup; `actions.rs` tests complete-turn and tool-summary seeds.
+- With a turn long enough to make the question over 1,000 characters, the stand-in still starts:
+  no prompt text appears in argv, and everything arrives on stdin JSONL. Reopen an aside from the
+  reply, get an unread reply while away, and send its answer to the main composer. Ending the main
+  session ends its aside; ending the aside leaves the main session running and deletes its scratch
+  folder. On the home page, swiping an aside's row left shows End, then Confirm removes only that
+  aside; a long press offers Open aside and Delete aside. An aside's end button is a red ✕.
 
 ## Files
 
@@ -847,16 +950,24 @@ second card; `/settings` is a panel and adds
 
 ## Settings, status and updates
 
-- Settings: each theme (System, Dark, Light, High contrast, LCARS, 8 bit), chosen on one device and
-  not changing another's, text size reset (both sample lines follow), What chats show's defaults
-  (changed and kept after a reload; in a chat that
-  follows them, the change shows), the
-  install button; About shows the author, the server's version (as its hello names it) and the
-  project address with Copy and Open, and no status or addresses buttons; the mobimux sheet keeps
-  the servers and this server's address, without the project's. Search filters individual
-  controls: a word in a reviewer's prompt leaves that reviewer under Follow-ups and hides
-  unrelated controls and cards; a label/hint/value matches its own control; clearing restores
-  every setting; no search request reaches the server. Status page figures; connected, no
+- Settings: Search settings, Theme, Text size and Notifications stay inline. Chat & prompts holds
+  What chats show, Hands-free voice, Saved prompts and Suggested prompts; Automation holds Stuck &
+  loop detection, Follow-ups and Idle re-prompting; System & security holds Session recovery,
+  Passkey lock and About. Every row has a current one-line summary and ›, opens its own sheet, and
+  returns to Settings on Back. Each theme (System, Dark, Light, High contrast, LCARS, 8 bit),
+  chosen on one device and not changing another's, text size reset (both sample lines follow), and
+  What chats show's defaults changed and kept after a reload are exercised in those positions.
+  About shows the author, the server's version (as its hello names it) and the project address with
+  Copy and Open, and no status or addresses buttons; the mobimux sheet keeps the servers and this
+  server's address, without the project's. Search filters inline controls and indexes everything
+  inside the detached popups: a distinctive word in a reviewer's prompt leaves only the Follow-ups
+  row with an Inside hint naming that reviewer; saved prompts, idle values, suggestion count,
+  reviewer/action options, voice/speed, passkey rules and About's version also match without
+  opening their sheets. A label, hint or current value matches its setting; unrelated rows and
+  cards hide; tapping the hinted row opens the matching popup (Suggested prompts shows both its
+  switch and Number of suggestions); clearing restores every setting;
+  no search request reaches the server. `settingssearch.test.ts` covers inner prompt matching and
+  concise parent hints. Status page figures; connected, no
   Open Tailscale button and, without a tailnet login (a direct connection), no Tailnet login line;
   and the page opening with the server unreachable, with Open Tailscale and Try again now.
 - Accent, warning and danger fills, in every theme: the update bar, primary and start buttons,
@@ -918,10 +1029,14 @@ second card; `/settings` is a panel and adds
 ## Notifications
 
 - Notifications, end to end through the real push service (headless Chrome, with its background
-  networking on so it keeps its push connection): turn on, test message, a stand-in agent's reply
-  arriving when it stops, switches saved, opening the chat clears it, turning off forgets the phone.
-  Unit test: every kind of note is sent at high urgency, so a dozing phone is asked to deliver it
-  at once.
+  networking on so it keeps its push connection): on a fresh unlocked device with permission granted,
+  notifications subscribe automatically with `asking`, `stopped`, `bell`, and `followups` on and
+  `replies` off; with permission at `default`, the first user tap requests permission once and
+  dismissal/denial stops automatic retries; test message, a stand-in agent's reply arriving when it
+  stops, switches saved, opening the chat clears it, turning off forgets the phone and persists
+  opt-out across reload. Unit tests: `push.rs` verifies `Prefs::default()` enables every kind except
+  `Reply` and every kind is sent at high urgency; `notifydefaults.test.ts` covers `DEFAULT_PREFS`
+  and every `autoEnableAction` branch.
 - The home page's bell, through the real push service (an on-disk profile: Chrome refuses push in
   incognito-like contexts): off, dimmed and struck through at first; a tap subscribes
   ("Notifications on for this device") and fills the bell green; a tap pauses (dimmed, struck

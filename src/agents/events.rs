@@ -63,6 +63,9 @@ pub enum Ev {
     /// stopped there.
     Error {
         text: String,
+        /// The agent's unformatted error, for structured status and reset fields.
+        #[serde(skip)]
+        raw: Option<String>,
     },
 }
 

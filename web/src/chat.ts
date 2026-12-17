@@ -6,11 +6,13 @@ import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
 import { deleteFile, getFile, putFile } from "./filestore";
+import { isImageFile, stripImageMetadata } from "./imagemeta";
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
+import { splitHandsFreePrompt } from "./voiceinput";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
 import { changeAgentModel, modelLabel } from "./modelaction";
-import { clearNotifications, PREF_ROWS, subscription, unsupported } from "./notifications";
+import { clearNotifications, onSubscriptionChange, PREF_ROWS, prefsSummary, subscription, unsupported } from "./notifications";
 import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
 import {
   sessionFollowups,
@@ -18,7 +20,7 @@ import {
   syncSessionFollowups,
   updateSessionFollowups,
 } from "./sessionstate";
-import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf } from "./chatview";
+import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf, viewSummary } from "./chatview";
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
@@ -33,6 +35,8 @@ import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queue
 import { compact, fullness, showUsage } from "./usage";
 import { handsFree } from "./handsfree";
 import { takeShared } from "./share";
+import { chooseAsideMode, type AsideMode } from "./asidemode";
+import { automationBanner, refreshAutomation } from "./idle";
 import { captureFocal, type FocalAnchor, keepFocal, zoomBox } from "./zoom";
 import { zoomControl, zoomLocked } from "./zoomlock";
 
@@ -628,12 +632,34 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const downJumps = h("div", { class: "jumps down" }, toBubble, toBottom);
   const dialogBox = h("div", { class: "dialog", hidden: true });
   const alertBox = h("div", { class: "alert-box", hidden: true });
+  const automationBox = h("div", { class: "automation-box", hidden: true });
   const panelBox = h("div", { class: "panel-card", hidden: true });
   const input = h("textarea", { rows: 1, enterkeyhint: "enter" });
   const sendBtn = h("button", { class: "send", title: "Send (hold to queue)", "aria-label": "Send (hold to queue)", onclick: () => void send() }, "➤");
   onLongPress(sendBtn, () => sendChoice());
   const picker = h("input", { type: "file", multiple: true, hidden: true });
-  const attachBtn = h("button", { class: "attach", title: "Attach a file or photo", "aria-label": "Attach a file or photo", onclick: () => picker.click() }, clipIcon());
+  const photoPicker = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true });
+  const cameraPicker = h("input", { type: "file", accept: "image/*", capture: "environment", hidden: true });
+  function openAttachMenu() {
+    if (!matchMedia("(pointer: coarse)").matches) {
+      picker.click();
+      return;
+    }
+    const item = (label: string, target: HTMLInputElement) =>
+      h("button", {
+        class: "menu-item",
+        onclick: () => {
+          // Open the native picker synchronously inside the tap gesture before popstate closes the sheet.
+          void close();
+          target.click();
+        },
+      }, label);
+    const close = openSheet(
+      h("h2", null, "Attach"),
+      h("div", { class: "menu" }, item("Photos", photoPicker), item("Camera", cameraPicker), item("Files", picker)),
+    );
+  }
+  const attachBtn = h("button", { class: "attach", title: "Attach a file or photo", "aria-label": "Attach a file or photo", onclick: () => openAttachMenu() }, clipIcon());
   const filesBox = h("div", { class: "attachments", hidden: true });
   const editBar = h("div", { class: "edit-bar", hidden: true });
   const quickBox = h("div", { class: "quick-prompts", hidden: true, role: "toolbar", "aria-label": "Saved prompts" });
@@ -650,22 +676,39 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     ? h("div", { class: "composer note" }, "Subagent conversation · ", h("a", { href: `#/chat/${pane}` }, "back to the agent"))
     : outside
     ? h("div", { class: "composer note" }, "View only: another application runs this agent, outside tmux")
-    : h("div", { class: "composer" }, attachBtn, picker, clearable(input), micBtn, sendBtn);
-  // Hands-free: replies read aloud, then the user's answer heard and sent.
+    : h("div", { class: "composer" }, attachBtn, picker, photoPicker, cameraPicker, clearable(input), micBtn, sendBtn);
+  // Ordinary dictation stays in the composer. Zero-tap hands-free replaces it while enabled.
   const hands = handsFree({
+    storageKey: `mobimux.handsfree.${pane}`,
+    replaceComposer: (on) => {
+      composer.hidden = on;
+      if (!on) requestAnimationFrame(grow);
+    },
     state: () => ({ state: meta?.state ?? "idle", dialog: meta?.dialog ?? null }),
-    lastReply: () => lastAgentBubble()?.querySelector<HTMLElement>(".md") ?? null,
+    lastReply: () => {
+      const r = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
+      const md = r?.el.querySelector<HTMLElement>(".md");
+      return r && md ? speakable(md) : null;
+    },
     reading: () => reading !== null,
     send: (text) => {
-      input.value = text;
-      setDraft(pane, text);
-      void send();
+      conn.prompt(pane, text, sentAfter());
+      requestAnimationFrame(scrollToBottom);
     },
-    answer: (n) => {
+    answer: (n, text) => {
       const d = meta?.dialog;
       if (!d) return;
       for (const b of dialogBox.querySelectorAll("button")) b.disabled = true;
-      conn.send({ t: "answer", pane, n, sig: d.sig });
+      conn.send({ t: "answer", pane, n, sig: d.sig, text });
+    },
+    nextQuestion: () => {
+      const d = meta?.dialog;
+      if (d?.nav) conn.send({ t: "dialog_move", pane, sig: d.sig, back: false });
+    },
+    stop: () => {
+      const d = meta?.dialog;
+      if (d) conn.send({ t: "dialog_close", pane, sig: d.sig });
+      else if (meta?.state === "working") conn.send({ t: "interrupt", pane });
     },
   });
   const completion = readOnly
@@ -674,7 +717,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         grow();
         setDraft(pane, input.value);
       });
-  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
+  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, automationBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
   applyView();
 
   const scrollerOf = () => scroller;
@@ -992,12 +1035,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * would be. */
   let lastPrinted: HTMLElement | null = null;
 
-  /** In an aside: whether its own first question has been shown; turns before it were copied
-   * from the main conversation. */
+  /** In an aside: whether its own first question has been shown; earlier turns are context. */
   let asideBegun = false;
 
-  /** An aside's first prompt: the reply it is about (the last quote) and the question, without
-   * the instructions. */
+  /** An aside's first prompt: its last quote and question, without the instructions. */
   function asideQuestion(text: string, when: number | undefined): HTMLElement | null {
     const at = text.indexOf(QUESTION_MARK);
     if (!text.startsWith(ASIDE_PREFIX) || at < 0) return null;
@@ -1177,7 +1218,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         "div",
         { class: "turn-actions" },
         canAside
-          ? h("button", { class: "turn-btn icon-btn", title: "Aside: ask about this reply without steering the conversation", "aria-label": "Aside", onclick: () => openAside(r, asides) }, asideIcon())
+          ? (() => {
+              const button = h("button", { class: "turn-btn icon-btn", title: "Aside: ask about this reply without steering the conversation (hold for modes)", "aria-label": "Aside", onclick: () => openAside(r, asides) }, asideIcon());
+              onLongPress(button, () => chooseAsideMode((mode) => startAside(r, mode)));
+              return button;
+            })()
           : null,
         canSpeak() ? readButton(r) : null,
         h("button", { class: "turn-btn icon-btn", title: "Share this reply and its prompt", "aria-label": "Share", onclick: () => shareReply(r) }, shareIcon()),
@@ -1262,14 +1307,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   /** Opens the page that asks a new aside's first question about reply `r`. */
-  function startAside(r: Reply) {
+  function startAside(r: Reply, mode: AsideMode = "turn") {
     const prompt = turnOf.get(r.el.closest(".turn") ?? r.el)?.prompt ?? "";
-    sessionStorage.setItem(NEW_ASIDE_KEY, JSON.stringify({ pane, at: r.index, prompt, reply: r.text, session: meta?.session ?? "" }));
+    sessionStorage.setItem(NEW_ASIDE_KEY, JSON.stringify({ pane, at: r.index, prompt, reply: r.text, session: meta?.session ?? "", mode }));
     location.hash = `#/aside/${pane}/${r.index}`;
   }
 
 
-  // ---- the session page's Chat card: text size, what to show ----
+  // ---- the session page's quick controls and What to show popup ----
 
   function applyView() {
     scroller.classList.toggle("hide-thinking", !view.thinking);
@@ -1291,7 +1336,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderViewControls();
   }
 
-  /** The Chat card's switches: the session's own view, or the defaults while it follows them. */
+  /** The popup's switches: the session's own view, or the defaults while it follows them. */
   function renderViewControls() {
     const key = viewKey;
     const defaults = viewDefaults();
@@ -1310,16 +1355,105 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         ...VIEW_ROWS.filter((r) => !r.typed || !readOnly).map((r) => switchRow(r.label, r.hint, view[r.key], false, set(r.key), !!key && view[r.key] !== defaults[r.key])),
       ),
     );
+    viewBox.dispatchEvent(new Event("mobimux:session-settings"));
   }
 
-  /** How this chat shows on this phone: the session page's Chat card. */
-  function chatControls(): Node[] {
+  /** The session page's always-visible text-size and hands-free controls. */
+  function quickControls(): Node[] {
     const size = h("span", { class: "font-size", "data-text-size": "" }, `${textPx()}px`);
     const setSize = (px: number) => {
       size.textContent = `${setTextPx(px)}px`;
       grow();
     };
-    refreshView();
+    const hfAvailable = canListen() && canSpeak();
+    const hfHint = h(
+      "div",
+      { class: "hint" },
+      !hfAvailable
+        ? "This browser cannot speak or listen"
+        : hands.on
+          ? "Active — tap the microphone to turn off"
+          : "Reads each new reply aloud, then listens for your answer and sends it",
+    );
+    const hfBtn = h(
+      "button",
+      {
+        type: "button",
+        class: `hands-trigger${hands.on ? " on" : ""}`,
+        disabled: !hfAvailable,
+        "aria-label": hands.on ? "Turn off hands-free" : "Start hands-free",
+        "aria-pressed": `${hands.on}`,
+        title: hands.on ? "Turn off hands-free" : "Start hands-free",
+      },
+      micIcon(),
+    ) as HTMLButtonElement;
+    const syncHf = () => {
+      hfBtn.classList.toggle("on", hands.on);
+      hfBtn.setAttribute("aria-label", hands.on ? "Turn off hands-free" : "Start hands-free");
+      hfBtn.setAttribute("aria-pressed", `${hands.on}`);
+      hfBtn.title = hands.on ? "Turn off hands-free" : "Start hands-free";
+      if (hfAvailable) {
+        hfHint.textContent = hands.on
+          ? "Active — tap the microphone to turn off"
+          : "Reads each new reply aloud, then listens for your answer and sends it";
+      }
+    };
+    const triggerHandsFree = () => {
+      if (!hfAvailable) return;
+      if (!hands.on) {
+        const closeConfirm = openSheet(
+          h("h2", null, "Start hands-free?"),
+          h(
+            "p",
+            { class: "sheet-text" },
+            "Hands-free listens continuously, sends spoken prompts after a pause, and reads replies aloud. Say “stop hands free” any time to turn it off.",
+          ),
+          h(
+            "div",
+            { class: "sheet-actions" },
+            h("button", { onclick: () => closeConfirm() }, "Cancel"),
+            h(
+              "button",
+              {
+                class: "primary",
+                onclick: () => {
+                  // Start inside this tap so mobile browsers unlock microphone and speech immediately.
+                  hands.set(true);
+                  syncHf();
+                  void closeConfirm().then(() => page.close());
+                },
+              },
+              "Start",
+            ),
+          ),
+        );
+      } else {
+        confirmSheet(
+          "Turn off hands-free?",
+          "Stop listening and return to the normal message composer?",
+          "Turn off",
+          () => {
+            hands.set(false);
+            syncHf();
+          },
+        );
+      }
+    };
+    hfBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      triggerHandsFree();
+    });
+    const hfRow = readOnly
+      ? null
+      : h(
+          "div",
+          {
+            class: `switch-row hands-row${hfAvailable ? "" : " off"}`,
+            onclick: triggerHandsFree,
+          },
+          h("span", { class: "switch-text" }, h("div", null, "Hands-free"), hfHint),
+          hfBtn,
+        );
     return [
       h("h3", { class: "sheet-sub" }, "Text size"),
       h(
@@ -1331,22 +1465,23 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         zoomControl(h("button", { title: `Default size (${DEFAULT_TEXT}px)`, onclick: () => setSize(DEFAULT_TEXT) }, "Reset")),
       ),
       h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
-      h("h3", { class: "sheet-sub" }, "What to show"),
-      viewBox,
-      readOnly
-        ? null
-        : h(
-            "div",
-            { class: "switch-list" },
-            switchRow(
-              "Hands-free",
-              canListen() && canSpeak() ? "Reads each new reply aloud, then listens for your answer and sends it" : "This browser cannot speak or listen",
-              hands.on,
-              !canListen() || !canSpeak(),
-              (v) => hands.set(v),
-            ),
-          ),
+      hfRow ? h("div", { class: "switch-list" }, hfRow) : null,
     ].filter((x) => x !== null);
+  }
+
+  /** The What to show popup's session-specific switches. */
+  function viewControls(): Node[] {
+    refreshView();
+    return [viewBox];
+  }
+
+  function currentViewSummary(): { text: string; differs: boolean } {
+    const defaults = viewDefaults();
+    const own = !!viewKey && sessionViews().has(viewKey);
+    return {
+      text: viewSummary(view),
+      differs: own && VIEW_ROWS.some((row) => view[row.key] !== defaults[row.key]),
+    };
   }
 
   // ---- this session's notifications: the phone's defaults, or settings of its own ----
@@ -1354,11 +1489,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * unknown. */
   let push: { endpoint: string; prefs: PushPrefs; sessions: Record<string, PushPrefs> } | null | undefined;
   let pushEndpoint: string | null = null;
+  let notifySeq = 0;
   const notifyBox = h("div", { class: "notify-box" });
 
   async function loadNotify() {
+    const seq = ++notifySeq;
     renderNotify();
     const sub = unsupported() ? null : await subscription().catch(() => null);
+    if (seq !== notifySeq || filesClosed) return;
     pushEndpoint = sub?.endpoint ?? null;
     if (pushEndpoint) conn.send({ t: "push_get", endpoint: pushEndpoint });
     else {
@@ -1367,23 +1505,33 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
   }
 
+  function notificationSummary(): string {
+    if (push === undefined) return "Loading…";
+    if (push === null) return "Off on this phone";
+    const key = meta?.sub ? null : meta?.session_key;
+    const own = key ? push.sessions[key] : null;
+    return own ? `≠ default · ${prefsSummary(own, "agent")}` : prefsSummary(push.prefs, "agent");
+  }
+
   function renderNotify() {
     const key = meta?.sub ? null : meta?.session_key;
     const head = h("h3", { class: "sheet-sub" }, "Notifications");
-    if (!key) return void notifyBox.replaceChildren();
-    if (push === undefined) return void notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
-    if (push === null) {
-      return void notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Notifications are off on this phone. ", h("a", { href: "#/settings" }, "Turn them on in Settings"), "."));
+    if (!key) notifyBox.replaceChildren();
+    else if (push === undefined) notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
+    else if (push === null) {
+      notifyBox.replaceChildren(head, h("p", { class: "hint" }, "Notifications are off on this phone. ", h("a", { href: "#/settings" }, "Turn them on in Settings"), "."));
+    } else {
+      const { endpoint, prefs, sessions } = push;
+      const own = sessions[key];
+      const shown = own ?? prefs;
+      const set = (k: keyof PushPrefs) => (v: boolean) => conn.send({ t: "push_session", endpoint, session: key, prefs: { ...shown, [k]: v } });
+      notifyBox.replaceChildren(
+        head,
+        h("p", { class: "hint" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
+        h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k), shown[k] !== prefs[k]))),
+      );
     }
-    const { endpoint, prefs, sessions } = push;
-    const own = sessions[key];
-    const shown = own ?? prefs;
-    const set = (k: keyof PushPrefs) => (v: boolean) => conn.send({ t: "push_session", endpoint, session: key, prefs: { ...shown, [k]: v } });
-    notifyBox.replaceChildren(
-      head,
-      h("p", { class: "hint" }, own ? "This session has its own settings." : "This session follows the default from Settings."),
-      h("div", { class: "switch-list" }, ...PREF_ROWS.map(([k, label, hint]) => switchRow(label, hint, shown[k], false, set(k), shown[k] !== prefs[k]))),
-    );
+    notifyBox.dispatchEvent(new Event("mobimux:session-settings"));
   }
 
   // The session page, slid in by a swipe left or the ⚙ button.
@@ -1394,14 +1542,18 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     meta: () => meta,
     newAside: () => {
       const latest = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
-      return latest ? () => startAside(latest) : null;
+      return latest ? (mode: AsideMode = "turn") => startAside(latest, mode) : null;
     },
     fillInstructions,
     typeCommand,
     shareConversation: () => conn.send({ t: "export" }),
     openFind,
     viewFile: () => askFile(pane),
-    chatControls,
+    quickControls,
+    viewControls,
+    viewBox,
+    viewSummary: currentViewSummary,
+    notificationSummary,
     endSession,
     notifyBox,
     loadNotify: () => void loadNotify(),
@@ -1785,6 +1937,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (!readOnly && m.state !== "working") markSeen();
     renderDialog();
     renderAlert();
+    automationBox.hidden = !agent?.usage_limit && !agent?.idle?.enabled;
+    automationBox.replaceChildren(...(automationBox.hidden || sub ? [] : [automationBanner(pane, agent!, sessionOf(pane) ?? undefined)].filter((el): el is HTMLElement => el !== null)));
+    refreshAutomation(automationBox);
     renderPanel();
     renderPrinted();
     flashForState(m.state);
@@ -1840,7 +1995,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  // ---- asides: a copy of a conversation, asked about one turn ----
+  // ---- asides: read-only context, asked about one turn ----
   let asideBarKey = "";
   function renderAsideBar() {
     const a = meta?.aside;
@@ -2027,18 +2182,21 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
     dialogBox.replaceChildren(...dialogView(pane, d));
+    hands.changed(meta?.state ?? "idle");
   }
 
   // ---- prompts: shown with their files, and a long press to edit and send again ----
   function bubbleOf(prompt: string, when?: number): HTMLElement {
     const { text: whole, files: named } = splitAttachments(prompt);
-    const { text, replaces } = splitEdit(whole);
+    const { text: body, replaces } = splitEdit(whole);
+    const { text, handsFree: voiced } = splitHandsFreePrompt(body);
     return bubbleWrap(
     when,
     h(
       "div",
       { class: "bubble" },
       replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
+      voiced ? h("div", { class: "edited-mark" }, "Hands-free") : null,
       text || null,
       named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
     ),
@@ -2065,7 +2223,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       onLongPress(el, () =>
         menuSheet("Your message", [
           { label: "Edit and send again", run: () => editPrompt(prompt, { reached: true }) },
-          { label: "Copy", run: () => copyText(splitEdit(splitAttachments(prompt).text).text, "Message copied") },
+          { label: "Copy", run: () => copyText(splitHandsFreePrompt(splitEdit(splitAttachments(prompt).text).text).text, "Message copied") },
         ]),
       );
     }
@@ -2079,7 +2237,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const fill = () => {
       taken?.();
       const { text: whole, files: named } = splitAttachments(prompt);
-      const { text, replaces } = splitEdit(whole);
+      const { text: body, replaces } = splitEdit(whole);
+      const { text } = splitHandsFreePrompt(body);
       input.value = text;
       setDraft(pane, text);
       setEditing(replaces ?? (reached ? quoteOf(text) : null));
@@ -2126,6 +2285,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     jobKind: "save" | "upload" | null;
     error: string;
     errorStage: "save" | "upload" | null;
+    /** Images have been re-encoded, or the user accepted an image that could not be stripped. */
+    stripped: boolean;
   }
   let files: Pick[] = [];
   let filesClosed = false;
@@ -2144,6 +2305,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       jobKind: null,
       error: "",
       errorStage: null,
+      stripped: true,
     };
   }
 
@@ -2164,7 +2326,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       pane,
       files
         .filter((f) => (f.id || f.path) && f.errorStage !== "save")
-        .map((f) => ({ id: f.id, name: f.name, type: f.type, size: f.size, path: f.path })),
+        .map((f) => ({ id: f.id, name: f.name, type: f.type, size: f.size, path: f.path, stripped: f.stripped })),
     );
   }
 
@@ -2193,30 +2355,55 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  function addFiles(list: File[]) {
-    for (const file of list) {
-      const name = file.name || `screenshot.${file.type.split("/")[1] || "png"}`;
+  function keepUnstripped(name: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      let accepted = false;
+      const close = openSheet(
+        h("h2", null, "Strip image location data?"),
+        h("p", { class: "sheet-text" }, `${name} could not be stripped in this browser. It may still contain location data and other image metadata. Cancel drops this file.`),
+        h(
+          "div",
+          { class: "sheet-actions" },
+          h("button", { onclick: () => close() }, "Cancel"),
+          h("button", { class: "danger-btn", onclick: () => { accepted = true; void close(); } }, "Attach without stripping"),
+        ),
+      );
+      void close.done.then(() => resolve(accepted));
+    });
+  }
+
+  async function addFiles(list: File[]) {
+    for (const original of list) {
+      const originalName = original.name || `screenshot.${original.type.split("/")[1] || "png"}`;
+      if (original.size > MAX_BYTES) {
+        toast(`${originalName} is larger than ${MAX_BYTES / 1024 / 1024} MB`, "error");
+        continue;
+      }
+      // Every entry into a draft passes through here: picker, paste and PWA Share alike.
+      const file = await stripImageMetadata(new File([original], originalName, { type: original.type, lastModified: original.lastModified }), keepUnstripped);
+      if (!file) continue;
       if (file.size > MAX_BYTES) {
-        toast(`${name} is larger than ${MAX_BYTES / 1024 / 1024} MB`, "error");
+        toast(`${file.name} is larger than ${MAX_BYTES / 1024 / 1024} MB after stripping`, "error");
         continue;
       }
       const id = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
       const f: Pick = {
         id,
-        name,
+        name: file.name,
         type: file.type,
         size: file.size,
         path: null,
         blob: file,
-        thumb: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+        thumb: isImageFile(file.name, file.type) ? URL.createObjectURL(file) : null,
         job: null,
         jobKind: "save",
         error: "",
         errorStage: null,
+        stripped: true,
       };
       files.push(f);
       saveFiles();
-      f.job = putFile({ id, pane, name, type: file.type, size: file.size, blob: file, createdAt: Date.now() })
+      f.job = putFile({ id, pane, name: file.name, type: file.type, size: file.size, blob: file, stripped: true, createdAt: Date.now() })
         .catch((e: unknown) => {
           f.error = `Not saved: ${e instanceof Error ? e.message : String(e)}`;
           f.errorStage = "save";
@@ -2234,8 +2421,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** The draft's files: bytes from IndexedDB for the ones not uploaded yet, and a fresh preview
    * for images. A file saved by an earlier page is read once, then shown. */
   async function loadFiles() {
-    const picks = await Promise.all(
-      getDraftFiles(pane).map(async (m): Promise<Pick> => {
+    const loaded = await Promise.all(
+      getDraftFiles(pane).map(async (m): Promise<Pick | null> => {
         const base: Pick = {
           id: m.path ? "" : m.id,
           name: m.name,
@@ -2248,6 +2435,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           jobKind: null,
           error: "",
           errorStage: null,
+          stripped: m.stripped,
         };
         if (m.path) {
           if (m.id) void deleteFile(m.id).catch(() => {});
@@ -2257,18 +2445,28 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         try {
           const stored = await getFile(m.id);
           if (!stored) return { ...base, error: "File is no longer on this device", errorStage: "save" };
+          if (!stored.stripped) {
+            const file = await stripImageMetadata(new File([stored.blob], stored.name, { type: stored.type }), keepUnstripped);
+            if (!file) {
+              await deleteFile(m.id);
+              return null;
+            }
+            await putFile({ ...stored, name: file.name, type: file.type, size: file.size, blob: file, stripped: true });
+            return { ...base, name: file.name, type: file.type, size: file.size, blob: file, stripped: true, thumb: isImageFile(file.name, file.type) ? URL.createObjectURL(file) : null };
+          }
           return {
             ...base,
             type: stored.type,
             size: stored.size,
             blob: stored.blob,
-            thumb: stored.type.startsWith("image/") ? URL.createObjectURL(stored.blob) : null,
+            thumb: isImageFile(stored.name, stored.type) ? URL.createObjectURL(stored.blob) : null,
           };
         } catch {
           return { ...base, error: "Could not read the file on this device", errorStage: "save" };
         }
       }),
     );
+    const picks = loaded.filter((f): f is Pick => f !== null);
     if (filesClosed) {
       for (const f of picks) if (f.thumb) URL.revokeObjectURL(f.thumb);
       return;
@@ -2281,7 +2479,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   // ---- speaking a prompt: what is said goes into the composer, after what was typed ----
-  let listening: { stop(): void } | null = null;
+  let listening: { stop(): void; cancel(): void } | null = null;
   function toggleMic() {
     if (listening) {
       listening.stop();
@@ -2309,10 +2507,12 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  picker.addEventListener("change", () => {
-    addFiles([...(picker.files ?? [])]);
-    picker.value = "";
-  });
+  for (const inputEl of [picker, photoPicker, cameraPicker]) {
+    inputEl.addEventListener("change", () => {
+      addFiles([...(inputEl.files ?? [])]);
+      inputEl.value = "";
+    });
+  }
   input.addEventListener("paste", (e) => {
     const pasted = [...(e.clipboardData?.files ?? [])];
     if (!pasted.length) return;
@@ -2326,6 +2526,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
    * Setting the height back resets the textarea's scroll, so put the caret back in view:
    * at the end (typing, dictation) that means the latest text, not the top of a long draft. */
   const grow = () => {
+    if (input.offsetParent === null) {
+      input.style.height = "";
+      renderQuick();
+      return;
+    }
     const start = input.selectionStart;
     const end = input.selectionEnd;
     const atEnd = end === input.value.length;
@@ -2343,7 +2548,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   };
   window.addEventListener("mobimux:textsize", textSizeChanged);
 
-  // ---- saved prompts: one tap sends, a long press puts it in the composer to change first ----
+  // ---- saved and suggested prompts: a tap puts one in the composer to review, change or send ----
   let quickKey = "";
   /** Suggested next prompts for the latest turn. */
   let suggestions: string[] = [];
@@ -2373,28 +2578,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           p,
         ),
       ),
-      ...prompts.map((p) => {
-        const chip = h(
+      ...prompts.map((p) =>
+        h(
           "button",
           {
             class: "quick-prompt",
-            title: `Send "${p}"`,
-            onclick: () => {
-              conn.prompt(pane, p, sentAfter());
-              requestAnimationFrame(scrollToBottom);
-            },
+            title: `Put "${p}" in the message box`,
+            onclick: fill(p),
           },
           p,
-        );
-        onLongPress(chip, () => {
-          input.value = p;
-          setDraft(pane, p);
-          grow();
-          input.focus();
-          input.setSelectionRange(p.length, p.length);
-        });
-        return chip;
-      }),
+        ),
+      ),
     );
   }
   input.addEventListener("input", () => {
@@ -2415,7 +2609,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     sending = true;
     sendBtn.disabled = true;
     try {
-      listening?.stop();
+      listening?.cancel();
       completion?.hide();
       if (later && !conn.online) {
         toast("Not connected: nothing was queued", "error");
@@ -2758,7 +2952,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
   function endSession() {
     const what = meta?.aside
-      ? "End this aside? Its subprocesses stop; its conversation stays on disk."
+      ? "End this aside? Its subprocess stops and its conversation is discarded."
       : `End the tmux session "${meta?.session}"? The agent, its subprocesses and any asides stop.`;
     if (confirm(what)) {
       conn.send({ t: "kill", pane });
@@ -2806,7 +3000,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "withdrawn":
         // It reached the agent before it could be taken back: the edit replaces it.
         if (m.client === conn.client && m.seq === withdrawing?.seq && m.typed && !editing && input.value.trim()) {
-          setEditing(quoteOf(splitEdit(splitAttachments(withdrawing.text).text).text));
+          setEditing(quoteOf(splitHandsFreePrompt(splitEdit(splitAttachments(withdrawing.text).text).text).text));
         }
         if (m.seq === withdrawing?.seq) withdrawing = null;
         break;
@@ -2853,7 +3047,18 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   });
   const offOutbox = conn.onOutbox(renderPending);
   const offStatus = conn.onStatus(() => renderPending(conn.outbox()));
+  const offSub = onSubscriptionChange((ep) => {
+    if (filesClosed) return;
+    ++notifySeq;
+    pushEndpoint = ep;
+    if (!ep) {
+      push = null;
+      renderNotify();
+    }
+  });
+  const automationTicker = window.setInterval(() => refreshAutomation(automationBox), 1000);
   conn.open({ t: "chat", pane, sub });
+  if (!readOnly) hands.restore();
   if (!sub) clearNotifications(pane);
   if (!readOnly) {
     void loadFiles();
@@ -2888,13 +3093,15 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     clearTimeout(flashTimer);
     clearTimeout(panelTimer);
     clearTimeout(scrollJumps);
+    clearInterval(automationTicker);
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();
     offStatus();
+    offSub();
     olderObserver.disconnect();
     sizes.disconnect();
-    listening?.stop();
+    listening?.cancel();
     completion?.stop();
     hands.close();
     page.remove();

@@ -67,7 +67,7 @@ export function openSheetClass(className: string, ...children: Child[]): Close {
     true,
   );
   document.body.append(backdrop);
-  history.pushState({ sheet: true }, "");
+  history.pushState({ ...(history.state ?? {}), sheet: true }, "");
   stack.push(remove);
   window.addEventListener("popstate", onPop);
   // Navigating away (a link in the sheet) closes it too.
@@ -117,7 +117,7 @@ export function menuSheet(title: string, items: MenuItem[]) {
 }
 
 /** Asks before something that cannot be undone. */
-export function confirmSheet(title: string, text: string, action: string, run: () => void) {
+export function confirmSheet(title: string, text: string, action: string, run: () => void, danger = true) {
   const close = openSheet(
     h("h2", null, title),
     h("p", { class: "sheet-text" }, text),
@@ -125,7 +125,7 @@ export function confirmSheet(title: string, text: string, action: string, run: (
       "div",
       { class: "sheet-actions" },
       h("button", { onclick: () => close() }, "Cancel"),
-      h("button", { class: "danger-btn", onclick: () => close().then(run) }, action),
+      h("button", { class: danger ? "danger-btn" : "primary", onclick: () => close().then(run) }, action),
     ),
   );
 }

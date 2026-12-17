@@ -113,11 +113,23 @@ pub async fn run(app: Arc<App>) {
             }
         }
         let followup_defaults = app.store.settings().followup_defaults;
+        let usage_waiting = panes
+            .keys()
+            .filter(|key| {
+                (panes[*key]
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.usage_limit.is_some())
+                    && !crate::usage::cancelled(&app, key))
+                    || crate::usage::waiting(&app, key)
+            })
+            .cloned()
+            .collect();
         let events = app
             .followups
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .observe(&panes, &followup_defaults, Instant::now());
+            .observe_holding(&panes, &followup_defaults, Instant::now(), &usage_waiting);
         for event in events {
             match event {
                 crate::followups::Event::Baseline { .. } => {
@@ -133,8 +145,15 @@ pub async fn run(app: Arc<App>) {
                 }
             }
         }
-        watch.observe(&app, &panes);
-        crate::queue::run(&app);
+        let mut notifiable = panes.clone();
+        for session in &sessions {
+            if matches!(session.location, crate::connector::Location::Managed)
+                && session.caps().notify
+            {
+                notifiable.insert(session.key.clone(), session.clone());
+            }
+        }
+        watch.observe(&app, &notifiable);
         // Keep every connector's sessions; the tmux views carry the state the monitor just
         // updated (times, unread, alerts).
         let mut sessions: HashMap<String, Session> =
@@ -177,8 +196,22 @@ pub async fn run(app: Arc<App>) {
             *last = Some(live_instructions);
         }
         app.set_scan(sessions, panes, outside);
+        crate::restore::reconcile(&app);
         // The app owns the maps now; these are cheap Arc clones for the tree and follow-ups.
         let panes = app.panes();
+        app.recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(
+                &panes,
+                &app.store,
+                std::time::SystemTime::now(),
+                Instant::now(),
+            );
+        crate::usage::run(&app).await;
+        crate::idle::run(&app).await;
+        // Usage-limit waits hold queued prompts and their follow-up runs.
+        crate::queue::run(&app);
         let outside = app.outside_all();
         let git_states = git.update(&session_git_folders(&panes), Instant::now());
         let tree = build_tree(&app, &panes, &outside, &subprocesses, &git_states);
@@ -305,8 +338,8 @@ fn mark_unread(store: &Store, panes: &mut HashMap<String, PaneRec>) {
 }
 
 /// What a conversation's asides are doing, for chat mode: each aside forked from `transcript`.
-pub fn asides_of(panes: &HashMap<String, PaneRec>, transcript: &Path) -> Vec<serde_json::Value> {
-    let mut out: Vec<(&String, &PaneRec)> = panes
+pub fn asides_of(sessions: &HashMap<String, Session>, transcript: &Path) -> Vec<serde_json::Value> {
+    let mut out: Vec<(&String, &Session)> = sessions
         .iter()
         .filter(|(_, r)| {
             r.info
@@ -315,7 +348,13 @@ pub fn asides_of(panes: &HashMap<String, PaneRec>, transcript: &Path) -> Vec<ser
                 .is_some_and(|a| a.of.path() == Some(transcript))
         })
         .collect();
-    out.sort_by_key(|(_, r)| r.info.id.trim_start_matches('$').parse::<u64>().ok());
+    out.sort_by_key(|(_, r)| {
+        (
+            r.info.created,
+            r.info.id.trim_start_matches('$').parse::<u64>().ok(),
+            r.info.id.as_str(),
+        )
+    });
     out.into_iter()
         .map(|(key, r)| {
             let aside = r.info.aside.as_ref().expect("filtered above");
@@ -508,8 +547,6 @@ pub struct Tree {
     agents: Vec<&'static str>,
     /// Where agents run, and what each can do.
     connectors: Vec<TreeConnector>,
-    /// Each agent's default command line for suggesting next prompts.
-    suggest_defaults: std::collections::BTreeMap<&'static str, &'static str>,
     /// The saved prompts every list includes, after the user's own.
     default_prompts: Vec<String>,
     /// Every label, sorted.
@@ -519,6 +556,8 @@ pub struct Tree {
     /// The project folder each label gives sessions when applied, by label.
     label_projects: std::collections::BTreeMap<String, String>,
     settings: Settings,
+    /// Recovery is offered when a recent snapshot survives an apparent host or tmux restart.
+    recovery_offer: bool,
     /// Agents outside tmux, to read only, oldest first.
     outside: Vec<TreeOutside>,
     /// Follow-up runs, newest first.
@@ -567,6 +606,8 @@ struct TreeSession {
     reviewer: Option<ReviewerTag>,
     /// This session's follow-up choices.
     followups: crate::store::SessionFollowups,
+    /// This session's opt-in idle re-prompt choices and overrides.
+    idle: crate::idle::SessionConfig,
     /// Its project folder is a git work tree with uncommitted changes.
     git_dirty: bool,
     owned: bool,
@@ -625,6 +666,8 @@ pub struct TreeAgent {
     pub state: State,
     /// `transcript` or `screen`: where chat mode reads the conversation from.
     pub source: &'static str,
+    /// Canonical verified transcript path, used to avoid restoring a conversation twice.
+    pub transcript: Option<PathBuf>,
     pub subagents: Vec<Subagent>,
     /// Its background tasks: those running, and the latest that ended.
     pub tasks: Vec<Task>,
@@ -647,6 +690,10 @@ pub struct TreeAgent {
     pub reload: Option<&'static str>,
     /// Set when the agent looks stuck or looping.
     pub alert: Option<Alert>,
+    /// A persistent usage-limit wait, for home and chat countdowns.
+    pub usage_limit: Option<crate::usage::View>,
+    /// Idle re-prompt configuration and trigger state.
+    pub idle: Option<crate::idle::View>,
 }
 
 /// How many ended background tasks the page is told of, the latest.
@@ -667,12 +714,21 @@ fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
         .collect()
 }
 
+/// An agent's tree view, enriched with the pane's live automation state.
+pub fn agent_for_pane(app: &App, key: &str, a: &AgentRec) -> TreeAgent {
+    let mut view = TreeAgent::of(a);
+    view.usage_limit = crate::usage::view(app, key);
+    view.idle = app.pane(key).map(|rec| crate::idle::view(app, key, &rec));
+    view
+}
+
 impl TreeAgent {
     pub fn of(a: &AgentRec) -> Self {
         TreeAgent {
             kind: a.harness.clone(),
             title: a.title.clone(),
             state: a.state,
+            transcript: a.transcript().map(crate::restore::canonical),
             source: match a.conversation {
                 ConversationRef::File(_) | ConversationRef::Connector { .. } => "transcript",
                 ConversationRef::None => "screen",
@@ -690,6 +746,8 @@ impl TreeAgent {
             unread: a.unread,
             reload: a.plugin.as_ref().and_then(|p| p.reload_command()),
             alert: a.alert.clone(),
+            usage_limit: None,
+            idle: None,
         }
     }
 }
@@ -716,15 +774,12 @@ impl Tree {
                     capabilities: c.capabilities(),
                 })
                 .collect(),
-            suggest_defaults: plugins
-                .iter()
-                .map(|p| (p.id(), p.suggest_command()))
-                .collect(),
             default_prompts: crate::store::default_prompts(),
             labels: store.labels(),
             instructions: store.instructions(),
             label_projects: store.label_projects(),
             settings: store.settings(),
+            recovery_offer: false,
             outside: Vec::new(),
             followups: Vec::new(),
         }
@@ -738,6 +793,7 @@ fn build_tree(
     subprocesses: &SubprocessMap,
     git: &HashMap<String, GitState>,
 ) -> Tree {
+    let all_sessions = app.sessions();
     // Conversations open in a pane that is not itself an aside: their asides nest under them.
     let mains: std::collections::HashSet<&Path> = panes
         .values()
@@ -774,6 +830,7 @@ fn build_tree(
                     name: f.name.clone(),
                 }),
                 followups: rec.info.followups.clone(),
+                idle: rec.info.idle.clone(),
                 git_dirty,
                 owned: rec.info.owned,
                 aside: rec
@@ -815,11 +872,11 @@ fn build_tree(
                 cwd: rec.tmux_pane().pane.path.clone(),
                 at_prompt: rec.agent.is_none()
                     && crate::tmux::at_shell_prompt(&rec.tmux_pane().pane),
-                agent: rec.agent.as_ref().map(TreeAgent::of),
+                agent: rec.agent.as_ref().map(|a| agent_for_pane(app, key, a)),
                 asides: match (&rec.info.aside, rec.agent.as_ref()) {
                     (None, Some(a)) => a
                         .transcript()
-                        .map(|t| asides_of(panes, t))
+                        .map(|t| asides_of(&all_sessions, t))
                         .unwrap_or_default(),
                     _ => Vec::new(),
                 },
@@ -827,10 +884,10 @@ fn build_tree(
                 subprocesses_truncated,
             });
     }
-    // Hosted sessions: one server per connector, one session each. They appear in the same
-    // list, so labels and sorts mix them with tmux sessions.
-    for session in app.sessions().values() {
-        if !matches!(session.location, Location::Remote) {
+    // Hosted and mobimux-managed sessions (such as ephemeral asides): one server per connector,
+    // one session each. Live-parent asides stay nested under their parent conversation.
+    for session in all_sessions.values() {
+        if !matches!(session.location, Location::Remote | Location::Managed) {
             continue;
         }
         let connector = &session.connector;
@@ -852,6 +909,10 @@ fn build_tree(
         let info = &session.info;
         let skey = info.labels_key.clone();
         let agent = session.agent.as_ref().map(TreeAgent::of);
+        let nested_aside = info
+            .aside
+            .as_ref()
+            .is_some_and(|a| a.of.path().is_some_and(|p| mains.contains(p)));
         server.sessions.push(TreeSession {
             name: info.name.clone(),
             connector: connector.id(),
@@ -864,9 +925,10 @@ fn build_tree(
                 name: f.name.clone(),
             }),
             followups: info.followups.clone(),
+            idle: info.idle.clone(),
             git_dirty: false,
             owned: info.owned,
-            aside: info.aside.is_some(),
+            aside: nested_aside,
             labels: app.store.session_labels(&skey),
             pinned: app.store.pinned(&skey),
             key: skey,
@@ -938,16 +1000,16 @@ fn build_tree(
                 capabilities: c.capabilities(),
             })
             .collect(),
-        suggest_defaults: app
-            .plugins
-            .iter()
-            .map(|p| (p.id(), p.suggest_command()))
-            .collect(),
         default_prompts: crate::store::default_prompts(),
         labels: app.store.labels(),
         instructions: app.store.instructions(),
         label_projects: app.store.label_projects(),
         settings: app.store.settings(),
+        recovery_offer: app
+            .recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .offer(panes.len()),
         outside: {
             let mut list: Vec<(&String, &AgentRec)> = outside.iter().collect();
             list.sort_by_key(|(_, a)| a.process().map_or((0, 0), |p| (p.1, p.0)));
@@ -1064,10 +1126,7 @@ mod tests {
             aside(
                 app: &'a Arc<App>,
                 session: &'a Session,
-                at: usize,
-                prompt: &'a str,
-                reply: &'a str,
-                question: &'a str,
+                request: connector::AsideRequest<'a>,
             ) -> String
         );
         no!(stop_task(app: &'a Arc<App>, session: &'a Session, task: &'a str) -> ());
@@ -1089,6 +1148,7 @@ mod tests {
                 caps,
                 labels_key: "fake:s1".into(),
                 followups: Default::default(),
+                idle: Default::default(),
                 followup: None,
                 aside: None,
             },
@@ -1115,6 +1175,9 @@ mod tests {
                 thinking: None,
                 reply: None,
                 failed: None,
+                usage_limit: None,
+                turn_tools: 0,
+                user_prompt: None,
                 footer: Vec::new(),
                 panel: None,
                 cwd: Some("/tmp".into()),
@@ -1190,6 +1253,7 @@ mod tests {
                     owned: true,
                     window_index: 0,
                     window_name: "w".into(),
+                    window_layout: String::new(),
                     pane_index: 0,
                     pane_id: pane.into(),
                     pane_pid: 1,
@@ -1200,9 +1264,9 @@ mod tests {
                     created: 0,
                     fitted: false,
                     pane_tty: String::new(),
-                    aside: None,
                     activity: 0,
                     followups: crate::store::SessionFollowups::default(),
+                    idle: Default::default(),
                     followup,
                 },
                 Some(crate::monitor::Agent::local(

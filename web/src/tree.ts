@@ -16,6 +16,8 @@ import { notifyBell } from "./notifications";
 import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { connectionDot } from "./statusdot";
 import { followupMarks, openFollowups, openFollowupsFor } from "./followups";
+import { openRecovery } from "./recovery";
+import { automationBanner, openIdle, refreshAutomation } from "./idle";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
@@ -27,7 +29,11 @@ import {
 import { freeableShell, movableScreen, sessionPanes } from "./sessionpanes";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
-import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
+import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, PastSession, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
+
+/** Monotonic request IDs for `past_sessions` across `treeView` mounts so navigating away and
+ * back cannot collide with an earlier in-flight reply. */
+let nextPastRequest = 0;
 
 const OPEN_KEY = "mobimux.openGroups";
 /** Set once the user has swiped a row or put the tip away. */
@@ -426,9 +432,45 @@ export function treeView(root: HTMLElement): () => void {
   const sortBtn = h("button", { class: "sort-btn" });
   const controls = h("div", { class: "sort-line", hidden: true }, h("div", { class: "session-search" }, clearable(searchInput)), sortBtn);
   let sessionQuery = "";
+  let pastRequest = 0;
+  const PAST_PAGE = 80;
+  interface PreparedPast {
+    past: PastSession;
+    label: string;
+    subtitle: string | null;
+    details: string;
+    searchText: string;
+    row?: HTMLElement;
+  }
+  let pastLoading = false;
+  let pastAll = false;
+  let pastLoadedAll: boolean | null = null;
+  let pastOpen = false;
+  let pastPrepared: PreparedPast[] = [];
+  let pastLimit = PAST_PAGE;
+  let lastPastKey = "";
+  let lastPastRef: PreparedPast[] | null = null;
+  let lastPastEl: HTMLElement | null = null;
+  const preparePast = (sessions: PastSession[]): PreparedPast[] =>
+    sessions.map((past) => {
+      const label = pastDisplayName(past);
+      const subtitle = past.session_name && past.title && past.title !== past.session_name ? past.title : null;
+      const details = `${past.agent} · ${new Date(past.modified * 1000).toLocaleString()} · ${shortPath(past.cwd, home)}`;
+      return { past, label, subtitle, details, searchText: `${label} ${subtitle ?? ""} ${details}` };
+    });
+  const requestPast = () => {
+    pastOpen = true;
+    pastLimit = PAST_PAGE;
+    if (pastLoadedAll !== pastAll) pastPrepared = [];
+    pastLoading = true;
+    pastRequest = ++nextPastRequest;
+    conn.send({ t: "past_sessions", all: pastAll, req: pastRequest });
+    render();
+  };
   const showSearchState = () => searchInput.classList.toggle("searching", sessionQuery.trim().length > 0);
   searchInput.addEventListener("input", () => {
     sessionQuery = searchInput.value;
+    pastLimit = PAST_PAGE;
     showSearchState();
     render();
   });
@@ -570,7 +612,8 @@ export function treeView(root: HTMLElement): () => void {
     updateSort(sort, anySessions);
     const searching = sessionQuery.trim().length > 0;
     if (searching && !agents.length && !others.length && !archived.length && !outside.length) {
-      body.append(h("div", { class: "empty" }, `No sessions match “${sessionQuery.trim()}”.`));
+      body.append(h("div", { class: "empty" }, `No live sessions match “${sessionQuery.trim()}”.`));
+      body.append(renderPast());
       showSelection();
       return;
     }
@@ -646,6 +689,16 @@ export function treeView(root: HTMLElement): () => void {
         ),
       );
     }
+    if (t.recovery_offer) {
+      body.append(
+        h("div", { class: "recovery-banner", role: "status" },
+          h("span", null, "No tmux panes are visible, but a recent session snapshot is available."),
+          h("button", { onclick: openRecovery }, "Recover sessions…"),
+          h("button", { title: "Dismiss recovery suggestion", onclick: () => conn.send({ t: "recovery_dismiss" }) }, "Dismiss"),
+        ),
+      );
+    }
+    body.append(renderPast());
     if (!body.childElementCount) body.append(h("div", { class: "empty" }, "No sessions with this label."));
     // Rows whose panes have gone are no longer selected.
     if (selected) for (const k of selected) if (!keys.has(k)) selected.delete(k);
@@ -908,9 +961,165 @@ export function treeView(root: HTMLElement): () => void {
     ]);
   }
 
+  const pastDisplayName = (past: PastSession) =>
+    past.session_name ?? past.title ?? past.last_prompt ?? past.session_id;
+
+  /** Prompts before spawning a resumed tmux session for a stored conversation. */
+  function confirmOpenPast(past: PastSession) {
+    const label = pastDisplayName(past);
+    confirmSheet(
+      "Resume session?",
+      `Start a new tmux session resuming “${label}” in ${shortPath(past.cwd, home)}?`,
+      "Resume",
+      () => conn.send({ t: "resume_session", agent: past.agent, transcript: past.transcript }),
+      false,
+    );
+  }
+
+  /** Prompts before permanently deleting a non-live transcript file from disk. */
+  function confirmDeletePast(past: PastSession) {
+    const label = pastDisplayName(past);
+    confirmSheet(
+      "Delete transcript?",
+      `Permanently delete “${label}” (${past.agent}) from disk? This cannot be undone.`,
+      "Delete",
+      () => conn.send({ t: "delete_session", agent: past.agent, transcript: past.transcript }),
+      true,
+    );
+  }
+
+  function closePast() {
+    pastOpen = false;
+    pastLoading = false;
+    pastLoadedAll = null;
+    pastPrepared = [];
+    pastLimit = PAST_PAGE;
+    pastRequest = ++nextPastRequest;
+    render();
+  }
+
+  /** Collapsible past sessions list; only filtered client-side once expanded and loaded. */
+  function renderPast(): HTMLElement {
+    const scope = pastAll ? "all" : "30d";
+    const query = sessionQuery.trim();
+    const renderKey = `${pastOpen ? 1 : 0}|${pastLoading ? 1 : 0}|${scope}|${pastLimit}|${pastOpen ? query : ""}`;
+    if (lastPastEl && lastPastKey === renderKey && lastPastRef === pastPrepared) return lastPastEl;
+    lastPastKey = renderKey;
+    lastPastRef = pastPrepared;
+    if (!pastOpen) {
+      lastPastEl = h("button", {
+        class: "recent-past-toggle",
+        "aria-expanded": "false",
+        onclick: requestPast,
+      }, `▸ Past sessions (${scope})`);
+      return lastPastEl;
+    }
+    const kids: (Node | string)[] = [];
+    const all = h("button", {
+      class: "past-all",
+      title: "Load up to 2,048 stored sessions per agent on disk, including older ones (slower)",
+      onclick: () => {
+        pastAll = !pastAll;
+        requestPast();
+      },
+    }, pastAll ? "Last 30d" : "Show all (slower)");
+    const headTitle = h("button", {
+      class: "past-toggle-head",
+      "aria-expanded": "true",
+      onclick: closePast,
+    }, `▾ Past sessions (${scope})`);
+    kids.push(h("div", { class: "past-head" }, headTitle, all));
+    if (pastLoading) {
+      kids.push(
+        h(
+          "p",
+          { class: "hint past-loading", role: "status", "aria-live": "polite" },
+          h("span", { class: "spinner past-spinner", "aria-hidden": "true" }),
+          h("span", null, "Loading past sessions…"),
+        ),
+      );
+    }
+    const visible = query ? pastPrepared.filter((item) => matchesQuery(item.searchText, query)) : pastPrepared;
+    const shown = visible.slice(0, pastLimit);
+    if (shown.length) {
+      kids.push(
+        h(
+          "div",
+          { class: "past-list" },
+          ...shown.map((item) => {
+            if (item.row) return item.row;
+            const { past, label, subtitle, details } = item;
+            const btn = h(
+              "button",
+              { class: "row past-session", onclick: () => confirmOpenPast(past) },
+              h(
+                "span",
+                { class: "past-session-main" },
+                h("span", { class: "past-title" }, label),
+                subtitle ? h("span", { class: "past-subtitle" }, subtitle) : null,
+                h("span", { class: "hint" }, details),
+              ),
+              h("span", { class: "past-badge" }, "Past"),
+            );
+            item.row = swipeRow(`past:${past.transcript}`, btn, {
+              name: label,
+              actions: [{ label: "Delete", icon: crossIcon(), kind: "end", run: () => confirmDeletePast(past) }],
+              rightActions: [{ label: "Resume", icon: freeIcon(), kind: "new", run: () => confirmOpenPast(past) }],
+              hold: false,
+              menu: () =>
+                menuSheet(label, [
+                  { label: "Resume", run: () => confirmOpenPast(past) },
+                  { label: "Delete transcript", danger: true, run: () => confirmDeletePast(past) },
+                ]),
+              selecting: () => false,
+              select: () => {},
+              drop: () => {},
+              swiped: () => {},
+            });
+            return item.row;
+          }),
+        ),
+      );
+    }
+    if (visible.length > shown.length) {
+      const remaining = visible.length - shown.length;
+      kids.push(
+        h(
+          "button",
+          {
+            class: "recent-past-toggle",
+            onclick: () => {
+              pastLimit += PAST_PAGE;
+              render();
+            },
+          },
+          `Show more (${remaining} remaining)`,
+        ),
+      );
+    }
+    if (!pastLoading && !visible.length) {
+      kids.push(
+        h(
+          "p",
+          { class: "empty" },
+          query && pastPrepared.length
+            ? `No past sessions in ${scope} match “${query}”.`
+            : pastAll
+              ? "No past sessions found."
+              : "No past sessions in the last 30 days.",
+        ),
+      );
+    }
+    if (shown.length > 4) {
+      kids.push(h("button", { class: "recent-past-toggle", onclick: closePast }, `Hide past sessions (${scope})`));
+    }
+    lastPastEl = h("section", { class: "past-results", "aria-label": "Past sessions" }, ...kids);
+    return lastPastEl;
+  }
+
   /** The sort in use, which a tap changes, and whether the search/sort row is needed. */
   function updateSort(sort: Sort, show: boolean) {
-    controls.hidden = !show;
+    controls.hidden = !(show || pastOpen || !!sessionQuery.trim());
     const name = SORTS.find((s) => s.id === sort)!.name;
     sortBtn.textContent = `Sort: ${name} ▾`;
     sortBtn.setAttribute("aria-label", `Sort: ${name}. Change`);
@@ -1159,6 +1368,9 @@ export function treeView(root: HTMLElement): () => void {
       ...(pane.agent && !session.reviewer && caps?.followups !== false
         ? [{ label: "Follow-ups…", run: () => openFollowups(pane, session) }]
         : []),
+      ...(pane.agent && !session.reviewer && !session.aside && caps?.followups !== false
+        ? [{ label: "Idle re-prompting…", run: () => openIdle(pane.key, session) }]
+        : []),
       ...(caps?.files !== false
         ? [{ label: "Copy folder path", run: () => copyText(pane.cwd, "Folder path copied") }]
         : []),
@@ -1298,6 +1510,11 @@ export function treeView(root: HTMLElement): () => void {
 
   /** What an agent's row says of its state, with how long it has been so. */
   function stateTag(a: Agent): HTMLElement {
+    if (a.usage_limit) {
+      const el = h("span", { class: "state usage-wait", "data-reset-at": a.usage_limit.reset_at }, "Usage limit");
+      refreshAutomation(el.parentElement ?? el);
+      return el;
+    }
     if (a.alert) return timed("span", "state alert", a.alert.kind, a.alert.since);
     if (a.state === "asking") return h("span", { class: "state asking" }, "needs you");
     const kind = a.state === "working" ? "working" : a.unread ? "finished" : "idle";
@@ -1555,6 +1772,7 @@ export function treeView(root: HTMLElement): () => void {
       gestures(main, pane, session),
       agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
+      automationBanner(pane.key, agent, session),
       ...children.map(({ window, pane: child }) =>
         child.agent
           ? agentRow(child, child.agent, paneLabel(session, window.index, child), session, server, true)
@@ -1891,6 +2109,22 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   const off = conn.on((m: ServerMsg) => {
+    if (m.t === "locked") {
+      if (pastOpen || pastPrepared.length || pastLoading) closePast();
+      return;
+    }
+    if (m.t === "past_sessions" && !conn.locked && m.req === pastRequest && pastOpen) {
+      pastLoading = false;
+      pastLoadedAll = pastAll;
+      pastPrepared = preparePast(m.sessions);
+      render();
+    }
+    if (m.t === "session_deleted") {
+      const gone = (path: string) => path === m.transcript || path === m.requested;
+      pastPrepared = pastPrepared.filter((item) => !gone(item.past.transcript));
+      toast("Transcript deleted");
+      render();
+    }
     if (m.t === "tree") render();
     if (m.t === "process_info") {
       const key = processInfoKey(m.pane, m.pid);
@@ -1898,11 +2132,26 @@ export function treeView(root: HTMLElement): () => void {
       processInfo.set(key, m.info ?? m.error ?? "No details");
       if (openGroups().has(processDetailsId(m.pane, m.pid))) render();
     }
+    if (m.t === "unlocked") {
+      if (pastLoading && pastOpen) requestPast();
+      else if (pastLoading) {
+        pastLoading = false;
+        render();
+      }
+    }
     // A prompt sent to several agents' queues that one of them refused.
     if (m.t === "queue.failed") toast(`${sessionOf(m.pane)?.name ?? "A session"}: ${m.error}`, "error");
   });
   const offStatus = conn.onStatus((online) => {
-    if (online) processInfoPending.clear();
+    if (conn.locked) {
+      if (pastOpen || pastPrepared.length || pastLoading) closePast();
+      return;
+    }
+    if (online) {
+      processInfoPending.clear();
+      if (pastLoading && pastOpen) requestPast();
+      else pastLoading = false;
+    }
   });
   const offSettled = onRowSettled(() => {
     if (waiting) render();
@@ -1912,6 +2161,7 @@ export function treeView(root: HTMLElement): () => void {
     for (const el of body.querySelectorAll<HTMLElement>("[data-since]")) {
       el.textContent = timeText(el.dataset.kind ?? "", Number(el.dataset.since));
     }
+    refreshAutomation(body);
   }, 1000);
   render();
   return () => {

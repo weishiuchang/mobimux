@@ -54,6 +54,7 @@ export function getDraftFiles(pane: string): DraftFile[] {
         type: typeof f.type === "string" ? f.type : "",
         size: typeof f.size === "number" ? f.size : 0,
         path,
+        stripped: f.stripped === true,
       }];
     });
   } catch {

@@ -219,8 +219,16 @@ function openOptions(...children: (Node | string | null | undefined | false)[]) 
   return close;
 }
 
-/** The Settings card: the defaults every session starts from. Reviewers and actions are listed
- * inline; each has a cog for its settings, and there are no on/off switches here. */
+/** A session row's live summary of its enabled reviewers, actions and files-changed condition. */
+export function sessionFollowupSummary(session: Session): string {
+  const config = normalizeFollowups(session.followups);
+  const reviewers = effectiveReviewers(config, defaults()).filter((reviewer) => reviewer.enabled).length;
+  const actions = ACTION_KEYS.filter((key) => config.actions[key].enabled).length;
+  if (!reviewers && !actions) return "Off";
+  return `${reviewers} reviewer${reviewers === 1 ? "" : "s"} · ${actions} action${actions === 1 ? "" : "s"} · ${config.files_changed ? "only when files changed" : "on every stop"}`;
+}
+
+/** The detached Settings popup content. Each default has a cog, not an on/off switch. */
 export function renderFollowupSettings(card: HTMLElement, rendered?: () => void) {
   const config = defaults();
   const draft: FollowupConfig = JSON.parse(JSON.stringify(config));

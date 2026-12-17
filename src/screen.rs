@@ -305,21 +305,72 @@ pub fn below_ruled_input(screen: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `prompt` still sits unsent in an agent's input box holding `input`: the input holds the
-/// start of the prompt's first line.
+/// Whether `prompt` still sits unsent in an agent's input box holding `input`: matches either the
+/// start of its first non-empty line or the end of its last non-empty line (long pasted prompts,
+/// such as asides, scroll the input box down so only the tail remains visible).
 pub fn holds_prompt(input: &str, prompt: &str) -> bool {
-    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let first_line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    let head: String = squash(first_line).chars().take(24).collect();
-    if head.is_empty() {
+    let clean_line = |line: &str| {
+        line.trim()
+            .trim_start_matches(['❯', '>', '›'])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let squashed_input = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed_input.is_empty() {
         return false;
     }
-    squash(input).contains(&head)
+    let first = prompt
+        .lines()
+        .map(clean_line)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let head: String = first.chars().take(24).collect();
+    if !head.is_empty() && squashed_input.contains(&head) {
+        return true;
+    }
+    let last = prompt
+        .lines()
+        .rev()
+        .map(clean_line)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let tail_source = if last.chars().count() >= 6 {
+        last
+    } else {
+        prompt
+            .lines()
+            .map(clean_line)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let tail_chars: Vec<char> = tail_source.chars().rev().take(24).collect();
+    let tail: String = tail_chars.into_iter().rev().collect();
+    !tail.is_empty() && squashed_input.contains(&tail)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holds_prompt_recognizes_long_scrolled_prompts_by_their_tail() {
+        let prompt = concat!(
+            "Aside: This is a fresh read-only session. Answer without changing files.\n\n",
+            "Selected turn:\n",
+            "> User prompt:\n",
+            "> Tell me about the town\n>\n",
+            "> Assistant reply:\n",
+            "> It has around 75,000 people and the wider district is 160,000.\n\n",
+            "Question: Is there a newer census?",
+        );
+        // Input box scrolled down ("↑ 18 more"), so the first line is no longer visible.
+        let scrolled_input = "Assistant reply: It has around 75,000 people and the wider district is 160,000.Question: Is there a newer census?";
+        assert!(holds_prompt(scrolled_input, prompt));
+        assert!(!holds_prompt("", prompt));
+        assert!(!holds_prompt("something unrelated", prompt));
+    }
 
     #[test]
     fn tells_what_was_printed_since() {

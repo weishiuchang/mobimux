@@ -1,7 +1,8 @@
 # Connectors
 
-A connector lets mobimux show and drive agents wherever they run. Today tmux is the only one: it
-finds agents in your tmux sessions, and read-only agents running outside tmux.
+A connector lets mobimux show and drive agents wherever they run. Today there are two: `tmux.rs`
+finds agents in your tmux sessions (and read-only agents running outside tmux), and `aside.rs`
+runs ephemeral read-only aside subprocesses directly over JSONL stdio.
 
 ## Adding one
 

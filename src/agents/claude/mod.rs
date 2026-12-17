@@ -7,17 +7,24 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
 use serde_json::Value;
 
+mod aside;
 mod dialog;
+mod sessions;
 mod tasks;
 mod transcript;
+mod usage;
 
 use super::kit::str_field;
-use super::{AgentPlugin, LocateCtx, Located, Reported, Subagent, Task, Transcript, Usage};
+use super::{
+    AgentPlugin, AsideCommand, AsideSession, AsideStart, LocateCtx, Located, Reported,
+    SessionSummary, Subagent, Task, Transcript, Usage, UsageLimit,
+};
 use crate::procs::{self, Proc};
 use crate::screen::{self, Dialog, DialogInput, Key};
 use transcript::ClaudeTranscript;
@@ -31,9 +38,42 @@ pub struct Claude {
     meta_cache: Mutex<HashMap<PathBuf, (SystemTime, Subagent)>>,
     /// What each conversation has told of its background tasks, read on as it grows.
     task_logs: Mutex<HashMap<PathBuf, tasks::TaskLog>>,
+    /// User and assistant text indexed for restoring and searching conversations.
+    sessions: Mutex<sessions::Sessions>,
 }
 
 impl AgentPlugin for Claude {
+    fn list_sessions(&self, since: Option<SystemTime>) -> Vec<SessionSummary> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(since)
+    }
+
+    fn resume_args(&self, transcript: &Path) -> Option<Vec<String>> {
+        sessions::resume_args(transcript)
+    }
+
+    fn delete_session(
+        &self,
+        transcript: &Path,
+        still_allowed: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete(transcript, still_allowed)
+    }
+
+    fn usage_limit(
+        &self,
+        screen: &str,
+        last_error: Option<&str>,
+        now: SystemTime,
+    ) -> Option<UsageLimit> {
+        usage::read(screen, last_error, now)
+    }
+
     fn id(&self) -> &'static str {
         "claude"
     }
@@ -42,9 +82,44 @@ impl AgentPlugin for Claude {
         include_str!("icon.svg")
     }
 
-    fn suggest_command(&self) -> &'static str {
-        "claude -p --no-session-persistence --tools \"\" --strict-mcp-config \
-         --setting-sources project --output-format text --model {small_model}"
+    fn headless_command<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        pid: u32,
+        _dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Option<crate::agents::HeadlessCommand>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut args = vec![
+                "claude".to_string(),
+                "-p".to_string(),
+                "--input-format".to_string(),
+                "stream-json".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--no-session-persistence".to_string(),
+                "--tools".to_string(),
+                String::new(),
+                "--strict-mcp-config".to_string(),
+                "--setting-sources".to_string(),
+                "project".to_string(),
+                "--permission-prompts".to_string(),
+                "none".to_string(),
+            ];
+            if let Some(m) = model {
+                args.extend(["--model".to_string(), m.to_string()]);
+            }
+            let env = procs::env_var(pid, "CLAUDE_CONFIG_DIR")
+                .map(|d| vec![("CLAUDE_CONFIG_DIR".to_string(), d)])
+                .unwrap_or_default();
+            Some(crate::agents::HeadlessCommand {
+                args,
+                env,
+                model: None,
+                thinking: None,
+                reusable: false,
+            })
+        })
     }
 
     fn suggest_models(
@@ -55,12 +130,6 @@ impl AgentPlugin for Claude {
         (usage.model.clone(), Some("haiku".to_string()))
     }
 
-    fn suggest_env(&self, pid: u32) -> Vec<(String, String)> {
-        procs::env_var(pid, "CLAUDE_CONFIG_DIR")
-            .map(|d| vec![("CLAUDE_CONFIG_DIR".to_string(), d)])
-            .unwrap_or_default()
-    }
-
     fn clear_command(&self) -> Option<&'static str> {
         Some("/clear")
     }
@@ -69,21 +138,12 @@ impl AgentPlugin for Claude {
         Some("/restart")
     }
 
-    /// `--fork-session` copies the conversation into a new session; plan mode keeps the copy from
-    /// editing files or running commands.
-    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>> {
-        let session = transcript.file_stem()?.to_str()?;
-        Some(
-            [
-                "--resume",
-                session,
-                "--fork-session",
-                "--permission-mode",
-                "plan",
-            ]
-            .map(String::from)
-            .to_vec(),
-        )
+    fn aside_command(&self, start: &AsideStart<'_>) -> Option<AsideCommand> {
+        aside::command(start)
+    }
+
+    fn aside_session(&self) -> Option<Box<dyn AsideSession>> {
+        Some(Box::<aside::ClaudeAsideSession>::default())
     }
 
     fn matches(&self, p: &Proc) -> bool {
@@ -458,10 +518,41 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_run_with_no_tools() {
-        let args = crate::suggest::split_command(Claude::default().suggest_command()).unwrap();
-        let at = args.iter().position(|a| a == "--tools").unwrap();
-        assert_eq!(args[at + 1], "");
+    fn fresh_asides_are_read_only_stream_json_and_inherit_the_model() {
+        let cmd = Claude::default()
+            .aside_command(&AsideStart {
+                mode: crate::connector::AsideMode::Turn,
+                transcript: Path::new("/tmp/session.jsonl"),
+                model: Some("opus"),
+                provider: None,
+                parent_pid: None,
+                scratch_dir: Path::new("/tmp/scratch"),
+            })
+            .unwrap();
+        assert!(cmd.args.contains(&"--input-format".to_string()));
+        assert!(cmd.args.contains(&"stream-json".to_string()));
+        assert!(cmd.args.contains(&"--no-session-persistence".to_string()));
+        assert!(cmd.args.contains(&"--permission-mode".to_string()));
+        assert!(cmd.args.contains(&"plan".to_string()));
+        assert!(cmd.args.contains(&"--model".to_string()));
+        assert!(cmd.args.contains(&"opus".to_string()));
+        assert!(
+            !cmd.args
+                .iter()
+                .any(|a| a == "--resume" || a == "--fork-session")
+        );
+    }
+
+    #[tokio::test]
+    async fn suggestions_run_with_no_tools() {
+        let cmd = Claude::default()
+            .headless_command(Some("haiku"), 0, Path::new("/tmp"))
+            .await
+            .unwrap();
+        let at = cmd.args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(cmd.args[at + 1], "");
+        assert!(!cmd.reusable);
+        assert!(cmd.args.contains(&"stream-json".to_string()));
     }
 
     #[test]

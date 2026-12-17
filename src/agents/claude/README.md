@@ -39,6 +39,13 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   at real forks (at most 4 in 6,087 records; read in 154 ms). `api-request-blob` records (each
   distinct message of a model request, stored once) are not read: every message in them is also a
   record.
+- **Stored sessions and usage limits**: `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*.jsonl`
+  supplies canonical session discovery; `cwd`, custom/ai titles and text-only user/assistant
+  records feed the index. Resume is `--resume <sessionId>`. Temporary screen wording must include
+  an explicit usage-limit phrase and reset information (or the structured `usage limit
+  reached|<epoch>` form); reset wall clocks honor a parenthesized IANA zone. Structured 429 /
+  `rate_limit_error` accepts a reset/retry-after, while 401/403, `invalid_api_key` and permanent
+  `insufficient_quota` do not match.
 - **Background tasks** (`tasks.rs`): from the transcript, read on from where the last look stopped
   (12 MB in about 20 ms the first time), parsing only lines that may concern a task. A `Bash` call
   whose result has `toolUseResult.backgroundTaskId` (run in the background, or sent there with
@@ -50,11 +57,13 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   agent's process did (a resumed conversation) is gone. Claude Code runs each through
   `bash -c '… eval '<command>' …'` (single quotes inside as `'"'"'`), in a process group of its
   own: `runs_task` finds it by that text.
-- **Aside**: `--resume <sessionId> --fork-session --permission-mode plan`; mobimux then pastes
-  the question into the new session. The fork gets a new session id and transcript; plan mode
-  keeps it from editing or running commands. (Claude Code also has a hidden
-  `--resume-session-at <message id>` that truncates at a turn, but only in print mode, so an
-  interactive aside forks the whole conversation and quotes the reply instead.)
+ - **Aside**: `aside.rs` runs an ephemeral `claude -p --input-format stream-json --output-format
+   stream-json --verbose --include-partial-messages --no-session-persistence --permission-mode plan
+   --permission-prompts none` subprocess (never a tmux session), inheriting `CLAUDE_CONFIG_DIR` from
+   the parent process. Turn-only and summarized asides pass `--model` when known; full-copy asides
+   pass `--resume <sessionId> --fork-session`. Prompts, `interrupt`, and `set_model` control
+   requests travel over stdin JSONL; unexpected `control_request` permission prompts are denied
+   immediately.
 - **Subagents**: `<project dir>/<sessionId>/subagents/agent-<id>.jsonl` with `agent-<id>.meta.json`
   (`agentType`, `description`, `finished`, `toolUseId`, which links the subagent to the tool call
   that started it). The newest 30 are listed; metadata is cached by modification time.
@@ -90,11 +99,11 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   nowhere. With no input box under the last `▔` line (or on the screen), what is under it is the
   panel. `/model` draws a numbered dialog under its `▔` line, which counts as its top. `/context`
   writes its output to the transcript as a command's output, so it shows as a note.
-- **Suggestions**: `claude -p --no-session-persistence --tools "" --strict-mcp-config
-  --setting-sources project --output-format text --model {small_model}`, with `{small_model}`
-  `haiku` and `{model}` the latest reply's. `--setting-sources project` keeps user hooks, plugins
-  and settings from loading in mobimux's empty folder (a login through an `apiKeyHelper` in user
-  settings needs the command changed). The agent's `CLAUDE_CONFIG_DIR` is passed on, so the run
-  uses the same login.
+- **Suggestions & summaries**: `headless_command` runs one-shot `claude -p --input-format
+  stream-json --output-format stream-json --verbose --no-session-persistence --tools ""
+  --strict-mcp-config --setting-sources project --permission-prompts none --model <model>`, with
+  `haiku` as small model and the latest reply's model as fallback. `--setting-sources project`
+  keeps user hooks, plugins and settings from loading in mobimux's empty folder, and the parent
+  agent's `CLAUDE_CONFIG_DIR` is inherited so the run uses the same login.
 - **Commands**: `/clear` starts over; `/restart` restarts Claude Code in place, keeping the
   conversation (Reload harness).

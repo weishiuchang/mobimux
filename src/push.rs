@@ -75,7 +75,7 @@ impl Default for Prefs {
         Prefs {
             asking: true,
             replies: false,
-            stopped: false,
+            stopped: true,
             bell: true,
             followups: true,
         }
@@ -880,20 +880,18 @@ mod tests {
         };
         assert!(note(Kind::Asking, false).wanted_by(&Prefs::default()));
         assert!(!note(Kind::Reply, false).wanted_by(&Prefs::default()));
-        assert!(!note(Kind::Stopped, false).wanted_by(&Prefs::default()));
-        let stops = Prefs {
-            stopped: true,
+        assert!(note(Kind::Stopped, false).wanted_by(&Prefs::default()));
+        assert!(note(Kind::Stopped, true).wanted_by(&Prefs::default()));
+        assert!(note(Kind::Bell, false).wanted_by(&Prefs::default()));
+        assert!(note(Kind::Followup, false).wanted_by(&Prefs::default()));
+        let quiet_stops = Prefs {
+            stopped: false,
             ..Prefs::default()
         };
-        assert!(note(Kind::Stopped, true).wanted_by(&stops));
+        assert!(!note(Kind::Stopped, false).wanted_by(&quiet_stops));
         assert!(!note(Kind::Stopped, true).wanted_by(&all));
         assert!(note(Kind::Stopped, false).wanted_by(&all));
-        assert!(note(Kind::Bell, false).wanted_by(&Prefs::default()));
         assert!(note(Kind::Bell, false).wanted_by(&all));
-        assert!(note(Kind::Bell, false).wanted_by(&Prefs {
-            bell: true,
-            ..Prefs::default()
-        }));
     }
 
     #[test]

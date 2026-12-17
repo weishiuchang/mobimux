@@ -25,6 +25,8 @@ pub struct App {
     pub plugins: Vec<Arc<dyn AgentPlugin>>,
     /// Where agents run. Every session belongs to one connector.
     pub connectors: Vec<Arc<dyn Connector>>,
+    /// Ephemeral local aside subprocesses managed directly by mobimux.
+    pub asides: Arc<connector::Asides>,
     /// Every session, by its connector-qualified key.
     sessions: RwLock<Arc<HashMap<String, Session>>>,
     panes: RwLock<Arc<HashMap<String, PaneRec>>>,
@@ -36,6 +38,8 @@ pub struct App {
     pub tree: watch::Sender<Arc<Tree>>,
     /// Asks the monitor to refresh now rather than at its next tick.
     pub refresh: Notify,
+    /// Wakes open chat views immediately when a connector-backed session emits a streaming update.
+    pub chat_notify: tokio::sync::broadcast::Sender<String>,
     /// What became of each browser's recent prompts: none is typed twice, or after it was taken
     /// back.
     pub prompts: Mutex<Ledger>,
@@ -86,6 +90,18 @@ pub struct App {
     pub initial_prompt_seq: AtomicU64,
     /// Follow-up runs and the per-session trigger state.
     pub followups: Mutex<crate::followups::Engine>,
+    /// Transcript paths being resumed, with the expected session or pane key and start time.
+    pub resuming: Mutex<HashMap<PathBuf, (String, Instant)>>,
+    /// Serializes blocking past-session directory scans app-wide so reconnects cannot stack scans.
+    pub past_scan: Arc<tokio::sync::Semaphore>,
+    /// Debounced snapshots used for host/tmux recovery.
+    pub recovery: Mutex<crate::recovery::Journal>,
+    /// Persistent usage-limit waits.
+    pub usage_limits: Mutex<crate::usage::Limits>,
+    /// Idle re-prompt trigger state; configuration itself lives in the store and tmux.
+    pub idle: Mutex<crate::idle::Engine>,
+    /// A fresh exact-once sequence for every idle re-prompt, independent of circuit resets.
+    pub idle_seq: AtomicU64,
     /// Pane keys whose terminal views should clear their local scrollback now.
     pub terminal_clears: tokio::sync::broadcast::Sender<String>,
     /// Passkeys and logins.
@@ -111,6 +127,29 @@ impl App {
         auth: Arc<Auth>,
         devices: crate::devices::Devices,
     ) -> Arc<Self> {
+        Self::new_inner(net, store, push, auth, devices, agents::registry())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_plugins(
+        net: Net,
+        store: Store,
+        push: Option<Push>,
+        auth: Arc<Auth>,
+        devices: crate::devices::Devices,
+        plugins: Vec<Arc<dyn AgentPlugin>>,
+    ) -> Arc<Self> {
+        Self::new_inner(net, store, push, auth, devices, plugins)
+    }
+
+    fn new_inner(
+        net: Net,
+        store: Store,
+        push: Option<Push>,
+        auth: Arc<Auth>,
+        devices: crate::devices::Devices,
+        plugins: Vec<Arc<dyn AgentPlugin>>,
+    ) -> Arc<Self> {
         let Net {
             allowed_hosts,
             allow_funnel,
@@ -120,8 +159,10 @@ impl App {
         } = net;
         let uid = rustix::process::getuid().as_raw();
         let hostname = hostname().unwrap_or_else(|| "localhost".into());
-        let plugins = agents::registry();
-        let connectors = connector::registry();
+        let asides = Arc::new(connector::Asides::new(
+            store.path().with_file_name("aside-scratch"),
+        ));
+        let connectors = connector::registry(asides.clone());
         let (tree, _) = watch::channel(Arc::new(Tree::empty(
             &hostname,
             &plugins,
@@ -131,18 +172,23 @@ impl App {
         let bell_hooks = crate::bell::Hooks::open(&store);
         let followups =
             crate::followups::Engine::open(&store.path().with_file_name("followups.json"));
+        let snapshots_file = store.path().with_file_name("snapshots.json");
+        let usage_file = store.path().with_file_name("usage-limits.json");
         let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
+        let (chat_notify, _) = tokio::sync::broadcast::channel(128);
         Arc::new(App {
             uid,
             hostname,
             plugins,
             connectors,
+            asides,
             sessions: RwLock::default(),
             panes: RwLock::default(),
             outside: RwLock::default(),
             suggestions: Mutex::default(),
             tree,
             refresh: Notify::new(),
+            chat_notify,
             prompts: Mutex::default(),
             instruction_keys: Mutex::new(None),
             // Saved beside the state file, so queued prompts outlive a restart.
@@ -167,6 +213,12 @@ impl App {
             auto_fix_seq: AtomicU64::new(1),
             initial_prompt_seq: AtomicU64::new(1),
             followups: Mutex::new(followups),
+            resuming: Mutex::new(HashMap::new()),
+            past_scan: Arc::new(tokio::sync::Semaphore::new(1)),
+            recovery: Mutex::new(crate::recovery::Journal::open(&snapshots_file)),
+            usage_limits: Mutex::new(crate::usage::Limits::open(&usage_file)),
+            idle: Mutex::default(),
+            idle_seq: AtomicU64::new(1),
             terminal_clears,
             auth,
             devices,
@@ -233,6 +285,19 @@ impl App {
         *self.outside.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(outside);
     }
 
+    /// Publishes one newly created or updated connector session immediately without waiting for
+    /// the next monitor scan.
+    pub fn upsert_session(&self, session: Session) {
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut guard).insert(session.key.clone(), session);
+    }
+
+    /// Removes one ended connector session immediately from the live session map.
+    pub fn remove_session(&self, key: &str) {
+        let mut guard = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut guard).remove(key);
+    }
+
     /// A read-only session for an agent process outside tmux.
     pub fn outside_session(&self, key: &str, agent: &AgentRec) -> Session {
         let connector = self
@@ -248,6 +313,7 @@ impl App {
             caps: crate::connector::Capabilities::read_only(),
             labels_key: key.to_string(),
             followups: Default::default(),
+            idle: Default::default(),
             followup: None,
             aside: None,
         };

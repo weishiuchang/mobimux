@@ -12,7 +12,7 @@
 //! counts as sent (pasting it is one step), and is finished like any sent prompt: Enter is pressed
 //! again if it still sits in the agent's input box. None is typed twice.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -354,10 +354,21 @@ impl Queues {
 
     /// Compares a scan with the queues: the prompts to type now, and the notes for queues it
     /// held or gave up.
+    #[cfg(test)]
     pub fn step(
         &mut self,
         panes: &HashMap<String, PaneRec>,
         now: Instant,
+    ) -> (Vec<Send>, Vec<Note>) {
+        self.step_holding(panes, now, &HashSet::new())
+    }
+
+    /// The same step with sessions paused for usage-limit continuation. Their queues stay intact.
+    pub fn step_holding(
+        &mut self,
+        panes: &HashMap<String, PaneRec>,
+        now: Instant,
+        usage_waiting: &HashSet<String>,
     ) -> (Vec<Send>, Vec<Note>) {
         let mut sends = Vec::new();
         let mut notes = Vec::new();
@@ -382,7 +393,7 @@ impl Queues {
                 return false;
             };
             q.missing_since = None;
-            if q.sending || q.held.is_some() {
+            if usage_waiting.contains(key) || q.sending || q.held.is_some() {
                 return true;
             }
             let mut hold = |q: &mut PaneQueue, why: String| {
@@ -476,7 +487,14 @@ pub fn run(app: &Arc<App>) {
         actions::finish_prompt(app, &pane, &text);
     }
     let sessions = app.sessions();
-    let (sends, notes) = app.queues().step(&sessions, Instant::now());
+    let waiting = sessions
+        .keys()
+        .filter(|key| crate::usage::waiting(app, key))
+        .cloned()
+        .collect();
+    let (sends, notes) = app
+        .queues()
+        .step_holding(&sessions, Instant::now(), &waiting);
     notify(app, notes);
     for s in sends {
         let app = app.clone();
@@ -509,6 +527,8 @@ pub async fn send_now(
         }
         queues.take(pane, id).map_err(|e| (e, None))?
     };
+    crate::usage::cancel(app, pane);
+    crate::idle::note_user_prompt(app, pane);
     match actions::prompt(app, pane, CLIENT, id, &text).await {
         Ok(_) => Ok(()),
         Err(e) => Err((e, Some(text))),
@@ -553,6 +573,7 @@ mod tests {
                 owned: true,
                 window_index: 0,
                 window_name: "w".into(),
+                window_layout: String::new(),
                 pane_index: 0,
                 pane_id: "%1".into(),
                 pane_pid: 1,
@@ -562,10 +583,10 @@ mod tests {
                 archived: false,
                 created: 0,
                 fitted: false,
-                aside: None,
                 activity: 0,
                 pane_tty: String::new(),
                 followups: crate::store::SessionFollowups::default(),
+                idle: Default::default(),
                 followup: None,
             },
             Some(agent),
@@ -661,6 +682,31 @@ mod tests {
             q.step(&scan(rec(State::Idle, P, failed)), at(26)).0.len(),
             1
         );
+    }
+
+    #[test]
+    fn a_usage_limit_wait_holds_but_preserves_the_queue() {
+        let mut q = Queues::default();
+        let t0 = Instant::now();
+        let id = q.add("p", &rec(State::Working, P, None), "next").unwrap();
+        let waiting = HashSet::from(["p".to_string()]);
+        let panes = scan(rec(State::Idle, P, None));
+        assert!(q.step_holding(&panes, t0, &waiting).0.is_empty());
+        assert!(
+            q.step_holding(&panes, t0 + Duration::from_secs(10), &waiting)
+                .0
+                .is_empty()
+        );
+        assert_eq!(q.view("p").unwrap().items[0].id, id);
+        // The first unheld scan starts the ordinary four-second settle; it does not send yet.
+        assert!(
+            q.step_holding(&panes, t0 + Duration::from_secs(16), &HashSet::new())
+                .0
+                .is_empty()
+        );
+        let (sends, notes) = q.step_holding(&panes, t0 + Duration::from_secs(21), &HashSet::new());
+        assert_eq!(sends.len(), 1);
+        assert!(notes.is_empty());
     }
 
     #[test]

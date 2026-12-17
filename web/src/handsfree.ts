@@ -1,169 +1,303 @@
-// Hands-free: in an open chat, each new reply (or question) is read aloud, then the microphone
-// listens for the user's answer and sends it, so the phone can be used without looking or
-// tapping. The screen stays on meanwhile. It lasts until turned off or the chat is left.
+// Zero-tap hands-free for one chat: hear a prompt, send it after a pause, retell the next reply,
+// and listen again. The controller replaces the composer only while it is on.
 
+import { conn } from "./conn";
 import { h, toast } from "./dom";
-import { crossIcon, micIcon } from "./icons";
-import { speak, speakable, stopSpeaking } from "./speak";
+import { crossIcon, micIcon, speakerIcon, stopIcon } from "./icons";
+import { speak, stopSpeaking } from "./speak";
 import { listen } from "./speech";
+import { asHandsFreePrompt, isStopHandsFree, optionSaid, voiceQuestion } from "./voiceinput";
+import { HandsFreeChanges, ListenRearm } from "./handsfreechanges";
 import type { Dialog } from "./types";
-
-/** How long after the agent stops before its reply is read: its last words may still be on the
- * way. */
-const READ_AFTER_MS = 800;
-
-const NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
-const ORDINALS = ["", "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth"];
-
-const words = (s: string) =>
-  s
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .split(/\s+/)
-    .filter(Boolean);
-
-/** The option an answer names: by its number ("two", "2", "the second"), else by its label's
- * start ("yes" picks "Yes", the first option starting so). Null when it names none. */
-function optionSaid(said: string, options: Dialog["options"]): number | null {
-  const heard = words(said);
-  for (const w of heard) {
-    const n = /^\d+$/.test(w) ? Number(w) : Math.max(NUMBERS.indexOf(w), ORDINALS.indexOf(w));
-    if (n > 0 && options.some((o) => o.n === n)) return n;
-  }
-  const phrase = heard.join(" ");
-  if (!phrase) return null;
-  const hit = options.find((o) => {
-    const label = words(o.label).join(" ");
-    return label === phrase || label.startsWith(`${phrase} `) || phrase.startsWith(`${label} `);
-  });
-  return hit?.n ?? null;
-}
+const CONNECTION_CUE_MS = 4000;
+const CONNECTION_REPEAT_MS = 30000;
+const REARM_MS = 300;
 
 interface HandsFreeChat {
-  /** The agent's state (`working`, `idle`, `asking`), and the question it waits on, if any. */
+  /** Per-session, per-device persistence key. */
+  storageKey: string;
+  /** Shows this panel instead of the ordinary composer. */
+  replaceComposer(on: boolean): void;
   state(): { state: string; dialog: Dialog | null };
-  /** The rendered text of the agent's latest reply. */
-  lastReply(): HTMLElement | null;
-  /** Whether the user is having a reply read with its own button. */
+  lastReply(): string | null;
+  /** Whether a reply is being read by its own button. */
   reading(): boolean;
   send(text: string): void;
-  answer(n: number): void;
+  answer(n: number, text?: string): void;
+  nextQuestion(): void;
+  /** Stops the current agent turn or dismisses its question. */
+  stop(): void;
 }
 
-/** Hands-free for one chat: a bar to show above the composer while it is on, and the hooks the
- * chat calls. */
 export function handsFree(chat: HandsFreeChat) {
   let on = false;
+  let restored = false;
+  let paused = false;
   let wake: { release(): Promise<void> } | null = null;
   let hearing: { stop(): void } | null = null;
-  let timer = 0;
-  /** Counts what hands-free reads, so the end of something stopped part way is not taken for the
-   * end of what it reads now. */
+  let listenSeq = 0;
+  let rearmTimer = 0;
+  let connectionTimer = 0;
   let said = 0;
-
-  const status = h("span", { class: "hands-status", "aria-live": "polite" });
-  const talk = h("button", { class: "hands-talk", hidden: true, onclick: () => hear() }, "Talk");
-  const bar = h(
-    "div",
-    { class: "hands-bar", hidden: true },
-    h("span", { class: "hands-icon" }, micIcon()),
-    h("span", { class: "hands-text" }, h("b", null, "Hands-free"), status),
-    talk,
-    h("button", { class: "icon", title: "Turn hands-free off", "aria-label": "Turn hands-free off", onclick: () => set(false) }, crossIcon()),
+  let lastSpoken = "";
+  let missed = false;
+  let lastConnectionCue = -Infinity;
+  let offlineAt = 0;
+  const rearm = new ListenRearm();
+  const changes = new HandsFreeChanges(
+    (read) => next_(read),
+    (callback, delay) => window.setTimeout(callback, delay),
+    (timer) => clearTimeout(timer),
   );
 
-  const show = (text: string, canTalk = false) => {
+  const status = h("span", { class: "hands-status", "aria-live": "polite" });
+  const heardText = h("div", { class: "hands-heard", "aria-live": "polite" });
+  const spokenText = h("div", { class: "hands-spoken" });
+  const again = h("button", { class: "hands-action", disabled: true, onclick: () => lastSpoken && say(lastSpoken, hear) }, speakerIcon(), "Say again");
+  const stop = h("button", {
+    class: "hands-action",
+    onclick: () => {
+      paused = true;
+      quiet();
+      chat.stop();
+      show("Stopped. Tap Talk to continue.", true);
+    },
+  }, stopIcon(), "Stop / Cancel");
+  const off = h("button", { class: "icon hands-off", title: "Turn hands-free off", "aria-label": "Turn hands-free off", onclick: () => set(false) }, crossIcon());
+  const talk = h("button", { class: "hands-talk", hidden: true, onclick: () => resumeOrHear() }, "Talk");
+  const bigMic = h("button", { class: "hands-mic", title: "Talk", "aria-label": "Talk", onclick: () => resumeOrHear() }, micIcon());
+  const bar = h(
+    "section",
+    { class: "hands-panel", hidden: true, "aria-label": "Hands-free" },
+    h("div", { class: "hands-top" }, h("b", null, "Hands-free"), status, off),
+    h("div", { class: "hands-main" }, bigMic, h("div", { class: "hands-display" }, spokenText, heardText)),
+    h("div", { class: "hands-controls" }, again, stop, talk),
+  );
+
+  function show(text: string, canTalk = false) {
     status.textContent = text;
     talk.hidden = !canTalk;
-  };
+    again.disabled = !lastSpoken;
+  }
 
   function quiet() {
-    clearTimeout(timer);
+    changes.clear();
+    clearTimeout(rearmTimer);
+    rearmTimer = 0;
+    listenSeq++;
     hearing?.stop();
     hearing = null;
+    bigMic.classList.remove("on");
     said++;
     stopSpeaking();
   }
 
-  function set(next: boolean) {
-    if (next === on) return;
-    on = next;
-    bar.hidden = !on;
-    quiet();
-    if (!on) {
-      void wake?.release();
-      wake = null;
-      return;
-    }
-    // The screen stays on: a phone that sleeps stops the page, and with it the listening.
+  function wakeLock() {
     const nav = navigator as Navigator & { wakeLock?: { request(type: "screen"): Promise<{ release(): Promise<void> }> } };
     nav.wakeLock?.request("screen").then(
       (lock) => (on ? (wake = lock) : void lock.release()),
       () => {},
     );
+  }
+
+  function set(next: boolean, remember = true) {
+    if (next === on && !next) return;
+    on = next;
+    restored = false;
+    paused = false;
+    rearm.reset();
+    bar.hidden = !on;
+    chat.replaceComposer(on);
+    quiet();
+    if (remember) localStorage.setItem(chat.storageKey, on ? "1" : "0");
+    if (!on) {
+      clearTimeout(connectionTimer);
+      void wake?.release();
+      wake = null;
+      heardText.textContent = "";
+      spokenText.textContent = "";
+      lastSpoken = "";
+      return;
+    }
+    wakeLock();
     next_(false);
   }
 
-  /** Reads `text` aloud, then runs `then`, unless something else was read or said meanwhile. */
+  function restore() {
+    if (localStorage.getItem(chat.storageKey) !== "1") return;
+    on = restored = true;
+    paused = false;
+    bar.hidden = false;
+    chat.replaceComposer(true);
+    wakeLock();
+    show("Tap the microphone to start", true);
+  }
+
+  function resumeOrHear() {
+    if (!on) return;
+    if (restored) {
+      restored = false;
+      paused = false;
+      rearm.reset();
+      // This tap unlocks browser speech after a reload before automatic listening begins.
+      say("Hands-free on", () => next_(false));
+    } else if (hearing || rearmTimer) {
+      paused = true;
+      quiet();
+      show("Listening paused. Tap Talk to resume.", true);
+    } else {
+      paused = false;
+      rearm.reset();
+      quiet();
+      hear();
+    }
+  }
+
   function say(text: string, then: () => void) {
+    if (!on || document.visibilityState !== "visible") {
+      missed = true;
+      return;
+    }
     const mine = ++said;
+    lastSpoken = text;
+    spokenText.textContent = text;
     show("Reading aloud…");
     speak(text, (problem) => {
-      if (!on || mine !== said || chat.reading()) return;
-      // Not read aloud: say why, and leave Talk to go on.
+      if (!on || mine !== said) return;
       if (problem) show(problem, true);
+      else if (chat.reading()) show("Tap Talk when reading finishes", true);
       else then();
     });
   }
 
-  /** What comes next, from the agent's state: its question read and answered; its reply read
-   * (when `read`) and a prompt heard; or, while it works, nothing yet. */
   function next_(read: boolean) {
-    if (!on) return;
-    const { state, dialog } = chat.state();
-    if (dialog) {
-      const options = dialog.options.map((o) => `${o.n}: ${o.label}.`).join(" ");
-      return say(`${dialog.question || "The agent is asking"}. ${options}`, hear);
+    if (!on || restored || paused) return;
+    if (document.visibilityState !== "visible") {
+      missed = true;
+      return;
     }
+    const { state, dialog } = chat.state();
+    if (dialog) return say(voiceQuestion(dialog), hear);
     if (state === "working") {
       quiet();
       return show("Waiting for the agent…");
     }
     const reply = read ? chat.lastReply() : null;
-    if (reply) say(speakable(reply), hear);
+    if (reply) say(reply, hear);
     else hear();
   }
 
-  /** Listens for one answer: a pause ends it. */
   function hear() {
-    if (!on || hearing) return;
+    if (!on || restored || paused || hearing || document.visibilityState !== "visible") return;
+    clearTimeout(rearmTimer);
+    rearmTimer = 0;
+    const mine = ++listenSeq;
+    const startedAt = performance.now();
+    heardText.textContent = "";
     show("Listening…");
+    bigMic.classList.add("on");
     let text = "";
     hearing = listen(
       (s) => {
+        if (mine !== listenSeq) return;
         text = s;
+        heardText.textContent = s;
         show(`Heard: ${s}`);
       },
       (problem) => {
+        if (mine !== listenSeq) return;
         hearing = null;
-        if (!on) return;
-        if (problem) toast(problem, "error");
-        if (problem || !text.trim()) return show(problem ? "Tap Talk to try again" : "Heard nothing. Tap Talk to speak", true);
-        answer(text.trim());
+        if (!on || paused) {
+          bigMic.classList.remove("on");
+          return;
+        }
+        if (problem) {
+          bigMic.classList.remove("on");
+          toast(problem, "error");
+          return show("Tap Talk to try again", true);
+        }
+        const spoken = text.trim();
+        if (spoken) {
+          bigMic.classList.remove("on");
+          rearm.reset();
+          if (isStopHandsFree(spoken)) {
+            quiet();
+            heardText.textContent = spoken;
+            show("Turning hands-free off…");
+            speak("Hands-free off", () => {
+              if (on) set(false);
+            });
+            return;
+          }
+          return answer(spoken);
+        }
+        // Browser speech recognition ends after a few seconds of silence (`no-speech`); rearm
+        // automatically so hands-free stays ready without tapping the microphone again.
+        if (document.visibilityState === "visible" && chat.state().state !== "working" && rearm.onEmptyEnd(performance.now() - startedAt)) {
+          rearmTimer = window.setTimeout(() => {
+            rearmTimer = 0;
+            hear();
+          }, REARM_MS);
+          return;
+        }
+        bigMic.classList.remove("on");
+        show("Microphone paused by browser. Tap Talk to resume.", true);
       },
       { once: true },
     );
   }
 
   function answer(text: string) {
+    // User action wins immediately over speech already playing or queued.
+    quiet();
     const { dialog } = chat.state();
     if (dialog) {
-      const n = optionSaid(text, dialog.options);
-      if (n === null) return say(`"${text}" is not one of the answers. Say its number.`, hear);
-      chat.answer(n);
-    } else chat.send(text);
+      const free = dialog.options.length === 1 && dialog.options[0].free ? dialog.options[0] : null;
+      const n = free?.n ?? optionSaid(text, dialog.options);
+      if (n === null) return say(`"${text}" is not one of the answers. Say its number or label.`, hear);
+      chat.answer(n, free ? text : undefined);
+      if (dialog.nav && dialog.steps.some((step) => !step.done)) changes.schedule(() => on && chat.nextQuestion(), 350);
+    } else {
+      chat.send(asHandsFreePrompt(text));
+    }
+    heardText.textContent = text;
     show("Sent. Waiting for the agent…");
   }
+
+  const onVisible = () => {
+    if (!on) return;
+    if (document.visibilityState !== "visible") {
+      missed = true;
+      quiet();
+      return;
+    }
+    const read = missed;
+    missed = false;
+    if (!restored) next_(read);
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  const offStatus = conn.onStatus((online) => {
+    if (!on || restored) return;
+    clearTimeout(connectionTimer);
+    if (!online) {
+      offlineAt = Date.now();
+      connectionTimer = window.setTimeout(() => {
+        if (!on || conn.online || Date.now() - lastConnectionCue < CONNECTION_REPEAT_MS) return;
+        lastConnectionCue = Date.now();
+        say("Connection lost", () => {});
+      }, CONNECTION_CUE_MS);
+      return;
+    }
+    if (!offlineAt) return;
+    const droppedFor = Date.now() - offlineAt;
+    offlineAt = 0;
+    if (droppedFor < CONNECTION_CUE_MS) next_(missed);
+    else if (Date.now() - lastConnectionCue >= CONNECTION_REPEAT_MS) {
+      lastConnectionCue = Date.now();
+      say("Connection restored", () => next_(true));
+    }
+  });
 
   return {
     bar,
@@ -171,16 +305,21 @@ export function handsFree(chat: HandsFreeChat) {
       return on;
     },
     set,
-    /** The agent's state changed: read what is new, or wait while it works. */
+    restore,
     changed(state: string) {
       if (!on) return;
-      clearTimeout(timer);
-      if (state === "working") next_(false);
-      else timer = window.setTimeout(() => next_(true), READ_AFTER_MS);
+      changes.clear();
+      if (document.visibilityState !== "visible") {
+        missed = true;
+        return;
+      }
+      changes.changed(state);
     },
-    /** The chat is closing. */
     close() {
-      set(false);
+      // Leaving the view suspends, rather than clearing, this session's remembered choice.
+      set(false, false);
+      document.removeEventListener("visibilitychange", onVisible);
+      offStatus();
     },
   };
 }

@@ -270,7 +270,7 @@ impl ClaudeTranscript {
 /// A Claude model's context window, from Anthropic's model table
 /// (<https://platform.claude.com/docs/en/about-claude/models/overview>): 1M tokens from the 4.6
 /// models on, 200K before. Claude Code's `[1m]` suffix on the model asked for means 1M.
-fn window(model: &str, requested: Option<&str>) -> Option<u64> {
+pub(super) fn window(model: &str, requested: Option<&str>) -> Option<u64> {
     if requested.is_some_and(|r| r.ends_with("[1m]")) {
         return Some(1_000_000);
     }
@@ -321,7 +321,7 @@ fn blocks(content: Option<&Value>) -> Vec<Value> {
 }
 
 /// What one record shows.
-fn record_events(v: &Value) -> Vec<Ev> {
+pub(super) fn record_events(v: &Value) -> Vec<Ev> {
     let mut out = Vec::new();
     let flag = |k: &str| v.get(k).and_then(Value::as_bool) == Some(true);
     let content = v.get("message").and_then(|m| m.get("content"));
@@ -339,6 +339,7 @@ fn record_events(v: &Value) -> Vec<Ev> {
             if !text.trim().is_empty() {
                 out.push(Ev::Error {
                     text: api_error(&text),
+                    raw: Some(text),
                 });
             }
         }
@@ -592,6 +593,7 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn the_title_is_the_users_else_claude_codes() {
@@ -981,5 +983,22 @@ mod tests {
     fn meta_text_stays_hidden() {
         let ev = feed(&[r#"{"type":"user","isMeta":true,"message":{"content":"skill text"}}"#]);
         assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn an_api_error_keeps_nested_usage_reset_data() {
+        let ev = feed(&[
+            r#"{"type":"assistant","isApiErrorMessage":true,"message":{"content":"429 {\"message\":\"Slow down.\",\"error\":{\"type\":\"rate_limit_error\",\"reset_at\":1767225600}}"}}"#,
+        ]);
+        let Ev::Error { text, raw } = &ev[0] else {
+            panic!()
+        };
+        assert!(!text.is_empty());
+        assert!(raw.as_deref().is_some_and(|raw| raw.contains("reset_at")));
+        let found = super::super::usage::read("", raw.as_deref(), UNIX_EPOCH).unwrap();
+        assert_eq!(
+            found.reset_at,
+            Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600))
+        );
     }
 }

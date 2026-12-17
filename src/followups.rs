@@ -343,11 +343,23 @@ impl Engine {
     /// agent worked, once it has been idle for four seconds. A question resets the work, and an
     /// agent met already idle is not news. A session with reviewers or actions switched on starts
     /// a run then; a baseline is captured when its files-changed condition or staging needs one.
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         panes: &HashMap<String, PaneRec>,
         defaults: &FollowupConfig,
         now: Instant,
+    ) -> Vec<Event> {
+        self.observe_holding(panes, defaults, now, &HashSet::new())
+    }
+
+    /// The same trigger scan, with usage-limited panes held along with their queued prompts.
+    pub fn observe_holding(
+        &mut self,
+        panes: &HashMap<String, PaneRec>,
+        defaults: &FollowupConfig,
+        now: Instant,
+        waiting: &HashSet<String>,
     ) -> Vec<Event> {
         let mut events = Vec::new();
         let mut live = std::collections::HashSet::new();
@@ -360,6 +372,9 @@ impl Engine {
                 continue;
             }
             live.insert(key.clone());
+            if waiting.contains(key) {
+                continue;
+            }
             let effective = rec.info.followups.effective(defaults);
             let active = !rec.info.followups.project_dir.trim().is_empty()
                 && (!effective.reviewers.is_empty() || effective.actions.any());
@@ -1740,6 +1755,7 @@ mod tests {
                 owned: true,
                 window_index: 0,
                 window_name: "w".into(),
+                window_layout: String::new(),
                 pane_index: 0,
                 pane_id: "%1".into(),
                 pane_pid: 1,
@@ -1750,9 +1766,9 @@ mod tests {
                 created: 0,
                 fitted: false,
                 pane_tty: String::new(),
-                aside: None,
                 activity: 0,
                 followups,
+                idle: Default::default(),
                 followup: reviewer.then(|| FollowupInfo {
                     run: "f1-1".into(),
                     reviewer: "r0".into(),

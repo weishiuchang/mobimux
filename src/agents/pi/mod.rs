@@ -13,17 +13,25 @@ use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde_json::Value;
 
+mod aside;
 mod editor;
 mod models;
 mod panel;
 mod providers;
+mod sessions;
 mod transcript;
+mod usage;
 
 use super::kit::str_field;
-use super::{AgentPlugin, LocateCtx, Located, Reported, Transcript, Usage};
+use super::{
+    AgentPlugin, AsideCommand, AsideSession, AsideStart, LocateCtx, Located, Reported,
+    SessionSummary, Transcript, Usage, UsageLimit,
+};
 use crate::procs::{self, Proc};
 use crate::screen;
 use anyhow::{Context, Result};
@@ -34,6 +42,7 @@ use transcript::PiTranscript;
 pub struct Pi {
     providers: Providers,
     catalog: models::Catalog,
+    sessions: Mutex<sessions::Sessions>,
 }
 
 impl Pi {
@@ -41,6 +50,37 @@ impl Pi {
 }
 
 impl AgentPlugin for Pi {
+    fn list_sessions(&self, since: Option<SystemTime>) -> Vec<SessionSummary> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(since)
+    }
+
+    fn resume_args(&self, transcript: &Path) -> Option<Vec<String>> {
+        sessions::resume_args(transcript)
+    }
+
+    fn delete_session(
+        &self,
+        transcript: &Path,
+        still_allowed: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delete(transcript, still_allowed)
+    }
+
+    fn usage_limit(
+        &self,
+        _screen: &str,
+        last_error: Option<&str>,
+        now: SystemTime,
+    ) -> Option<UsageLimit> {
+        usage::read(last_error, now)
+    }
+
     fn id(&self) -> &'static str {
         "pi"
     }
@@ -49,9 +89,42 @@ impl AgentPlugin for Pi {
         include_str!("icon.svg")
     }
 
-    fn suggest_command(&self) -> &'static str {
-        "pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp --no-skills \
-         --no-prompt-templates --no-context-files --no-themes --thinking off --model {small_model}"
+    fn headless_command<'a>(
+        &'a self,
+        model: Option<&'a str>,
+        _pid: u32,
+        dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Option<crate::agents::HeadlessCommand>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut args = vec![
+                "pi".to_string(),
+                "--mode".to_string(),
+                "rpc".to_string(),
+                "--no-session".to_string(),
+                "--no-tools".to_string(),
+                "--no-extensions".to_string(),
+            ];
+            if let Some(m) = model
+                && let Some((provider, _)) = m.split_once('/')
+                && let Some(ext) = self.providers.extension(provider, dir).await
+            {
+                args.extend(["-e".to_string(), ext]);
+            }
+            args.extend([
+                "--no-mcp".to_string(),
+                "--no-skills".to_string(),
+                "--no-prompt-templates".to_string(),
+                "--no-context-files".to_string(),
+                "--no-themes".to_string(),
+            ]);
+            Some(crate::agents::HeadlessCommand {
+                args,
+                env: Vec::new(),
+                model: model.map(str::to_string),
+                thinking: Some("off".to_string()),
+                reusable: true,
+            })
+        })
     }
 
     /// The cheapest model is the one the receipt names, from pi's own list; without a receipt,
@@ -70,31 +143,6 @@ impl AgentPlugin for Pi {
             .and_then(|r| r.small_model)
             .or_else(|| model.clone());
         (model, small)
-    }
-
-    /// `-e` and the extension that adds each model's provider, for those pi does not have built in.
-    fn suggest_provider_args<'a>(
-        &'a self,
-        models: &'a [&'a str],
-        dir: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut extensions: Vec<String> = Vec::new();
-            for model in models {
-                let Some((provider, _)) = model.split_once('/') else {
-                    continue;
-                };
-                if let Some(e) = self.providers.extension(provider, dir).await
-                    && !extensions.contains(&e)
-                {
-                    extensions.push(e);
-                }
-            }
-            extensions
-                .into_iter()
-                .flat_map(|e| ["-e".to_string(), e])
-                .collect()
-        })
     }
 
     /// pi starts a new session file rather than emptying this one.
@@ -125,14 +173,12 @@ impl AgentPlugin for Pi {
         Ok(())
     }
 
-    /// `--fork` copies the session into a new file; only the reading tools are left on.
-    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>> {
-        Some(vec![
-            "--fork".into(),
-            transcript.to_str()?.to_string(),
-            "--tools".into(),
-            "read,grep,find,ls".into(),
-        ])
+    fn aside_command(&self, start: &AsideStart<'_>) -> Option<AsideCommand> {
+        aside::command(start)
+    }
+
+    fn aside_session(&self) -> Option<Box<dyn AsideSession>> {
+        Some(Box::<aside::PiAsideSession>::default())
     }
 
     fn matches(&self, p: &Proc) -> bool {
@@ -357,16 +403,43 @@ mod tests {
         assert!(pi.start_args(None, None).is_empty());
         assert_eq!(
             pi.start_args(
-                Some("opencode-cf/model"),
+                Some("example-ai/model"),
                 Some(Path::new("/tmp/instructions.txt"))
             ),
             [
                 "--model",
-                "opencode-cf/model",
+                "example-ai/model",
                 "--append-system-prompt",
                 "/tmp/instructions.txt"
             ]
         );
+    }
+
+    #[test]
+    fn fresh_asides_are_read_only_rpc_and_inherit_provider_and_model() {
+        let cmd = Pi::default()
+            .aside_command(&AsideStart {
+                mode: crate::connector::AsideMode::Turn,
+                transcript: Path::new("/tmp/main.jsonl"),
+                model: Some("model"),
+                provider: Some("example-ai"),
+                parent_pid: None,
+                scratch_dir: Path::new("/tmp/scratch"),
+            })
+            .unwrap();
+        assert_eq!(
+            cmd.args,
+            [
+                "--mode",
+                "rpc",
+                "--no-session",
+                "--model",
+                "example-ai/model",
+                "--tools",
+                "read,grep,find,ls"
+            ]
+        );
+        assert!(!cmd.args.iter().any(|a| a == "--session" || a == "--fork"));
     }
 
     #[test]
@@ -408,11 +481,11 @@ mod tests {
     fn reads_the_model_pi_shows_before_its_first_reply() {
         let rule = "─".repeat(40);
         let screen = format!(
-            "answer\n{rule}\n\n{rule}\n~/src (main)\n$0.000 (sub) 0.0%/1.0M (auto)  (opencode-cf) claude-opus-5-5 • xhigh\n"
+            "answer\n{rule}\n\n{rule}\n~/src (main)\n$0.000 (sub) 0.0%/1.0M (auto)  (example-ai) claude-opus-5-5 • xhigh\n"
         );
         assert_eq!(
             Pi::default().screen_model(&screen),
-            Some(("claude-opus-5-5".into(), Some("opencode-cf".into())))
+            Some(("claude-opus-5-5".into(), Some("example-ai".into())))
         );
     }
 
@@ -430,6 +503,23 @@ mod tests {
         assert_eq!(pi.panel(&screen), None);
         assert!(pi.insert_mode(&screen));
         assert!(!pi.insert_mode(&screen.replace("INSERT", "NORMAL")));
+    }
+
+    #[test]
+    fn recognizes_a_long_scrolled_aside_still_in_its_input_box() {
+        let top = format!("{} ↑ 18 more {}", "─".repeat(25), "─".repeat(25));
+        let bottom = format!("{} INSERT ─", "─".repeat(52));
+        let screen = format!(
+            " Startup is still in progress\n\n{top}\n> Assistant reply:\n> Summary text.\nQuestion: What changed in the latest report?\n{bottom}\n~\n0.0%/1.0M (auto)\n"
+        );
+        let prompt = concat!(
+            "Aside: This is a fresh read-only session.\n\n",
+            "Selected turn:\n> User prompt:\n> Give the old numbers\n>\n",
+            "> Assistant reply:\n> Summary text.\n\n",
+            "Question: What changed in the latest report?",
+        );
+        let input = Pi::default().input_text(&screen).expect("input box");
+        assert!(screen::holds_prompt(&input, prompt));
     }
 
     #[test]

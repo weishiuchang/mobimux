@@ -10,7 +10,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 bin="$repo/target/debug/mobimux"
 port=7899
-tmp=$(mktemp -d /tmp/mobimux-test-screenshots.XXXXXX)
+tmp=$(cd "$(mktemp -d /tmp/mobimux-test-screenshots.XXXXXX)" && pwd -P)
 home="$tmp/home"
 export TMUX_TMPDIR="$tmp/tmux"
 mkdir -p "$TMUX_TMPDIR" "$tmp/state/mobimux" "$tmp/sessions" "$home/.pi/agent" "$tmp/bin"
@@ -34,7 +34,7 @@ cp "$tmp/bin/pi" "$tmp/bin/claude"
 echo '{"anthropic":{"models":[{"id":"claude-opus-5-5","contextWindow":1000000}]}}' > "$home/.pi/agent/models-store.json"
 python3 -I "$here/sessions.py" "$tmp/sessions" "$home/projects"
 cat > "$tmp/state/mobimux/state.json" <<J
-{"labels":["work","home"],"sessions":{"screenshots/config-parser":["work"],"screenshots/api-docs":["work"],"screenshots/release":["work"],"screenshots/garden":["home"]},"settings":{"prompts":["continue","run the tests"],"suggest":{"on":false,"commands":{}}}}
+{"labels":["work","home"],"sessions":{"screenshots/config-parser":["work"],"screenshots/api-docs":["work"],"screenshots/release":["work"],"screenshots/garden":["home"]},"settings":{"prompts":["continue","run the tests"],"suggest":{"on":false}}}
 J
 pi="HOME=$home $tmp/bin/pi"
 claude="HOME=$home $tmp/bin/claude"

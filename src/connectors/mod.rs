@@ -22,8 +22,10 @@ use crate::agents::{AgentPlugin, Located};
 use crate::screen::{Dialog, DialogInput};
 use crate::store::SessionFollowups;
 
+pub mod aside;
 pub mod tmux;
 
+pub use aside::Asides;
 pub use tmux::Tmux;
 
 /// A future a connector returns.
@@ -116,6 +118,30 @@ impl Capabilities {
             model: false,
             followups: false,
             notify: false,
+        }
+    }
+
+    /// An ephemeral local aside subprocess: chat, streaming, steering, interrupt, model change,
+    /// local file viewing, and ending—without tmux terminal, labels, or persistence.
+    pub const fn aside() -> Self {
+        Capabilities {
+            start: false,
+            prompt: true,
+            steer: true,
+            answer: false,
+            interrupt: true,
+            close: true,
+            rename: false,
+            archive: false,
+            labels: false,
+            terminal: false,
+            screen: false,
+            files: true,
+            asides: false,
+            tasks: false,
+            model: true,
+            followups: false,
+            notify: true,
         }
     }
 }
@@ -213,6 +239,13 @@ pub enum Reported {
     Asking,
 }
 
+/// A compact fingerprint of the latest user turn; the prompt text itself is not retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPrompt {
+    pub at: Option<i64>,
+    pub digest: u64,
+}
+
 /// What a session's agent looks like now.
 #[derive(Clone)]
 pub struct Agent {
@@ -240,6 +273,12 @@ pub struct Agent {
     pub reply: Option<String>,
     /// Why the agent's last turn failed.
     pub failed: Option<String>,
+    /// A temporary usage limit the plugin has verified on its screen or latest structured error.
+    pub usage_limit: Option<crate::agents::UsageLimit>,
+    /// Tool calls since the latest user prompt, for idle re-prompting's circuit breaker.
+    pub turn_tools: usize,
+    /// The latest user turn's time/hash, for distinguishing terminal input from automatic turns.
+    pub user_prompt: Option<UserPrompt>,
     /// What the agent shows below its input box, from its screen.
     pub footer: Vec<String>,
     /// What the agent shows in place of its input box.
@@ -294,6 +333,9 @@ impl Agent {
             thinking: None,
             reply: None,
             failed: None,
+            usage_limit: None,
+            turn_tools: 0,
+            user_prompt: None,
             footer: Vec::new(),
             panel: None,
             cwd: None,
@@ -343,6 +385,7 @@ pub struct SessionInfo {
     /// The key labels, pins and per-session settings are kept under.
     pub labels_key: String,
     pub followups: SessionFollowups,
+    pub idle: crate::idle::SessionConfig,
     pub followup: Option<FollowupInfo>,
     pub aside: Option<AsideInfo>,
 }
@@ -378,6 +421,8 @@ pub enum Location {
     Tmux(Box<TmuxLocation>),
     /// A local agent process outside tmux, which mobimux only reads.
     Process,
+    /// A local subprocess managed directly by mobimux (such as an ephemeral aside).
+    Managed,
     /// A hosted session; the connector uses `SessionInfo::id` to reach it.
     #[allow(dead_code)]
     Remote,
@@ -452,9 +497,36 @@ pub struct StartRequest<'a> {
     pub model: Option<&'a str>,
 }
 
-/// One page of a hosted conversation, in the page's own event shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsideMode {
+    /// A fresh read-only session seeded with only the selected turn.
+    Turn,
+    /// A fresh read-only session seeded with a small-model summary and the selected turn.
+    Summary,
+    /// A read-only fork of the complete conversation.
+    Fork,
+}
+
+/// What a connector needs to start an aside. The server derives context from the conversation,
+/// rather than trusting a browser-supplied copy of it.
+pub struct AsideRequest<'a> {
+    pub at: usize,
+    pub mode: AsideMode,
+    pub turn: &'a str,
+    pub summary: Option<&'a str>,
+    pub question: &'a str,
+    /// Parent conversation events to seed before the aside question in Fork mode.
+    pub fork_events: &'a [crate::agents::Ev],
+}
+
+/// One page of a connector-backed conversation, in the page's own event shape.
 pub struct ConversationPage {
     pub events: Vec<crate::agents::Ev>,
+    /// Bumps whenever earlier events change in place (e.g., streaming deltas).
+    pub epoch: u64,
+    /// Latest usage snapshot when the connector tracks it in memory.
+    pub usage: Option<crate::agents::Usage>,
     /// The cursor for the next page, when the connector has one.
     pub next: Option<String>,
 }
@@ -559,15 +631,12 @@ pub trait Connector: Send + Sync {
         labels: &'a [String],
     ) -> BoxFuture<'a, Result<()>>;
 
-    /// Starts an aside from the reply at `at`, returning the new session's key.
+    /// Starts an aside from this prepared request, returning the new session's key.
     fn aside<'a>(
         &'a self,
         app: &'a Arc<crate::app::App>,
         session: &'a Session,
-        at: usize,
-        prompt: &'a str,
-        reply: &'a str,
-        question: &'a str,
+        request: AsideRequest<'a>,
     ) -> BoxFuture<'a, Result<SessionKey>>;
 
     /// Stops one of the agent's background tasks.
@@ -577,11 +646,26 @@ pub trait Connector: Send + Sync {
         session: &'a Session,
         task: &'a str,
     ) -> BoxFuture<'a, Result<()>>;
+
+    /// Records the latest reply mark the user has seen for a connector-owned session.
+    fn mark_seen<'a>(
+        &'a self,
+        _app: &'a Arc<crate::app::App>,
+        _session: &'a Session,
+        _mark: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Terminates any mobimux-owned subprocesses and cleans temporary directories before exit.
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Every connector compiled into mobimux.
-pub fn registry() -> Vec<Arc<dyn Connector>> {
-    vec![Arc::new(Tmux::new())]
+pub fn registry(asides: Arc<Asides>) -> Vec<Arc<dyn Connector>> {
+    vec![Arc::new(Tmux::new()), asides]
 }
 
 /// Starts a preview line that is the user's prompt.
@@ -620,8 +704,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_registry_has_the_tmux_connector() {
-        let connectors = registry();
+    fn the_registry_has_the_tmux_and_aside_connectors() {
+        let asides = Arc::new(Asides::new(std::env::temp_dir().join("mobimux-reg-test")));
+        let connectors = registry(asides);
         let tmux = connectors
             .iter()
             .find(|c| c.id() == "tmux")
@@ -629,6 +714,12 @@ mod tests {
         assert_eq!(tmux.title(), "tmux");
         assert!(tmux.capabilities().terminal);
         assert!(tmux.capabilities().prompt);
+        let aside = connectors
+            .iter()
+            .find(|c| c.id() == "aside")
+            .expect("aside connector");
+        assert!(aside.capabilities().prompt);
+        assert!(!aside.capabilities().terminal);
         assert!(!Capabilities::read_only().prompt);
         assert!(!Capabilities::read_only().terminal);
     }

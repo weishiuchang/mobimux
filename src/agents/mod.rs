@@ -2,6 +2,7 @@
 //! outside this module tree names an agent.
 
 mod claude;
+mod discovery;
 mod events;
 pub mod kit;
 mod pi;
@@ -12,11 +13,35 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
+
+use serde::Serialize;
 
 use crate::procs::Proc;
 use crate::screen::{Dialog, DialogInput, Key};
 
 pub use crate::connector::{Reported, Subagent, Task};
+
+/// A conversation stored on disk, found through one plugin's own files.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionSummary {
+    pub transcript: PathBuf,
+    pub session_id: String,
+    pub agent: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub last_prompt: Option<String>,
+    /// When the transcript changed, in seconds since the Unix epoch.
+    pub modified: u64,
+}
+
+/// A usage limit an agent is currently showing, with how to clear its dialog before continuing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageLimit {
+    pub reset_at: Option<SystemTime>,
+    pub matched: String,
+    pub dismiss_keys: Vec<Key>,
+}
 
 /// Where an agent's conversation is, when the plugin can tell for certain.
 #[derive(Clone, Debug, Default)]
@@ -57,6 +82,95 @@ pub trait Transcript: Send {
     fn title(&self) -> Option<&str> {
         None
     }
+}
+
+/// Context mobimux supplies when starting an ephemeral JSONL aside subprocess.
+pub struct AsideStart<'a> {
+    pub mode: crate::connector::AsideMode,
+    pub transcript: &'a Path,
+    pub model: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub parent_pid: Option<u32>,
+    /// Private temporary folder owned by mobimux for this aside's lifetime (used by plugins whose
+    /// fork mode needs a session directory; deleted when the aside closes).
+    pub scratch_dir: &'a Path,
+}
+
+/// CLI arguments and extra environment variables for spawning an ephemeral aside subprocess.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AsideCommand {
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// How an agent runs headless structured JSONL prompts (suggested prompts and aside summaries).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadlessCommand {
+    /// Program name followed by CLI arguments (never containing prompt text).
+    pub args: Vec<String>,
+    /// Extra environment variables needed from the parent process (such as login config folders).
+    pub env: Vec<(String, String)>,
+    /// Model to select via `encode_headless_setup` before each prompt when reusing a worker.
+    pub model: Option<String>,
+    /// Thinking level to apply via `encode_headless_setup` before each prompt when reusing a worker.
+    pub thinking: Option<String>,
+    /// Whether one spawned worker can serve unrelated prompts via `encode_reset`.
+    pub reusable: bool,
+}
+
+/// Stateful JSONL wire adapter for one ephemeral aside subprocess.
+pub trait AsideSession: Send {
+    /// Seeds initial conversation history (used by Fork mode so earlier turns show faded before
+    /// the aside question).
+    fn seed(&mut self, events: Vec<Ev>);
+    /// Optional JSONL commands to send on stdin immediately after spawn.
+    fn init_lines(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Records a user prompt immediately on send, before the subprocess echoes it back.
+    fn record_user_prompt(&mut self, text: &str);
+    /// Encodes a prompt (or steering message when `working` is true) as stdin JSONL line(s).
+    fn encode_prompt(&self, id: &str, text: &str, working: bool) -> Vec<String>;
+    /// Encodes an interrupt request as stdin JSONL line(s).
+    fn encode_interrupt(&self, id: &str) -> Vec<String>;
+    /// Encodes a model change (`/model <model>`) as stdin JSONL line(s), if supported.
+    fn encode_set_model(&mut self, id: &str, model: &str) -> Option<Vec<String>>;
+    /// Encodes command(s) that clear conversation state so one warm worker process can serve
+    /// unrelated headless requests cleanly. Returns `(lines, final_response_id)` or `None` when
+    /// in-place session reset is not supported.
+    fn encode_reset(&mut self, _id: &str) -> Option<(Vec<String>, String)> {
+        None
+    }
+    /// Encodes ordered per-turn setup steps `(line, response_id)` (such as switching model and then
+    /// thinking level) before a headless prompt on a structured worker. Each step is sent only
+    /// after the previous step's response arrives, because RPC servers can run pipelined commands
+    /// concurrently and answer them out of order.
+    fn encode_headless_setup(
+        &mut self,
+        _id_prefix: &str,
+        _model: Option<&str>,
+        _thinking: Option<&str>,
+    ) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Clears accumulated events and errors before running the next request on a reused worker.
+    fn reset_turn(&mut self) {}
+    /// Latest command response `(id, success, error)` observed by `feed`, when supported.
+    fn last_response(&self) -> Option<(&str, bool, Option<&str>)> {
+        None
+    }
+    /// Feeds one stdout JSONL line from the subprocess; returns any automatic stdin JSONL reply
+    /// lines required so the subprocess never blocks on an unanswerable interactive prompt.
+    fn feed(&mut self, line: &str) -> Vec<String>;
+    /// Marks that the subprocess exited; updates state to Idle and appends an error if failed.
+    fn exited(&mut self, status: Option<i32>, stderr: &str);
+    fn events(&self) -> &[Ev];
+    /// Bumps whenever an earlier event is updated in place (such as streaming deltas).
+    fn epoch(&self) -> u64;
+    fn state(&self) -> crate::connector::State;
+    fn usage(&self) -> &Usage;
+    fn thinking(&self) -> Option<&str>;
+    fn failed(&self) -> Option<&str>;
 }
 
 pub trait AgentPlugin: Send + Sync {
@@ -140,14 +254,47 @@ pub trait AgentPlugin: Send + Sync {
     fn rename_session(&self, _agent: &crate::connector::Agent, _name: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    /// The arguments that start this agent as a copy of the conversation in `transcript`, kept
-    /// from changing files, so the copy cannot steer the original. The question is pasted into
-    /// the new session afterwards. None when the agent cannot copy that conversation.
-    fn aside_args(&self, transcript: &Path) -> Option<Vec<String>>;
-    /// The default command line that suggests next prompts: given the conversation on stdin, it
-    /// writes the suggestions. `{model}` and `{small_model}` stand for `suggest_models`,
-    /// `{provider_args}` for `suggest_provider_args`.
-    fn suggest_command(&self) -> &'static str;
+    /// Lists this agent's stored conversations modified since `since`, newest first.
+    fn list_sessions(&self, since: Option<SystemTime>) -> Vec<SessionSummary>;
+    /// The arguments that resume the conversation in `transcript`, or None when unsupported.
+    fn resume_args(&self, transcript: &Path) -> Option<Vec<String>>;
+    /// Deletes a stored transcript owned by this plugin after verifying it lies inside the
+    /// plugin's session directory, re-checking `still_allowed` immediately before unlinking.
+    fn delete_session(
+        &self,
+        _transcript: &Path,
+        _still_allowed: &(dyn Fn() -> bool + Sync),
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This agent does not support deleting transcripts")
+    }
+    /// Reads a usage-limit screen or structured error. Ordinary conversation text must not match.
+    fn usage_limit(
+        &self,
+        _screen: &str,
+        _last_error: Option<&str>,
+        _now: SystemTime,
+    ) -> Option<UsageLimit> {
+        None
+    }
+    /// CLI arguments and environment to start an ephemeral read-only JSONL aside subprocess.
+    /// None when this agent cannot run that aside mode.
+    fn aside_command(&self, _start: &AsideStart<'_>) -> Option<AsideCommand> {
+        None
+    }
+    /// A fresh stateful JSONL adapter for one ephemeral aside subprocess.
+    fn aside_session(&self) -> Option<Box<dyn AsideSession>> {
+        None
+    }
+    /// Builds the structured JSONL command for a headless prompt (suggested prompts or aside
+    /// summary) targeting `model` (if known), using `aside_session()` as its wire adapter.
+    fn headless_command<'a>(
+        &'a self,
+        _model: Option<&'a str>,
+        _pid: u32,
+        _dir: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Option<HeadlessCommand>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
     /// The conversation's model and the agent's cheapest one, as its command line names them.
     /// `process` is the agent's, as `(pid, start time)`.
     fn suggest_models(
@@ -155,19 +302,6 @@ pub trait AgentPlugin: Send + Sync {
         usage: &Usage,
         process: (u32, u64),
     ) -> (Option<String>, Option<String>);
-    /// The arguments a suggestion run needs to reach `models` beyond what its command line loads
-    /// (such as the extension that adds their provider), found from `dir`, where it runs.
-    fn suggest_provider_args<'a>(
-        &'a self,
-        _models: &'a [&'a str],
-        _dir: &'a Path,
-    ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
-        Box::pin(async { Vec::new() })
-    }
-    /// What the suggestion command needs from the agent's environment (its login's folder).
-    fn suggest_env(&self, _pid: u32) -> Vec<(String, String)> {
-        Vec::new()
-    }
     /// The command, typed as a prompt, that starts the conversation over.
     fn clear_command(&self) -> Option<&'static str>;
     /// The command, typed as a prompt, that reloads the agent program itself (its settings,

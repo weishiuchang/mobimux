@@ -85,8 +85,8 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - **Chat mode** and **terminal mode**: the two ways to view a pane.
 - **Turn**: one prompt and everything the agent did in answer to it.
 - **Reply**: one of the agent's answer bubbles; a turn can hold several, between tool calls.
-- **Aside**: a copy of an agent's conversation, started to ask about one reply without the original
-  agent seeing the question.
+- **Aside**: a separate read-only agent session started to ask about one reply, with conversation
+  context chosen by the user, without the original agent seeing the question.
 - **Label**: a name the user gives sessions to sort them, like a mail label. A label may carry
   **instructions** for the agents started with it.
 - **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
@@ -98,12 +98,14 @@ It works on agents the user started by hand in plain tmux just as well as on one
 ## Connectors
 
 - Every session belongs to a connector. The tmux connector finds agents in tmux panes and, read
-  only, the user's agent processes outside tmux. A connector finds sessions, reports what each
-  can do, and performs actions on them.
+  only, the user's agent processes outside tmux. The asides connector runs ephemeral read-only
+  aside subprocesses outside tmux. A connector finds sessions, reports what each can do, and
+  performs actions on them.
 - What a session can do is explicit: a terminal, a screen, prompts, steering, answers, interrupt,
   close, rename, archive, labels, files, asides, background tasks, model changes, follow-ups and
-  notifications. tmux sessions have all of them; agents outside tmux have only reading their
-  conversation and files. The page offers only what the session supports.
+  notifications. tmux sessions have all of them; ephemeral asides have chat, prompts, steering,
+  interrupt, close, files, model changes and notifications; agents outside tmux have only reading
+  their conversation and files. The page offers only what the session supports.
 - A session's labels, pins and per-session settings belong to the session, not to tmux, so a
   connector's sessions can sit in the same lists and label groups as tmux sessions.
 
@@ -116,7 +118,7 @@ It works on agents the user started by hand in plain tmux just as well as on one
   on that device. Raising the browser's own default font size scales those pages too.
 - A two-finger pinch on any page changes that size, outside the terminal, zoomable wide content,
   form fields, and chat's own conversation area, which has its own pinch. A− / A+ and **Reset**
-  in Settings, and the session page's Chat card, change the same setting. Reset returns to the
+     in Settings, and the session page's Quick controls, change the same setting. Reset returns to the
   default.
 - Text stays laid out and wraps at the chosen size. Wide content keeps its own zoom box, and the
   terminal keeps its own font size and pinch-to-fit behaviour.
@@ -202,7 +204,24 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   session, with its primary and every nested pane. The ✕ clears it. The filter applies to agents,
   other panes, archived sessions and agents outside tmux, and group counts follow it; label
   counts do not change. While the field holds text, a strong red outline rings it and its
-  text is red and bold. No search request goes to the server. When nothing matches, the page says so.
+  text is red and bold. Search is strictly client-side and never sends a request to the server.
+  A collapsible **Past sessions (30d)** / **Past sessions (all)** toggle under the home list
+  loads non-live stored conversations on demand (defaulting to the last 30 days; **Show all
+  (slower)** loads up to the newest 2,048 stored sessions per agent on disk and switches back with
+  **Last 30d**) and collapses
+  again from its header, excluding sessions already live above; while the server is listing
+  transcripts, a subtle loading spinner appears under the header. When **Past sessions** is
+  expanded and loaded, **Search** also filters those rendered past-session cards client-side on
+  their displayed text (remembered tmux session name, conversation title, agent, time and folder),
+  and only within whatever scope is loaded (**30d** or **all**); when collapsed, **Search**
+  filters live sessions only. Each past row shows its remembered tmux session name when known, its
+  conversation title, agent, last activity time and folder. Tapping a past row or swiping it right
+  (**Resume**) prompts for confirmation before resuming it in a new tmux session (reusing the
+  remembered tmux session name, or the conversation's own title, when free; if that conversation
+  is already live in tmux or outside tmux, mobimux opens the existing chat instead of starting a
+  duplicate); swiping a past row left (**Delete**) prompts for confirmation before permanently
+  deleting its transcript file from disk. When no live sessions (or no loaded past sessions) match,
+  the page says so.
 - **Groups** (sorting by what needs you), in this order, each with its session count, hidden when
   empty. A session belongs to the first group that any of its agent panes matches; each pane still
   shows its own state:
@@ -221,7 +240,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   ago)" today, "Dec 4 (2d ago)" earlier, with the year when not this one; short of room, this gives
   way before the name), its state and for how long, its folder, the agent's own name for the
   conversation when it has a different one, the tmux server's name when the user runs more than one,
-  and its session's labels.
+  its session's labels, and any active usage-limit countdown or armed idle re-prompt. Usage-limit
+  waits also offer **Cancel** and **Resume now**; idle re-prompts show their countdown/count and
+  **Off**, with settings on the row menu.
   - **How long**: "working · 6 min", "finished 4 min ago", "idle · 2 h", counted from when mobimux
     saw the agent change state. A pause in working of a few seconds (between tool calls) does not
     restart it. An agent found idle (when mobimux starts) counts from its conversation's last
@@ -519,10 +540,75 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   For a session mobimux did not start, the confirmation says so and that everything running in it
   stops. mobimux never ends a session on its own.
 
+## Stored sessions and recovery
+
+- Stored conversations are discovered through each supported agent's own records. The default
+  past list covers the last 30 days, and **Show all (slower)** loads up to the newest 2,048 stored
+  sessions per agent on disk. Resuming needs the original folder; if it is unavailable mobimux
+  refuses rather than starting in the wrong place.
+- A conversation is never resumed twice. Before starting one, mobimux checks every live agent in
+  tmux, every read-only agent outside tmux, and resumes already being started elsewhere. A match
+  opens the existing chat (read only for an agent outside tmux), even when its transcript path
+  reaches the same file through a different link.
+- A non-empty topology snapshot survives an empty tmux scan, a crash or a host reboot. If no tmux
+  panes are visible and a non-empty snapshot exists, a dismissible home banner offers **Recover
+  sessions…**. **Settings → Session recovery** always opens the same recovery popup.
+- Recovery lets the user choose from the recorded snapshots. The popup shows sessions as cards with
+  a checkbox beside the editable session name (hiding the default tmux socket name and showing
+  `tmux: <socket>` only for custom sockets) and their nested windows and panes. Asides are never
+  included. Follow-up reviewer/remediation sessions are offered but unchecked initially. Any agent
+  whose transcript is live already is marked **Already running** and is opened or skipped, never
+  duplicated.
+- Selected agent panes resume their verified conversations in their saved folders. Other panes
+  reopen strictly as plain shells in those folders, without replaying anything that used to run
+  in them. Recovery recreates all selected windows and splits and reapplies their layouts, session
+  names, labels, pins, archive marks and follow-up configuration. A name collision offers
+  `<name>-restored`, editable before recovery; a still-colliding name is refused. **Recover
+  selected** prompts for confirmation before creating or resuming any session.
+- Snapshots are recorded at most once an hour and only when the tmux topology has changed from the
+  previous snapshot (with a short settle window for the first snapshot or a layout change). Only
+  the 20 most recent snapshots are kept.
+- Opening a recovered agent goes to its chat; opening a recovered plain shell goes to its terminal.
+
+## Usage limits
+
+- A verified temporary usage limit on an agent in any tmux session, whether mobimux started it or
+  attached to one started by hand, schedules **continue** automatically. There is no switch.
+  Read-only agents outside tmux and other view-only sessions never receive automatic prompts.
+- When the agent gives a reset time, continuation is scheduled two minutes after it. A generic
+  rate limit without one retries after two minutes, five minutes, then one hour, at most three
+  times. Progress made by mobimux's own continuation belongs to the same retry sequence, never a new
+  first retry; a later user turn supersedes it. Pending continuations survive a mobimux restart.
+  Queued prompts and follow-up runs wait while the agent is waiting on its usage limit.
+- Before continuing, mobimux verifies that the same agent is paused on the same turn and that no
+  user prompt or cancellation has superseded the wait. It dismisses a limit dialog when needed.
+  A user can also **Cancel** the automation or choose **Resume now** in the countdown on the home
+  row or chat banner.
+- Conversation text about limits does not schedule anything: the agent must show a recognized
+  temporary-limit message or structured rate-limit error. Authentication and permanent billing
+  failures do not trigger it.
+
+## Idle re-prompting
+
+- **Settings → Idle re-prompting** holds the defaults: disabled initially, 60 seconds idle, the
+  prompt **continue**, at most three consecutive automatic re-prompts, and stopping an automatic
+  sequence when its reply used no tools. **Session → Idle re-prompting** and the home row menu
+  have the session's switch and optional overrides of those defaults, marked **≠ default** when
+  they differ; tapping that mark restores the default. Session choices end with the tmux session.
+- Re-prompting fires only after ordinary work has stopped and the configured uninterrupted idle
+  delay has passed. An agent met idle on startup or already idle when enabled is not armed.
+  Questions, failures, interruptions, usage-limit waits, queued prompts, asides, follow-up
+  reviewers/remediation sessions and agents outside tmux are excluded.
+- Follow-ups take precedence on a stop: when a follow-up runs, idle prompting waits for it to
+  finish. A sequence stops at its configured count or, when configured to do so, after a reply
+  with no tool calls. A user prompt resets the count and clears a stopped sequence.
+- An armed sequence shows a countdown, its position in the maximum count and **Off** on the
+  home row and chat. Off pauses that session's automatic prompting.
+
 ## Follow-ups
 
-- **Follow-up defaults** live in Settings → **Follow-ups**, a card on the Settings page (not a
-  separate editor). It lists the reviewer prompts and the action options every session starts
+- **Follow-up defaults** live in the Settings → **Follow-ups** popup. It lists the reviewer
+  prompts and the action options every session starts
   from. There are no on/off switches here. A new setup has three reviewers:
   - **Code reviewer**, whose prompt covers correctness, regressions, security, missing tests, and
     tokens, passwords or other secrets that might be committed or are already checked in.
@@ -747,7 +833,8 @@ and ⌨ to the terminal (for agents in tmux).
 
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
   Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Each bubble has its
-  date and time above it, at its top left, like `2026 Dec 11, 23:55` in the reader's local time:
+  date and time above it (top left for replies, top right for user prompts, with short user bubbles
+  fitted to their text), like `2026 Dec 11, 23:55` in the reader's local time:
   the transcript's time for a recorded prompt, answer or reply, the time it was queued or sent for
   one still on its way. It is the size of the turn footer's text and scales and zooms with the
   chat.
@@ -970,14 +1057,14 @@ parts leave the chat at once and come back when shown.
 
 - **The defaults**, in Settings, are this device's for every session; each phone or computer keeps
   its own.
-- **A session's own**, on its session page's Chat card: the same switches, showing the defaults
+- **A session's own**, in its session page's **What to show** popup: the same switches, showing the defaults
   while the session follows them ("This session follows the default from Settings"). Changing one
   gives the session its own settings (all four), which stay when the defaults change; each switch
   that differs from the default is marked "≠ default". Settings lists the sessions with their own
   settings and can reset them. A subagent's chat follows its session's. Kept on that device only,
   for at most 200 sessions (past that, the one changed longest ago follows the defaults again);
   kept when the session is renamed from mobimux on that device. An agent outside tmux has no
-  session: its Chat card's switches change the defaults, and say so.
+  session: its What to show switches change the defaults, and say so.
 
 ### Find
 
@@ -991,16 +1078,14 @@ them.
 
 A swipe left on a chat, or its ⚙, slides in the session page from the right, over the chat, which
 stays as it was underneath. A swipe right on the page, its ‹, or the back gesture returns to the
-chat. It keeps itself up to date while open. Its cards, in this order, each shown where it
+chat. It keeps itself up to date while open. Three sections stay inline, each shown where it
 applies:
 
 - **Project folder** (sessions in tmux, not asides): the same field as Follow-ups and the chat
   title's session sheet, with the same explanation and effect. Empty turns off the session's
   reviewers and actions.
-- **Chat** (how this chat shows on this device): **Text size**: A−, A+, Reset (the same
-  per-device text size as every page); **What to show**:
-  the session's own switches for what chats show (see What chats show), and **Hands-free** (where
-  the browser can both speak and listen; see Talking to the agent).
+- **Quick controls**: **Hands-free** (where the browser can both speak and listen; see Talking to
+  the agent), and **Text size**: A−, A+, Reset (the same per-device text size as every page).
 - **Actions**, each an icon and its name, set to the left, in this order: **Find in the
   conversation** (see Find); **View file…** (not for agents outside tmux; see Files from the
   server); **Share the conversation** (conversations read from a transcript): as a reply's Share,
@@ -1017,17 +1102,29 @@ applies:
   (`/clear` for Claude Code, `/new` for pi), the old conversation staying on disk, waiting while
   the agent works, for agents that have one; **End session** (**End aside**; in red, for sessions
   mobimux started), after a confirmation. Reload and Clear are for agents in tmux that have such a
-  command, not for chats that are view only. Then the session's own notifications (see
-  Notifications). Pinning is on the home page's menus; time and tokens are in Context and tokens
-  (the chat header's meter).
-- **Asides** (main conversations read from a transcript): each aside, newest first, with its
-  question and whether it needs the user, is thinking, has a new reply, or was read; a tap opens
-  it. **+ New** starts an aside about the latest reply. With none, a line says what an aside is.
-- **Labels and instructions** (sessions in tmux, not asides): the session's labels, each with the
-  start of its instructions or "No instructions" and **Edit label** (the label editor); **Pick
-  labels** picks them. With instructions, **Put the instructions in the message box** returns to
-  the chat with them before anything already typed, for an agent that was running before they
-  were written, to review and send.
+  command, not for chats that are view only. Pinning is on the home page's menus; time and tokens
+  are in Context and tokens (the chat header's meter).
+
+The other settings are popup rows in this order, each with a current one-line summary and **›**:
+
+- **Asides** (main conversations read from a transcript): the row shows the count and an unread
+  badge. Its popup lists each aside, newest first, with its question and whether it needs the user,
+  is thinking, has a new reply, or was read; a tap opens it. **+ New** starts an aside about the
+  latest reply, and a long press offers the three modes. With none, a line says what an aside is.
+- **What to show**: the row marks **≠ default** when the session differs. Its popup has the
+  session's own switches for what chats show (see What chats show).
+- **Notifications** (not for subagents or agents outside tmux): the row marks **≠ default** when
+  the session differs. Its popup has the session's own notification switches (see Notifications).
+- **Follow-ups** (ordinary agent sessions): a summary of the enabled reviewers, actions and
+  files-changed condition; the row opens the same Follow-ups sheet as the home row.
+- **Idle re-prompting** (ordinary tmux sessions): an on/off summary; its popup has the session's
+  switch, delay, prompt, consecutive limit, no-tools circuit-breaker and any overrides of the
+  global defaults.
+- **Labels & instructions** (sessions in tmux, not asides): a label and instruction count. Its
+  popup shows each label with the start of its instructions or "No instructions" and **Edit
+  label** (the label editor); **Pick labels** picks them. With instructions, **Put the
+  instructions in the message box** returns to the chat with them before anything already typed,
+  for an agent that was running before they were written, to review and send.
 
 ### Files from the server
 
@@ -1083,29 +1180,41 @@ Any file on the server that mobimux can read can be opened from the phone.
 
 An aside asks about one reply without steering the main conversation.
 
-- **Aside** on a reply opens the reply's aside thread, like a subagent's conversation: its latest
-  aside if it has one, otherwise a new thread showing the reply and the prompt it answered (faded)
-  with a composer for the first question. Sending it starts a copy of the agent's conversation in a
-  new owned session in the same folder and on the same tmux server, asks it the question, quoting
-  the prompt and the reply (each cut at about 1,500 characters), and the page becomes the aside's
-  chat (back returns to the main conversation). The original agent sees nothing
-  of it.
-- The copy can read files but not change them or run commands that change things, as far as the
-  agent program allows (Claude Code's plan mode, pi with only its reading tools).
-- The aside opens in chat mode, with a bar saying the main conversation does not see it. The copied
-  conversation before the question is shown faded, and the question shows as the quoted reply plus
-  the question, without the instructions mobimux added. The user can keep talking to it like any
-  agent.
+- **Aside** on a reply opens its latest aside, or a New Aside page when there is none. A tap uses
+  **This turn only**. A long press on the reply's Aside icon, or on the session page's Asides
+  **+ New**, offers all three modes. The New Aside page also has a mode selector before the first
+  question is sent:
+  - **This turn only (default)**: starts a fresh ephemeral read-only agent subprocess in the same
+    folder, using the main agent's current model. Its context is the complete selected turn: the
+    prompt, every assistant reply in that turn, and compact tool-call and tool-result summaries,
+    without a character limit, followed by the user's question.
+  - **Summarize session for aside**: first asks the agent's small headless model for a concise
+    summary of the complete conversation, covering its goal, decisions, files touched and current
+    state. It then starts the same kind of fresh read-only aside with that summary, the complete
+    selected turn and the question. The page reports **Summarizing the conversation…**, then
+    **Starting the aside…**. A failed summary leaves the new-aside page available to retry.
+  - **Full conversation copy**: starts an ephemeral read-only copy of the complete conversation.
+- Every aside runs as an ephemeral subprocess managed directly by mobimux in the parent's folder —
+  no tmux session or terminal is created, and the aside does not clutter tmux or the agent's saved
+  session history. The original agent sees none of the aside's questions or answers.
+- The aside can read files but not change them or run commands that change things, as far as the
+  agent program allows (Claude Code's plan mode with permission prompts disabled, pi with only its
+  reading tools); any unexpected interactive prompt is refused immediately so an aside never hangs.
+- The aside opens in chat mode, with a bar saying the main conversation does not see it. Context
+  before the question is faded, and the question shows with its quoted turn and without the
+  instructions mobimux added. The user can keep talking to it, interrupt it, switch its model, and
+  view files from its folder.
 - **Send to main** puts the aside's last answer, or the whole aside, into the main conversation's
   composer, for the user to review and send; or first asks the aside for a short summary to send.
   Nothing reaches the main conversation unless the user sends it.
 - A reply that arrives while the user is elsewhere marks the aside's chip on its reply as unread
   until the user opens the aside, on any of the user's devices.
-- Back from an aside returns to the main conversation. Ending the aside (on its session page) ends
-  its session and subprocesses; its conversation stays on disk like any other. Ending the main
-  conversation's session ends its asides too.
-- Asides are available only when chat reads the agent's transcript. A copy of a long conversation
-  costs as much as continuing it would: the agent re-reads all of it.
+- Back from an aside returns to the main conversation. Ending the aside (from its session page or
+  the home page) ends its subprocess and deletes any temporary fork files; nothing is left behind
+  on disk. Ending the main conversation's session, or restarting mobimux, ends its asides too.
+- Asides are available only when chat reads the agent's transcript and the agent plugin supports
+  ephemeral asides. Summarizing a conversation uses extra small-model tokens. A full copy of a long
+  conversation costs as much as continuing it would: the agent re-reads all of it.
 
 ### Talking to the agent
 
@@ -1116,12 +1225,13 @@ An aside asks about one reply without steering the main conversation.
   closes. The message box grows with its text up to about six lines; while typing or dictating, the
   latest text stays in view, and scrolling the box up to read an earlier part is not pulled back
   down until you type again.
-- **Files and screenshots**: the paper clip beside the composer picks files (the phone offers its
-  photos, camera and files), and pasting a copied image into the composer attaches it. Each is
-  kept on this device and shows above the composer with a picture of it (for images), whether it is
-  ready, and ✕ to remove it. Sending uploads each, puts a line `Attached: <path>` per file after
-  the text, and the agent reads them with its own tools (both Claude Code and pi read images). A
-  prompt may be files alone. In the conversation, a prompt's files show as chips with their names.
+- **Files and screenshots**: the paper clip beside the composer opens an **Attach** menu of
+  **Photos**, **Camera** and **Files** on touch devices (and the file picker directly on desktop),
+  and pasting a copied image into the composer attaches it. Each is kept on this device and shows
+  above the composer with a picture of it (for images), whether it is ready, and ✕ to remove it.
+  Sending uploads each, puts a line `Attached: <path>` per file after the text, and the agent reads
+  them with its own tools (both Claude Code and pi read images). A prompt may be files alone. In
+  the conversation, a prompt's files show as chips with their names.
   - Unsent files stay on this device, in the browser's IndexedDB, and are not on the server. Once
     sent, files are kept on the server where only the user can read them, and deleted after 14
     days. Each is at most 25 MB.
@@ -1129,6 +1239,12 @@ An aside asks about one reply without steering the main conversation.
     appears as usual.
   - Files attached but not yet sent stay with the draft, on this device, after leaving the chat,
     reloading, or closing the app.
+  - Before an attachment is saved or uploaded, mobimux re-encodes each still raster image in the
+    browser to remove location data and other image metadata (EXIF, GPS, XMP, IPTC and camera
+    notes), baking its orientation into the pixels. This happens for picked, pasted and shared
+    images alike; animated GIFs keep every frame. If the browser cannot decode and strip an image,
+    the user must explicitly choose **Attach without stripping** after a warning that location data
+    may remain; Cancel drops that file.
   - A file that could not be saved on this device says why and must be removed before sending. An
     upload that fails says why; sending again retries it, or it can be removed.
 - **Sharing into mobimux**: installed as an app, mobimux is offered in the phone's share sheet. A
@@ -1150,26 +1266,48 @@ An aside asks about one reply without steering the main conversation.
   `/compact` lists nothing). A label's instructions complete the same way, since a label can reach
   agents in different folders. Project-folder fields complete folders only, from the home folder:
   Follow-ups, the chat title's session sheet, the session page, and the label editor. The start
-  sheet's first prompt, suggestion command lines, and reviewer/AI prompt editors complete only
-  paths that name a place on their own, as **Send a prompt…** does.
+  sheet's first prompt and reviewer/AI prompt editors complete only paths that name a place on
+  their own, as **Send a prompt…** does.
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
   text) turns what the user says into text in the composer, after anything already typed, live while
-  they talk. Tapping it again, or sending, stops it; it is red and pulses while listening. If the
-  microphone is blocked, it says where to allow it: in Chrome's settings for the site, on a phone or
-  a computer, and on a Mac in macOS's own microphone settings as well. Chrome's speech to text may
-  send the audio to Google to transcribe.
-- **Hands-free**, switched on on the session page, for using the phone without looking or tapping:
-  - Each new reply is read aloud when the agent stops (as Read aloud reads it), then the
-    microphone listens; a pause ends what the user says, which is sent as a prompt.
-  - A question is read aloud with its numbered answers; the user answers with the number ("two",
-    "the second") or the answer's first words ("yes"). An answer that names none is asked again.
-  - While the agent works, it waits. Turned on, it starts with the question waiting, else by
-    listening.
-  - When it hears nothing, or the microphone fails, it stops listening until the user taps
-    **Talk** (or the next reply comes).
-  - A bar above the composer says what it is doing (reading aloud, listening, what it heard,
-    waiting), with **Talk** when it waits for a tap and ✕ to turn it off. The screen stays on
-    meanwhile. It ends when turned off or the chat is left, and is never on when a chat opens.
+  they talk. Tapping it again stops it; tapping Send while listening cancels dictation at once and
+  clears the composer so trailing dictated words never stay behind. It is red and pulses while
+  listening. If the microphone is blocked, it says where to allow it: in Chrome's settings for the
+  site, on a phone or a computer, and on a Mac in macOS's own microphone settings as well. Chrome's
+  speech to text may send the audio to Google to transcribe.
+- **Hands-free**, started from the microphone button on the session page (with a confirmation sheet
+  that returns straight to the chat once confirmed, and confirmation before turning off from there),
+  keeps the conversation usable without another tap after it starts: the user speaks, a pause sends
+  the prompt, the next reply is read aloud, and the microphone opens again. Saying an exact stop
+  phrase (such as **stop hands free**, **exit hands free**, **turn off hands free**, or **hands free
+  off**) confirms aloud and turns hands-free off without sending a prompt or tapping the screen. The
+  ordinary composer microphone remains tap-to-dictate, edit, then send.
+  - Each spoken hands-free prompt carries a short prefix asking the agent to reply in one to three
+    brief spoken sentences with no code blocks, paths, hashes or tables unless asked. Chat shows
+    the user's own words with a **Hands-free** mark (stripping the prefix for display, copying and
+    editing), and typed prompts after closing hands-free carry no prefix. Replies are spoken
+    immediately without an extra summarization call.
+  - Permission prompts are read concisely with **Approve or deny?**; other questions include their
+    options. **yes**, **always**, **no**, **deny**, option numbers and ordinals, and option labels
+    answer by voice. Multi-question forms advance through their questions. Acting on an answer stops
+    speech at once.
+  - The composer is replaced by a panel with a large status and microphone control, the heard and
+    spoken text, **Say again**, **Stop / Cancel**, and **Off** (✕). While active and waiting for
+    you, silent pauses automatically rearm listening so you do not have to tap the microphone again
+    after a browser silence timeout; **Talk** is the fallback after explicit Stop/pause, an error,
+    or repeated rapid browser refusals. The screen stays on while hands-free is active.
+  - The choice is remembered per session and device. Reopening or reloading a remembered chat shows
+    the panel; its first tap unlocks speech and starts listening again, so no audio starts by
+    itself. Leaving the chat suspends it without forgetting the choice.
+  - Only the visible tab speaks. Returning to one speaks only its latest applicable item: an open
+    question or permission prompt, else its latest reply. Connection loss after a few seconds
+    and connection restoration produce rate-limited spoken cues.
+  - Code blocks and tables are named rather than read; hashes, UUIDs and tool ids are omitted,
+    identifiers such as `read_file` become separate words, and references such as `PR #42` are spoken
+    as words. Speech plays one sentence-sized piece at a time with a brief pause.
+  - Settings → **Hands-free voice** opens this browser's **Speed** slider and **Test voice** (the
+    voice itself comes from the device's text-to-speech settings). The same speed applies to Read
+    aloud.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
   holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
@@ -1240,7 +1378,8 @@ An aside asks about one reply without steering the main conversation.
     counts as sent and is never typed twice: if it still waits in the agent's input box, Enter is
     pressed, as after any prompt.
 - **Suggested prompts**: after a turn ends with a reply, while a chat of it is open, the agent's own
-  program is asked once, in the background, for 3 likely next prompts, shown first in the chip row
+  program is asked once, in the background, for likely next prompts (3 by default, configurable from
+  1 to 10 in Settings), shown first in the chip row
   (marked ✦, dashed). A tap puts one in the composer to change or send: suggestions are model output
   and are never sent on their own. Gone while the agent works, while the composer has text, and for
   subagents, agents outside tmux and chats read from the screen. Never a saved prompt again. Each
@@ -1248,16 +1387,20 @@ An aside asks about one reply without steering the main conversation.
   default**, with a warning that it costs extra tokens on every turn; off in Settings. The request
   goes through the agent's own program, login and provider, with a small, cheap model (Claude Code:
   Haiku; pi: the cheapest model of the conversation's provider that pi has a login for, models
-  without a known price last, or without mobimux's pi extension the conversation's own model), and
-  cannot act or leak: no tools, nothing saved as a conversation, and none of the project's
+  without a known price last, or without mobimux's pi extension the conversation's own model — and
+  if that small model fails as unavailable, mobimux falls back to the conversation's own model),
+  and cannot act or leak: no tools, nothing saved as a conversation, and none of the project's
   settings, MCP servers, extensions, skills or context files, apart from the one extension that
-  adds the provider when pi does not have it built in. The turn's text is never visible to other
-  users of the machine (for example in its list of running programs).
+  adds the provider when pi does not have it built in. Where the agent supports resetting an
+  ephemeral session in place, mobimux reuses a warm background worker across turns (stopping it
+  after ten minutes idle or on exit) instead of starting a new agent process on every turn. The
+  turn's text is never visible to other users of the machine (for example in its list of running
+  programs).
 - **Saved prompts**: a row of chips above the composer (while it is empty), scrolling sideways
-  when they do not fit. A tap sends one at once; a long press puts it in the composer to change
-  first. The list is edited in Settings and kept on the server, for every device. The user's own
+  when they do not fit. A tap puts one in the composer to review, change or send, without sending
+  on its own. The list is edited in Settings and kept on the server, for every device. The user's own
   prompts come first, without repeats, at most 12 of them, each at most 500 characters. Then come
-  the defaults: "continue", "run the tests", "commit this", and the agents' commands "/compact",
+  the defaults: "continue", "yes", "no", "run the tests", "commit this", and the agents' commands "/compact",
   "/model", "/thinking", "/mcp", "/restart", "/reload", "/usage" and "/session" (a command the
   agent does not have is typed all the same, and the agent says so). Each default has its own
   switch in Settings, on at first: switching one off takes it out of the list on every device
@@ -1290,11 +1433,18 @@ An aside asks about one reply without steering the main conversation.
 
 ## Settings
 
+**Search settings**, **Theme**, **Text size** and **Notifications** stay inline. The other
+settings open in popups from rows grouped under **Chat & prompts** (What chats show, Hands-free
+voice, Saved prompts, Suggested prompts), **Automation** (Stuck & loop detection, Follow-ups,
+Idle re-prompting), and **System & security** (Session recovery, Passkey lock, About). Every row
+has a current one-line summary and **›**.
+
 - **Search**: a field at the top of Settings narrows the page on this device to the individual
-  controls that match what is typed, by their labels, hints, values or prompts. Reviewer and action
-  prompts count even though they are edited in their own sheets. Only cards with a matching
-  control stay, and clearing the field shows every setting again. The search uses only what the
-  page already has: no search request goes to the server.
+  inline controls and popup rows that match what is typed, by their labels, hints, values or
+  prompts. Every setting inside every popup is indexed, including reviewer and action prompts.
+  When only something inside a popup matches, its parent row stays visible with a short **Inside: …** hint naming the matching settings; tapping
+  it opens that popup. Clearing the field shows every setting again. The search uses only what
+  the page already has: no search request goes to the server.
 - **Theme**: System (follows the phone's dark or light mode), Dark, Light, High contrast (black and
   white, brighter secondary text, heavier type), LCARS (black with orange, lilac, blue and peach
   accents, rounded panels, pill controls and condensed uppercase headings; reading text stays in
@@ -1319,33 +1469,37 @@ An aside asks about one reply without steering the main conversation.
   and switch knobs, stay readable in every theme.
 - **Text size** for this device, with Reset and sample lines for other pages and chat. A− / A+,
   a two-finger pinch on any page (outside the terminal, zoom boxes, form fields and chat's
-  conversation), or the session page's Chat card change the same setting.
+  conversation), or the session page's Quick controls change the same setting.
 - **What chats show** (see What chats show): the four switches, this device's default for every
   session. Under them, **Sessions with their own settings**, newest change first: each with what
   it shows and **Reset to default**.
-- **Follow-ups** (see Follow-ups): the defaults card, with each reviewer's name and ⚙ and each
-  action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
+- **Hands-free voice** (see Talking to the agent): a popup with this browser's **Speed** slider
+  and **Test voice** (the voice itself follows the device's text-to-speech settings).
+- **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
   sheet.
+- **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,
+  consecutive limit and no-tools circuit-breaker used by sessions that follow the defaults.
+- **Session recovery** (see Stored sessions and recovery): choose a snapshot and selected ordinary
+  sessions to recover after a crash or reboot; asides are never restored.
 - **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
-  hint says it costs extra tokens on every turn), and beside it a ⚙ that opens **Suggestion
-  commands**: each agent's command line, to change (Save) or put back (**Reset to default**),
-  marked "default" or "changed". Quoted as in a shell, but no shell runs it; `{model}` is the
-  conversation's model, `{small_model}` the agent's cheapest, and `{provider_args}`, an argument
-  of its own, whatever the run needs to reach their provider (pi: the extension that adds it, or
-  nothing). Kept on the server, for every device.
+  hint says it costs extra tokens on every turn) and **Number of suggestions (1–10)** (default 3).
+  Kept on the server, for every device.
 - **Stuck & loop detection** (see Stuck and loop detection): the **Auto fix** pulldown, **Prompt**
   (the default), **Auto** or **Off**, with what the chosen one does. Kept on the server, for every
   device.
 - **Saved prompts** (see Talking to the agent): the list, each tapped to change it or ✕ to remove
   it, and **Add a prompt**.
-- **Notifications**, on this phone: **Enable notifications?**, and under it five switches, the
-  defaults for the sessions they apply to: **When an agent needs you** (on by default), **Every
-  reply** (off), **When an agent stops** (off), **When a shell rings the bell** (on), and **When
-  follow-up reviews finish** (on), plus **Send a test notification**. Under them, **Sessions with
-  their own settings**: each with what it gets and **Reset to default**. Turning notifications on
-  asks the phone's permission. Paused from the home page's bell, the switch is off and says so, and
-  turning it on resumes them with the same settings. If notifications are blocked for the site, the
-  card says where to allow them.
+- **Notifications**, on this phone: **Enable notifications?** is on by default for a new device
+  once unlocked (subscribing automatically if notification permission is already granted, or asking
+  permission once on the first tap; turning notifications off or dismissing the browser prompt stops
+  automatic retries until turned back on manually). Under it are five switches, the defaults for the
+  sessions they apply to: **When an agent needs you** (on by default), **Every reply** (off),
+  **When an agent stops** (on), **When a shell rings the bell** (on), and **When follow-up reviews
+  finish** (on), plus **Send a test notification**. Under them, **Sessions with their own
+  settings**: each with what it gets and **Reset to default**. Turning notifications on asks the
+  phone's permission. Paused from the home page's bell, the switch is off and says so, and turning
+  it on resumes them with the same settings. If notifications are blocked for the site, the card
+  says where to allow them.
 - **A session's own notifications**, on its session page (not for subagents or agents outside
   tmux): the same four switches, showing the defaults while it follows them ("This session
   follows the default from Settings"). Changing one gives the session its own settings, which
@@ -1583,9 +1737,10 @@ From the drawer: the devices connected to mobimux, now and lately.
 - Everything an agent writes is shown as text, never run: no scripts or active content from agent
   output run in the page. The one exception is a page preview: its scripts run in a browser on the
   server, with no access to mobimux's pages or keys (see Page previews).
-- Notifications are the only thing mobimux sends off the machine, and only when a phone turned
-  them on: to the browser's push service, encrypted for that phone. mobimux sends them to known
-  push services only, whatever a browser asks.
+- Notifications are the only thing mobimux sends off the machine, and only when a phone allows
+  them (enabled by default once unlocked and permitted, and removable at any time): to the browser's
+  push service, encrypted for that phone. mobimux sends them to known push services only, whatever a
+  browser asks.
 - mobimux serves the machine's files (see Files from the server) only to a device that is
   unlocked, and only to its own pages, through the end-to-end encryption. A served file can never
   run script as mobimux: an HTML or SVG file an agent wrote shows without any of its scripts. A
@@ -1689,11 +1844,11 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 ## Non-goals
 
-- Running agents on its own beyond the one corrective prompt Auto fix sends and the follow-up
-  runs a user switches on with their configured post-actions: re-prompting idle agents, scheduled
-  runs, autonomous loops, or orchestrating several agents. mobimux shows and relays; the user
-  drives.
+- Running agents on its own beyond the one corrective prompt Auto fix sends, follow-up runs, a
+  timed continuation after a verified temporary usage limit, and the opt-in, circuit-broken idle
+  re-prompts described above: any other scheduled runs, open-ended autonomous loops, or
+  orchestration of several agents. mobimux shows and relays; the user drives.
 - Accounts for several people.
 - A file browser or editor.
-- Replacing tmux: no layouts, splitting, or window management beyond starting and ending
-  sessions.
+- Replacing tmux as an interactive window manager. Recreating windows, splits and layouts is limited
+  to explicitly selected session recovery.

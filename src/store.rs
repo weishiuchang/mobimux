@@ -23,6 +23,8 @@ const PROMPT_MAX: usize = 500;
 /// Saved prompts until the user changes them.
 pub const DEFAULT_PROMPTS: &[&str] = &[
     "continue",
+    "yes",
+    "no",
     "run the tests",
     "commit this",
     "/compact",
@@ -392,6 +394,9 @@ pub struct Settings {
     /// Follow-up defaults: reviewer prompts and action options for every session.
     #[serde(default = "default_followups")]
     pub followup_defaults: FollowupConfig,
+    /// Defaults for opt-in idle re-prompting.
+    #[serde(default)]
+    pub idle_defaults: crate::idle::Defaults,
 }
 
 impl Default for Settings {
@@ -403,6 +408,7 @@ impl Default for Settings {
             auto_fix: AutoFix::Prompt,
             templates: Vec::new(),
             followup_defaults: default_followups(),
+            idle_defaults: crate::idle::Defaults::default(),
         }
     }
 }
@@ -425,26 +431,26 @@ pub struct Template {
     pub model: String,
 }
 
-/// Suggested next prompts: whether they are made, and how, per agent.
+/// Suggested next prompts: whether they are made, and how many per turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Suggest {
     pub on: bool,
-    /// Command lines the user set, by agent; the others use the agent's default.
-    #[serde(default)]
-    pub commands: BTreeMap<String, String>,
+    #[serde(default = "default_suggest_count")]
+    pub count: u8,
+}
+
+fn default_suggest_count() -> u8 {
+    crate::suggest::DEFAULT_COUNT
 }
 
 impl Default for Suggest {
     fn default() -> Self {
         Suggest {
             on: true,
-            commands: BTreeMap::new(),
+            count: crate::suggest::DEFAULT_COUNT,
         }
     }
 }
-
-/// The longest suggestion command line kept.
-const COMMAND_MAX: usize = 1000;
 
 pub fn default_prompts() -> Vec<String> {
     DEFAULT_PROMPTS.iter().map(|p| p.to_string()).collect()
@@ -984,6 +990,14 @@ impl Store {
         })
     }
 
+    pub fn save_idle_defaults(&self, config: crate::idle::Defaults) -> Result<()> {
+        crate::idle::validate(&config)?;
+        self.change(|d| {
+            d.settings.idle_defaults = config;
+            Ok(())
+        })
+    }
+
     /// Saves the follow-up defaults every session starts from.
     pub fn save_followup_defaults(&self, config: &FollowupConfig) -> Result<()> {
         validate_followups(config)?;
@@ -1006,33 +1020,21 @@ impl Store {
         })
     }
 
-    pub fn set_suggest(&self, on: bool) -> Result<()> {
-        self.change(|d| {
-            d.settings.suggest.on = on;
-            Ok(())
-        })
-    }
-
-    /// Sets an agent's suggestion command line; `None` goes back to the agent's default.
-    pub fn set_suggest_command(&self, agent: &str, command: Option<&str>) -> Result<()> {
-        let command = command.map(str::trim);
-        if let Some(c) = command {
-            if c.chars().count() > COMMAND_MAX {
-                bail!("A command can be at most {COMMAND_MAX} characters");
-            }
-            if crate::suggest::split_command(c)?.is_empty() {
-                bail!("The command is empty");
-            }
+    pub fn set_suggest(&self, on: bool, count: Option<u8>) -> Result<()> {
+        if let Some(c) = count
+            && !(crate::suggest::MIN_COUNT..=crate::suggest::MAX_COUNT).contains(&c)
+        {
+            bail!(
+                "Suggested prompts count must be between {} and {}",
+                crate::suggest::MIN_COUNT,
+                crate::suggest::MAX_COUNT
+            );
         }
         self.change(|d| {
-            match command {
-                Some(c) => d
-                    .settings
-                    .suggest
-                    .commands
-                    .insert(agent.to_string(), c.to_string()),
-                None => d.settings.suggest.commands.remove(agent),
-            };
+            d.settings.suggest.on = on;
+            if let Some(c) = count {
+                d.settings.suggest.count = c;
+            }
             Ok(())
         })
     }
@@ -1272,6 +1274,10 @@ mod tests {
             s.settings().prompts,
             [vec!["go on".into(), "ship it".into()], default_prompts()].concat()
         );
+        assert_eq!(
+            DEFAULT_PROMPTS[..4],
+            ["continue", "yes", "no", "run the tests"]
+        );
         assert!(s.set_prompts(&["x".repeat(501)]).is_err());
         assert!(
             s.set_prompts(&(0..13).map(|i| i.to_string()).collect::<Vec<_>>())
@@ -1336,6 +1342,28 @@ mod tests {
     fn refuses_empty_labels() {
         let (s, dir) = store();
         assert!(s.save_label(&edit(None, "  ", "", &[], &[])).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn suggest_count_defaults_validates_and_persists() {
+        let (s, dir) = store();
+        assert!(s.settings().suggest.on);
+        assert_eq!(s.settings().suggest.count, 3);
+        assert!(s.set_suggest(true, Some(0)).is_err());
+        assert!(s.set_suggest(true, Some(11)).is_err());
+        s.set_suggest(true, Some(5)).unwrap();
+        assert_eq!(
+            Store::open(&dir.join("state.json"))
+                .settings()
+                .suggest
+                .count,
+            5
+        );
+        s.set_suggest(false, None).unwrap();
+        let reloaded = Store::open(&dir.join("state.json")).settings().suggest;
+        assert!(!reloaded.on);
+        assert_eq!(reloaded.count, 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

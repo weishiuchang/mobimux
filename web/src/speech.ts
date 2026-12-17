@@ -11,6 +11,7 @@ interface Recognition {
   onend: (() => void) | null;
   start(): void;
   stop(): void;
+  abort(): void;
 }
 type RecognitionClass = new () => Recognition;
 
@@ -53,31 +54,60 @@ function trouble(error: string): string | null {
 
 /** Listens until `stop()` (or, with `once`, the first pause), calling `text` with what was said
  * so far (final words, then the words still being guessed), and `done` once it stops, with a
- * problem to show if any. */
-export function listen(text: (said: string) => void, done: (problem: string | null) => void, opts: { once?: boolean } = {}): { stop(): void } {
+ * problem to show if any. `cancel()` aborts immediately and suppresses any trailing final result
+ * the browser would otherwise flush after `stop()`. */
+export function listen(
+  text: (said: string) => void,
+  done: (problem: string | null) => void,
+  opts: { once?: boolean } = {},
+): { stop(): void; cancel(): void } {
   const R = recognitionClass();
   if (!R) {
     done("This browser has no speech to text.");
-    return { stop() {} };
+    return { stop() {}, cancel() {} };
   }
   const r = new R();
   r.lang = navigator.language;
   r.continuous = !opts.once;
   r.interimResults = true;
   let problem: string | null = null;
+  let finished = false;
+  const finish = (p: string | null) => {
+    if (finished) return;
+    finished = true;
+    done(p);
+  };
   r.onresult = (e) => {
+    if (finished) return;
     let said = "";
     for (let i = 0; i < e.results.length; i++) said += e.results[i][0].transcript;
     text(said);
   };
-  r.onerror = (e) => (problem = trouble(e.error));
-  r.onend = () => done(problem);
+  r.onerror = (e) => {
+    if (!finished) problem = trouble(e.error);
+  };
+  r.onend = () => finish(problem);
   try {
     r.start();
   } catch (e) {
     // Already listening elsewhere, or refused outright: say so rather than nothing.
-    done(`Speech to text could not start: ${e instanceof Error ? e.message : String(e)}`);
-    return { stop() {} };
+    finish(`Speech to text could not start: ${e instanceof Error ? e.message : String(e)}`);
+    return { stop() {}, cancel() {} };
   }
-  return { stop: () => r.stop() };
+  return {
+    stop: () => r.stop(),
+    cancel: () => {
+      if (finished) return;
+      finished = true;
+      r.onresult = null;
+      r.onerror = null;
+      r.onend = null;
+      try {
+        r.abort();
+      } catch {
+        r.stop();
+      }
+      done(null);
+    },
+  };
 }

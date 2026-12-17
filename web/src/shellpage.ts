@@ -5,7 +5,7 @@ import { conn } from "./conn";
 import { h, switchRow, toast } from "./dom";
 import { clearIcon, reloadIcon } from "./icons";
 import { pickLabels } from "./labels";
-import { BELL_PREF_ROW, subscription, unsupported } from "./notifications";
+import { BELL_PREF_ROW, onSubscriptionChange, subscription, unsupported } from "./notifications";
 import { openSheet } from "./sheet";
 import { currentTree, sessionOf } from "./tree";
 import { zoomControl } from "./zoomlock";
@@ -215,10 +215,13 @@ export function openShellSettings(
     );
   }
 
+  let notifySeq = 0;
+
   async function loadNotify() {
+    const seq = ++notifySeq;
     renderNotify();
     const sub = unsupported() ? null : await subscription().catch(() => null);
-    if (closed) return;
+    if (closed || seq !== notifySeq) return;
     endpoint = sub?.endpoint ?? null;
     if (endpoint) conn.send({ t: "push_get", endpoint });
     else {
@@ -269,10 +272,20 @@ export function openShellSettings(
       renderNotify();
     }
   });
+  const offSub = onSubscriptionChange((ep) => {
+    if (closed) return;
+    ++notifySeq;
+    endpoint = ep;
+    if (!ep) {
+      push = null;
+      renderNotify();
+    }
+  });
   void close.done.then(() => {
     closed = true;
     clearInterval(timer);
     off();
+    offSub();
   });
   showSize();
   renderActions();

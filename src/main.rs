@@ -13,14 +13,17 @@ mod devices;
 mod files;
 mod followups;
 mod git;
+mod idle;
 mod monitor;
 mod notify;
 mod printed;
 mod procs;
 mod push;
 mod queue;
+mod recovery;
 mod relay;
 mod render;
+mod restore;
 mod screen;
 mod secure;
 mod server;
@@ -33,6 +36,7 @@ mod testutil;
 mod tls;
 mod tmux;
 mod uploads;
+mod usage;
 mod views;
 
 use std::net::{IpAddr, SocketAddr};
@@ -327,7 +331,15 @@ async fn main() -> Result<()> {
         // a stop: save what is only in memory and go.
         _ = stop_signal() => {
             tracing::info!("stopping");
+            for connector in &app.connectors {
+                connector.shutdown().await;
+            }
+            suggest::shutdown(&app).await;
             auth.flush();
+            app.recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush();
         }
     }
     std::process::exit(0)

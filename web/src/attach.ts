@@ -28,6 +28,8 @@ export interface DraftFile {
   size: number;
   /** Where the server saved it, once uploaded; null while it is only on this device. */
   path: string | null;
+  /** Image metadata has been handled; absent means a draft saved before this choice was recorded. */
+  stripped: boolean;
 }
 
 /** Uploads a file and returns where the server saved it. */

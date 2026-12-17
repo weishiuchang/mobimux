@@ -105,9 +105,13 @@ pub async fn chat(
     let mut last_screen = String::new();
     let mut remote_after: Option<String> = None;
     let mut remote_done = false;
+    let mut remote_epoch = u64::MAX;
+    let mut remote_sent = 0usize;
+    let mut remote_first = 0usize;
     let mut remote_signature: Option<(State, u64)> = None;
     let mut remote_events: Vec<Ev> = Vec::new();
     let mut missing_since: Option<Instant> = None;
+    let mut chat_rx = app.chat_notify.subscribe();
 
     loop {
         // A session is found by its connector key; an agent outside tmux is read only.
@@ -129,13 +133,19 @@ pub async fn chat(
         let outside =
             rec.is_some_and(|r| matches!(r.location, crate::connector::Location::Process));
         let agent = rec.and_then(|r| r.agent.as_ref());
+        let tree_agent = agent.map(|a| {
+            if outside {
+                TreeAgent::of(a)
+            } else {
+                monitor::agent_for_pane(&app, &key, a)
+            }
+        });
         // A new turn or new connector progress can bring events after the last page.
         let signature = agent.map(|a| (a.state, a.progress));
         if signature != remote_signature {
             remote_signature = signature;
             remote_done = false;
             remote_after = None;
-            remote_events.clear();
         }
         let path = agent.and_then(|a| match &sub {
             Some(id) => a
@@ -146,19 +156,20 @@ pub async fn chat(
             None => a.transcript().map(|p| p.to_path_buf()),
         });
 
-        let panes = app.panes();
+        let sessions = app.sessions();
         let asides = match (&sub, agent.and_then(|a| a.transcript())) {
-            (None, Some(t)) => monitor::asides_of(&panes, t),
+            (None, Some(t)) => monitor::asides_of(&sessions, t),
             _ => Vec::new(),
         };
         // For an aside: the pane whose conversation it was forked from, if that is still open.
         let aside = rec.and_then(|r| r.info.aside.as_ref()).map(|a| {
-            let main = panes.iter().find_map(|(k, r)| {
+            let main = sessions.iter().find_map(|(k, r)| {
                 let t = r.agent.as_ref()?.transcript()?;
                 (Some(t) == a.of.path()).then(|| k.clone())
             });
             json!({"main": main, "at": a.at, "question": a.question})
         });
+        drop(sessions);
         let meta = json!({
             "t": "chat.meta",
             "pane": key,
@@ -198,7 +209,7 @@ pub async fn chat(
             },
             // Run by another application, outside tmux: read only.
             "outside": outside,
-            "agent": agent.map(TreeAgent::of),
+            "agent": tree_agent,
             "state": agent.map_or(State::Idle, |a| a.state),
             "dialog": agent.and_then(|a| a.dialog.clone()),
             "source": if path.is_some()
@@ -333,21 +344,19 @@ pub async fn chat(
                     .and_then(|(a, prompt, reply)| {
                         let plugin = a.plugin.clone()?;
                         let process = a.process()?;
-                        let key = suggest::turn_key(prompt, &reply);
-                        let command = settings
-                            .suggest
-                            .commands
-                            .get(a.harness.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| plugin.suggest_command().to_string());
-                        Some(suggest::for_turn(&app, &f.path, key, || suggest::Job {
-                            plugin,
-                            process,
-                            usage: f.parser.usage().clone(),
-                            prompt: prompt.to_string(),
-                            reply,
-                            command,
-                            saved: settings.prompts.clone(),
+                        let count = usize::from(settings.suggest.count)
+                            .clamp(suggest::MIN_COUNT as usize, suggest::MAX_COUNT as usize);
+                        let turn_key = suggest::turn_key(prompt, &reply, count);
+                        Some(suggest::for_turn(&app, &key, &f.path, turn_key, || {
+                            suggest::Job {
+                                plugin,
+                                process,
+                                usage: f.parser.usage().clone(),
+                                prompt: prompt.to_string(),
+                                reply,
+                                saved: settings.prompts.clone(),
+                                count,
+                            }
                         }))
                     })
                     .unwrap_or_default();
@@ -376,42 +385,142 @@ pub async fn chat(
             None => {
                 follower = None;
                 epoch = u64::MAX;
-                last_usage.clear();
                 last_suggest.clear();
-                // A hosted session's conversation comes through its connector, a page at a time.
+                // A connector-backed conversation (hosted or ephemeral aside) streams through its
+                // connector's `read_conversation`.
+                let managed =
+                    rec.is_some_and(|r| matches!(r.location, crate::connector::Location::Managed));
                 if let (Some(rec), Some(agent)) = (rec, agent)
-                    && !remote_done
+                    && (managed || !remote_done)
                     && matches!(
                         agent.conversation,
                         crate::connector::ConversationRef::Connector { .. }
                     )
                 {
+                    let managed_cursor =
+                        (managed && remote_epoch != u64::MAX).then(|| remote_sent.to_string());
+                    let cursor = if managed {
+                        managed_cursor.as_deref()
+                    } else {
+                        remote_after.as_deref()
+                    };
                     match rec
                         .connector
-                        .read_conversation(rec, sub.as_deref(), remote_after.as_deref())
+                        .read_conversation(rec, sub.as_deref(), cursor)
                         .await
                     {
                         Ok(page) => {
-                            remote_events.extend(page.events);
-                            remote_after = page.next;
-                            remote_done = remote_after.is_none();
-                            let m = json!({
-                                "t": "chat.reset",
-                                "pane": key,
-                                "sub": sub,
-                                "start": 0,
-                                "events": remote_events.clone(),
-                                "next": remote_after,
-                            });
-                            if out.send(m.to_string()).await.is_err() {
-                                return;
+                            if managed {
+                                let msg = if page.epoch != remote_epoch {
+                                    let full = if cursor.is_some() {
+                                        rec.connector
+                                            .read_conversation(rec, sub.as_deref(), None)
+                                            .await
+                                            .unwrap_or(page)
+                                    } else {
+                                        page
+                                    };
+                                    remote_epoch = full.epoch;
+                                    remote_events = full.events;
+                                    remote_first = remote_events.len().saturating_sub(PAGE);
+                                    remote_sent = remote_events.len();
+                                    let lead = remote_events[..remote_first]
+                                        .iter()
+                                        .enumerate()
+                                        .rev()
+                                        .find_map(|(i, ev)| match ev {
+                                            Ev::User { text, .. } => {
+                                                Some(json!({"index": i, "text": text}))
+                                            }
+                                            _ => None,
+                                        });
+                                    if let Some(u) = full.usage {
+                                        let usage = json!({
+                                            "t": "chat.usage",
+                                            "pane": key,
+                                            "sub": sub,
+                                            "usage": u,
+                                        })
+                                        .to_string();
+                                        if usage != last_usage {
+                                            if out.send(usage.clone()).await.is_err() {
+                                                return;
+                                            }
+                                            last_usage = usage;
+                                        }
+                                    }
+                                    Some(json!({
+                                        "t": "chat.reset",
+                                        "pane": key,
+                                        "sub": sub,
+                                        "start": remote_first,
+                                        "events": &remote_events[remote_first..],
+                                        "lead": lead,
+                                    }))
+                                } else {
+                                    if let Some(u) = page.usage {
+                                        let usage = json!({
+                                            "t": "chat.usage",
+                                            "pane": key,
+                                            "sub": sub,
+                                            "usage": u,
+                                        })
+                                        .to_string();
+                                        if usage != last_usage {
+                                            if out.send(usage.clone()).await.is_err() {
+                                                return;
+                                            }
+                                            last_usage = usage;
+                                        }
+                                    }
+                                    if !page.events.is_empty() {
+                                        let start = remote_events.len();
+                                        remote_events.extend(page.events);
+                                        remote_sent = remote_events.len();
+                                        Some(json!({
+                                            "t": "chat.append",
+                                            "pane": key,
+                                            "sub": sub,
+                                            "events": &remote_events[start..],
+                                        }))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(m) = msg
+                                    && out.send(m.to_string()).await.is_err()
+                                {
+                                    return;
+                                }
+                            } else {
+                                if cursor.is_none() {
+                                    remote_events.clear();
+                                }
+                                remote_events.extend(page.events);
+                                remote_after = page.next;
+                                remote_done = remote_after.is_none();
+                                remote_first = 0;
+                                remote_sent = remote_events.len();
+                                let m = json!({
+                                    "t": "chat.reset",
+                                    "pane": key,
+                                    "sub": sub,
+                                    "start": 0,
+                                    "events": remote_events.clone(),
+                                    "next": remote_after,
+                                });
+                                if out.send(m.to_string()).await.is_err() {
+                                    return;
+                                }
                             }
                         }
                         Err(e) => {
-                            tracing::debug!(key, "reading a hosted conversation: {e:#}");
+                            tracing::debug!(key, "reading a connector conversation: {e:#}");
                             remote_done = true;
                         }
                     }
+                } else {
+                    last_usage.clear();
                 }
                 // An agent outside tmux is listed only with its conversation: no screen to read.
                 if let Some(rec) = rec
@@ -430,14 +539,22 @@ pub async fn chat(
 
         tokio::select! {
             _ = tokio::time::sleep(CHAT_INTERVAL) => {}
+            notified = chat_rx.recv() => {
+                if let Ok(changed) = notified && changed != key {
+                    continue;
+                }
+            }
             Some(req) = requests.recv() => {
-                let Some(f) = &follower else { continue };
-                let events = f.parser.events();
+                let (events, cur_first) = match &follower {
+                    Some(f) => (f.parser.events(), &mut first),
+                    None if !remote_events.is_empty() => (remote_events.as_slice(), &mut remote_first),
+                    None => continue,
+                };
                 let m = match req {
                     ChatReq::Older(before) => {
-                        let before = before.min(first).min(events.len());
+                        let before = before.min(*cur_first).min(events.len());
                         let start = before.saturating_sub(PAGE);
-                        first = start;
+                        *cur_first = start;
                         json!({"t": "chat.older", "pane": key, "sub": sub, "start": start, "events": &events[start..before]})
                     }
                     ChatReq::Export => {
@@ -469,7 +586,7 @@ fn markdown(events: &[Ev], agent: &str) -> String {
             Ev::Tool { name, summary, .. } => out.push_str(&format!("- `{name}` {summary}\n\n")),
             Ev::Status { text } => out.push_str(&format!("_{}_\n\n", text.trim())),
             Ev::Note { from, text } => out.push_str(&format!("_[{from}] {}_\n\n", text.trim())),
-            Ev::Error { text } => out.push_str(&format!("**Error:** {}\n\n", text.trim())),
+            Ev::Error { text, .. } => out.push_str(&format!("**Error:** {}\n\n", text.trim())),
             Ev::Thinking { .. } | Ev::Result { .. } => {}
         }
     }

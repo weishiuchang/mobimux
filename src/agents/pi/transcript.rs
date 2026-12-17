@@ -43,6 +43,7 @@ pub struct PiTranscript {
     epoch: u64,
     usage: Usage,
     turns: Turns,
+    title: Option<String>,
 }
 
 impl Transcript for PiTranscript {
@@ -50,6 +51,12 @@ impl Transcript for PiTranscript {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        if str_field(&v, "type") == Some("session_info") {
+            self.title = str_field(&v, "name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
         let Some(id) = str_field(&v, "id").map(str::to_string) else {
             return;
         };
@@ -125,6 +132,10 @@ impl Transcript for PiTranscript {
 
     fn usage(&self) -> &Usage {
         &self.usage
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
     }
 }
 
@@ -226,7 +237,7 @@ fn model_change(v: &Value) -> Option<Mark> {
 }
 
 /// A reply's tokens, cost, provider and model, as pi recorded them.
-fn reply_usage(v: &Value) -> Option<(Tokens, Option<f64>, String, String)> {
+pub(super) fn reply_usage(v: &Value) -> Option<(Tokens, Option<f64>, String, String)> {
     let m = v.get("message")?;
     let u = m.get("usage")?;
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
@@ -276,7 +287,7 @@ fn entry_events(v: &Value) -> Vec<Ev> {
     }
 }
 
-fn message_events(m: &Value) -> Vec<Ev> {
+pub(super) fn message_events(m: &Value) -> Vec<Ev> {
     let content = m.get("content").unwrap_or(&Value::Null);
     match str_field(m, "role") {
         Some("user") => {
@@ -312,9 +323,13 @@ fn message_events(m: &Value) -> Vec<Ev> {
                 .collect();
             // A failed request is recorded as an assistant message, usually empty, with why.
             match str_field(m, "stopReason") {
-                Some("error") => events.push(Ev::Error {
-                    text: api_error(str_field(m, "errorMessage").unwrap_or("The request failed")),
-                }),
+                Some("error") => {
+                    let raw = str_field(m, "errorMessage").unwrap_or("The request failed");
+                    events.push(Ev::Error {
+                        text: api_error(raw),
+                        raw: Some(raw.to_string()),
+                    });
+                }
                 Some("aborted") => events.push(Ev::Status {
                     text: INTERRUPTED.into(),
                 }),
@@ -348,7 +363,7 @@ fn message_events(m: &Value) -> Vec<Ev> {
     }
 }
 
-fn tool_event(b: &Value) -> Ev {
+pub(super) fn tool_event(b: &Value) -> Ev {
     let name = str_field(b, "name").unwrap_or("tool").to_string();
     let args = b.get("arguments").cloned().unwrap_or(Value::Null);
     let s = |k: &str| str_field(&args, k).unwrap_or("");
@@ -390,6 +405,7 @@ fn tool_event(b: &Value) -> Ev {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
 
     fn msg(id: &str, parent: Option<&str>, role: &str, text: &str) -> String {
         serde_json::json!({
@@ -524,7 +540,7 @@ mod tests {
         t.feed(&msg("a", None, "user", "first"));
         t.feed(&reply("b", "a", 100, 10, 0.5));
         assert_eq!(t.usage().model.as_deref(), Some("m1"));
-        // Selected, but Ergo has not replied yet: the model changes, the context stays.
+        // Selected, but the new model has not replied yet: the model changes, the context stays.
         t.feed(r#"{"type":"model_change","id":"c","parentId":"b","provider":"p2","modelId":"m2"}"#);
         assert_eq!(t.usage().model.as_deref(), Some("m2"));
         assert_eq!(t.usage().provider.as_deref(), Some("p2"));
@@ -559,7 +575,8 @@ mod tests {
             &t.events()[1..],
             &[
                 Ev::Error {
-                    text: "429 rate limit error: Slow down.".into()
+                    text: "429 rate limit error: Slow down.".into(),
+                    raw: Some("429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Slow down.\"},\"request_id\":\"req_1\"}".into()),
                 },
                 Ev::Assistant {
                     text: "part".into(),
@@ -569,9 +586,41 @@ mod tests {
                     text: INTERRUPTED.into()
                 },
                 Ev::Error {
-                    text: "fetch failed".into()
+                    text: "fetch failed".into(),
+                    raw: Some("fetch failed".into()),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_tail_error_keeps_reset_data_for_usage_detection() {
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-pi-error-tail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, concat!(r#"{"type":"message","id":"a","parentId":null,"message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"429 {\"message\":\"Slow down.\",\"error\":{\"type\":\"rate_limit_error\",\"reset_at\":1767225600}}"}}"#, "\n")).unwrap();
+        let plugin = crate::agents::pi::Pi::default();
+        let (_, tail) = crate::connector::tmux::tail(&plugin, &path, None);
+        let found = super::super::usage::read(tail.structured_error(), UNIX_EPOCH).unwrap();
+        assert_eq!(
+            found.reset_at,
+            Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn session_info_sets_and_clears_title() {
+        let mut t = PiTranscript::default();
+        assert_eq!(t.title(), None);
+        t.feed(r#"{"type":"session_info","id":"a","parentId":null,"name":"API cleanup"}"#);
+        assert_eq!(t.title(), Some("API cleanup"));
+        t.feed(r#"{"type":"session_info","id":"b","parentId":"a","name":"  "}"#);
+        assert_eq!(t.title(), None);
     }
 }

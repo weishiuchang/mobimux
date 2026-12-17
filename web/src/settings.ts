@@ -4,18 +4,21 @@
 import { conn } from "./conn";
 import { shortKey } from "./devices";
 import { clearable, copyText, h, switchRow, toast } from "./dom";
-import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
+import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, onSubscriptionChange, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, setTextPx, textPx } from "./textsize";
 import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
 import { renderFollowupSettings } from "./followups";
-import { pathCompletion } from "./pathcomplete";
+import { idleDefaultsSearchText, idleDefaultsSummary, openIdleDefaults } from "./idle";
+import { openRecovery } from "./recovery";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
-import { gearIcon, lockIcon, searchIcon, unlockIcon } from "./icons";
-import { filterSettings, searchGroup, searchItem } from "./settingssearch";
+import { lockIcon, searchIcon, unlockIcon } from "./icons";
+import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
+import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
+import { settingsRow } from "./settingsrow";
 import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
 import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
 
@@ -165,9 +168,12 @@ export function settingsView(root: HTMLElement): () => void {
   const notifyCard = h("section", { class: "card" });
   const lockCard = h("section", { class: "card" });
   const promptsCard = h("section", { class: "card" });
-  const suggestCard = h("section", { class: "card" });
   const stuckCard = h("section", { class: "card" });
   const followupsCard = h("section", { class: "card" });
+  const aboutCard = h("section", { class: "card" });
+  const chatGroup = h("section", { class: "card settings-popup-group" }, h("h3", null, "Chat & prompts"));
+  const automationGroup = h("section", { class: "card settings-popup-group" }, h("h3", null, "Automation"));
+  const systemGroup = h("section", { class: "card settings-popup-group" }, h("h3", null, "System & security"));
   const versionText = h("span", { class: "v" }, conn.version ?? "—");
   const versionRow = searchItem(
     h("div", { class: "kv" }, h("span", { class: "k" }, "Version"), versionText),
@@ -180,7 +186,7 @@ export function settingsView(root: HTMLElement): () => void {
     autocapitalize: "off",
     spellcheck: "false",
   }) as HTMLInputElement;
-  const searchBar = h("div", { class: "settings-search" }, searchIcon(), searchInput);
+  const searchBar = h("div", { class: "settings-search" }, searchIcon(), clearable(searchInput));
   const noMatches = h("p", { class: "hint settings-no-matches", hidden: true }, "No settings match.");
   let query = "";
 
@@ -204,27 +210,44 @@ export function settingsView(root: HTMLElement): () => void {
       searchItem(h("p", { class: "sample", style: "font-size: var(--ui-font)" }, "Other pages: The quick brown fox jumps over the lazy dog."), "Other pages sample text size"),
       searchItem(h("p", { class: "sample", style: "font-size: var(--chat-font)" }, "Chat: The quick brown fox jumps over the lazy dog."), "Chat sample text size"),
     ),
-    viewCard,
     notifyCard,
-    suggestCard,
-    stuckCard,
-    followupsCard,
-    promptsCard,
-    lockCard,
-    h(
-      "section",
-      { class: "card" },
-      h("h3", null, "About"),
-      searchItem(h("div", { class: "kv" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, AUTHOR)), `Author ${AUTHOR}`),
-      versionRow,
-      searchItem(copyField("Project", PROJECT_URL, true), `Project ${PROJECT_URL}`),
-    ),
+    chatGroup,
+    automationGroup,
+    systemGroup,
+  );
+  aboutCard.replaceChildren(
+    h("h3", null, "About"),
+    searchItem(h("div", { class: "kv" }, h("span", { class: "k" }, "Author"), h("span", { class: "v" }, AUTHOR)), `Author ${AUTHOR}`),
+    versionRow,
+    searchItem(copyField("Project", PROJECT_URL, true), `Project ${PROJECT_URL}`),
   );
   root.append(header, searchBar, page);
 
   function applySearch() {
     const shown = filterSettings(page, query);
     noMatches.hidden = !query.trim() || shown > 0;
+  }
+
+  function mountPopup(
+    group: HTMLElement,
+    title: string,
+    content: HTMLElement | null,
+    summary: () => string,
+    open?: () => void,
+    index?: () => SettingsSearchEntry[],
+  ) {
+    const row = settingsRow(title, summary(), open ?? (() => content && openSheet(content)));
+    group.append(row.el);
+    return {
+      row,
+      update() {
+        const current = summary();
+        row.update(current);
+        row.el.dataset.settingsSearch = `${title} ${current}`;
+        searchPopup(row.el, index?.() ?? (content ? indexSettingsPopup(content) : []));
+        applySearch();
+      },
+    };
   }
   searchInput.addEventListener("input", () => {
     query = searchInput.value;
@@ -292,7 +315,7 @@ export function settingsView(root: HTMLElement): () => void {
           ]
         : []),
     );
-    applySearch();
+    viewPopup.update();
   }
 
   /** Saved prompts: the user's own first, then each default with its own on/off switch. Kept on
@@ -349,7 +372,7 @@ export function settingsView(root: HTMLElement): () => void {
             "Add a saved prompt",
           ),
     );
-    applySearch();
+    promptsPopup.update();
   }
 
   /** Stuck and loop detection: what auto-fix does when an agent stops making progress. */
@@ -389,90 +412,54 @@ export function settingsView(root: HTMLElement): () => void {
         `Stuck loop detection Auto fix ${mode} ${note}`,
       ),
     );
-    applySearch();
+    stuckPopup.update();
   }
 
-  /** Suggested next prompts: on or off, and, behind the gear, each agent's command. */
-  function renderSuggest() {
-    const tree = currentTree();
-    const s = tree?.settings.suggest ?? { on: true, commands: {} };
-    const commandText = [
-      ...Object.values(s.commands),
-      ...Object.values(tree?.suggest_defaults ?? {}),
-    ].join(" ");
-    suggestCard.replaceChildren(
-      h("h3", null, "Suggested prompts"),
-      searchItem(
-        h(
-          "div",
-          { class: "switch-gear" },
-          switchRow(
-            "Suggest next prompts",
-            "After each turn of a chat you have open, the agent's own program asks a small model for 3 likely next prompts, shown before your saved prompts. This costs extra tokens on every turn.",
-            s.on,
-            false,
-            (v) => conn.send({ t: "suggest", on: v }),
-          ),
-          h("button", { class: "icon gear-btn", title: "Suggestion commands", "aria-label": "Suggestion commands", onclick: () => editCommands() }, gearIcon()),
-        ),
-        `Suggest next prompts Suggestion commands small model tokens ${commandText}`,
-      ),
-    );
-    applySearch();
-  }
-
-  /** Each agent's suggestion command, to change or reset. */
-  function editCommands() {
-    const t = currentTree();
-    if (!t) return;
-    const stops: (() => void)[] = [];
-    const close = openSheet(
-      h("h2", null, "Suggestion commands"),
-      h(
-        "p",
-        { class: "hint" },
-        "What runs for each agent's suggestions, quoted as in a shell (no shell runs it). It gets the turn on stdin and writes one suggestion per line. {model} is the conversation's model, {small_model} the agent's cheapest, and {provider_args}, an argument of its own, whatever the run needs to reach their provider (such as the extension that adds it). It runs in an empty folder of mobimux's.",
-      ),
-      ...t.agents.map((agent) => {
-        const def = t.suggest_defaults[agent] ?? "";
-        const own = t.settings.suggest.commands[agent];
-        const area = h("textarea", { class: "command-edit", rows: 5, spellcheck: "false", autocapitalize: "off", autocorrect: "off", "aria-label": `${agent} command` });
-        area.value = own ?? def;
-        const completion = pathCompletion(area, { rooted: true }, () => {});
-        stops.push(completion.stop);
-        const save = (command: string | null, done: string) => {
-          conn.send({ t: "suggest_command", agent, command });
-          void close().then(() => toast(done));
-        };
-        return h(
-          "div",
-          { class: "command-row" },
-          h("h3", { class: "sheet-sub" }, `${agent} · ${own ? "changed" : "default"}`),
-          clearable(area),
-          completion.box,
-          h(
-            "div",
-            { class: "sheet-actions" },
-            h("button", { disabled: !own, onclick: () => save(null, `${agent}: back to the default`) }, "Reset to default"),
-            h(
-              "button",
-              {
-                class: "primary",
-                onclick: () => {
-                  const c = area.value.trim();
-                  save(c === def ? null : c, `${agent}: saved`);
-                },
-              },
-              "Save",
-            ),
-          ),
-        );
-      }),
-      h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Done")),
-    );
-    void close.done.then(() => {
-      for (const stop of stops) stop();
+  /** Suggested next prompts: on/off and how many suggestions to generate after a turn. */
+  function showSuggestSettings() {
+    const current = currentTree()?.settings.suggest ?? { on: true, count: 3 };
+    let on = current.on;
+    let count = current.count ?? 3;
+    const countInput = h("input", {
+      type: "number",
+      min: 1,
+      max: 10,
+      value: count,
+      disabled: !on,
+      "aria-label": "Number of suggested prompts",
+    }) as HTMLInputElement;
+    const save = () => conn.send({ t: "suggest", on, count });
+    countInput.addEventListener("change", () => {
+      const parsed = Math.round(Number(countInput.value));
+      if (!Number.isFinite(parsed)) {
+        countInput.value = String(count);
+        return;
+      }
+      count = Math.min(10, Math.max(1, parsed));
+      countInput.value = String(count);
+      save();
     });
+    const close = openSheet(
+      h("h2", null, "Suggested prompts"),
+      switchRow(
+        "Suggest next prompts",
+        "After each turn of a chat you have open, the agent's own program asks a small model for likely next prompts, shown before your saved prompts. This costs extra tokens on every turn.",
+        on,
+        false,
+        (v) => {
+          on = v;
+          countInput.disabled = !on;
+          save();
+        },
+      ),
+      h("label", null, "Number of suggestions (1–10)", countInput),
+      h("div", { class: "sheet-actions" }, h("button", { class: "primary", onclick: () => close() }, "Done")),
+    );
+    void close.done.then(() => suggestPopup.update());
+  }
+
+  function renderSuggest() {
+    suggestPopup.update();
   }
 
   function renderThemes() {
@@ -524,6 +511,16 @@ export function settingsView(root: HTMLElement): () => void {
     const setPref = (k: keyof PushPrefs) => (v: boolean) => {
       if (endpoint && prefs) conn.send({ t: "push_prefs", endpoint, prefs: { ...prefs, [k]: v } });
     };
+    const masterSwitch = switchRow(
+      "Enable notifications?",
+      paused
+        ? "Paused on this phone from the home page's bell. Turn on to have them again, with the settings below."
+        : "On this phone. Each one looks like a text message from the session, with the start of its message.",
+      on,
+      busy || prefs === undefined,
+      (v) => void turn(v),
+    );
+    masterSwitch.dataset.notifyMaster = "1";
     const parts: (HTMLElement | null)[] = [
       h("h3", null, "Notifications"),
       why
@@ -531,21 +528,13 @@ export function settingsView(root: HTMLElement): () => void {
         : h(
             "div",
             { class: "switch-list" },
-            switchRow(
-              "Enable notifications?",
-              paused
-                ? "Paused on this phone from the home page's bell. Turn on to have them again, with the settings below."
-                : "On this phone. Each one looks like a text message from the session, with the start of its message.",
-              on,
-              busy || prefs === undefined,
-              (v) => void turn(v),
-            ),
+            masterSwitch,
             searchGroup(
               h(
                 "div",
                 { class: "switch-sub" },
                 h("p", { class: "hint" }, "The defaults for the sessions they apply to. A session can have its own, in its ⚙ menu."),
-                ...[...PREF_ROWS, BELL_PREF_ROW].map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
+                ...[...PREF_ROWS.slice(0, 3), BELL_PREF_ROW, ...PREF_ROWS.slice(3)].map(([k, label, hint]) => switchRow(label, hint, p[k], !on || busy, setPref(k))),
               ),
             ),
             on && Object.keys(sessions).length
@@ -600,10 +589,14 @@ export function settingsView(root: HTMLElement): () => void {
     applySearch();
   }
 
+  let stopped = false;
+  let loadSeq = 0;
+
   async function turn(v: boolean) {
     busy = true;
     note = "";
     renderNotify();
+    let failed = false;
     try {
       if (v && paused && endpoint) conn.send({ t: "push_pause", endpoint, paused: false });
       else if (v) await enable(prefs ?? DEFAULT_PREFS);
@@ -612,19 +605,25 @@ export function settingsView(root: HTMLElement): () => void {
         prefs = null;
       }
     } catch (e) {
+      failed = true;
       note = e instanceof Error ? e.message : String(e);
     }
+    if (stopped) return;
     busy = false;
-    await load();
+    if (failed) await load();
+    else renderNotify();
   }
 
   /** Asks the server whether this phone's subscription gets notifications. */
   async function load() {
+    if (stopped) return;
+    const seq = ++loadSeq;
     if (unsupported() || conn.pushKey === undefined) {
       renderNotify();
       return;
     }
     const sub = await subscription().catch(() => null);
+    if (stopped || seq !== loadSeq) return;
     endpoint = sub?.endpoint ?? null;
     if (endpoint) conn.send({ t: "push_get", endpoint });
     else prefs = null;
@@ -639,7 +638,7 @@ export function settingsView(root: HTMLElement): () => void {
     const head = h("h3", null, "Passkey lock");
     if (keys === null) {
       lockCard.replaceChildren(head, h("p", { class: "hint" }, "Loading…"));
-      applySearch();
+      lockPopup.update();
       return;
     }
     const only = keys.length === 1;
@@ -695,7 +694,7 @@ export function settingsView(root: HTMLElement): () => void {
       ),
       searchItem(h("button", { class: "wide", onclick: () => lockNow() }, "Lock now"), "Lock now passkey"),
     );
-    applySearch();
+    lockPopup.update();
   }
 
   function removeKey(k: PasskeyInfo) {
@@ -707,13 +706,126 @@ export function settingsView(root: HTMLElement): () => void {
     );
   }
 
+  function showVoiceSettings() {
+    const speedValue = h("span", null, `${voiceRate().toFixed(1)}×`);
+    const speed = h("input", { type: "range", min: "0.6", max: "1.6", step: "0.1", value: String(voiceRate()), "aria-label": "Speed" });
+    speed.addEventListener("input", () => {
+      const value = Number(speed.value);
+      setVoiceRate(value);
+      speedValue.textContent = `${value.toFixed(1)}×`;
+      renderVoice();
+    });
+    const close = openSheet(
+      h("h2", null, "Hands-free voice"),
+      h("p", { class: "hint" }, "For this browser only. Also used by Read aloud. Voice comes from your device's text-to-speech settings."),
+      h("label", null, "Speed ", speedValue, speed),
+      h("div", { class: "sheet-actions" },
+        h(
+          "button",
+          {
+            onclick: () =>
+              speak("This is your hands-free voice. Pull request forty two is ready.", (problem) => problem && toast(problem, "error")),
+          },
+          "Test voice",
+        ),
+        h("button", { class: "primary", onclick: () => close() }, "Done"),
+      ),
+    );
+    void close.done.then(renderVoice);
+  }
+
+  function renderVoice() {
+    voicePopup.row.el.disabled = !canSpeak();
+    voicePopup.update();
+  }
+
+  const viewPopup = mountPopup(chatGroup, "What chats show", viewCard, () => {
+    const own = sessionViews().size;
+    return `${viewSummary(viewDefaults())}${own ? ` · ${own} session${own === 1 ? "" : "s"} with their own` : ""}`;
+  });
+  const voicePopup = mountPopup(
+    chatGroup,
+    "Hands-free voice",
+    null,
+    () => (canSpeak() ? `Speed ${voiceRate().toFixed(1)}×` : "Not available in this browser"),
+    showVoiceSettings,
+    () => [
+      { label: "Speed", text: `Hands-free voice Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
+      { label: "Test voice", text: "Hands-free voice Test voice Read aloud per browser only device text-to-speech" },
+    ],
+  );
+  const promptsPopup = mountPopup(chatGroup, "Saved prompts", promptsCard, () => {
+    const tree = currentTree();
+    const defaults = tree?.default_prompts ?? [];
+    const own = (tree?.settings.prompts ?? []).filter((prompt) => !defaults.includes(prompt)).length;
+    return `${own} of your own · ${defaults.length - (tree?.settings.prompts_off ?? []).length} defaults on`;
+  });
+  const suggestPopup = mountPopup(
+    chatGroup,
+    "Suggested prompts",
+    null,
+    () => {
+      const s = currentTree()?.settings.suggest;
+      const count = s?.count ?? 3;
+      return s?.on === false ? "Off" : `On · ${count} after a turn`;
+    },
+    showSuggestSettings,
+    () => {
+      const s = currentTree()?.settings.suggest ?? { on: true, count: 3 };
+      const count = s.count ?? 3;
+      return [
+        {
+          label: "Suggest next prompts",
+          text: `Suggest next prompts small model tokens ${s.on ? "on" : "off"}`,
+        },
+        {
+          label: "Number of suggestions",
+          text: `Number of suggestions count ${count} 1 10 after a turn`,
+        },
+      ];
+    },
+  );
+  const stuckPopup = mountPopup(automationGroup, "Stuck & loop detection", stuckCard, () => {
+    const mode = currentTree()?.settings.auto_fix ?? "prompt";
+    return `Auto fix: ${mode === "prompt" ? "Prompt" : mode === "auto" ? "Auto" : "Off"}`;
+  });
+  const followupsPopup = mountPopup(automationGroup, "Follow-ups", followupsCard, () => {
+    const config = currentTree()?.settings.followup_defaults;
+    if (!config) return "Loading…";
+    return `${config.reviewers.length} reviewers · ${Object.values(config.actions).filter(Boolean).length} actions in defaults`;
+  });
+  const idlePopup = mountPopup(
+    automationGroup,
+    "Idle re-prompting",
+    null,
+    idleDefaultsSummary,
+    openIdleDefaults,
+    () => [{ label: "Idle re-prompting", text: idleDefaultsSearchText() }],
+  );
+  const recoveryPopup = mountPopup(
+    systemGroup,
+    "Session recovery",
+    null,
+    () => "Choose a snapshot and sessions to restore",
+    openRecovery,
+    () => [{ label: "Session recovery", text: "Session recovery snapshots restore reboot crash Recover selected ordinary sessions Asides never restored Plain shells original folders Already running editable session name Cancel" }],
+  );
+  const lockPopup = mountPopup(systemGroup, "Passkey lock", lockCard, () => {
+    const name = LOCK_RULES.find((item) => item.id === rule)?.name ?? rule;
+    return keys === null ? "Loading…" : `${name} · ${keys.length} passkey${keys.length === 1 ? "" : "s"}`;
+  });
+  const aboutPopup = mountPopup(systemGroup, "About", aboutCard, () => `mobimux ${conn.version ?? "—"} · ${AUTHOR}`);
   renderThemes();
   renderView();
+  renderVoice();
   renderLock();
   renderPrompts();
   renderSuggest();
   renderStuck();
-  renderFollowupSettings(followupsCard, applySearch);
+  renderFollowupSettings(followupsCard, () => followupsPopup.update());
+  idlePopup.update();
+  recoveryPopup.update();
+  aboutPopup.update();
   conn.send({ t: "auth_keys" });
   void load();
   applySearch();
@@ -722,12 +834,13 @@ export function settingsView(root: HTMLElement): () => void {
       renderPrompts();
       renderSuggest();
       renderStuck();
-      renderFollowupSettings(followupsCard, applySearch);
+      renderFollowupSettings(followupsCard, () => followupsPopup.update());
+      idlePopup.update();
     }
     if (m.t === "hello") {
       versionText.textContent = m.version;
       versionRow.dataset.settingsSearch = `Version ${m.version}`;
-      applySearch();
+      aboutPopup.update();
       void load();
       conn.send({ t: "auth_keys" });
     }
@@ -748,8 +861,21 @@ export function settingsView(root: HTMLElement): () => void {
       renderNotify();
     }
   });
+  const offSub = onSubscriptionChange((ep) => {
+    if (stopped) return;
+    ++loadSeq;
+    endpoint = ep;
+    if (!ep) {
+      prefs = null;
+      paused = false;
+      sessions = {};
+      renderNotify();
+    }
+  });
   return () => {
+    stopped = true;
     off();
+    offSub();
     offZoomLock();
     window.removeEventListener("mobimux:textsize", onTextSize);
   };

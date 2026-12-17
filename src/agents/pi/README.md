@@ -28,9 +28,19 @@ screen; the plugin contract is in [../README.md](../README.md).
   2. Without a receipt: the only pi in its folder, with no `PI_CODING_AGENT_SESSION_DIR`, and the
      newest session file in that folder's session directory written since the process started.
   3. Anything else: no transcript, and chat shows the screen.
-- **Aside**: `--fork <session file> --tools read,grep,find,ls`; mobimux then pastes the question
-  into the new session. The fork is a new session file in the folder's session directory; the
-  receipt extension reports it like any other.
+ - **Aside**: `aside.rs` runs an ephemeral `pi --mode rpc --tools read,grep,find,ls` subprocess
+   (never a tmux session). Turn-only and summarized asides pass `--no-session` and `--model
+   <provider/model>` when the parent names one; full-copy asides pass `--fork <session file>
+   --session-dir <scratch>`, keeping the temporary fork file inside mobimux's private scratch folder
+   and removing it on close. Prompts, steers, aborts, and `/model` changes travel over stdin JSONL;
+   blocking `extension_ui_request` dialogs are cancelled automatically.
+- **Stored sessions and usage limits**: `PI_CODING_AGENT_SESSION_DIR`, else
+  `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`, supplies canonical discovery from
+  `*/*.jsonl`; `session` records supply cwd/id and `session_info` records update or clear the
+  session title (both in live `PiTranscript::title()` and past discovery), and only user/assistant
+  text is indexed. Resume is `--session <transcript path>`. Only an assistant error containing 429
+  or `rate_limit_error` matches; nested reset timestamps and retry-after supply the schedule, and a
+  generic one uses backoff. Auth errors and `insufficient_quota` without a reset never match.
 - **Models**: the start sheet's list is `pi --list-models` in the home folder (the user's
   extensions, cached 10 minutes per folder), each row's provider and model as `provider/model`; `--model
   <provider/model>` starts a session on one. Empty when pi cannot list. A running session's model
@@ -62,12 +72,13 @@ screen; the plugin contract is in [../README.md](../README.md).
   box. pi handles its built-in commands in the editor before any extension event, so what
   `/session` and `/hotkeys` print is seen by no extension; mobimux reads it from the screen
   (`printed.rs`).
-- **Suggestions**: `pi -p --no-session --no-tools --no-extensions {provider_args} --no-mcp
-  --no-skills --no-prompt-templates --no-context-files --no-themes --thinking off --model
-  {small_model}`, with `{model}` the conversation's `provider/model` and `{small_model}` the
-  receipt's `smallModel`: the cheapest model of the selected model's provider that takes text, by
-  `cost.input`, among `ctx.modelRegistry.getAvailable()` (pi's live list, models extensions add
-  included), priced ones first, since extensions leave unpriced models at 0; without a receipt, the
+- **Suggestions & summaries**: `headless_command` spawns a warm reusable `pi --mode rpc
+  --no-session --no-tools --no-extensions [-e <provider ext>] --no-mcp --no-skills
+  --no-prompt-templates --no-context-files --no-themes` worker, resetting between requests with
+  `new_session` and applying `set_model` + `set_thinking_level: "off"`. `suggest_models` picks the
+  conversation's `provider/model` and the receipt's `smallModel` (cheapest text model of the
+  selected model's provider, by `cost.input`, among `ctx.modelRegistry.getAvailable()`, priced ones
+  first; without a receipt, the conversation's).
   conversation's model. `{provider_args}` is `-e <extension>` for a provider pi has only through an
   extension, and nothing otherwise. pi records no link from a provider to the extension that
   registered it, so [providers.rs](providers.rs) runs `pi --no-extensions --list-models` (a table

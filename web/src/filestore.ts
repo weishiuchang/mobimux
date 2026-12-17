@@ -14,6 +14,8 @@ export interface StoredFile {
   type: string;
   size: number;
   blob: Blob;
+  /** Image metadata has been stripped, or the user accepted an image that could not be stripped. */
+  stripped: boolean;
   createdAt: number;
 }
 

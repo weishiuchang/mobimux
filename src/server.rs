@@ -284,6 +284,12 @@ fn folders(
                     .as_ref()
                     .and_then(|a| a.cwd.clone())
                     .unwrap_or_else(fallback),
+                crate::connector::Location::Managed => rec
+                    .info
+                    .cwd
+                    .clone()
+                    .or_else(|| rec.agent.as_ref().and_then(|a| a.cwd.clone()))
+                    .unwrap_or_else(fallback),
                 crate::connector::Location::Remote => return None,
             },
         },
@@ -771,6 +777,40 @@ enum In {
         #[serde(default)]
         model: String,
     },
+    /// Lists non-live stored conversations on demand; all home filtering stays client-side.
+    PastSessions {
+        all: bool,
+        req: u64,
+    },
+    /// Resumes a plugin-verified transcript, or opens its already-live session.
+    ResumeSession {
+        agent: String,
+        transcript: std::path::PathBuf,
+    },
+    /// Permanently removes a non-live stored transcript verified inside the plugin's directory.
+    DeleteSession {
+        agent: String,
+        transcript: std::path::PathBuf,
+    },
+    RecoveryList,
+    RecoveryDismiss,
+    Recover {
+        at: u64,
+        choices: Vec<crate::recovery::Choice>,
+    },
+    UsageCancel {
+        pane: String,
+    },
+    UsageResume {
+        pane: String,
+    },
+    IdleDefaultsSave {
+        config: crate::idle::Defaults,
+    },
+    IdleSessionSave {
+        pane: String,
+        config: crate::idle::SessionConfig,
+    },
     /// The models `agent` offers, for the start sheet or a running session. `pane` resolves
     /// them in that session's folder, where its agent's own extensions may add models.
     Models {
@@ -865,14 +905,11 @@ enum In {
     TemplateDelete {
         name: String,
     },
-    /// Suggested next prompts on or off.
+    /// Suggested next prompts on or off, and optionally how many per turn.
     Suggest {
         on: bool,
-    },
-    /// An agent's suggestion command line; with no `command`, the agent's default.
-    SuggestCommand {
-        agent: String,
-        command: Option<String>,
+        #[serde(default)]
+        count: Option<u8>,
     },
     /// Replaces the saved prompts.
     Prompts {
@@ -897,13 +934,11 @@ enum In {
     },
     /// Asks for the status page's figures.
     Status,
-    /// Starts an aside about one reply in the pane's conversation: the reply at event `at`, its
-    /// text, and the prompt it answered.
+    /// Starts one of the three aside modes about the reply at event `at`.
     Aside {
         pane: String,
         at: usize,
-        prompt: String,
-        reply: String,
+        mode: crate::connector::AsideMode,
         question: String,
     },
     /// The user has seen the agent's latest reply.
@@ -1218,6 +1253,151 @@ async fn locked_page(
     }
 }
 
+/// Maximum concurrent background requests tracked per unlocked connection.
+const MAX_BG_TASKS: usize = 16;
+
+/// Cloneable check that an unlocked phase is still open AND the device is still unlocked.
+#[derive(Clone)]
+struct PhaseGuard {
+    app: Arc<App>,
+    device: String,
+    open: tokio::sync::watch::Receiver<bool>,
+}
+
+impl PhaseGuard {
+    fn is_open(&self) -> bool {
+        *self.open.borrow() && self.app.auth.access(&self.device) == Access::Unlocked
+    }
+
+    async fn send_if_open(&self, out: &views::Out, msg: String) -> bool {
+        let Ok(permit) = out.reserve().await else {
+            return false;
+        };
+        if !self.is_open() {
+            return false;
+        }
+        permit.send(msg);
+        true
+    }
+}
+
+/// Owns background request tasks for one unlocked phase so leaving that phase (lock, timeout,
+/// passkey removal, or disconnect) immediately cancels pending tasks and blocks late replies.
+struct UnlockedTasks {
+    app: Arc<App>,
+    device: String,
+    out: views::Out,
+    open: tokio::sync::watch::Sender<bool>,
+    past_tx: Option<tokio::sync::watch::Sender<(u64, bool)>>,
+    past_worker: Option<tokio::task::JoinHandle<()>>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl UnlockedTasks {
+    fn new(app: &Arc<App>, device: &str, out: &views::Out) -> Self {
+        let (open, _) = tokio::sync::watch::channel(true);
+        Self {
+            app: app.clone(),
+            device: device.to_string(),
+            out: out.clone(),
+            open,
+            past_tx: None,
+            past_worker: None,
+            handles: Vec::new(),
+        }
+    }
+
+    fn guard(&self) -> PhaseGuard {
+        PhaseGuard {
+            app: self.app.clone(),
+            device: self.device.clone(),
+            open: self.open.subscribe(),
+        }
+    }
+
+    /// Serializes and coalesces past-session listings per connection so rapid scope switches or
+    /// bursts never queue multiple blocking filesystem scans concurrently.
+    fn request_past(&mut self, req: u64, all: bool) {
+        if let Some(tx) = &self.past_tx {
+            let _ = tx.send((req, all));
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::watch::channel((req, all));
+        let app = self.app.clone();
+        let guard = self.guard();
+        let out = self.out.clone();
+        self.past_tx = Some(tx);
+        self.past_worker = Some(tokio::spawn(async move {
+            loop {
+                let (req, all) = *rx.borrow_and_update();
+                if !guard.is_open() {
+                    break;
+                }
+                let sessions = crate::restore::list(&app, all).await;
+                if rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                let Ok(permit) = out.reserve().await else {
+                    break;
+                };
+                if rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                if !guard.is_open() {
+                    break;
+                }
+                let msg = json!({
+                    "t": "past_sessions",
+                    "req": req,
+                    "sessions": sessions,
+                })
+                .to_string();
+                permit.send(msg);
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn spawn_reply<F>(&mut self, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        self.handles.retain(|h| !h.is_finished());
+        if self.handles.len() >= MAX_BG_TASKS {
+            let _ = self.out.try_send(
+                json!({"t": "error", "text": "Too many requests in flight; wait a moment"})
+                    .to_string(),
+            );
+            return;
+        }
+        let guard = self.guard();
+        let out = self.out.clone();
+        self.handles.push(tokio::spawn(async move {
+            let Some(msg) = work.await else { return };
+            let _ = guard.send_if_open(&out, msg).await;
+        }));
+    }
+
+    fn abort_all(&mut self) {
+        let _ = self.open.send(false);
+        self.past_tx = None;
+        if let Some(worker) = self.past_worker.take() {
+            worker.abort();
+        }
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for UnlockedTasks {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
 /// A page that is in: everything, until it goes or its login locks.
 async fn unlocked_page(
     app: &Arc<App>,
@@ -1240,8 +1420,9 @@ async fn unlocked_page(
         })
     };
     let mut view: Option<View> = None;
+    let mut tasks = UnlockedTasks::new(app, device, out);
     for req in first {
-        handle(app, peer, device, out, &mut view, req).await;
+        handle(app, peer, device, out, &mut view, &mut tasks, req).await;
     }
     // Counted as a device in sight, and listed, only from its first message: the handshake alone
     // could be a recording replayed.
@@ -1295,9 +1476,10 @@ async fn unlocked_page(
                 }
                 break Ended::Locked;
             }
-            req => handle(app, peer, device, out, &mut view, req).await,
+            req => handle(app, peer, device, out, &mut view, &mut tasks, req).await,
         }
     };
+    tasks.abort_all();
     if visible {
         app.auth.disconnected(device);
     }
@@ -1332,6 +1514,7 @@ async fn handle(
     device: &str,
     out: &views::Out,
     view: &mut Option<View>,
+    tasks: &mut UnlockedTasks,
     req: In,
 ) {
     let reply = |v: serde_json::Value| {
@@ -1529,11 +1712,12 @@ async fn handle(
         }
         // Takes seconds, waiting for the agent to stop: the page's other messages go on meanwhile.
         In::Interrupt { pane } => {
-            let (app, out) = (app.clone(), out.clone());
-            tokio::spawn(async move {
-                if let Err(e) = actions::interrupt(&app, &pane).await {
-                    let _ = out.send(failed(e).to_string()).await;
-                }
+            let app = app.clone();
+            tasks.spawn_reply(async move {
+                actions::interrupt(&app, &pane)
+                    .await
+                    .err()
+                    .map(|e| failed(e).to_string())
             });
         }
         In::Prompt {
@@ -1542,6 +1726,8 @@ async fn handle(
             seq,
             text,
         } => {
+            crate::usage::cancel(app, &pane);
+            crate::idle::note_user_prompt(app, &pane);
             let r = actions::prompt(app, &pane, &client, seq, &text).await;
             reply(json!({
                 "t": "ack",
@@ -1642,31 +1828,118 @@ async fn handle(
                 Err(e) => reply(failed(e)).await,
             }
         }
+        In::PastSessions { all, req } => {
+            tasks.request_past(req, all);
+        }
+        In::ResumeSession { agent, transcript } => {
+            let app = app.clone();
+            let guard = tasks.guard();
+            tasks.spawn_reply(async move {
+                if !guard.is_open() {
+                    return None;
+                }
+                let msg = match crate::restore::resume(&app, &agent, &transcript).await {
+                    Ok(resumed) => {
+                        json!({"t": "resumed", "pane": resumed.pane, "read_only": resumed.read_only})
+                    }
+                    Err(e) => failed(e),
+                };
+                Some(msg.to_string())
+            });
+        }
+        In::DeleteSession { agent, transcript } => {
+            let app = app.clone();
+            let guard = tasks.guard();
+            tasks.spawn_reply(async move {
+                if !guard.is_open() {
+                    return None;
+                }
+                let check = guard.clone();
+                let msg = match crate::restore::delete_if(&app, &agent, &transcript, move || {
+                    check.is_open()
+                })
+                .await
+                {
+                    Ok(deleted) => {
+                        json!({"t": "session_deleted", "transcript": deleted, "requested": transcript})
+                    }
+                    Err(e) => failed(e),
+                };
+                Some(msg.to_string())
+            });
+        }
+        In::RecoveryList => {
+            let snapshots = app
+                .recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshots();
+            reply(json!({"t": "recovery_list", "snapshots": snapshots})).await;
+        }
+        In::RecoveryDismiss => {
+            app.recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dismiss();
+            app.refresh.notify_one();
+        }
+        In::Recover { at, choices } => {
+            let app = app.clone();
+            let guard = tasks.guard();
+            tasks.spawn_reply(async move {
+                if !guard.is_open() {
+                    return None;
+                }
+                let outcomes = crate::recovery::recover(&app, at, choices).await;
+                Some(json!({"t": "recovered", "outcomes": outcomes}).to_string())
+            });
+        }
+        In::UsageCancel { pane } => {
+            crate::usage::cancel(app, &pane);
+            app.refresh.notify_one();
+        }
+        In::UsageResume { pane } => {
+            if let Err(e) = crate::usage::resume_now(app, &pane).await {
+                reply(failed(e)).await;
+            }
+            app.refresh.notify_one();
+        }
+        In::IdleDefaultsSave { config } => {
+            stored(app, out, app.store.save_idle_defaults(config)).await
+        }
+        In::IdleSessionSave { pane, config } => {
+            stored(
+                app,
+                out,
+                crate::idle::save_session(app, &pane, config).await,
+            )
+            .await;
+        }
         // Listing models can start the harness, so the page's other messages go on meanwhile.
         In::Models { agent, req, pane } => {
             let app = app.clone();
-            let out = out.clone();
-            tokio::spawn(async move {
+            tasks.spawn_reply(async move {
                 let home = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)
                     .unwrap_or_default();
                 let dir = pane
                     .and_then(|key| {
-                        let panes = app.panes();
-                        let a = panes.get(&key)?.agent.as_ref()?;
-                        (a.harness == agent).then(|| a.cwd.clone()).flatten()
+                        let sessions = app.sessions();
+                        let s = sessions.get(&key)?;
+                        let a = s.agent.as_ref()?;
+                        (a.harness == agent)
+                            .then(|| a.cwd.clone().or_else(|| s.info.cwd.clone()))
+                            .flatten()
                     })
                     .unwrap_or(home);
                 let models = match app.plugin(&agent) {
                     Some(plugin) => plugin.start_models(&dir).await,
                     None => Vec::new(),
                 };
-                let _ = out
-                    .send(
-                        json!({"t": "models", "agent": agent, "req": req, "models": models})
-                            .to_string(),
-                    )
-                    .await;
+                Some(
+                    json!({"t": "models", "agent": agent, "req": req, "models": models})
+                        .to_string(),
+                )
             });
         }
         In::Pin { pane, on } => {
@@ -1696,8 +1969,7 @@ async fn handle(
         }
         In::ProcessInfo { pane, pid } => {
             let app = app.clone();
-            let out = out.clone();
-            tokio::spawn(async move {
+            tasks.spawn_reply(async move {
                 let result = tokio::task::spawn_blocking({
                     let app = app.clone();
                     let pane = pane.clone();
@@ -1713,7 +1985,7 @@ async fn handle(
                         json!({"t": "process_info", "pane": pane, "pid": pid, "error": e.to_string()})
                     }
                 };
-                let _ = out.send(msg.to_string()).await;
+                Some(msg.to_string())
             });
         }
         In::MoveScreen { pane, target } => {
@@ -1805,15 +2077,7 @@ async fn handle(
                 reply(failed(e)).await;
             }
         }
-        In::Suggest { on } => stored(app, out, app.store.set_suggest(on)).await,
-        In::SuggestCommand { agent, command } => {
-            let r = if app.plugins.iter().any(|p| p.id() == agent) {
-                app.store.set_suggest_command(&agent, command.as_deref())
-            } else {
-                Err(anyhow::anyhow!("Unknown agent {agent}"))
-            };
-            stored(app, out, r).await
-        }
+        In::Suggest { on, count } => stored(app, out, app.store.set_suggest(on, count)).await,
         In::Prompts { prompts } => stored(app, out, app.store.set_prompts(&prompts)).await,
         In::PromptDefault { name, on } => {
             stored(app, out, app.store.set_default_prompt(&name, on)).await
@@ -1844,28 +2108,70 @@ async fn handle(
                 "version": env!("CARGO_PKG_VERSION"),
                 "uptime_s": app.started.elapsed().as_secs(),
             });
-            let out = out.clone();
             let state = app.store.path().to_path_buf();
-            tokio::spawn(async move {
+            tasks.spawn_reply(async move {
                 let mut msg = msg;
                 let sample = system::sample(&state).await;
                 msg["system"] = json!(sample.system);
                 msg["process"] = json!(sample.process);
-                let _ = out.send(msg.to_string()).await;
+                Some(msg.to_string())
             });
         }
         In::Aside {
             pane,
             at,
-            prompt,
-            reply: answer,
+            mode,
             question,
-        } => match actions::aside(app, &pane, at, &prompt, &answer, &question).await {
-            Ok(pane) => {
-                reply(json!({"t": "created", "pane": pane, "agent": "aside", "model": ""})).await
-            }
-            Err(e) => reply(failed(e)).await,
-        },
+        } => {
+            let app = app.clone();
+            let out = out.clone();
+            let guard = tasks.guard();
+            tasks.spawn_reply(async move {
+                if !guard.is_open() {
+                    return None;
+                }
+                if mode == crate::connector::AsideMode::Summary
+                    && !guard
+                        .send_if_open(
+                            &out,
+                            json!({"t": "aside_progress", "pane": pane, "stage": "summarizing"})
+                                .to_string(),
+                        )
+                        .await
+                {
+                    return None;
+                }
+                let prepared = actions::prepare_aside(&app, &pane, at, mode).await;
+                if !guard.is_open() {
+                    return None;
+                }
+                let msg = match prepared {
+                    Ok(prepared) => {
+                        if !guard
+                            .send_if_open(
+                                &out,
+                                json!({"t": "aside_progress", "pane": pane, "stage": "starting"})
+                                    .to_string(),
+                            )
+                            .await
+                        {
+                            return None;
+                        }
+                        if !guard.is_open() {
+                            return None;
+                        }
+                        match actions::aside(&app, &pane, at, mode, &question, &prepared).await {
+                            Ok(pane) => {
+                                json!({"t": "created", "pane": pane, "agent": "aside", "model": ""})
+                            }
+                            Err(e) => failed(e),
+                        }
+                    }
+                    Err(e) => failed(e),
+                };
+                Some(msg.to_string())
+            });
+        }
         In::Seen { pane } => {
             if let Err(e) = actions::seen(app, &pane).await {
                 reply(failed(e)).await;
@@ -1915,7 +2221,7 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderMap, accepts, folders, host_of, manifest_for, peer_of};
+    use super::{HeaderMap, UnlockedTasks, accepts, folders, host_of, manifest_for, peer_of};
     use crate::app::{App, Net};
     use crate::auth::Auth;
     use crate::connector::{self, Agent, Capabilities, Location, Session, SessionInfo};
@@ -1924,9 +2230,11 @@ mod tests {
     use crate::store::Store;
     use crate::tmux::{PaneInfo, Server};
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
 
-    fn app_in(dir: &std::path::Path) -> Arc<App> {
+    fn app_in(dir: &Path) -> Arc<App> {
         App::new(
             Net {
                 allowed_hosts: vec![],
@@ -1939,6 +2247,23 @@ mod tests {
             None,
             Arc::new(Auth::open(dir)),
             Devices::open(dir),
+        )
+    }
+
+    fn app_with_plugins(dir: &Path, plugins: Vec<Arc<dyn crate::agents::AgentPlugin>>) -> Arc<App> {
+        App::new_with_plugins(
+            Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: Identity::open(dir).unwrap(),
+            },
+            Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(Auth::open(dir)),
+            Devices::open(dir),
+            plugins,
         )
     }
 
@@ -1962,6 +2287,7 @@ mod tests {
                 caps: Capabilities::read_only(),
                 labels_key: "hosted:1".into(),
                 followups: Default::default(),
+                idle: Default::default(),
                 followup: None,
                 aside: None,
             },
@@ -1992,6 +2318,7 @@ mod tests {
                 owned: true,
                 window_index: 0,
                 window_name: "w".into(),
+                window_layout: String::new(),
                 pane_index: 0,
                 pane_id: "%1".into(),
                 pane_pid: 1,
@@ -2002,9 +2329,9 @@ mod tests {
                 created: 0,
                 fitted: false,
                 pane_tty: String::new(),
-                aside: None,
                 activity: 0,
                 followups: Default::default(),
+                idle: Default::default(),
                 followup: None,
             },
             None,
@@ -2029,6 +2356,7 @@ mod tests {
                 caps: Capabilities::read_only(),
                 labels_key: "proc:1-1".into(),
                 followups: Default::default(),
+                idle: Default::default(),
                 followup: None,
                 aside: None,
             },
@@ -2100,5 +2428,180 @@ mod tests {
         assert_eq!(manifest["id"], "/mobimux");
         assert_eq!(manifest["start_url"], "/");
         assert!(manifest["icons"].as_array().is_some_and(|i| !i.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn unlocked_tasks_cancel_pending_work_on_abort_drop_and_supersede() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelFlag(Arc<AtomicBool>);
+        impl Drop for CancelFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        struct DummyTranscript;
+        impl crate::agents::Transcript for DummyTranscript {
+            fn feed(&mut self, _line: &str) {}
+            fn events(&self) -> &[crate::agents::Ev] {
+                &[]
+            }
+            fn usage(&self) -> &crate::agents::Usage {
+                static EMPTY: std::sync::OnceLock<crate::agents::Usage> =
+                    std::sync::OnceLock::new();
+                EMPTY.get_or_init(crate::agents::Usage::default)
+            }
+            fn epoch(&self) -> u64 {
+                0
+            }
+        }
+        struct GatePlugin(Arc<tokio::sync::Notify>);
+        impl crate::agents::AgentPlugin for GatePlugin {
+            fn id(&self) -> &'static str {
+                "gate"
+            }
+            fn matches(&self, _p: &crate::procs::Proc) -> bool {
+                false
+            }
+            fn command(&self) -> &'static str {
+                "sh"
+            }
+            fn start_args(&self, _m: Option<&str>, _i: Option<&Path>) -> Vec<String> {
+                Vec::new()
+            }
+            fn locate(&self, _ctx: &crate::agents::LocateCtx) -> crate::agents::Located {
+                crate::agents::Located::default()
+            }
+            fn transcript(&self) -> Box<dyn crate::agents::Transcript> {
+                Box::new(DummyTranscript)
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            fn list_sessions(
+                &self,
+                _since: Option<SystemTime>,
+            ) -> Vec<crate::agents::SessionSummary> {
+                self.0.notify_one();
+                Vec::new()
+            }
+            fn resume_args(&self, _transcript: &Path) -> Option<Vec<String>> {
+                None
+            }
+            fn suggest_models(
+                &self,
+                _usage: &crate::agents::Usage,
+                _process: (u32, u64),
+            ) -> (Option<String>, Option<String>) {
+                (None, None)
+            }
+            fn clear_command(&self) -> Option<&'static str> {
+                None
+            }
+            fn reload_command(&self) -> Option<&'static str> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-server-lock-race-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listed = Arc::new(tokio::sync::Notify::new());
+        let app = app_with_plugins(&dir, vec![Arc::new(GatePlugin(listed.clone()))]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        // 1. Explicit abort_all() cancels an in-flight task and marks phase closed.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = CancelFlag(cancelled.clone());
+        let mut tasks = UnlockedTasks::new(&app, "dev-1", &tx);
+        let guard = tasks.guard();
+        assert!(*guard.open.borrow());
+        tasks.spawn_reply(async move {
+            let _flag = flag;
+            std::future::pending::<Option<String>>().await
+        });
+        // 2. request_past keeps a single coalesced worker per connection across bursts.
+        tasks.request_past(1, false);
+        tasks.request_past(2, true);
+        assert!(tasks.past_worker.is_some());
+        tokio::task::yield_now().await;
+        tasks.abort_all();
+        tokio::task::yield_now().await;
+        assert!(!*guard.open.borrow());
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert!(tasks.past_worker.is_none());
+
+        // 3. Dropping UnlockedTasks (disconnect) cancels remaining tasks too.
+        let drop_cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut disconnected = UnlockedTasks::new(&app, "dev-1", &tx);
+            let flag = CancelFlag(drop_cancelled.clone());
+            disconnected.spawn_reply(async move {
+                let _flag = flag;
+                std::future::pending::<Option<String>>().await
+            });
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(drop_cancelled.load(Ordering::SeqCst));
+        assert!(rx.try_recv().is_err());
+
+        // 4. Production request_past backpressure supersede: when out is full and req=2 arrives
+        // after req=1 finished listing and is parked on out.reserve(), only req=2 is emitted.
+        app.auth.unlock_for_test("dev-1");
+        let (full_tx, mut full_rx) = tokio::sync::mpsc::channel(1);
+        full_tx.try_send("blocker".into()).unwrap();
+        let mut back = UnlockedTasks::new(&app, "dev-1", &full_tx);
+        back.request_past(1, false);
+        tokio::time::timeout(Duration::from_secs(2), listed.notified())
+            .await
+            .unwrap();
+        while app.past_scan.available_permits() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        back.request_past(2, true);
+        assert_eq!(full_rx.recv().await.as_deref(), Some("blocker"));
+        let delivered = tokio::time::timeout(Duration::from_secs(2), full_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&delivered).unwrap();
+        assert_eq!(parsed["t"], "past_sessions");
+        assert_eq!(parsed["req"], 2);
+        back.abort_all();
+
+        // 5. Production spawn_reply lock-during-blocked-send: locking while waiting on outbox
+        // capacity suppresses the reply once capacity opens.
+        let (lock_tx, mut lock_rx) = tokio::sync::mpsc::channel(1);
+        lock_tx.try_send("blocker".into()).unwrap();
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let mut locked_tasks = UnlockedTasks::new(&app, "dev-1", &lock_tx);
+        let signal = ready.clone();
+        locked_tasks.spawn_reply(async move {
+            signal.notify_one();
+            Some("{\"t\":\"secret\"}".to_string())
+        });
+        tokio::time::timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        app.auth.lock_now("dev-1").unwrap();
+        assert_eq!(lock_rx.recv().await.as_deref(), Some("blocker"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !locked_tasks.handles[0].is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(lock_rx.try_recv().is_err());
+        locked_tasks.abort_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -66,11 +66,49 @@ export interface Connector {
   capabilities: Capabilities;
 }
 
+export interface UsageLimitView {
+  /** Scheduled continuation time, milliseconds since the epoch by the server's clock. */
+  reset_at: number;
+  matched: string;
+  attempt: number;
+  max_attempts: number;
+  timed_reset: boolean;
+}
+
+export interface IdleView {
+  enabled: boolean;
+  armed: boolean;
+  /** Scheduled re-prompt time, milliseconds since the epoch by the server's clock. */
+  due_at: number;
+  count: number;
+  max: number;
+  stopped: string | null;
+}
+
+export interface IdleDefaults {
+  enabled: boolean;
+  idle_secs: number;
+  prompt: string;
+  max_consecutive: number;
+  stop_without_tools: boolean;
+}
+
+/** Optional per-session values; null follows the global default. */
+export interface SessionIdle {
+  enabled: boolean | null;
+  idle_secs: number | null;
+  prompt: string | null;
+  max_consecutive: number | null;
+  stop_without_tools: boolean | null;
+}
+
 export interface Agent {
   kind: string;
   title: string | null;
   state: State;
   source: "transcript" | "screen";
+  /** Verified canonical transcript path; null for screen-only conversations. */
+  transcript: string | null;
   subagents: Subagent[];
   /** Background tasks: those running, and the latest that ended, oldest first. */
   tasks: Task[];
@@ -95,6 +133,10 @@ export interface Agent {
   reload: string | null;
   /** Set when the agent looks stuck or looping. */
   alert: AgentAlert | null;
+  /** Scheduled usage-limit continuation. */
+  usage_limit: UsageLimitView | null;
+  /** Opt-in idle re-prompting state. */
+  idle: IdleView | null;
 }
 
 /** One OS process below a pane, for its subprocess tree. */
@@ -260,6 +302,8 @@ export interface Session {
   reviewer: { run: string; name: string } | null;
   /** This session's follow-up choices: reviewers and actions on, and their overrides. */
   followups: SessionFollowups;
+  /** Session-local idle re-prompt settings. */
+  idle: SessionIdle;
   /** Its project folder is a git work tree with uncommitted changes. */
   git_dirty: boolean;
   windows: Win[];
@@ -280,8 +324,6 @@ export interface Tree {
   agents: string[];
   /** The saved prompts every list includes, after the user's own. */
   default_prompts: string[];
-  /** Each agent's default command line for suggesting next prompts. */
-  suggest_defaults: Record<string, string>;
   labels: string[];
   /** What each label tells the agents started with it, for labels that have instructions. */
   instructions: Record<string, string>;
@@ -294,6 +336,8 @@ export interface Tree {
   outside: OutsideAgent[];
   /** Follow-up runs, newest first. */
   followups: FollowupRun[];
+  /** A recent recovery snapshot may belong to a host/tmux restart. */
+  recovery_offer: boolean;
 }
 
 export interface OutsideAgent {
@@ -311,14 +355,81 @@ export interface Settings {
   prompts: string[];
   /** Default prompts switched off by name; empty means all on. */
   prompts_off: string[];
-  /** Suggested next prompts: on or off, and the command lines the user changed, by agent. */
-  suggest: { on: boolean; commands: Record<string, string> };
+  /** Suggested next prompts: on or off, and how many per turn. */
+  suggest: { on: boolean; count: number };
   /** What to do when an agent looks stuck or looping. */
   auto_fix: AutoFix;
   /** What the user starts often, each with one tap. */
   templates: Template[];
   /** Follow-up defaults: reviewer prompts and action options for every session. */
   followup_defaults: FollowupConfig;
+  /** Defaults for opt-in idle re-prompting. */
+  idle_defaults: IdleDefaults;
+}
+
+/** A stored conversation discovered on disk by an agent plugin. */
+export interface SessionSummary {
+  transcript: string;
+  session_id: string;
+  agent: string;
+  cwd: string;
+  title: string | null;
+  last_prompt: string | null;
+  modified: number;
+}
+
+export interface PastSession extends SessionSummary {
+  session_name: string | null;
+}
+
+export interface RecoveryAgent {
+  agent_id: string;
+  transcript: string;
+  model: string | null;
+}
+
+export interface RecoveryPane {
+  index: number;
+  cwd: string;
+  agent: RecoveryAgent | null;
+  already_running?: boolean;
+}
+
+export interface RecoveryWindow {
+  index: number;
+  name: string;
+  layout: string;
+  panes: RecoveryPane[];
+}
+
+export interface RecoverySession {
+  name: string;
+  owned: boolean;
+  archived: boolean;
+  labels: string[];
+  pinned: boolean;
+  followups: SessionFollowups;
+  reviewer: boolean;
+  aside: boolean;
+  windows: RecoveryWindow[];
+}
+
+export interface RecoveryServer {
+  name: string;
+  sessions: RecoverySession[];
+}
+
+export interface RecoverySnapshot {
+  at: number;
+  servers: RecoveryServer[];
+}
+
+export interface RecoveryOutcome {
+  server: string;
+  name: string;
+  pane: string | null;
+  terminal: boolean;
+  error: string | null;
 }
 
 /** A start the user saved. `session`, `prompt` and `model` are empty for none. */
@@ -603,6 +714,12 @@ export type ServerMsg =
   /** A prompt taken back; `typed` when it had reached the agent already. */
   | { t: "withdrawn"; client: string; seq: number; typed: boolean }
   | { t: "created"; pane: string; agent: string; model: string }
+  | { t: "past_sessions"; req: number; sessions: PastSession[] }
+  | { t: "resumed"; pane: string; read_only: boolean }
+  | { t: "session_deleted"; transcript: string; requested: string }
+  | { t: "recovery_list"; snapshots: RecoverySnapshot[] }
+  | { t: "recovered"; outcomes: RecoveryOutcome[] }
+  | { t: "aside_progress"; pane: string; stage: "summarizing" | "starting" }
   /** The models an agent offers for a new session, as its command line names them; empty when it
    * cannot list them. Answers a request with the same `req`. */
   | { t: "models"; agent: string; req: number; models: string[] }

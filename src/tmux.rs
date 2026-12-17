@@ -23,12 +23,6 @@ pub const OWNED_OPTION: &str = "@mobimux-owned";
 /// The window user option that says mobimux fitted the window to a page's screen, and how to give
 /// it back (`FitMark`).
 pub const FIT_OPTION: &str = "@mobimux-fit";
-/// Session user options of an aside: the transcript it was forked from, the event it is about,
-/// the question that started it, and the reply the user last saw.
-pub const ASIDE_OF_OPTION: &str = "@mobimux-aside-of";
-pub const ASIDE_AT_OPTION: &str = "@mobimux-aside-at";
-pub const ASIDE_QUESTION_OPTION: &str = "@mobimux-aside-question";
-pub const ASIDE_SEEN_OPTION: &str = "@mobimux-aside-seen";
 /// The session user option that marks a session the user archived: off the home page's list
 /// until unarchived, and forgotten when the session ends.
 pub const ARCHIVED_OPTION: &str = "@mobimux-archived";
@@ -68,6 +62,8 @@ pub struct PaneInfo {
     pub owned: bool,
     pub window_index: u32,
     pub window_name: String,
+    /// tmux's exact layout string, reusable with select-layout during recovery.
+    pub window_layout: String,
     pub pane_index: u32,
     pub pane_id: String,
     pub pane_pid: u32,
@@ -82,18 +78,18 @@ pub struct PaneInfo {
     pub fitted: bool,
     /// The pane's terminal device, for asking which process group is in front.
     pub pane_tty: String,
-    /// Set when the session is an aside mobimux started.
-    pub aside: Option<AsideInfo>,
     /// When the pane's window last had output, in whole seconds since the Unix epoch; `u64::MAX`
     /// when tmux did not say.
     pub activity: u64,
     /// This session's follow-up choices: reviewers and actions on, and their overrides.
     pub followups: crate::store::SessionFollowups,
+    /// This session's opt-in idle re-prompting choices.
+    pub idle: crate::idle::SessionConfig,
     /// Set when this is a reviewer or AI remediation session started by a follow-up run.
     pub followup: Option<FollowupInfo>,
 }
 
-pub use crate::connector::{AsideInfo, FollowupInfo};
+pub use crate::connector::FollowupInfo;
 
 const SEP: char = '\u{1f}';
 const PANE_FORMAT: &[&str] = &[
@@ -102,22 +98,20 @@ const PANE_FORMAT: &[&str] = &[
     "#{@mobimux-owned}",
     "#{window_index}",
     "#{window_name}",
+    "#{window_layout}",
     "#{pane_index}",
     "#{pane_id}",
     "#{pane_pid}",
     "#{pane_current_command}",
     "#{pane_current_path}",
     "#{pane_dead}",
-    "#{@mobimux-aside-of}",
-    "#{@mobimux-aside-at}",
-    "#{@mobimux-aside-question}",
-    "#{@mobimux-aside-seen}",
     "#{window_activity}",
     "#{@mobimux-archived}",
     "#{session_created}",
     "#{@mobimux-fit}",
     "#{pane_tty}",
     "#{@mobimux-followups}",
+    "#{@mobimux-idle-reprompt}",
     "#{@mobimux-followup}",
 ];
 
@@ -514,6 +508,62 @@ impl Server {
             .map(drop)
     }
 
+    /// Adds a detached window running `argv`, returning its pane id.
+    pub async fn new_window(
+        &self,
+        session: &str,
+        name: &str,
+        dir: &Path,
+        argv: &[String],
+    ) -> Result<String> {
+        let dir = dir.to_string_lossy();
+        let mut args = vec![
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            session,
+            "-n",
+            name,
+            "-c",
+            &dir,
+            "--",
+        ];
+        args.extend(argv.iter().map(String::as_str));
+        let out = self.run(&args).await?;
+        Ok(out.trim().to_string())
+    }
+
+    /// Splits the window holding `pane`, running only `argv` in the new pane.
+    pub async fn split_window(&self, pane: &str, dir: &Path, argv: &[String]) -> Result<String> {
+        let dir = dir.to_string_lossy();
+        let mut args = vec![
+            "split-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            pane,
+            "-c",
+            &dir,
+            "--",
+        ];
+        args.extend(argv.iter().map(String::as_str));
+        let out = self.run(&args).await?;
+        Ok(out.trim().to_string())
+    }
+
+    /// Reapplies a saved layout and window name, both addressed by tmux ids rather than a shell.
+    pub async fn restore_window(&self, pane: &str, name: &str, layout: &str) -> Result<()> {
+        self.run(&["rename-window", "-t", pane, "--", name]).await?;
+        self.run(&["select-layout", "-t", pane, "--", layout])
+            .await?;
+        Ok(())
+    }
+
     /// Renames a session.
     pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
         self.run(&["rename-session", "-t", session_id, "--", name])
@@ -812,26 +862,22 @@ fn parse_pane_line(line: &str) -> Option<PaneInfo> {
         owned: f[2] == "1",
         window_index: f[3].parse().ok()?,
         window_name: f[4].to_string(),
-        pane_index: f[5].parse().ok()?,
-        pane_id: f[6].to_string(),
-        pane_pid: f[7].parse().ok()?,
-        command: f[8].to_string(),
-        path: f[9].to_string(),
-        dead: f[10] == "1",
-        aside: (!f[11].is_empty()).then(|| AsideInfo {
-            of: crate::connector::ConversationRef::File(PathBuf::from(f[11])),
-            at: f[12].parse().unwrap_or(0),
-            question: f[13].to_string(),
-            seen: f[14].to_string(),
-        }),
+        window_layout: f[5].to_string(),
+        pane_index: f[6].parse().ok()?,
+        pane_id: f[7].to_string(),
+        pane_pid: f[8].parse().ok()?,
+        command: f[9].to_string(),
+        path: f[10].to_string(),
+        dead: f[11] == "1",
         // Unknown means "maybe just now", so the screen is read again.
-        activity: f[15].parse().unwrap_or(u64::MAX),
-        archived: f[16] == "1",
-        created: f[17].parse().unwrap_or(0),
-        fitted: !f[18].is_empty(),
-        pane_tty: f[19].to_string(),
-        followups: serde_json::from_str(f[20]).unwrap_or_default(),
-        followup: serde_json::from_str(f[21]).ok(),
+        activity: f[12].parse().unwrap_or(u64::MAX),
+        archived: f[13] == "1",
+        created: f[14].parse().unwrap_or(0),
+        fitted: !f[15].is_empty(),
+        pane_tty: f[16].to_string(),
+        followups: serde_json::from_str(f[17]).unwrap_or_default(),
+        idle: serde_json::from_str(f[18]).unwrap_or_default(),
+        followup: serde_json::from_str(f[19]).ok(),
     })
 }
 
@@ -857,21 +903,19 @@ mod tests {
             "1",
             "0",
             "zsh",
+            "layout",
             "0",
             "%3",
             "123",
             "claude",
             "/home/u/p",
             "0",
-            "",
-            "",
-            "",
-            "",
             "1796431846",
             "1",
             "1796420000",
             "",
             "/dev/ttys001",
+            "",
             "",
             "",
         ]
@@ -882,7 +926,6 @@ mod tests {
         assert_eq!(p.pane_id, "%3");
         assert_eq!(p.pane_pid, 123);
         assert!(!p.dead);
-        assert!(p.aside.is_none());
         assert_eq!(p.activity, 1_796_431_846);
         assert!(p.archived);
         assert_eq!(p.created, 1_796_420_000);

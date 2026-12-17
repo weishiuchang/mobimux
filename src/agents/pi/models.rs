@@ -89,15 +89,12 @@ mod tests {
     #[test]
     fn reads_the_model_table() {
         let table = "provider        model                context  max-out  thinking  images\n\
-                     opencode-cf     @cf/moonshotai/kimi-k3.1-pro  1.0M  32K  yes  no\n\
-                     workers-ai-mle  @cf/amazon-fmr/ergo  1.0M  32.8K  yes  no    \n\
-                     opencode-cf     @cf/moonshotai/kimi-k3.1-pro  1.0M  32K  yes  no\n";
+                     example-ai      acme/model-pro       1.0M  32K  yes  no\n\
+                     cloud-ml        acme/model-fast      1.0M  32.8K  yes  no    \n\
+                     example-ai      acme/model-pro       1.0M  32K  yes  no\n";
         assert_eq!(
             parse(table),
-            [
-                "opencode-cf/@cf/moonshotai/kimi-k3.1-pro",
-                "workers-ai-mle/@cf/amazon-fmr/ergo"
-            ]
+            ["cloud-ml/acme/model-fast", "example-ai/acme/model-pro"]
         );
         assert!(parse("No models available.\n").is_empty());
         assert!(parse("").is_empty());

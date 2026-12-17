@@ -23,7 +23,7 @@ import { h, toast } from "./dom";
 import "./install";
 import { labelEditView, labelsView } from "./labelpage";
 import "./passkey";
-import { syncBadge } from "./notifications";
+import { syncBadge, watchDefaultNotifications } from "./notifications";
 import { nameHere, takeHandoff } from "./servers";
 import { settingsView } from "./settings";
 import { shareView } from "./share";
@@ -115,6 +115,9 @@ conn.on((m: ServerMsg) => {
   if (m.t === "withdrawn" && m.typed && m.client === conn.client) {
     toast("That message had reached the agent already: your edit goes as a new message that replaces it");
   }
+  if (m.t === "resumed") {
+    location.hash = `#/chat/${m.pane}`;
+  }
   if (m.t === "created") {
     if (m.agent !== "aside") rememberModel(m.agent, m.model ?? "");
     const to = m.agent === "shell" ? `#/term/${m.pane}` : `#/chat/${m.pane}`;
@@ -145,6 +148,7 @@ conn.onAway((since) => {
   away.textContent = since === undefined ? "" : `mobimux's computer is away${when}. This page connects when it is back.`;
 });
 window.addEventListener("hashchange", route);
+watchDefaultNotifications();
 conn.start();
 watchForUpdate();
 // The app icon's badge counts the notifications on screen: those the system cleared while

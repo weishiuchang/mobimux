@@ -92,7 +92,12 @@ impl Connector for Tmux {
                 Ok::<_, std::io::Error>(parser.events().to_vec())
             })
             .await??;
-            Ok(connector::ConversationPage { events, next: None })
+            Ok(connector::ConversationPage {
+                events,
+                epoch: 0,
+                usage: None,
+                next: None,
+            })
         })
     }
 
@@ -115,6 +120,7 @@ impl Connector for Tmux {
                     caps: Capabilities::read_only(),
                     labels_key: key.clone(),
                     followups: Default::default(),
+                    idle: Default::default(),
                     followup: None,
                     aside: None,
                 };
@@ -203,14 +209,9 @@ impl Connector for Tmux {
         &'a self,
         app: &'a Arc<App>,
         session: &'a Session,
-        at: usize,
-        prompt: &'a str,
-        reply: &'a str,
-        question: &'a str,
+        request: connector::AsideRequest<'a>,
     ) -> BoxFuture<'a, Result<String>> {
-        Box::pin(async move {
-            crate::actions::aside_tmux(app, session, at, prompt, reply, question).await
-        })
+        Box::pin(async move { app.asides.start_aside(app, session, request).await })
     }
 
     fn stop_task<'a>(
@@ -241,8 +242,9 @@ pub(crate) fn session(
         caps: Capabilities::tmux(),
         labels_key: crate::store::session_key(&server.name(), &pane.session_name),
         followups: pane.followups.clone(),
+        idle: pane.idle.clone(),
         followup: pane.followup.clone(),
-        aside: pane.aside.clone(),
+        aside: None,
     };
     Session {
         key,
@@ -320,6 +322,12 @@ pub(crate) struct Tail {
     reply: Option<String>,
     /// Why the last turn failed, if it did.
     failed: Option<String>,
+    /// The latest structured error, before shortening it for display.
+    error: Option<String>,
+    /// Tool calls in the latest user turn, for idle re-prompting's circuit breaker.
+    turn_tools: usize,
+    /// Time/hash of the latest user prompt, without retaining its text.
+    user_prompt: Option<crate::connector::UserPrompt>,
     /// The conversation's title, as its file names it.
     title: Option<String>,
     /// How full the model's context is, in percent.
@@ -331,6 +339,13 @@ pub(crate) struct Tail {
     progress: u64,
     /// The repeated tool cycle at the end of the transcript, when there is one.
     looped: Option<LoopInfo>,
+}
+
+#[cfg(test)]
+impl Tail {
+    pub(crate) fn structured_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
 }
 
 /// Runs the tmux calls at most `tmux::MAX_AT_ONCE` at a time, with their results in order.
@@ -467,6 +482,8 @@ pub(crate) async fn scan(
                 };
                 let key = format!("{OUTSIDE}{}-{}", proc.pid, proc.start);
                 let harness = plugin.id().to_string();
+                let usage_limit =
+                    plugin.usage_limit("", tail.error.as_deref(), std::time::SystemTime::now());
                 Some((
                     key,
                     Agent {
@@ -488,8 +505,11 @@ pub(crate) async fn scan(
                         alert: None,
                         preview: tail.line,
                         thinking: tail.thinking,
+                        usage_limit,
                         reply: tail.reply,
                         failed: tail.failed,
+                        turn_tools: tail.turn_tools,
+                        user_prompt: tail.user_prompt,
                         footer: Vec::new(),
                         panel: None,
                         cwd,
@@ -576,6 +596,15 @@ pub(crate) async fn scan(
                     (None, None) if recently_changed => State::Working,
                     (None, None) => State::Idle,
                 };
+                let usage_limit =
+                    plugin.usage_limit(&text, tail.error.as_deref(), std::time::SystemTime::now());
+                // With no transcript, the screen is the same-turn fingerprint used by usage-limit
+                // guards. Transcript followers keep their progress hash instead.
+                let progress = if located.transcript.is_none() {
+                    hash_str(&text)
+                } else {
+                    tail.progress
+                };
                 let conversation = match &located.transcript {
                     Some(path) => ConversationRef::File(path.clone()),
                     None => ConversationRef::None,
@@ -595,13 +624,16 @@ pub(crate) async fn scan(
                     tasks: located.tasks,
                     state,
                     dialog,
-                    progress: tail.progress,
+                    progress,
                     looped: tail.looped,
                     alert: None,
                     preview: tail.line,
                     thinking: tail.thinking,
                     reply: tail.reply,
                     failed: tail.failed,
+                    usage_limit,
+                    turn_tools: tail.turn_tools,
+                    user_prompt: tail.user_prompt,
                     footer,
                     panel,
                     cwd,
@@ -757,7 +789,11 @@ fn outside_agents(
 /// What the end of a transcript says: the preview line (what the last answer, tool call, or
 /// prompt in its last stretch was) and the last reply. Read again only when the file's length
 /// changed.
-fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (u64, Tail) {
+pub(crate) fn tail(
+    plugin: &dyn AgentPlugin,
+    path: &Path,
+    cached: Option<(u64, Tail)>,
+) -> (u64, Tail) {
     let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
         return (0, Tail::default());
     };
@@ -787,7 +823,7 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
     let events = transcript.events();
     let line = events.iter().rev().find_map(|ev| match ev {
         Ev::Assistant { text, .. } => Some(one_line(text)),
-        Ev::Error { text } => Some(format!("Error: {}", one_line(text))),
+        Ev::Error { text, .. } => Some(format!("Error: {}", one_line(text))),
         Ev::Tool { name, summary, .. } => Some(format!("{name} {summary}")),
         Ev::User { text, .. } => Some(format!("{PROMPT_MARK}{}", one_line(text))),
         Ev::Answer { answers, .. } => Some(format!("{PROMPT_MARK}{}", Answered::line(answers))),
@@ -797,15 +833,40 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
     // What a notification says: the last reply, or why the turn failed after it.
     let reply = events.iter().rev().find_map(|ev| match ev {
         Ev::Assistant { text, .. } => Some(text.chars().take(REPLY_MAX).collect()),
-        Ev::Error { text } => Some(format!("Error: {text}").chars().take(REPLY_MAX).collect()),
+        Ev::Error { text, .. } => Some(format!("Error: {text}").chars().take(REPLY_MAX).collect()),
         _ => None,
     });
+    let error = events
+        .iter()
+        .rev()
+        .find_map(|ev| match ev {
+            Ev::Error { text, raw } => Some(Some(raw.clone().unwrap_or_else(|| text.clone()))),
+            Ev::Thinking { .. } | Ev::Status { .. } | Ev::Note { .. } => None,
+            _ => Some(None),
+        })
+        .flatten();
+    let user_prompt = events.iter().rev().find_map(|ev| match ev {
+        Ev::User { text, at } => Some(crate::connector::UserPrompt {
+            at: *at,
+            digest: hash_str(text),
+        }),
+        _ => None,
+    });
+    let turn_tools = events
+        .iter()
+        .rposition(|ev| matches!(ev, Ev::User { .. }))
+        .map_or(0, |at| {
+            events[at + 1..]
+                .iter()
+                .filter(|ev| matches!(ev, Ev::Tool { .. }))
+                .count()
+        });
     // The turn's end: its last event that is not thinking or a note.
     let failed = events
         .iter()
         .rev()
         .find_map(|ev| match ev {
-            Ev::Error { text } => Some(Some(format!(
+            Ev::Error { text, .. } => Some(Some(format!(
                 "the last turn ended in an error: {}",
                 one_line(text)
             ))),
@@ -844,6 +905,9 @@ fn tail(plugin: &dyn AgentPlugin, path: &Path, cached: Option<(u64, Tail)>) -> (
             thinking,
             reply,
             failed,
+            error,
+            turn_tools,
+            user_prompt,
             title,
             context,
             model,

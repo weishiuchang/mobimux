@@ -3,8 +3,9 @@
 // instructions. A swipe right or the back gesture returns to the chat, which stays as it was
 // underneath.
 
+import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { conn } from "./conn";
-import { h, toast } from "./dom";
+import { h, onLongPress, toast } from "./dom";
 import { editLabel, instructionsOf, pickLabels } from "./labels";
 import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
 import {
@@ -12,9 +13,13 @@ import {
   subscribeSessionFollowups,
   updateSessionFollowups,
 } from "./sessionstate";
-import { confirmSheet } from "./sheet";
+import { confirmSheet, openSheet } from "./sheet";
 import { archiveIcon, clearIcon, fileIcon, laptopIcon, pencilIcon, powerIcon, reloadIcon, searchIcon, shareIcon } from "./icons";
 import { continueOnComputer, currentTree, renameSession, sessionOf } from "./tree";
+import { openIdle } from "./idle";
+import { effectiveIdle } from "./idleconfig";
+import { openFollowups, sessionFollowupSummary } from "./followups";
+import { settingsRow } from "./settingsrow";
 import type { ChatMeta } from "./types";
 
 /** What the session page needs from its chat. */
@@ -24,8 +29,8 @@ interface SessionChat {
   readOnly: boolean;
   outside: boolean;
   meta(): ChatMeta | null;
-  /** Starts an aside about the latest reply; null while there is none. */
-  newAside(): (() => void) | null;
+  /** Starts an aside about the latest reply in this mode; null while there is none. */
+  newAside(): ((mode?: AsideMode) => void) | null;
   /** Puts text in the message box. */
   fillInstructions(text: string): void;
   /** Types one of the agent's own commands. */
@@ -36,8 +41,13 @@ interface SessionChat {
   openFind(): void;
   /** Asks for a file from the agent's folder, and opens it. */
   viewFile(): void;
-  /** How the chat shows on this phone. */
-  chatControls(): Node[];
+  /** Text size and hands-free, always shown on the session page. */
+  quickControls(): Node[];
+  /** The session's switches in the What to show popup. */
+  viewControls(): Node[];
+  viewBox: HTMLElement;
+  viewSummary(): { text: string; differs: boolean };
+  notificationSummary(): string;
   endSession(): void;
   /** This session's notification settings, kept up to date by the chat once loaded. */
   notifyBox: HTMLElement;
@@ -60,9 +70,10 @@ export function sessionPage(chat: SessionChat) {
   const asidesCard = h("section", { class: "card" });
   const labelsCard = h("section", { class: "card" });
   const actionsCard = h("section", { class: "card" });
-  const chatCard = h("section", { class: "card" });
+  const quickCard = h("section", { class: "card" });
+  const popupCard = h("section", { class: "card settings-popup-group" });
   const title = h("div", { class: "subtitle" });
-  const body = h("div", { class: "page" }, projectCard, chatCard, actionsCard, asidesCard, labelsCard);
+  const body = h("div", { class: "page" }, projectCard, quickCard, actionsCard, popupCard);
   const el = h(
     "div",
     { class: "session-page", hidden: true, role: "dialog", "aria-label": "Session" },
@@ -88,9 +99,29 @@ export function sessionPage(chat: SessionChat) {
     if (key === rendered) return;
     rendered = key;
     title.textContent = m?.session ?? "";
+    renderActions(m);
+    renderPopupRows(m);
+  }
+
+  function renderPopupRows(m: ChatMeta | null) {
     renderAsides(m);
     renderLabels(m);
-    renderActions(m);
+    const s = sessionOf(chat.pane);
+    const view = chat.viewSummary();
+    whatPopup.update(`${view.differs ? "≠ default · " : ""}${view.text}`);
+    notifyPopup.el.hidden = !m?.session_key || !!m.sub || !!m.aside || m.caps?.notify === false;
+    notifyPopup.update(chat.notificationSummary());
+    followupsPopup.el.hidden = chat.readOnly || !s || !m?.agent || !!m.aside || !!s.reviewer;
+    idlePopup.el.hidden = chat.readOnly || !s || !!m?.aside || !!s.reviewer;
+    if (s) {
+      followupsPopup.update(sessionFollowupSummary(s));
+      const global = currentTree()?.settings.idle_defaults;
+      if (global) {
+        const idle = effectiveIdle(s.idle, global);
+        idlePopup.update(`${idle.enabled ? "On" : "Off"} · ${idle.idle_secs}s idle · at most ${idle.max_consecutive} consecutive`);
+      }
+    }
+    popupCard.hidden = [...popupCard.children].every((row) => row instanceof HTMLElement && row.hidden);
   }
 
   /** The project folder, shared with Follow-ups and the chat title's session sheet. */
@@ -122,14 +153,19 @@ export function sessionPage(chat: SessionChat) {
   function renderAsides(m: ChatMeta | null) {
     // Asides are asked of a main conversation: not of a subagent, an aside, or an agent outside tmux.
     asidesCard.hidden = chat.readOnly || !!m?.aside || m?.source !== "transcript";
+    asidesPopup.el.hidden = asidesCard.hidden;
     if (asidesCard.hidden || !m) return;
+    const unread = m.asides.filter((aside) => aside.unread).length;
+    asidesPopup.update(`${m.asides.length} aside${m.asides.length === 1 ? "" : "s"}`, unread ? `${unread} unread` : "");
     const start = chat.newAside();
-    fill(asidesCard, 
+    const add = h("button", { class: "turn-btn", disabled: !start, title: "Ask about the latest reply (hold for other modes)", onclick: () => start?.("turn") }, "+ New");
+    onLongPress(add, () => start && chooseAsideMode(start));
+    fill(asidesCard,
       h(
         "div",
         { class: "card-head" },
         h("h2", null, "Asides"),
-        h("button", { class: "turn-btn", disabled: !start, title: "Ask about the latest reply, without the agent's main conversation seeing it", onclick: () => start?.() }, "+ New"),
+        add,
       ),
       ...(m.asides.length
         ? [...m.asides].reverse().map((a) =>
@@ -140,16 +176,19 @@ export function sessionPage(chat: SessionChat) {
               h("span", { class: `state ${a.state === "asking" ? "asking" : a.unread ? "unread" : a.state}` }, a.state === "asking" ? "needs you" : a.state === "working" ? "thinking" : a.unread ? "new reply" : "read"),
             ),
           )
-        : [h("p", { class: "hint" }, "None yet. An aside asks about a reply in a copy of the conversation: the agent's main conversation does not see it.")]),
+        : [h("p", { class: "hint" }, "None yet. An aside asks about a reply with read-only conversation context; the agent's main conversation does not see it.")]),
     );
   }
 
   function renderLabels(m: ChatMeta | null) {
     const s = sessionOf(chat.pane);
     labelsCard.hidden = chat.readOnly || !s || !!m?.aside;
+    labelsPopup.el.hidden = labelsCard.hidden;
     if (labelsCard.hidden || !s) return;
     const all = currentTree()?.instructions ?? {};
     const told = instructionsOf(s.labels);
+    const withInstructions = s.labels.filter((label) => all[label]).length;
+    labelsPopup.update(s.labels.length ? `${s.labels.length} label${s.labels.length === 1 ? "" : "s"} · ${withInstructions} with instructions` : "No labels");
     fill(labelsCard,
       h(
         "div",
@@ -192,11 +231,11 @@ export function sessionPage(chat: SessionChat) {
       h("button", { class: `menu-item with-icon${cls ? ` ${cls}` : ""}`, disabled, onclick: run }, icon, label);
     const items = [
       item(searchIcon(), "Find in the conversation", () => (close(), chat.openFind())),
-      chat.outside ? null : item(fileIcon(), "View file…", () => chat.viewFile()),
+      !chat.outside && m?.caps?.files !== false ? item(fileIcon(), "View file…", () => chat.viewFile()) : null,
       m?.source === "transcript" ? item(shareIcon(), "Share the conversation", () => chat.shareConversation()) : null,
-      !chat.readOnly && m ? item(pencilIcon(), "Rename", () => renameSession(chat.pane, m.session)) : null,
-      s && !m?.aside ? item(archiveIcon(), s.archived ? "Unarchive" : "Archive", () => conn.send({ t: "archive", pane: chat.pane, on: !s.archived })) : null,
-      chat.outside ? null : item(laptopIcon(), "Continue on the computer", () => continueOnComputer(chat.pane)),
+      !chat.readOnly && m && m.caps?.rename !== false ? item(pencilIcon(), "Rename", () => renameSession(chat.pane, m.session)) : null,
+      s && !m?.aside && m?.caps?.archive !== false ? item(archiveIcon(), s.archived ? "Unarchive" : "Archive", () => conn.send({ t: "archive", pane: chat.pane, on: !s.archived })) : null,
+      !chat.outside && m?.caps?.terminal !== false ? item(laptopIcon(), "Continue on the computer", () => continueOnComputer(chat.pane)) : null,
       commands?.reload
         ? item(reloadIcon(), "Reload harness", () =>
             confirmSheet(
@@ -229,8 +268,31 @@ export function sessionPage(chat: SessionChat) {
       busy && commands?.clear ? h("p", { class: "hint" }, "Clear waits until the agent is idle.") : null,
       m?.owned && !chat.readOnly ? item(powerIcon(), m.aside ? "End aside" : "End session", () => chat.endSession(), "danger") : null,
     ].filter((x) => x !== null);
-    fill(actionsCard, h("h2", null, "Actions"), h("div", { class: "menu actions" }, ...items), m?.session_key && !m.sub ? chat.notifyBox : null);
+    fill(actionsCard, h("h2", null, "Actions"), h("div", { class: "menu actions" }, ...items));
   }
+
+  const asidesPopup = settingsRow("Asides", "None yet", () => openSheet(asidesCard));
+  const whatPopup = settingsRow("What to show", "", () => openSheet(h("h2", null, "What to show"), ...chat.viewControls()));
+  const notifyPopup = settingsRow("Notifications", "", () => {
+    openSheet(chat.notifyBox);
+    chat.loadNotify();
+  });
+  const followupsPopup = settingsRow("Follow-ups", "", () => {
+    const session = sessionOf(chat.pane);
+    const pane = session?.windows.flatMap((window) => window.panes).find((item) => item.key === chat.pane);
+    if (session && pane) openFollowups(pane, session);
+  });
+  const idlePopup = settingsRow("Idle re-prompting", "", () => {
+    const session = sessionOf(chat.pane);
+    if (session) openIdle(chat.pane, session);
+  });
+  const labelsPopup = settingsRow("Labels & instructions", "", () => openSheet(labelsCard));
+  popupCard.append(asidesPopup.el, whatPopup.el, notifyPopup.el, followupsPopup.el, idlePopup.el, labelsPopup.el);
+  const settingsChanged = () => {
+    if (open) renderPopupRows(chat.meta());
+  };
+  chat.viewBox.addEventListener("mobimux:session-settings", settingsChanged);
+  chat.notifyBox.addEventListener("mobimux:session-settings", settingsChanged);
 
   // ---- open and close: a history entry of its own, so the back gesture returns to the chat ----
   function show() {
@@ -239,8 +301,8 @@ export function sessionPage(chat: SessionChat) {
     rendered = "";
     render();
     renderProject();
-    // Built once per opening: its switches and size keep their own state while it is open.
-    fill(chatCard, h("h2", null, "Chat"), ...chat.chatControls());
+    // Built once per opening: its switch and size keep their own state while it is open.
+    fill(quickCard, h("h2", null, "Quick controls"), ...chat.quickControls());
     const m = chat.meta();
     if (m?.session_key && !m.sub) chat.loadNotify();
     el.hidden = false;
@@ -301,6 +363,7 @@ export function sessionPage(chat: SessionChat) {
 
   return {
     show,
+    close,
     get open() {
       return open;
     },
@@ -313,6 +376,8 @@ export function sessionPage(chat: SessionChat) {
       hide();
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("hashchange", hide);
+      chat.viewBox.removeEventListener("mobimux:session-settings", settingsChanged);
+      chat.notifyBox.removeEventListener("mobimux:session-settings", settingsChanged);
       el.remove();
     },
   };

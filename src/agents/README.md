@@ -22,6 +22,7 @@ agents/
                 working_secs, turn and previous_turn (each turn's requests, tokens, context
                 from and to, time and cost)
   kit.rs        helpers for reading transcripts, shared by the plugins that want them
+  discovery.rs  incremental transcript summary cache and verified deletion, shared by plugins
   claude/       Claude Code
   pi/           pi, with its companion pi extension in extension/
 ```
@@ -33,13 +34,14 @@ connector reports them for hosted sessions too; `agents` re-exports them for plu
 
 | File | Holds |
 |---|---|
-| `mod.rs` | the `AgentPlugin`: recognising the process, how it starts (with its labels' instructions and a first prompt), finding its conversation, its commands, how its screen reads, its suggestion command |
+| `mod.rs` | the `AgentPlugin`: recognising the process, how it starts (with its labels' instructions and a first prompt), finding its conversation, its commands, how its screen reads, its structured headless command and stored-session discovery |
 | `transcript.rs` | the `Transcript`: the agent's conversation file, fed one line at a time, turned into `Ev`s and `Usage` |
 | `icon.svg` | its icon, served at `/agent-icon/<id>.svg` |
 | `README.md` | what the plugin relies on in the agent's files and screens, and the agent version it was checked against |
 | anything else | the agent's own parts, such as pi's `extension/` |
 
 Shared code a plugin may use: `kit.rs` (tool input as text, results, diffs, readable API errors),
+`discovery.rs` (incremental on-disk session summary cache and symlink-safe transcript deletion),
 `crate::screen` (numbered dialogs, an input box between horizontal rules, box-drawn tables),
 `crate::procs` (the process table, a process's folder, environment and start). A plugin that needs
 a shared helper to behave differently writes its own instead of changing the shared one.
@@ -68,16 +70,30 @@ a shared helper to behave differently writes its own instead of changing the sha
      make the command line too long to start.
    - `clear_command` and `reload_command` name the agent's own commands for starting the
      conversation over and for reloading its program (settings, extensions, skills), or None.
-   - `aside_args` starts a read-only copy of a conversation, or None. mobimux pastes the aside's
-     question into it afterwards, as it does a first prompt.
+   - `list_sessions` discovers this agent's transcript files from its own directory and records
+     modified at or after `since`, keeping lightweight incremental summaries. `restore::resume`
+     validates a transcript through `list_sessions` before calling `resume_args` (while recovery
+     passes its previously verified snapshot path directly); `resume_args` returns `None` when
+     resume is unsupported or the path cannot be encoded. `delete_session` permanently removes one
+     transcript verified inside the plugin's own session directory (re-checking `still_allowed`
+     immediately before unlinking), defaulting to unsupported when omitted.
+   - `usage_limit` recognizes only this agent's temporary limit wording or structured 429, with
+     reset details and dialog-dismiss keys. Ordinary prose and permanent auth/billing failures
+     return None.
+   - `aside_command` returns the agent's read-only JSONL subprocess arguments and environment
+     for a turn, summary, or fork aside (never putting prompt text in argv), or `None` if the
+     agent has no structured aside mode; `aside_session` returns the plugin's `AsideSession`
+     adapter that encodes prompts/interrupts/model switches and parses stdout JSONL into `Ev`,
+     usage, state, thinking excerpts, and auto-denials of unexpected interactive prompts.
    - `rename_session` gives the harness's own session a new name after mobimux renames its tmux
      session, or does nothing. pi writes a request file and signals its extension, which calls
      `pi.setSessionName`; Claude Code has no such name.
    - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
      its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).
-   - `suggest_command` runs the agent's own program headless, with no tools and no saved session,
-     reading the turn on stdin; `suggest_provider_args` adds what such a run needs to reach a
-     provider it would not otherwise load, if anything.
+   - `headless_command` builds the structured JSONL command for suggested next prompts and aside
+     summaries (with `reusable: true` when one warm worker can be reused via `encode_reset` and
+     `encode_headless_setup`, reusing `aside_session()` as the wire adapter); `suggest_models`
+     names the conversation's model and cheapest model for that provider.
 3. Add it to `registry()` in `mod.rs`.
 4. Test it on its own: transcripts and screens written by hand (never a real conversation), in
    its own `tests` modules.
