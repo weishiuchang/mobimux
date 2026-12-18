@@ -246,7 +246,9 @@ the old one.
   to terminal.   Unit tests cover hourly gating, unchanged-layout skipping, manual **Backup now** (bypassing the
   hourly interval and settle window while still skipping unchanged topologies and rejecting empty
   scans), the 20-snapshot cap, empty scan preservation, release of registered resumes on every
-  failed recovery, and usage resume validation.
+  failed recovery, usage resume validation, and `new_owned_session` creating a missing `0700` tmux
+  socket folder (refusing a symlink) so recovery and new sessions succeed after a reboot before any
+  tmux server exists.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.

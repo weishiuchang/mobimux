@@ -581,6 +581,16 @@ async fn recover_one_inner(
     {
         bail!("That saved session name cannot be restored");
     }
+    if choice.server.is_empty()
+        || choice.server == "."
+        || choice.server == ".."
+        || choice
+            .server
+            .chars()
+            .any(|c| c == '/' || c == '\0' || c.is_control())
+    {
+        bail!("That saved tmux server name cannot be restored");
+    }
     let name = resolve_recovery_name(&choice.new_name, |candidate| {
         used_names.contains(&(choice.server.clone(), candidate.to_string()))
     })?;

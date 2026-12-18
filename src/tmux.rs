@@ -121,6 +121,34 @@ fn program() -> &'static std::path::Path {
     TMUX.get_or_init(|| crate::procs::find_program("tmux").unwrap_or_else(|| PathBuf::from("tmux")))
 }
 
+/// Creates the socket's parent folder with `0700` permissions when it does not exist yet (such as
+/// `/tmp/tmux-<uid>` after a fresh reboot before any tmux server has run), matching `tmux -L` and
+/// refusing a symlink or a folder owned by another user.
+fn ensure_socket_dir(socket: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let Some(dir) = socket.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("inspecting tmux socket folder {}", dir.display()))?;
+            if !meta.is_dir() {
+                bail!("tmux socket folder {} is not a directory", dir.display());
+            }
+            if meta.uid() != rustix::process::geteuid().as_raw() {
+                bail!(
+                    "tmux socket folder {} is not owned by this user",
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("creating tmux socket folder {}", dir.display())),
+    }
+}
+
 /// The directory holding this user's tmux sockets.
 pub fn socket_dir(uid: u32) -> PathBuf {
     let base = std::env::var_os("TMUX_TMPDIR")
@@ -436,6 +464,7 @@ impl Server {
         argv: &[String],
         options: &[(&str, &str)],
     ) -> Result<NewSession> {
+        ensure_socket_dir(&self.socket)?;
         let dir = dir.to_string_lossy();
         let mut args = vec![
             "new-session",
@@ -1096,5 +1125,60 @@ mod tests {
     #[test]
     fn rejects_a_short_line() {
         assert!(parse_pane_line("a\u{1f}b").is_none());
+    }
+
+    #[tokio::test]
+    async fn new_owned_session_creates_missing_socket_dir_for_tmux() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = ScratchDir::new("reboot-sockdir");
+        let uid = rustix::process::getuid().as_raw();
+        let sock_dir = base.0.join(format!("tmux-{uid}"));
+        assert!(!sock_dir.exists());
+        let socket = sock_dir.join("default");
+        struct KillServer(PathBuf);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _guard = KillServer(socket.clone());
+        let server = Server { socket };
+        let created = server
+            .new_owned_session("boot", &base.0, &["sleep".into(), "60".into()], &[])
+            .await
+            .unwrap();
+        assert!(!created.session.is_empty());
+        let mode = std::fs::symlink_metadata(&sock_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        // Plain `tmux -L default` (without `-S`) must accept the folder mobimux created.
+        let out = std::process::Command::new("tmux")
+            .env("TMUX_TMPDIR", &base.0)
+            .args(["-L", "default", "list-sessions", "-F", "#{session_name}"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tmux -L rejected mobimux's socket dir: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "boot");
+    }
+
+    #[test]
+    fn ensure_socket_dir_rejects_symlink() {
+        let base = ScratchDir::new("symlink-sockdir");
+        let real = base.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = base.0.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ensure_socket_dir(&link.join("default")).is_err());
     }
 }
