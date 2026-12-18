@@ -23,8 +23,9 @@ import {
 import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf, viewSummary } from "./chatview";
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
-import { canSpeak, speak, speakable, stopSpeaking } from "./speak";
+import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
+import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
 import { renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
@@ -34,7 +35,7 @@ import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
-import { handsFree } from "./handsfree";
+import { handsFree, handsFreeSupported } from "./handsfree";
 import { takeShared } from "./share";
 import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { automationBanner, refreshAutomation } from "./idle";
@@ -668,6 +669,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     : h("div", { class: "composer" }, attachBtn, picker, photoPicker, cameraPicker, clearable(input), micBtn, sendBtn);
   // Ordinary dictation stays in the composer. Zero-tap hands-free replaces it while enabled.
   const hands = handsFree({
+    pane,
     storageKey: `mobimux.handsfree.${pane}`,
     replaceComposer: (on) => {
       composer.hidden = on;
@@ -682,6 +684,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       return text ? { index: r.index, text } : null;
     },
     reading: () => reading !== null,
+    stopReading: () => stopReading(),
     send: (text) => {
       conn.prompt(pane, text, sentAfter());
       requestAnimationFrame(scrollToBottom);
@@ -1215,7 +1218,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
               return button;
             })()
           : null,
-        canSpeak() ? readButton(r) : null,
+        canReadAloud() ? readButton(r) : null,
         h("button", { class: "turn-btn icon-btn", title: "Share this reply and its prompt", "aria-label": "Share", onclick: () => shareReply(r) }, shareIcon()),
       ),
     );
@@ -1226,8 +1229,36 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** The reply being read aloud, if any. */
   let reading: Reply | null = null;
+  let readSeq = 0;
+  let activeReadId = 0;
+  let activeReadPlayer: VoiceReadPlayer | null = null;
+  let activeReadFallbackText = "";
 
-  /** Reads a reply aloud, or stops reading it. */
+  const localReadAvailable = () => Boolean(conn.online && !conn.locked && currentTree()?.voice?.ready && canPlayVoiceAudio());
+  const canReadAloud = () => Boolean((currentTree()?.voice?.ready && canPlayVoiceAudio()) || canSpeak());
+
+  function stopReading(notifyServer = true) {
+    const hadLocal = activeReadId !== 0;
+    activeReadId = 0;
+    activeReadFallbackText = "";
+    activeReadPlayer?.stop();
+    activeReadPlayer = null;
+    if (hadLocal && notifyServer) conn.send({ t: "voice_read_stop" });
+    stopSpeaking();
+    const prev = reading;
+    reading = null;
+    if (prev) refreshRead(prev);
+  }
+
+  function startBrowserRead(r: Reply, text: string) {
+    speak(text, (problem) => {
+      if (reading === r) reading = null;
+      refreshRead(r);
+      if (problem) toast(problem, "error");
+    });
+  }
+
+  /** Reads a reply aloud using the local TTS model when plumbed, else browser speech. */
   function readButton(r: Reply): HTMLElement {
     const on = reading === r;
     return h(
@@ -1237,18 +1268,48 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         title: on ? "Stop reading" : "Read this reply aloud",
         "aria-label": on ? "Stop reading" : "Read aloud",
         onclick: () => {
-          if (reading === r) return stopSpeaking();
+          if (reading === r) return stopReading();
           const md = r.el.querySelector<HTMLElement>(".md");
           if (!md) return;
-          const before = reading;
+          const text = speakable(md);
+          if (!text) return;
+          if (hands.on) hands.pause();
+          stopReading();
           reading = r;
-          if (before) refreshRead(before);
           refreshRead(r);
-          speak(speakable(md), (problem) => {
-            if (reading === r) reading = null;
+          if (localReadAvailable()) {
+            const spoken = pronounce(text);
+            if (!spoken) {
+              reading = null;
+              refreshRead(r);
+              return;
+            }
+            const id = ++readSeq;
+            activeReadId = id;
+            activeReadFallbackText = text;
+            const player = new VoiceReadPlayer(() => {
+              if (activeReadId !== id) return;
+              activeReadId = 0;
+              activeReadPlayer = null;
+              activeReadFallbackText = "";
+              if (reading === r) {
+                reading = null;
+                refreshRead(r);
+              }
+            });
+            // Create and resume the AudioContext inside this click so mobile browsers allow playback.
+            player.unlock();
+            activeReadPlayer = player;
+            conn.send({ t: "voice_read", id, text: spoken });
+            return;
+          }
+          if (!canSpeak()) {
+            reading = null;
             refreshRead(r);
-            if (problem) toast(problem, "error");
-          });
+            toast(conn.online ? "Cannot read aloud in this browser" : "Offline — local voice is unavailable", "error");
+            return;
+          }
+          startBrowserRead(r, text);
         },
       },
       on ? stopIcon() : speakerIcon(),
@@ -1356,22 +1417,12 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       size.textContent = `${setTextPx(px)}px`;
       grow();
     };
-    const hfAvailable = canListen() && canSpeak();
-    const hfHint = h(
-      "div",
-      { class: "hint" },
-      !hfAvailable
-        ? "This browser cannot speak or listen"
-        : hands.on
-          ? "Active — tap the microphone to turn off"
-          : "Reads each new reply aloud, then listens for your answer and sends it",
-    );
+    const hfHint = h("div", { class: "hint" });
     const hfBtn = h(
       "button",
       {
         type: "button",
         class: `hands-trigger${hands.on ? " on" : ""}`,
-        disabled: !hfAvailable,
         "aria-label": hands.on ? "Turn off hands-free" : "Start hands-free",
         "aria-pressed": `${hands.on}`,
         title: hands.on ? "Turn off hands-free" : "Start hands-free",
@@ -1379,18 +1430,25 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       micIcon(),
     ) as HTMLButtonElement;
     const syncHf = () => {
+      const hfAvailable = handsFreeSupported();
+      const localVoiceOn = Boolean(currentTree()?.voice?.ready);
+      hfBtn.disabled = !hfAvailable;
       hfBtn.classList.toggle("on", hands.on);
+      hfBtn.replaceChildren(hands.on ? stopIcon() : micIcon());
       hfBtn.setAttribute("aria-label", hands.on ? "Turn off hands-free" : "Start hands-free");
       hfBtn.setAttribute("aria-pressed", `${hands.on}`);
       hfBtn.title = hands.on ? "Turn off hands-free" : "Start hands-free";
-      if (hfAvailable) {
-        hfHint.textContent = hands.on
-          ? "Active — tap the microphone to turn off"
-          : "Reads each new reply aloud, then listens for your answer and sends it";
-      }
+      hfHint.textContent = !hfAvailable
+        ? "This browser cannot speak or listen"
+        : hands.on
+          ? "Active — tap stop to turn off"
+          : localVoiceOn
+            ? "Uses your local voice concierge for low-latency conversation"
+            : "Reads each new reply aloud, then listens for your answer and sends it";
     };
+    syncHf();
     const triggerHandsFree = () => {
-      if (!hfAvailable) return;
+      if (!handsFreeSupported()) return;
       if (!hands.on) {
         const closeConfirm = openSheet(
           h("h2", null, "Start hands-free?"),
@@ -1439,7 +1497,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       : h(
           "div",
           {
-            class: `switch-row hands-row${hfAvailable ? "" : " off"}`,
+            class: `switch-row hands-row${handsFreeSupported() ? "" : " off"}`,
             onclick: triggerHandsFree,
           },
           h("span", { class: "switch-text" }, h("div", null, "Hands-free"), hfHint),
@@ -3053,6 +3111,30 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         setScreenMode(true);
         showScreen(m.blocks);
         break;
+      case "voice.read_audio":
+        if (m.id === activeReadId) activeReadPlayer?.enqueue(m.pcm16, m.sample_rate);
+        break;
+      case "voice.read_end":
+        if (m.id === activeReadId) activeReadPlayer?.markEnded();
+        break;
+      case "voice.read_error": {
+        if (m.id !== activeReadId) break;
+        const hadAudio = Boolean(activeReadPlayer?.receivedAny);
+        const fallbackText = activeReadFallbackText;
+        const target = reading;
+        activeReadId = 0;
+        activeReadFallbackText = "";
+        activeReadPlayer?.stop();
+        activeReadPlayer = null;
+        if (!hadAudio && target && canSpeak() && fallbackText) {
+          startBrowserRead(target, fallbackText);
+        } else {
+          reading = null;
+          if (target) refreshRead(target);
+          toast(m.text, "error");
+        }
+        break;
+      }
       case "tree":
         renderQuick();
         page.changed();
@@ -3066,7 +3148,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
   });
   const offOutbox = conn.onOutbox(renderPending);
-  const offStatus = conn.onStatus(() => renderPending(conn.outbox()));
+  const offStatus = conn.onStatus((online) => {
+    renderPending(conn.outbox());
+    if (!online && activeReadId) stopReading(false);
+  });
+  const offLocked = conn.onLocked(() => {
+    if (activeReadId || reading) stopReading(false);
+  });
   const offSub = onSubscriptionChange((ep) => {
     if (filesClosed) return;
     ++notifySeq;
@@ -3099,6 +3187,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
   // A reply that arrived while the page was hidden is seen when the user comes back to it.
   const onVisible = () => {
+    if (document.visibilityState !== "visible") {
+      if (activeReadId) stopReading();
+      return;
+    }
     if (!readOnly && meta && meta.state !== "working") markSeen();
   };
   document.addEventListener("visibilitychange", onVisible);
@@ -3118,6 +3210,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     off();
     offOutbox();
     offStatus();
+    offLocked();
     offSub();
     olderObserver.disconnect();
     sizes.disconnect();
@@ -3126,7 +3219,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     hands.close();
     page.remove();
     stopGlide();
-    if (reading) stopSpeaking();
+    if (reading || activeReadId) stopReading();
     window.removeEventListener("mobimux:textsize", textSizeChanged);
     conn.open(null);
   };

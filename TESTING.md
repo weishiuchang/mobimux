@@ -241,9 +241,10 @@ the old one.
   labels/pins/archive/follow-up metadata, resumes verified agents in their original folders, and
   starts plain shells (never the old commands) in other panes. A transcript already live inside or
   outside tmux opens/skips rather than duplicates. Opening an agent goes to chat and a plain shell
-  to terminal. Unit tests cover hourly gating, unchanged-layout skipping, the 20-snapshot cap,
-  empty scan preservation, release of registered resumes on every failed recovery, and usage resume
-  validation.
+  to terminal.   Unit tests cover hourly gating, unchanged-layout skipping, manual **Backup now** (bypassing the
+  hourly interval and settle window while still skipping unchanged topologies and rejecting empty
+  scans), the 20-snapshot cap, empty scan preservation, release of registered resumes on every
+  failed recovery, and usage resume validation.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
@@ -515,9 +516,34 @@ the old one.
   endpointing (finalized vs interim windows, duplicate interim suppression, and cancel cleanup),
   that `cancel()` (used when tapping Send while dictating) ignores late final recognition results
   instead of repopulating the cleared composer, and that `latest` tracks only the active
-  `resultIndex` segment in continuous mode; `fswatch.rs` unit tests verify immediate wakeups on
+  `resultIndex` segment in continuous mode;   `fswatch.rs` unit tests verify immediate wakeups on
   transcript appends and atomic status-receipt renames while ignoring read-only opens and sibling
   writes.
+- Optional local voice concierge:   `voice.rs` unit tests verify loopback URL validation (rejecting
+  non-loopback hosts, credentials, queries, and unsupported schemes), blocking HTTP 302 redirects,
+  Bearer token authentication on `/health`, `/speak_test`, and `/speak` streaming (including odd-byte
+  HTTP chunk alignment and lock-during-backpressure frame suppression), and exact dialog-signature
+  matching;
+  `monitor.rs` tests verify omitting `tree.voice` when `--voice-url` is absent; `voiceaudio.test.ts`
+  verifies 48 kHz → 16 kHz PCM16 resampling, base64 little-endian round-tripping, bounded
+  playback-ahead checks, `VoiceReadPlayer` chunk queueing and end-of-stream completion, Android
+  Speaker vs. Earpiece `getUserMedia` constraints, and half-duplex
+  playback mic gating; `voice/tests/test_concierge.py` verifies loopback Host/Origin, disabled
+  `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
+  Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
+  raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, fast-path stop/exit
+  commands, `ActionStreamParser` split-token and truncated `SAY:` prefix safety, deterministic
+  prompt-injection defense on untrusted replies, `SentenceBuffer` chunking, quiet-worker tool
+  silence, proactive dialog narration, audio barge-in with silent `"stop"` and audible farewell on
+  `"stop hands free"`, audio-worker failure reporting, Nemotron `list[str]` token accumulation,
+  GPU-thread VAD materialization, and TTS speech gain/soft-limiting against mocked engines.
+  Manual Playwright phone check (ad-hoc against a private tmux socket and local server): verify
+  Settings → Hands-free voice global selector (default `Serena`) and preview, per-reply Read aloud
+  local TTS streaming and Stop, local hands-free audio streaming under strict CSP via
+  `/voice-worklet.js`, the active Stop icon on the hands-free panel and Session sheet triggers,
+  live Android Speaker ↔ Earpiece switching without dropping the voice session (and hiding the
+  toggle on desktop), concierge prompt delivery without the brevity prefix, Stop/Cancel
+  interruption, and browser-only UI when `--voice-url` is omitted.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
   server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
   checks those fields and that the start URL and icons survive.

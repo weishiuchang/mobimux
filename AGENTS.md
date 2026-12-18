@@ -78,8 +78,9 @@ Before finishing any change:
   run the macOS and web checks while it builds, rather than adding a serial wait. macOS does not
   compile Linux-only `cfg` code, and its rustdoc can differ from CI's; the container catches those
   failures before a push. It does not replace CI's macOS or release jobs.
-- While tests and builds run, opportunistically spawn 3 concurrent read-only reviewer agents (when
-  the harness supports subagents) rather than doing review serially afterward:
+- On non-trivial changes, opportunistically spawn 3 concurrent read-only reviewer agents while
+  tests and builds run (when the harness supports subagents) rather than doing review serially
+  afterward; skip subagent reviewers for trivial or small targeted edits:
   1. **Performance**: user responsiveness, resource utilization, loop optimization, bounded
      caches/buffers, and timers/watchers.
   2. **Correctness**: logic, races/ordering, edge cases, docs and comments, memory leaks, and dead
@@ -111,10 +112,10 @@ Before finishing any change:
 ## Review
 
 Before finishing any change, review the whole repo, not just the diff, for these points, and fix
-what you find in the same change. When the harness supports subagents, overlap this with the test
-and build step by running 3 concurrent read-only reviewers—one each for **performance**,
-**correctness** (including docs/comments/leaks/cleanliness), and **security** (including
-keys/tokens/privacy/protected data). Report only real issues, each verified (grep, read,
+what you find in the same change. On non-trivial changes, when the harness supports subagents,
+overlap this with the test and build step by running 3 concurrent read-only reviewers—one each for
+**performance**, **correctness** (including docs/comments/leaks/cleanliness), and **security**
+(including keys/tokens/privacy/protected data). Report only real issues, each verified (grep, read,
 or run), as `file:line`, problem, fix.
 
 - **Correctness**: edge cases, error paths, async/RPC ordering and races, cancellation and cleanup,

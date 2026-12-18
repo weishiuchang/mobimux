@@ -30,6 +30,12 @@ test("spoken cleanup removes opaque identifiers and expands technical notation",
   assert.match(said, /read file/);
   assert.doesNotMatch(said, /deadbeef|toolu_|home\/me|npm test/);
   assert.match(said, /look at the code block on screen/);
+
+  const tech = pronounce("Updated web/src/chat.ts — passes --voice-url & read/write → ready [ok]!");
+  assert.match(tech, /path on screen/);
+  assert.match(tech, /voice url/);
+  assert.match(tech, /read or write to ready/);
+  assert.doesNotMatch(tech, /[—→\[\]]|--/);
 });
 
 test("hands-free prompt prefix round-trips cleanly for display and editing", () => {

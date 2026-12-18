@@ -94,6 +94,7 @@ pub async fn chat(
     sub: Option<String>,
     out: Out,
     mut requests: mpsc::Receiver<ChatReq>,
+    voice_tap: Option<crate::voice::VoiceTap>,
 ) {
     let mut follower: Option<Follower> = None;
     let mut sent = 0usize; // events already sent
@@ -116,6 +117,8 @@ pub async fn chat(
     let mut status_watch: Option<(PathBuf, crate::fswatch::FileWatch)> = None;
     let mut status_proc: Option<(String, u32, u64)> = None;
     let mut cached_status_path: Option<PathBuf> = None;
+    let mut last_voice_state: Option<State> = None;
+    let mut last_voice_dialog_sig: Option<String> = None;
 
     loop {
         // A session is found by its connector key; an agent outside tmux is read only.
@@ -353,7 +356,14 @@ pub async fn chat(
                         json!({"t": "chat.reset", "pane": key, "sub": sub, "start": first, "events": &events[first..], "lead": lead}),
                     )
                 } else if events.len() > sent {
-                    let m = json!({"t": "chat.append", "pane": key, "sub": sub, "events": &events[sent..]});
+                    let appended = &events[sent..];
+                    if sub.is_none()
+                        && let Some(tap) = &voice_tap
+                    {
+                        tap_voice_events(tap, appended);
+                    }
+                    let m =
+                        json!({"t": "chat.append", "pane": key, "sub": sub, "events": appended});
                     sent = events.len();
                     Some(m)
                 } else {
@@ -511,11 +521,17 @@ pub async fn chat(
                                         let start = remote_events.len();
                                         remote_events.extend(page.events);
                                         remote_sent = remote_events.len();
+                                        let appended = &remote_events[start..];
+                                        if sub.is_none()
+                                            && let Some(tap) = &voice_tap
+                                        {
+                                            tap_voice_events(tap, appended);
+                                        }
                                         Some(json!({
                                             "t": "chat.append",
                                             "pane": key,
                                             "sub": sub,
-                                            "events": &remote_events[start..],
+                                            "events": appended,
                                         }))
                                     } else {
                                         None
@@ -576,6 +592,31 @@ pub async fn chat(
                 return;
             }
             last_meta = meta;
+        }
+        if sub.is_none()
+            && let Some(tap) = &voice_tap
+        {
+            let cur_state = agent.map_or(State::Idle, |a| a.state);
+            let cur_dialog = agent.and_then(|a| a.dialog.as_ref());
+            let cur_sig = cur_dialog.map(|d| d.sig.clone());
+            if last_voice_state.is_some()
+                && (last_voice_state != Some(cur_state) || last_voice_dialog_sig != cur_sig)
+                && let Some(tx) = tap.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            {
+                let session_name = rec.map(|r| r.info.name.clone()).unwrap_or_default();
+                let _ = tx.try_send(crate::voice::AgentEvent::Meta {
+                    session: session_name,
+                    state: cur_state,
+                    dialog: cur_dialog.cloned(),
+                });
+                if let Some(d) = cur_dialog
+                    && last_voice_dialog_sig.as_deref() != Some(d.sig.as_str())
+                {
+                    let _ = tx.try_send(crate::voice::AgentEvent::Dialog(d.clone()));
+                }
+            }
+            last_voice_state = Some(cur_state);
+            last_voice_dialog_sig = cur_sig;
         }
 
         // Keep OS file watches bound only to this view's active transcript and status receipt.
@@ -670,6 +711,27 @@ fn markdown(events: &[Ev], agent: &str) -> String {
         }
     }
     out
+}
+
+/// Pushes newly appended tool and assistant events to an active local voice concierge without
+/// blocking the chat stream.
+fn tap_voice_events(tap: &crate::voice::VoiceTap, events: &[Ev]) {
+    let Some(tx) = tap.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return;
+    };
+    for ev in events {
+        match ev {
+            Ev::Tool { name, .. } => {
+                let _ = tx.try_send(crate::voice::AgentEvent::Tool { name: name.clone() });
+            }
+            Ev::Assistant { text, .. } if !text.trim().is_empty() => {
+                let _ = tx.try_send(crate::voice::AgentEvent::Reply(
+                    crate::voice::truncate_reply(text),
+                ));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Waits for `chat_notify` to mention `key`, ignoring updates for other sessions.

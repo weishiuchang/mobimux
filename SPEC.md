@@ -236,13 +236,12 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   first time mobimux runs) counts as read up to its latest reply. Subagents, asides (which have
   their own "new reply"), agents read from the screen and agents outside tmux are never unread.
 - Each agent row shows the agent program's icon (its name for screen readers), its session's name
-  (so a rename shows at once) followed by when the session was created and how long ago ("14:05 (3h
-  ago)" today, "Dec 4 (2d ago)" earlier, with the year when not this one; short of room, this gives
-  way before the name), its state and for how long, its folder, the agent's own name for the
-  conversation when it has a different one, the tmux server's name when the user runs more than one,
-  its session's labels, and any active usage-limit countdown or armed idle re-prompt. Usage-limit
-  waits also offer **Cancel** and **Resume now**; idle re-prompts show their countdown/count and
-  **Off**, with settings on the row menu.
+  (so a rename shows at once), its state and for how long, its model and when the session was
+  created (see below), its folder, the agent's own name for the conversation when it has a
+  different one, the tmux server's name when the user runs more than one, its session's labels,
+  and any active usage-limit countdown or armed idle re-prompt. Usage-limit waits also offer
+  **Cancel** and **Resume now**; idle re-prompts show their countdown/count and **Off**, with
+  settings on the row menu.
   - **How long**: "working · 6 min", "finished 4 min ago", "idle · 2 h", counted from when mobimux
     saw the agent change state. A pause in working of a few seconds (between tool calls) does not
     restart it. An agent found idle (when mobimux starts) counts from its conversation's last
@@ -252,9 +251,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     up to two lines on what they did last. Both only when chat reads the transcript.
   - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
   red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
-  - **Model**: the model in use, on its own line directly under the session name when the agent
-    has named one, following the agent's model changes before its next reply. A new agent shows
-    the model its own screen names until its conversation names one.
+  - **Model and created time**: on the line directly under the session name and status, the model
+    in use on the left when the agent has named one (following the agent's model changes before its
+    next reply; a new agent shows the model its own screen names until its conversation names one),
+    and when the session was created and how long ago ("14:05 (3h ago)" today, "Dec 4 (2d ago)"
+    earlier, with the year when not this one) right-aligned beneath the status.
   - **Git status**: at the end of the folder line, an amber git icon in a 1px ring when the
     session's project folder (see Follow-ups) is set and is a git work tree with uncommitted
     changes: staged, unstaged or untracked. A session with no project folder, a clean repository,
@@ -306,8 +307,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   (256 processes, 8 levels), and a `+` after the count means the list is partial.
 - Panes running something other than a supported agent (a shell, an editor) nest under their
   session's primary agent when it has one. Those in sessions with no supported agent fold under
-  **other panes**, each with its program, its session's name and when it was created, like an
-  agent's; they open in terminal mode only.
+  **other panes**, each with its program, its session's name and when it was created
+  (right-aligned); they open in terminal mode only.
 - The page updates live as agents start, change state, and exit, and as subagents come and go,
   except while a finger is on a row: it catches up when the finger lifts. Times count on between
   updates.
@@ -582,9 +583,12 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   names, labels, pins, archive marks and follow-up configuration. A name collision offers
   `<name>-restored`, editable before recovery; a still-colliding name is refused. **Recover
   selected** prompts for confirmation before creating or resuming any session.
-- Snapshots are recorded at most once an hour and only when the tmux topology has changed from the
-  previous snapshot (with a short settle window for the first snapshot or a layout change). Only
-  the 20 most recent snapshots are kept.
+- Snapshots are recorded automatically at most once an hour and only when the tmux topology has
+  changed from the previous snapshot (with a short settle window for the first snapshot or a layout
+  change). **Backup now** in **Settings → Session recovery** records the current tmux topology
+  immediately without waiting for the hourly interval or settle window; it writes nothing when the
+  topology already matches the latest snapshot, and refuses without erasing saved history when no
+  tmux sessions are running. Only the 20 most recent snapshots are kept.
 - Opening a recovered agent goes to its chat; opening a recovered plain shell goes to its terminal.
 
 ## Usage limits
@@ -1043,10 +1047,15 @@ unreadable size by default.
 - Under every reply, a footer shows the asides about it (each with its question and whether it is
   thinking, has a reply the user has not seen, or was read) and its **actions** as icons:
   **Aside** (two speech bubbles), **Read aloud** (a speaker), and **Share** (the usual share mark).
-- **Read aloud** reads the reply with the phone's own voice (nothing leaves the phone), naming code
-  blocks, tables and pictures rather than reading them out; tapping it again (a stop square while
-  reading) stops. One reply at a time; leaving the chat stops it. If the browser cannot read it
-  aloud, a message says why (such as a page not yet tapped, or no voice).
+- **Read aloud** reads the reply aloud, naming code blocks, tables and pictures rather than reading
+  them out; tapping it again (a stop square while reading) stops. When the optional local voice
+  service (`--voice-url`) is ready and the phone is connected, Read aloud streams speech through
+  the selected local voice (falling back automatically to the phone's own browser voice if the
+  service is offline or errors before audio arrives); otherwise it uses the phone's own voice
+  (nothing leaves the phone). Starting Read aloud pauses hands-free, and starting hands-free stops
+  any active Read aloud. One reply at a time; leaving the chat, hiding the tab, or locking stops
+  it. If the browser cannot read it aloud, a message says why (such as a page not yet tapped, or no
+  voice).
 - Under each turn, a line shows the turn's **status**: working, needs you, done, or stopped by an
   error, with how many tool calls it made.
 - When the loaded part of a conversation starts inside a turn, that turn still has its status line,
@@ -1323,10 +1332,13 @@ An aside asks about one reply without steering the main conversation.
     **stop talking** or **be quiet** still cut through). If a browser blocks microphone capture
     while audio is playing, playback continues uninterrupted without error popups.
   - The composer is replaced by a panel with a large status and microphone control, the heard and
-    spoken text, **Say again**, **Stop / Cancel**, and **Off** (✕). While active and waiting for
-    you, silent pauses automatically rearm listening so you do not have to tap the microphone again
-    after a browser silence timeout; **Talk** is the fallback after explicit Stop/pause, an error,
-    or repeated rapid browser refusals. The screen stays on while hands-free is active.
+    spoken text, **Say again**, **Stop / Cancel**, and **Off** (✕). While hands-free is actively
+    listening, the large microphone button (and the hands-free button in the session sheet) turns
+    red and switches to a **Stop** icon so tapping it pauses or turns off listening. While active
+    and waiting for you, silent pauses automatically rearm listening so you do not have to tap the
+    microphone again after a browser silence timeout; **Talk** is the fallback after explicit
+    Stop/pause, an error, or repeated rapid browser refusals. The screen stays on while hands-free
+    is active.
   - The choice is remembered per session and device. Reopening or reloading a remembered chat shows
     the panel; its first tap unlocks speech and starts listening again, so no audio starts by
     itself. Leaving the chat suspends it without forgetting the choice.
@@ -1339,6 +1351,30 @@ An aside asks about one reply without steering the main conversation.
   - Settings → **Hands-free voice** opens this browser's **Speed** slider and **Test voice** (the
     voice itself comes from the device's text-to-speech settings). The same speed applies to Read
     aloud.
+  - **Optional local voice concierge**: when mobimux is pointed at a local loopback voice service
+    (`--voice-url`), hands-free automatically switches from browser speech to a low-latency
+    duplex local voice pipeline (local voice detection, streaming transcription, a small
+    conversational concierge model, and streaming speech synthesis) while leaving mobimux without
+    `--voice-url` completely unaffected.
+    - While connected to the local voice service, outgoing prompts are sent to the coding agent
+      without the hands-free brevity prefix so the agent keeps full detail in chat while the
+      concierge summarizes answers and open questions concisely for your ears.
+    - The concierge follows quiet-worker etiquette: it briefly confirms prompts, stays silent
+      while the agent runs tools, speaks proactively when the agent asks a question or finishes a
+      reply, and keeps the microphone open so you can ask status, steer, or cancel while the agent
+      works. On desktop browsers with hardware echo cancellation you can also talk over active
+      speech. On Android phones, the hands-free panel adds a **Speaker** / **Earpiece** control
+      (remembered per device, defaulting to **Speaker**) so you can switch live without ending the
+      conversation: **Speaker** keeps the phone in normal media mode for full-volume loudspeaker
+      playback (muting mic capture while the concierge speaks; tap **Stop** to interrupt), while
+      **Earpiece** uses call mode for private receiver playback with hardware echo cancellation and
+      full-duplex voice barge-in.
+    - Settings → **Hands-free voice** gains a global **Voice** selector (defaulting to **Serena**)
+      shared across every session (used by both hands-free and per-reply **Read aloud**) and a
+      **Test voice** button that previews the selected local voice; the browser **Speed** slider
+      remains available for browser speech and fallback.
+    - If the local voice service is not configured, goes offline, or fails mid-session, hands-free
+      falls back automatically to browser speech.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
   holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
@@ -1506,13 +1542,17 @@ has a current one-line summary and **›**.
   session. Under them, **Sessions with their own settings**, newest change first: each with what
   it shows and **Reset to default**.
 - **Hands-free voice** (see Talking to the agent): a popup with this browser's **Speed** slider
-  and **Test voice** (the voice itself follows the device's text-to-speech settings).
+  and **Test voice** (when no local voice service is configured, the voice follows the device's
+  text-to-speech settings). When mobimux is connected to a local voice service, the popup also
+  shows a global **Voice** selector shared across every session (defaulting to **Serena**) and
+  **Test voice** previews that local voice.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,
   consecutive limit and no-tools circuit-breaker used by sessions that follow the defaults.
-- **Session recovery** (see Stored sessions and recovery): choose a snapshot and selected ordinary
-  sessions to recover after a crash or reboot; asides are never restored.
+- **Session recovery** (see Stored sessions and recovery): back up the current tmux sessions now,
+  or choose a snapshot and selected ordinary sessions to recover after a crash or reboot; asides
+  are never restored.
 - **Suggested prompts** (see Talking to the agent): **Suggest next prompts** (on by default; its
   hint says it costs extra tokens on every turn) and **Number of suggestions (1–10)** (default 3).
   Kept on the server, for every device.

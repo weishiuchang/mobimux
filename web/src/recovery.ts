@@ -31,14 +31,41 @@ function liveTranscripts(): Set<string> {
 }
 
 export function openRecovery() {
+  const backup = h("button", { class: "recovery-backup", type: "button" }, "Backup now") as HTMLButtonElement;
+  const resetBackup = () => {
+    backup.disabled = false;
+    backup.textContent = "Backup now";
+  };
+  backup.addEventListener("click", () => {
+    if (!conn.online) return toast("Offline — cannot back up right now", "error");
+    backup.disabled = true;
+    backup.textContent = "Backing up…";
+    conn.send({ t: "recovery_backup" });
+  });
   const content = h("div", null, h("p", { class: "hint" }, "Loading snapshots…"));
   const close = openSheet(
-    h("h2", null, "Session recovery"),
+    h("div", { class: "recovery-head" }, h("h2", null, "Session recovery"), backup),
     h("p", { class: "hint" }, "Choose a snapshot. Asides are never restored; saved shells reopen as plain shells in their folders."),
     content,
   );
   const off = conn.on((m: ServerMsg) => {
+    if (m.t === "hello") {
+      resetBackup();
+      conn.send({ t: "recovery_list" });
+      return;
+    }
     if (m.t === "recovery_list") draw(m.snapshots);
+    if (m.t === "recovery_backed_up") {
+      resetBackup();
+      if (m.error) {
+        toast(m.error, "error");
+        if (m.snapshots.length) draw(m.snapshots);
+      } else {
+        draw(m.snapshots);
+        toast(m.saved ? "Backup saved" : "Backup is already up to date");
+      }
+      return;
+    }
     if (m.t !== "recovered") return;
     const errors = m.outcomes.filter((o) => o.error);
     for (const outcome of errors) toast(`${outcome.name}: ${outcome.error}`, "error");
@@ -56,7 +83,10 @@ export function openRecovery() {
   function draw(snapshots: RecoverySnapshot[]) {
     content.replaceChildren();
     if (!snapshots.length) {
-      content.append(h("p", { class: "empty" }, "No non-empty recovery snapshots have been recorded yet."));
+      content.append(
+        h("p", { class: "empty" }, "No non-empty recovery snapshots have been recorded yet."),
+        h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Close")),
+      );
       return;
     }
     let selected = snapshots[snapshots.length - 1];

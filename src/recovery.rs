@@ -16,6 +16,13 @@ const DEBOUNCE: Duration = Duration::from_secs(5);
 const MIN_INTERVAL: u64 = 3600;
 const MAX_SNAPSHOTS: usize = 20;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupOutcome {
+    Saved,
+    Unchanged,
+    Empty,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub at: u64,
@@ -195,6 +202,51 @@ impl Journal {
                 tracing::warn!(path = %self.path.display(), "recovery journal not saved: {e:#}");
             }
         }
+    }
+
+    /// Saves the current tmux topology immediately, bypassing the hourly interval and settle
+    /// window. Unchanged topologies write nothing; empty scans never overwrite saved history.
+    pub fn backup_now(
+        &mut self,
+        panes: &HashMap<String, crate::monitor::PaneRec>,
+        store: &Store,
+        now: SystemTime,
+        tick: Instant,
+    ) -> Result<BackupOutcome> {
+        if panes.is_empty() {
+            return Ok(BackupOutcome::Empty);
+        }
+        let snapshot = snapshot_of(panes, store, now, &mut self.canonical_cache);
+        self.backup_snapshot(snapshot, tick)
+    }
+
+    fn backup_snapshot(&mut self, mut snapshot: Snapshot, tick: Instant) -> Result<BackupOutcome> {
+        if snapshot.servers.is_empty() {
+            return Ok(BackupOutcome::Empty);
+        }
+        self.pending = None;
+        self.last_observed = Some(tick);
+        if let Some(last) = self.saved.snapshots.last() {
+            if last.servers == snapshot.servers {
+                return Ok(BackupOutcome::Unchanged);
+            }
+            if snapshot.at <= last.at {
+                snapshot.at = last.at.saturating_add(1);
+            }
+        }
+        let before = self.saved.snapshots.clone();
+        self.saved.snapshots.push(snapshot);
+        trim(&mut self.saved.snapshots);
+        let bytes =
+            serde_json::to_vec_pretty(&self.saved).context("serialize recovery snapshots")?;
+        if bytes != self.written
+            && let Err(e) = crate::store::write_private(&self.path, &bytes)
+        {
+            self.saved.snapshots = before;
+            return Err(e);
+        }
+        self.written = bytes;
+        Ok(BackupOutcome::Saved)
     }
 
     pub fn snapshots(&self) -> Vec<Snapshot> {
@@ -795,6 +847,84 @@ mod tests {
         journal.flush();
         assert_eq!(journal.saved.snapshots.len(), 1);
         assert_eq!(journal.last_session_for(Path::new("/not-there")), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn backup_now_bypasses_hourly_interval_and_preserves_invariants() {
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-recovery-backup-now-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("snapshots.json");
+        let mut journal = Journal::open(&path);
+        let t0 = Instant::now();
+
+        // Empty live scan returns Empty without touching disk.
+        assert_eq!(
+            journal
+                .backup_now(
+                    &HashMap::new(),
+                    &Store::open(&dir.join("state.json")),
+                    UNIX_EPOCH + Duration::from_secs(10_000),
+                    t0,
+                )
+                .unwrap(),
+            BackupOutcome::Empty
+        );
+        assert!(!path.exists());
+
+        // First manual backup saves immediately without waiting for DEBOUNCE.
+        assert_eq!(
+            journal
+                .backup_snapshot(snap_named(10_000, "alpha"), t0)
+                .unwrap(),
+            BackupOutcome::Saved
+        );
+        assert_eq!(journal.snapshots().len(), 1);
+        assert!(path.exists());
+
+        // Identical topology returns Unchanged and writes no duplicate.
+        assert_eq!(
+            journal
+                .backup_snapshot(snap_named(10_010, "alpha"), t0 + Duration::from_secs(10))
+                .unwrap(),
+            BackupOutcome::Unchanged
+        );
+        assert_eq!(journal.snapshots().len(), 1);
+
+        // Changed topology saves immediately within the same second/hour with monotonic timestamp.
+        assert_eq!(
+            journal
+                .backup_snapshot(snap_named(10_000, "bravo"), t0 + Duration::from_secs(12))
+                .unwrap(),
+            BackupOutcome::Saved
+        );
+        assert_eq!(journal.snapshots().len(), 2);
+        assert_eq!(journal.snapshots()[1].at, 10_001);
+        assert_eq!(journal.snapshots()[1].servers[0].sessions[0].name, "bravo");
+
+        // Subsequent empty backup preserves the two recorded snapshots.
+        assert_eq!(
+            journal
+                .backup_now(
+                    &HashMap::new(),
+                    &Store::open(&dir.join("state.json")),
+                    UNIX_EPOCH + Duration::from_secs(10_020),
+                    t0 + Duration::from_secs(20),
+                )
+                .unwrap(),
+            BackupOutcome::Empty
+        );
+        assert_eq!(journal.snapshots().len(), 2);
+
+        // Persisted JSON reloads both snapshots intact.
+        let reloaded = Journal::open(&path);
+        assert_eq!(reloaded.snapshots().len(), 2);
+        assert_eq!(reloaded.snapshots()[1].servers[0].sessions[0].name, "bravo");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

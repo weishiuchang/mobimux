@@ -315,6 +315,14 @@ interface Server {
   sessions: Session[];
 }
 
+export interface TreeVoice {
+  ready: boolean;
+  voices: string[];
+  default_voice: string;
+  sample_rate_in: number;
+  sample_rate_out: number;
+}
+
 export interface Tree {
   t: "tree";
   host: string;
@@ -330,6 +338,8 @@ export interface Tree {
   /** The project folder each label gives sessions when applied, by label. */
   label_projects: Record<string, string>;
   settings: Settings;
+  /** Optional local voice concierge status (absent when `--voice-url` is not configured). */
+  voice?: TreeVoice;
   /** Where agents run, and what each can do. */
   connectors: Connector[];
   /** Agents outside tmux, which another application runs: mobimux only reads them. */
@@ -365,6 +375,8 @@ export interface Settings {
   followup_defaults: FollowupConfig;
   /** Defaults for opt-in idle re-prompting. */
   idle_defaults: IdleDefaults;
+  /** Global preferred speaker voice for the optional local voice concierge. */
+  voice: string;
 }
 
 /** A stored conversation discovered on disk by an agent plugin. */
@@ -718,6 +730,7 @@ export type ServerMsg =
   | { t: "resumed"; pane: string; read_only: boolean }
   | { t: "session_deleted"; transcript: string; requested: string }
   | { t: "recovery_list"; snapshots: RecoverySnapshot[] }
+  | { t: "recovery_backed_up"; saved: boolean; snapshots: RecoverySnapshot[]; error?: string }
   | { t: "recovered"; outcomes: RecoveryOutcome[] }
   | { t: "aside_progress"; pane: string; stage: "summarizing" | "starting" }
   /** The models an agent offers for a new session, as its command line names them; empty when it
@@ -746,7 +759,20 @@ export type ServerMsg =
   /** Full details for an expanded subprocess row, or why they could not be read. */
   | { t: "process_info"; pane: string; pid: number; info?: ProcessInfo; error?: string }
   /** Which paths asked about with `look` are files (null: not a file, or not readable). */
-  | { t: "found"; pane: string; files: Record<string, FileInfo | null> };
+  | { t: "found"; pane: string; files: Record<string, FileInfo | null> }
+  /** Optional local voice concierge stream messages. */
+  | { t: "voice.ready"; pane: string; sid?: number; voice: string; sample_rate_in: number; sample_rate_out: number }
+  | { t: "voice.audio"; pane: string; sid?: number; sample_rate: number; pcm16: string }
+  | { t: "voice.audio_end"; pane: string; sid?: number }
+  | { t: "voice.interrupt_audio"; pane: string; sid?: number }
+  | { t: "voice.status"; pane: string; sid?: number; phase: string; heard?: string | null; spoken?: string | null }
+  | { t: "voice.exit"; pane: string; sid?: number }
+  | { t: "voice.error"; pane: string; sid?: number; text: string }
+  | { t: "voice.test_audio"; sample_rate: number; voice: string; pcm16: string }
+  | { t: "voice.test_error"; text: string }
+  | { t: "voice.read_audio"; id: number; sample_rate: number; pcm16: string }
+  | { t: "voice.read_end"; id: number }
+  | { t: "voice.read_error"; id: number; text: string };
 
 /** A file on the server: its kind, read from its content, and its size in bytes. */
 export interface FileInfo {

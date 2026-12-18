@@ -3,12 +3,26 @@
 
 import { conn } from "./conn";
 import { h, toast } from "./dom";
-import { crossIcon, micIcon, speakerIcon, stopIcon } from "./icons";
-import { speak, speechQueue, type SpeechQueue, stopSpeaking } from "./speak";
+import { crossIcon, earpieceIcon, micIcon, speakerIcon, stopIcon } from "./icons";
+import { canSpeak, speak, speechQueue, type SpeechQueue, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
+import { currentTree } from "./tree";
+import {
+  canStreamVoiceAudio,
+  isAndroidDevice,
+  setVoiceAudioRoute,
+  VoiceAudioTransport,
+  voiceAudioRoute,
+  type VoiceAudioRoute,
+} from "./voiceaudio";
 import { asHandsFreePrompt, bargeInAction, isStopHandsFree, optionSaid, voiceQuestion } from "./voiceinput";
 import { HandsFreeChanges, ListenRearm } from "./handsfreechanges";
-import type { Dialog } from "./types";
+import type { Dialog, ServerMsg } from "./types";
+
+/** Whether hands-free can run via either the optional local voice concierge or browser speech. */
+export function handsFreeSupported(): boolean {
+  return Boolean((currentTree()?.voice?.ready && canStreamVoiceAudio()) || (canListen() && canSpeak()));
+}
 const CONNECTION_CUE_MS = 4000;
 const CONNECTION_REPEAT_MS = 30000;
 const REARM_MS = 300;
@@ -20,6 +34,8 @@ const BARGE_HANDOFF_MS = 250;
 const AFTER_BARGE_MS = 150;
 
 interface HandsFreeChat {
+  /** Connector-qualified pane key, used when bridging to the optional local voice daemon. */
+  pane: string;
   /** Per-session, per-device persistence key. */
   storageKey: string;
   /** Shows this panel instead of the ordinary composer. */
@@ -28,6 +44,8 @@ interface HandsFreeChat {
   lastReply(): { index: number; text: string } | null;
   /** Whether a reply is being read by its own button. */
   reading(): boolean;
+  /** Stops any active per-reply Read aloud stream before hands-free takes over audio. */
+  stopReading(): void;
   send(text: string): void;
   answer(n: number, text?: string): void;
   nextQuestion(): void;
@@ -61,6 +79,16 @@ export function handsFree(chat: HandsFreeChat) {
   let suppressNextRead = false;
   let lastConnectionCue = -Infinity;
   let offlineAt = 0;
+  let usingLocal = false;
+  let localStarted = false;
+  let localBeforeOffline = false;
+  let localAudio: VoiceAudioTransport | null = null;
+  let localSeq = 0;
+  let route: VoiceAudioRoute = voiceAudioRoute();
+  let routeSwitching = false;
+  let lastLocalPhase = "listening";
+  const MAX_WS_AUDIO_BUFFER = 64 * 1024;
+  const ROUTE_SWITCH_SETTLE_MS = 120;
   const pendingTools = new Set<string>();
   const rearm = new ListenRearm();
   const bargeRearm = new ListenRearm();
@@ -70,35 +98,97 @@ export function handsFree(chat: HandsFreeChat) {
     (timer) => clearTimeout(timer),
   );
 
+  const localVoiceReady = () => Boolean(currentTree()?.voice?.ready && canStreamVoiceAudio());
+
   const status = h("span", { class: "hands-status", "aria-live": "polite" });
   const heardText = h("div", { class: "hands-heard", "aria-live": "polite" });
   const spokenText = h("div", { class: "hands-spoken" });
-  const again = h("button", { class: "hands-action", disabled: true, onclick: () => lastSpoken && say(lastSpoken, hear) }, speakerIcon(), "Say again");
+  const again = h(
+    "button",
+    {
+      class: "hands-action",
+      disabled: true,
+      onclick: () => {
+        if (!lastSpoken) return;
+        if (usingLocal) conn.send({ t: "voice_replay" });
+        else say(lastSpoken, hear);
+      },
+    },
+    speakerIcon(),
+    "Say again",
+  );
   const stop = h("button", {
     class: "hands-action",
     onclick: () => {
       paused = true;
       lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
+      if (usingLocal) localAudio?.interruptPlayback();
       quiet();
       chat.stop();
       show("Stopped. Tap Talk to continue.", true);
     },
   }, stopIcon(), "Stop / Cancel");
+  const routeBtn = h("button", {
+    class: "hands-action hands-route",
+    hidden: true,
+    onclick: () => void toggleAudioRoute(),
+  }) as HTMLButtonElement;
   const off = h("button", { class: "icon hands-off", title: "Turn hands-free off", "aria-label": "Turn hands-free off", onclick: () => set(false) }, crossIcon());
   const talk = h("button", { class: "hands-talk", hidden: true, onclick: () => resumeOrHear() }, "Talk");
   const bigMic = h("button", { class: "hands-mic", title: "Talk", "aria-label": "Talk", onclick: () => resumeOrHear() }, micIcon());
+  let micActive = false;
+  function setMicActive(active: boolean) {
+    if (micActive === active) return;
+    micActive = active;
+    bigMic.classList.toggle("on", active);
+    bigMic.replaceChildren(active ? stopIcon() : micIcon());
+    bigMic.title = active ? "Stop listening" : "Talk";
+    bigMic.setAttribute("aria-label", active ? "Stop listening" : "Talk");
+  }
+  let renderedRouteVisible: boolean | null = null;
+  let renderedRouteVal: VoiceAudioRoute | null = null;
+  let renderedRouteDisabled: boolean | null = null;
+  function syncRouteBtn() {
+    const visible = isAndroidDevice() && (usingLocal || localVoiceReady());
+    if (
+      visible === renderedRouteVisible &&
+      route === renderedRouteVal &&
+      routeSwitching === renderedRouteDisabled
+    ) {
+      return;
+    }
+    renderedRouteVisible = visible;
+    renderedRouteVal = route;
+    renderedRouteDisabled = routeSwitching;
+    routeBtn.hidden = !visible;
+    routeBtn.disabled = routeSwitching;
+    if (!visible) return;
+    const isSpeaker = route === "speaker";
+    routeBtn.classList.toggle("on", isSpeaker);
+    routeBtn.setAttribute("aria-pressed", String(isSpeaker));
+    routeBtn.replaceChildren(isSpeaker ? speakerIcon() : earpieceIcon(), isSpeaker ? "Speaker" : "Earpiece");
+    routeBtn.title = isSpeaker
+      ? "Playing on phone speaker — tap to switch to earpiece"
+      : "Playing on earpiece — tap to switch to phone speaker";
+    routeBtn.setAttribute(
+      "aria-label",
+      isSpeaker ? "Audio output: Speaker. Tap for earpiece" : "Audio output: Earpiece. Tap for speaker",
+    );
+  }
+  syncRouteBtn();
   const bar = h(
     "section",
     { class: "hands-panel", hidden: true, "aria-label": "Hands-free" },
     h("div", { class: "hands-top" }, h("b", null, "Hands-free"), status, off),
     h("div", { class: "hands-main" }, bigMic, h("div", { class: "hands-display" }, spokenText, heardText)),
-    h("div", { class: "hands-controls" }, again, stop, talk),
+    h("div", { class: "hands-controls" }, again, stop, routeBtn, talk),
   );
 
   function show(text: string, canTalk = false) {
     status.textContent = text;
     talk.hidden = !canTalk;
     again.disabled = !lastSpoken;
+    syncRouteBtn();
   }
 
   function stopBargeIn(): boolean {
@@ -122,7 +212,7 @@ export function handsFree(chat: HandsFreeChat) {
     listenSeq++;
     hearing?.cancel();
     hearing = null;
-    bigMic.classList.remove("on");
+    setMicActive(false);
   }
 
   function scheduleAfterBarge(fn: () => void, delayMs: number) {
@@ -134,9 +224,133 @@ export function handsFree(chat: HandsFreeChat) {
     }, delayMs);
   }
 
+  function stopLocal(notifyServer = true) {
+    localSeq++;
+    const wasLocal = usingLocal;
+    usingLocal = false;
+    localStarted = false;
+    routeSwitching = false;
+    void localAudio?.stop();
+    localAudio = null;
+    if (wasLocal && notifyServer) conn.send({ t: "voice_stop" });
+    setMicActive(false);
+    syncRouteBtn();
+  }
+
+  function showLocalPhase(phase: string, heard?: string | null) {
+    lastLocalPhase = phase;
+    if (phase === "hearing") show(heard ? `Heard: ${heard}` : "Listening…");
+    else if (phase === "thinking") show("Thinking…");
+    else if (phase === "speaking") {
+      show(localAudio?.halfDuplex ? "Speaking… (tap stop to interrupt)" : "Speaking… (talk anytime to interrupt)");
+    } else if (phase === "waiting") show("Waiting for the agent… (talk anytime to interrupt)");
+    else show("Listening…");
+  }
+
+  function makeLocalAudioCallback(mine: number) {
+    return (pcm16: string) => {
+      // Real-time backpressure: drop mic frames if the WebSocket backlog exceeds 64 KiB so
+      // slow cellular links never queue stale audio or starve control messages.
+      if (mine === localSeq && usingLocal && on && !paused && !conn.locked && conn.buffered() <= MAX_WS_AUDIO_BUFFER) {
+        conn.send({ t: "voice_audio", pcm16 });
+      }
+    };
+  }
+
+  /** Switches live between Android phone speaker and earpiece without dropping the daemon session. */
+  async function toggleAudioRoute() {
+    if (routeSwitching) return;
+    route = setVoiceAudioRoute(route === "speaker" ? "earpiece" : "speaker");
+    syncRouteBtn();
+    if (!usingLocal || !on || paused || conn.locked || document.visibilityState !== "visible") return;
+    if (!localStarted) {
+      startLocal();
+      return;
+    }
+    routeSwitching = true;
+    syncRouteBtn();
+    const mine = localSeq;
+    const old = localAudio;
+    localAudio = null;
+    show(route === "speaker" ? "Switching to speaker…" : "Switching to earpiece…");
+    try {
+      // Close the old mic track and AudioContext first so Android AudioManager releases or enters
+      // MODE_IN_COMMUNICATION cleanly before opening the replacement capture stream.
+      if (old) await old.stop();
+      await new Promise((r) => window.setTimeout(r, ROUTE_SWITCH_SETTLE_MS));
+      if (mine !== localSeq || !usingLocal || !on || paused || conn.locked) return;
+      const nextTransport = new VoiceAudioTransport(route);
+      localAudio = nextTransport;
+      await nextTransport.start(makeLocalAudioCallback(mine));
+      if (mine !== localSeq || !usingLocal || !on || paused || conn.locked) {
+        void nextTransport.stop();
+        return;
+      }
+      setMicActive(true);
+      showLocalPhase(lastLocalPhase);
+    } catch (err) {
+      if (mine !== localSeq) return;
+      stopLocal(true);
+      const msg = err instanceof Error ? err.message : "Could not switch audio output";
+      toast(msg, "error");
+      show("Tap Talk to try again", true);
+    } finally {
+      if (mine === localSeq) {
+        routeSwitching = false;
+        syncRouteBtn();
+      }
+    }
+  }
+
+  function startLocal() {
+    if (!on || restored || paused || conn.locked || document.visibilityState !== "visible") return;
+    if (!conn.online) {
+      localBeforeOffline = true;
+      show("Connection lost. Waiting to reconnect…");
+      return;
+    }
+    chat.stopReading();
+    stopLocal(false);
+    localBeforeOffline = false;
+    usingLocal = true;
+    localStarted = false;
+    lastLocalPhase = "listening";
+    const mine = ++localSeq;
+    const transport = new VoiceAudioTransport(route);
+    localAudio = transport;
+    show("Starting local voice…");
+    void transport
+      .start(makeLocalAudioCallback(mine))
+      .then(
+        () => {
+          if (mine !== localSeq || !usingLocal || !on || paused || conn.locked) {
+            void transport.stop();
+            return;
+          }
+          localStarted = true;
+          conn.send({ t: "voice_start", pane: chat.pane, sid: mine });
+          show("Listening…");
+          setMicActive(true);
+        },
+        (err) => {
+          if (mine !== localSeq) return;
+          stopLocal(false);
+          const msg = err instanceof Error ? err.message : "Microphone unavailable";
+          if (canListen() && canSpeak()) {
+            toast(`Local voice mic failed (${msg}); using browser speech`, "error");
+            next_(false);
+          } else {
+            toast(msg, "error");
+            show("Tap Talk to try again", true);
+          }
+        },
+      );
+  }
+
   function quiet() {
     changes.clear();
     clearBargeHandoff();
+    stopLocal(true);
     stopBargeIn();
     stopListening();
     said++;
@@ -165,6 +379,7 @@ export function handsFree(chat: HandsFreeChat) {
     pendingTools.clear();
     rearm.reset();
     bargeRearm.reset();
+    if (next) chat.stopReading();
     bar.hidden = !on;
     chat.replaceComposer(on);
     quiet();
@@ -179,9 +394,13 @@ export function handsFree(chat: HandsFreeChat) {
       return;
     }
     const existing = chat.lastReply();
-    if (existing && existing.index > lastSpokenIndex) lastSpokenIndex = existing.index;
+    if (existing && existing.index > lastSpokenIndex) {
+      lastSpokenIndex = existing.index;
+      queuedIndex = existing.index;
+    }
     wakeLock();
-    next_(false);
+    if (localVoiceReady()) startLocal();
+    else next_(false);
   }
 
   function restore() {
@@ -200,8 +419,19 @@ export function handsFree(chat: HandsFreeChat) {
       restored = false;
       paused = false;
       rearm.reset();
+      if (localVoiceReady()) {
+        startLocal();
+        return;
+      }
       // This tap unlocks browser speech after a reload before automatic listening begins.
       say("Hands-free on", () => next_(false), false);
+    } else if (usingLocal) {
+      paused = true;
+      stopLocal(true);
+      show("Listening paused. Tap Talk to resume.", true);
+    } else if (paused && localVoiceReady()) {
+      paused = false;
+      startLocal();
     } else if (hearing || rearmTimer) {
       paused = true;
       quiet();
@@ -211,7 +441,8 @@ export function handsFree(chat: HandsFreeChat) {
       rearm.reset();
       lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
       quiet();
-      hear();
+      if (localVoiceReady()) startLocal();
+      else hear();
     }
   }
 
@@ -461,7 +692,7 @@ export function handsFree(chat: HandsFreeChat) {
     const startedAt = performance.now();
     heardText.textContent = "";
     show("Listening…");
-    bigMic.classList.add("on");
+    setMicActive(true);
     let text = "";
     hearing = listen(
       (s) => {
@@ -474,17 +705,17 @@ export function handsFree(chat: HandsFreeChat) {
         if (mine !== listenSeq) return;
         hearing = null;
         if (!on || paused) {
-          bigMic.classList.remove("on");
+          setMicActive(false);
           return;
         }
         if (problem) {
-          bigMic.classList.remove("on");
+          setMicActive(false);
           toast(problem, "error");
           return show("Tap Talk to try again", true);
         }
         const spoken = text.trim();
         if (spoken) {
-          bigMic.classList.remove("on");
+          setMicActive(false);
           rearm.reset();
           if (isStopHandsFree(spoken)) {
             quiet();
@@ -506,7 +737,7 @@ export function handsFree(chat: HandsFreeChat) {
           }, REARM_MS);
           return;
         }
-        bigMic.classList.remove("on");
+        setMicActive(false);
         show("Microphone paused by browser. Tap Talk to resume.", true);
       },
       { silenceMs: LISTEN_SILENCE_MS, interimSilenceMs: LISTEN_INTERIM_SILENCE_MS },
@@ -543,9 +774,69 @@ export function handsFree(chat: HandsFreeChat) {
     }
     const read = missed;
     missed = false;
-    if (!restored) next_(read);
+    if (!restored && !paused) {
+      if (localVoiceReady()) startLocal();
+      else next_(read);
+    }
   };
   document.addEventListener("visibilitychange", onVisible);
+
+  const offVoice = conn.on((m: ServerMsg) => {
+    if (!usingLocal || !on) return;
+    if (
+      m.t === "voice.ready" ||
+      m.t === "voice.audio" ||
+      m.t === "voice.audio_end" ||
+      m.t === "voice.interrupt_audio" ||
+      m.t === "voice.status" ||
+      m.t === "voice.exit" ||
+      m.t === "voice.error"
+    ) {
+      if (m.pane !== chat.pane) return;
+      if (m.sid !== undefined && m.sid !== localSeq) return;
+    }
+    if (m.t === "voice.ready") {
+      show("Listening…");
+      setMicActive(true);
+      return;
+    }
+    if (m.t === "voice.audio") {
+      localAudio?.enqueuePcm16(m.pcm16, m.sample_rate);
+      return;
+    }
+    if (m.t === "voice.audio_end") {
+      localAudio?.markUtteranceEnd();
+      return;
+    }
+    if (m.t === "voice.interrupt_audio") {
+      localAudio?.interruptPlayback();
+      return;
+    }
+    if (m.t === "voice.status") {
+      if (m.heard) heardText.textContent = m.heard;
+      if (m.spoken) {
+        lastSpoken = m.spoken;
+        spokenText.textContent = m.spoken;
+      }
+      setMicActive(true);
+      showLocalPhase(m.phase, m.heard);
+      return;
+    }
+    if (m.t === "voice.exit") {
+      set(false);
+      return;
+    }
+    if (m.t === "voice.error") {
+      stopLocal(false);
+      if (canListen() && canSpeak()) {
+        toast(`Local voice unavailable (${m.text}); using browser speech`, "error");
+        next_(false);
+      } else {
+        toast(m.text, "error");
+        show("Tap Talk to try again", true);
+      }
+    }
+  });
 
   const offLocked = conn.onLocked(() => {
     if (on) set(false, false);
@@ -556,18 +847,35 @@ export function handsFree(chat: HandsFreeChat) {
     clearTimeout(connectionTimer);
     if (!online) {
       offlineAt = Date.now();
+      if (usingLocal) {
+        // Mobimux aborts its per-connection voice task on disconnect; stop capture immediately
+        // so reconnect cleanly starts a fresh voice session instead of stranding the mic.
+        localBeforeOffline = true;
+        stopLocal(false);
+        show("Connection lost. Waiting to reconnect…");
+      }
       connectionTimer = window.setTimeout(() => {
         if (!on || conn.online || Date.now() - lastConnectionCue < CONNECTION_REPEAT_MS) return;
         lastConnectionCue = Date.now();
-        say("Connection lost", () => {}, false);
+        if (!localBeforeOffline && canSpeak()) say("Connection lost", () => {}, false);
       }, CONNECTION_CUE_MS);
       return;
     }
-    if (!offlineAt) return;
-    const droppedFor = Date.now() - offlineAt;
+    if (!offlineAt && !localBeforeOffline) return;
+    const droppedFor = offlineAt ? Date.now() - offlineAt : 0;
     offlineAt = 0;
-    if (droppedFor < CONNECTION_CUE_MS) next_(missed);
-    else if (Date.now() - lastConnectionCue >= CONNECTION_REPEAT_MS) {
+    const resumeAfterReconnect = () => {
+      const wasLocal = localBeforeOffline;
+      localBeforeOffline = false;
+      if (paused) return;
+      if ((wasLocal || localVoiceReady()) && localVoiceReady()) startLocal();
+      else next_(missed);
+    };
+    if (localBeforeOffline || localVoiceReady()) {
+      resumeAfterReconnect();
+    } else if (droppedFor < CONNECTION_CUE_MS) {
+      next_(missed);
+    } else if (Date.now() - lastConnectionCue >= CONNECTION_REPEAT_MS) {
       lastConnectionCue = Date.now();
       say("Connection restored", () => next_(true), false);
     }
@@ -580,8 +888,15 @@ export function handsFree(chat: HandsFreeChat) {
     },
     set,
     restore,
+    /** Pauses active hands-free listening/audio (e.g. when the user taps per-reply Read aloud). */
+    pause() {
+      if (!on || paused) return;
+      paused = true;
+      quiet();
+      show("Paused while reading aloud. Tap Talk to resume.", true);
+    },
     changed(state: string) {
-      if (!on) return;
+      if (!on || usingLocal) return;
       if (document.visibilityState !== "visible") {
         changes.clear();
         missed = true;
@@ -636,12 +951,14 @@ export function handsFree(chat: HandsFreeChat) {
       if (id) pendingTools.delete(id);
     },
     onReply(index: number, text: string) {
+      if (usingLocal) return;
       speakReply(index, text);
     },
     close() {
       // Leaving the view suspends, rather than clearing, this session's remembered choice.
       set(false, false);
       document.removeEventListener("visibilitychange", onVisible);
+      offVoice();
       offLocked();
       offStatus();
     },

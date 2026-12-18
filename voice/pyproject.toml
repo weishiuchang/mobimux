@@ -1,0 +1,31 @@
+[project]
+name = "mobimux-voice"
+version = "0.1.0"
+description = "Self-contained local Apple Silicon (MLX) voice concierge daemon for mobimux"
+requires-python = ">=3.12,<3.14"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "mlx>=0.32.4",
+    "mlx-audio[stt,tts]>=0.6.12",
+    "mlx-lm>=0.32.0",
+    "numpy>=1.26.4",
+    "uvicorn[standard]>=0.34.0",
+    "websockets>=14.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+mobimux-voice = "mobimux_voice.server:main"
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["mobimux_voice"]

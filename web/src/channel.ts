@@ -33,6 +33,7 @@ export class SecureSocket {
   private handler: ((kind: number, body: Bytes) => void) | null = null;
   private waiting: [number, Bytes][] = [];
   private closeHandler: (() => void) | null = null;
+  private pendingBytes = 0;
   closed = false;
 
   constructor(
@@ -64,18 +65,26 @@ export class SecureSocket {
 
   /** Sends one message; dropped once the channel has closed. */
   send(kind: number, body: Uint8Array): Promise<void> {
-    return this.channel.seal(kind, body).then((sealed) => {
-      if (this.ws.readyState === WebSocket.OPEN) this.ws.send(sealed);
-    });
+    if (this.closed) return Promise.resolve();
+    const len = body.byteLength;
+    this.pendingBytes += len;
+    return this.channel
+      .seal(kind, body)
+      .then((sealed) => {
+        if (!this.closed && this.ws.readyState === WebSocket.OPEN) this.ws.send(sealed);
+      })
+      .finally(() => {
+        this.pendingBytes = Math.max(0, this.pendingBytes - len);
+      });
   }
 
   sendJson(m: object): Promise<void> {
     return this.send(JSON_KIND, encoder.encode(JSON.stringify(m)));
   }
 
-  /** Messages still to go out, in bytes: what an upload waits on before sending more. */
+  /** Messages still to go out (including bytes queued for encryption), in bytes. */
   get buffered(): number {
-    return this.ws.bufferedAmount;
+    return this.pendingBytes + this.ws.bufferedAmount;
   }
 
   close() {
@@ -86,6 +95,7 @@ export class SecureSocket {
   private ended() {
     if (this.closed) return;
     this.closed = true;
+    this.pendingBytes = 0;
     this.ws.onmessage = null;
     this.ws.onclose = null;
     this.closeHandler?.();

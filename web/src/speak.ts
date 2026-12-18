@@ -35,7 +35,11 @@ export function speakable(rendered: HTMLElement): string {
   }
   for (const el of copy.querySelectorAll("img")) el.replaceWith(" (a picture) ");
   for (const el of copy.querySelectorAll("p, li, h1, h2, h3, h4, tr, blockquote")) el.append(". ");
-  return (copy.textContent ?? "").replace(/\s+/g, " ").replace(/(\.\s*){2,}/g, ". ").trim();
+  return (copy.textContent ?? "")
+    .replace(/\s+/g, " ")
+    .replace(/([?!;:])\s*\./g, "$1")
+    .replace(/(\.\s*){2,}/g, ". ")
+    .trim();
 }
 
 const SMALL_NUMBERS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
@@ -59,12 +63,25 @@ export function pronounce(text: string): string {
     .replace(/\b[0-9a-f]{7,40}\b/gi, " ")
     .replace(/https?:\/\/\S+/g, " web address ")
     .replace(/(?:~|\/)[\w.~+-]*(?:\/[\w.~+-]+)+/g, " path on screen ")
+    .replace(/(?:\b[\w.-]+\/){2,}[\w.-]+|\b[\w.-]+\/[\w.-]+\.[A-Za-z0-9]{1,6}\b/g, " path on screen ")
     .replace(/`[^`\n]+`/g, " code on screen ")
+    .replace(/\b([A-Za-z]+)\/([A-Za-z]+)\b/g, "$1 or $2")
+    .replace(/(?:^|\s)--([A-Za-z][\w-]*)/g, (_, flag: string) => ` ${flag.replaceAll("-", " ")}`)
     .replace(/\b([A-Za-z]+(?:_[A-Za-z0-9]+)+)\b/g, (_, name: string) => name.replaceAll("_", " "))
+    .replace(/\s*[—–]\s*/g, ", ")
+    .replace(/[→⇒]/g, " to ")
+    .replace(/↔/g, " and ")
+    .replace(/!=/g, " not equal to ")
+    .replace(/>=/g, " at least ")
+    .replace(/<=/g, " at most ")
     .replace(/\b\d+\b/g, (n) => numberWords(Number(n)))
     .replace(/&/g, " and ")
     .replace(/%/g, " percent ")
+    .replace(/[\[\]{}|\\~^*#<>`]/g, " ")
+    .replace(/\(\s*\)/g, " ")
     .replace(/\s+/g, " ")
+    .replace(/([?!;:])\s*\./g, "$1")
+    .replace(/,\s*\./g, ".")
     .replace(/(\.\s*){2,}/g, ". ")
     .trim();
 }

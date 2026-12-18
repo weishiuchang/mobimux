@@ -796,6 +796,7 @@ enum In {
         transcript: std::path::PathBuf,
     },
     RecoveryList,
+    RecoveryBackup,
     RecoveryDismiss,
     Recover {
         at: u64,
@@ -1040,11 +1041,42 @@ enum In {
         id: String,
         credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
     },
+    /// Saves the global preferred speaker voice for the optional local voice concierge.
+    VoiceSet {
+        voice: String,
+    },
+    /// Previews one local voice name from Settings.
+    VoiceTest {
+        voice: String,
+    },
+    /// Opens a local voice concierge session for `pane`.
+    VoiceStart {
+        pane: String,
+        #[serde(default)]
+        sid: u64,
+    },
+    /// Stops this connection's active local voice concierge session.
+    VoiceStop,
+    /// One 16 kHz mono int16 PCM mic audio chunk (base64) for the active voice session.
+    VoiceAudio {
+        pcm16: String,
+    },
+    /// Replays the concierge's last spoken utterance.
+    VoiceReplay,
+    /// Streams one reply through the optional local voice daemon's TTS for Read aloud.
+    VoiceRead {
+        id: u64,
+        text: String,
+    },
+    /// Stops this connection's active local Read aloud TTS stream.
+    VoiceReadStop,
 }
 
 struct View {
+    pane: String,
     task: JoinHandle<()>,
     requests: Option<mpsc::Sender<ChatReq>>,
+    voice_tap: Option<crate::voice::VoiceTap>,
 }
 
 /// A page's channel: its handshake is answered with `hello`, then it runs locked (only the
@@ -1306,6 +1338,8 @@ struct UnlockedTasks {
     past_worker: Option<tokio::task::JoinHandle<()>>,
     models_tx: Option<tokio::sync::watch::Sender<ModelsReq>>,
     models_worker: Option<tokio::task::JoinHandle<()>>,
+    voice: Option<crate::voice::ActiveVoice>,
+    voice_read: Option<(u64, tokio::task::JoinHandle<()>)>,
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1321,8 +1355,26 @@ impl UnlockedTasks {
             past_worker: None,
             models_tx: None,
             models_worker: None,
+            voice: None,
+            voice_read: None,
             handles: Vec::new(),
         }
+    }
+
+    fn stop_voice(&mut self, view: &Option<View>) {
+        if let Some(tap) = view.as_ref().and_then(|v| v.voice_tap.as_ref()) {
+            *tap.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if let Some(v) = self.voice.take() {
+            v.abort();
+        }
+    }
+
+    fn stop_voice_read(&mut self) -> Option<u64> {
+        self.voice_read.take().map(|(id, h)| {
+            h.abort();
+            id
+        })
     }
 
     fn guard(&self) -> PhaseGuard {
@@ -1475,6 +1527,10 @@ impl UnlockedTasks {
         if let Some(worker) = self.models_worker.take() {
             worker.abort();
         }
+        if let Some(v) = self.voice.take() {
+            v.abort();
+        }
+        self.stop_voice_read();
         for h in self.handles.drain(..) {
             h.abort();
         }
@@ -1615,28 +1671,149 @@ async fn handle(
     let failed = |e: anyhow::Error| json!({"t": "error", "text": e.to_string()});
     match req {
         In::Chat { pane, sub } => {
+            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
             let (tx, rx) = mpsc::channel(4);
+            // Allocate a voice tap only when `--voice-url` is configured so unconfigured servers
+            // incur zero lock or clone overhead on the chat stream.
+            let voice_tap: Option<crate::voice::VoiceTap> = app.voice().map(|_| Default::default());
+            let tap_arg = voice_tap.clone();
+            let pane_name = pane.clone();
             *view = Some(View {
-                task: tokio::spawn(views::chat(app.clone(), pane, sub, out.clone(), rx)),
+                pane: pane_name,
+                task: tokio::spawn(views::chat(
+                    app.clone(),
+                    pane,
+                    sub,
+                    out.clone(),
+                    rx,
+                    tap_arg,
+                )),
                 requests: Some(tx),
+                voice_tap,
             });
         }
         In::Term { pane } => {
+            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
+            let pane_name = pane.clone();
             *view = Some(View {
+                pane: pane_name,
                 task: tokio::spawn(views::terminal(app.clone(), pane, out.clone())),
                 requests: None,
+                voice_tap: None,
             });
         }
         In::Unview => {
+            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
+        }
+        In::VoiceSet { voice } => match app.store.set_voice(&voice) {
+            Ok(()) => app.refresh.notify_one(),
+            Err(e) => reply(failed(e)).await,
+        },
+        In::VoiceTest { voice } => {
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.test_error", "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            tasks.spawn_reply(async move {
+                match vc.speak_test(&voice).await {
+                    Ok(res) => Some(
+                        json!({
+                            "t": "voice.test_audio",
+                            "sample_rate": res.sample_rate,
+                            "voice": res.voice,
+                            "pcm16": res.pcm16,
+                        })
+                        .to_string(),
+                    ),
+                    Err(e) => {
+                        Some(json!({"t": "voice.test_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
+        In::VoiceStart { pane, sid } => {
+            if let Some(aborted_id) = tasks.stop_voice_read() {
+                reply(json!({"t": "voice.read_end", "id": aborted_id})).await;
+            }
+            tasks.stop_voice(view);
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.error", "pane": pane, "sid": sid, "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            let allowed = app.session(&pane).is_some_and(|rec| rec.caps().prompt);
+            if !allowed {
+                reply(json!({"t": "voice.error", "pane": pane, "sid": sid, "text": "This session cannot be controlled by hands-free voice"})).await;
+                return;
+            }
+            let guard = tasks.guard();
+            let active = crate::voice::start_session(
+                app.clone(),
+                vc,
+                pane.clone(),
+                sid,
+                out.clone(),
+                Arc::new(move || guard.is_open()),
+            );
+            if let Some(v) = view.as_ref()
+                && v.pane == pane
+                && let Some(tap) = &v.voice_tap
+            {
+                *tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(active.event_tx.clone());
+            }
+            tasks.voice = Some(active);
+        }
+        In::VoiceStop => {
+            tasks.stop_voice(view);
+        }
+        In::VoiceAudio { pcm16 } => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.audio_tx.try_send(pcm16);
+            }
+        }
+        In::VoiceReplay => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Replay);
+            }
+        }
+        In::VoiceRead { id, text } => {
+            tasks.stop_voice_read();
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.read_error", "id": id, "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            let voice_name = vc.resolve_voice(&app.store.settings().voice);
+            let guard = tasks.guard();
+            let out = out.clone();
+            tasks.voice_read = Some((
+                id,
+                tokio::spawn(async move {
+                    if let Err(e) = vc
+                        .stream_read(id, &voice_name, &text, &out, || guard.is_open())
+                        .await
+                        && guard.is_open()
+                    {
+                        let _ = guard
+                            .send_if_open(
+                                &out,
+                                json!({"t": "voice.read_error", "id": id, "text": e.to_string()})
+                                    .to_string(),
+                            )
+                            .await;
+                    }
+                }),
+            ));
+        }
+        In::VoiceReadStop => {
+            tasks.stop_voice_read();
         }
         In::Ping => {
             let _ = out.send(json!({"t": "pong"}).to_string()).await;
@@ -1982,6 +2159,68 @@ async fn handle(
                 .unwrap_or_else(|e| e.into_inner())
                 .snapshots();
             reply(json!({"t": "recovery_list", "snapshots": snapshots})).await;
+        }
+        In::RecoveryBackup => {
+            let app = app.clone();
+            let guard = tasks.guard();
+            tasks.spawn_reply(async move {
+                if !guard.is_open() {
+                    return None;
+                }
+                let result = tokio::task::spawn_blocking(move || {
+                    let panes = app.panes();
+                    let mut journal = app.recovery.lock().unwrap_or_else(|e| e.into_inner());
+                    let outcome = journal.backup_now(
+                        &panes,
+                        &app.store,
+                        std::time::SystemTime::now(),
+                        std::time::Instant::now(),
+                    );
+                    let snapshots = journal.snapshots();
+                    drop(journal);
+                    if matches!(outcome, Ok(crate::recovery::BackupOutcome::Saved)) {
+                        app.refresh.notify_one();
+                    }
+                    (outcome, snapshots)
+                })
+                .await;
+                if !guard.is_open() {
+                    return None;
+                }
+                let msg = match result {
+                    Ok((Ok(crate::recovery::BackupOutcome::Saved), snapshots)) => {
+                        json!({"t": "recovery_backed_up", "saved": true, "snapshots": snapshots})
+                    }
+                    Ok((Ok(crate::recovery::BackupOutcome::Unchanged), snapshots)) => {
+                        json!({"t": "recovery_backed_up", "saved": false, "snapshots": snapshots})
+                    }
+                    Ok((Ok(crate::recovery::BackupOutcome::Empty), snapshots)) => {
+                        json!({
+                            "t": "recovery_backed_up",
+                            "saved": false,
+                            "error": "No running tmux sessions to back up",
+                            "snapshots": snapshots,
+                        })
+                    }
+                    Ok((Err(e), snapshots)) => {
+                        json!({
+                            "t": "recovery_backed_up",
+                            "saved": false,
+                            "error": format!("Could not save backup: {e:#}"),
+                            "snapshots": snapshots,
+                        })
+                    }
+                    Err(e) => {
+                        json!({
+                            "t": "recovery_backed_up",
+                            "saved": false,
+                            "error": format!("Backup failed: {e}"),
+                            "snapshots": [],
+                        })
+                    }
+                };
+                Some(msg.to_string())
+            });
         }
         In::RecoveryDismiss => {
             app.recovery

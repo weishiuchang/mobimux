@@ -153,6 +153,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `fswatch.rs` | event-driven single-file watching (`kqueue` on macOS, `inotify` on Linux) for active transcripts and atomically-replaced status receipts |
+| `voice.rs` | optional loopback client (`--voice-url`) for the local voice concierge daemon: `/health` probe, `/speak_test` preview, authenticated WebSocket audio/event bridge, and capability-checked concierge actions |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
@@ -975,7 +976,10 @@ snapshot time or dynamic agent state—is compared. A changed topology is record
 hour after five quiet seconds; an unchanged topology writes nothing, an empty scan never replaces
 the last non-empty snapshot, and shutdown flushes a pending one. Only the 20 most recent snapshots
 are retained. Home offers recovery when zero panes coexist with a non-empty snapshot; dismissal is
-in memory. `recovery_list` supplies the saved snapshots; `recover {at, choices}` uses the chosen
+in memory. `recovery_list` supplies the saved snapshots; `recovery_backup` invokes
+`Journal::backup_now` on a blocking thread (bypassing the hourly/debounce gate, keeping unchanged
+and empty invariants, and returning `recovery_backed_up {saved, snapshots, error?}`); `recover {at,
+choices}` uses the chosen
 snapshot and named session selections/new names, never browser-supplied paths or commands. Asides
 are refused server-side, live transcripts return their current pane, and other selected panes
 rebuild through `new-session`, `new-window`, `split-window`, `rename-window` and `select-layout`
@@ -1223,7 +1227,8 @@ idle aside whose preview is an answer (not the user's prompt) with another hash 
   the label's folder and pushes it to every live session with the label), `past_sessions {all,
   req}` → `past_sessions {req, sessions}`, `resume_session {agent, transcript}` →
   `resumed {pane, read_only}`, `delete_session {agent, transcript}` → `session_deleted
-  {transcript, requested}`, `recovery_list` → `recovery_list {snapshots}`, `recovery_dismiss`,
+  {transcript, requested}`, `recovery_list` → `recovery_list {snapshots}`, `recovery_backup` →
+  `recovery_backed_up {saved, snapshots, error?}`, `recovery_dismiss`,
   `recover {at, choices}` → `recovered {outcomes}`,
   `usage_cancel {pane}`, `usage_resume {pane}`, `idle_defaults_save {config}`, and
   `idle_session_save {pane, config}`. `label_delete {name}`, `template_save {template}`,
@@ -1687,6 +1692,39 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   disturbing TTS.
   `conn.onLocked` suspends hands-free cleanly (cancelling speech, recognition, and timers without
   forgetting the session preference) so the microphone never stays active behind the lock screen.
+  When mobimux is started with `--voice-url` (a strictly optional loopback HTTP URL, off by default
+  so servers without local ML hardware run zero extra tasks or allocations, with optional
+  `--voice-token-file` bearer authentication and redirects disabled), `voice.rs` probes `/health`
+  and publishes `tree.voice`; `settings.ts` shows the global local voice selector (stored in
+  `Settings.voice`, defaulting to `eponine`) and daemon-backed preview (`voice_test`); per-reply
+  **Read aloud** in `chat.ts` streams the same local voice over `voice_read` / `voice_read_stop` →
+  `POST /speak` (raw 24 kHz int16 PCM chunks framed into bounded base64 `voice.read_audio` messages
+  with TCP backpressure and instant cancellation on stop/lock/disconnect, played through the
+  continuous real-time audio-thread `mobimux-pcm-playback` `AudioWorklet` in `voice-worklet.js`
+  with `latencyHint: "playback"`, sample-accurate continuous resampling across chunks, a 120 ms
+  initial jitter buffer, and automatic browser fallback); while
+  `handsfree.ts` and `voiceaudio.ts` stream 16 kHz mic PCM16 over mobimux's existing encrypted
+  WebSocket (`voice_start` / `voice_audio` / `voice_stop` / `voice_replay`,
+  with WebSocket buffer high-water shedding and dedicated reliable control messages), play 24 kHz
+  streaming PCM16 chunks (gain-boosted and C1 soft-limited in `models.py`) gaplessly within a
+  bounded playback-ahead window with instant `voice.interrupt_audio` cutoff, and fall back
+  automatically to browser speech if the daemon is offline or disconnects.   On Android Chrome, the hands-free panel adds a per-device **Speaker** / **Earpiece** toggle
+  (`mobimux.voice.route`, defaulting to `"speaker"`): `"speaker"` opens `getUserMedia` without
+  voice-communication effects so Android stays in normal media mode (loudspeaker) and gates
+  outbound mic frames through playback plus a brief acoustic tail, while `"earpiece"` enables
+  hardware AEC (`MODE_IN_COMMUNICATION`) for private receiver playback and full-duplex barge-in.
+  Switching routes closes the previous mic track and `AudioContext` before reopening the transport
+  so Android releases the audio mode cleanly without dropping the daemon WebSocket session; desktop
+  browsers omit the toggle and keep hardware AEC. While active/listening, the hands-free microphone
+  control switches to a stop icon. The companion daemon lives under `voice/` (`voice/mobimux_voice/` +
+  `voice/install-macos.sh`, self-contained under `~/.local/share/mobimux-voice/` with Silero VAD,
+  Nemotron 0.6B streaming STT, Qwen3-4B-Instruct concierge, and Kyutai Pocket-TTS on Apple
+  Silicon MLX; it enforces loopback `Host`, rejects browser `Origin` headers, validates bearer auth,
+  separates untrusted agent context from system instructions, deterministically grounds every
+  concierge action against the user's spoken words, serializes all MLX operations one frame/token/
+  chunk at a time on one dedicated GPU worker thread so Metal streams never cross threads while VAD
+  interleaves mid-generation, and disables HTTP access logs so idle health polls write nothing to
+  disk).
   A wake lock is held only while active and every timer/listener is removed when the chat closes.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
@@ -2040,10 +2078,14 @@ src/                 backend (see Modules)
   connectors/        connector contract (mod.rs), tmux.rs, and aside.rs (ephemeral JSONL asides)
 relay/               the relay: src/index.ts (Worker and Durable Object), wrangler.jsonc with no
                      account or domain in it, see RELAY.md
+voice/               optional local Apple Silicon MLX voice concierge companion daemon
+                     (`mobimux_voice/`, `tests/`, `install-macos.sh`, `README.md`)
 web/                 frontend (Vite)
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html
-  public/            manifest, icons, the transparent reindeer and witch pictures
+  public/            manifest, icons, the transparent reindeer and witch pictures, and
+                     voice-worklet.js (same-origin AudioWorklet for local voice capture and
+                     continuous real-time-thread PCM playback)
   src/               main.ts (router), conn.ts (the page's channel, outbox), noise.ts (Noise on
                      WebCrypto; noise.test.ts and noise.vector.json hold it to snow's bytes),
                      channel.ts (a channel over /ws, sealedFetch), keys.ts (device key, pin),
@@ -2058,7 +2100,8 @@ web/                 frontend (Vite)
                      notifydefaults.test.ts), passkey.ts, attach.ts (attachment upload), imagemeta.ts (image/GIF
                      recognition and canvas stripping, with imagemeta.test.ts), files.ts, pathcomplete.ts,
                      speech.ts (speech to text, with speech.test.ts), speak.ts (reading aloud), voiceinput.ts (voice
-                     matching and voiceinput.test.ts), handsfree.ts, handsfreechanges.ts (delayed
+                     matching and voiceinput.test.ts), voiceaudio.ts (Web Audio AEC mic capture and streaming PCM16
+                     playback, with voiceaudio.test.ts), handsfree.ts, handsfreechanges.ts (delayed
                      controller advances and its test), asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),

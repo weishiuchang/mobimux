@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 
 use tokio::sync::{Notify, watch};
@@ -104,6 +104,10 @@ pub struct App {
     pub idle_seq: AtomicU64,
     /// Pane keys whose terminal views should clear their local scrollback now.
     pub terminal_clears: tokio::sync::broadcast::Sender<String>,
+    /// Sequence numbers for prompts sent by the local voice concierge.
+    pub voice_seq: AtomicU64,
+    /// Optional loopback client to a local voice concierge daemon (`--voice-url`).
+    voice: OnceLock<Arc<crate::voice::VoiceClient>>,
     /// Passkeys and logins.
     pub auth: Arc<Auth>,
     /// Connections open now, and the last few that ended.
@@ -219,6 +223,8 @@ impl App {
             usage_limits: Mutex::new(crate::usage::Limits::open(&usage_file)),
             idle: Mutex::default(),
             idle_seq: AtomicU64::new(1),
+            voice_seq: AtomicU64::new(1),
+            voice: OnceLock::new(),
             terminal_clears,
             auth,
             devices,
@@ -283,6 +289,14 @@ impl App {
         *self.sessions.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(sessions);
         *self.panes.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(panes);
         *self.outside.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(outside);
+    }
+
+    pub fn set_voice(&self, client: Arc<crate::voice::VoiceClient>) {
+        let _ = self.voice.set(client);
+    }
+
+    pub fn voice(&self) -> Option<Arc<crate::voice::VoiceClient>> {
+        self.voice.get().cloned()
     }
 
     /// Publishes one newly created or updated connector session immediately without waiting for

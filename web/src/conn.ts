@@ -379,6 +379,11 @@ class Conn {
     void this.sock?.sendJson(m);
   }
 
+  /** Outgoing bytes currently queued on the WebSocket, for real-time audio backpressure. */
+  buffered(): number {
+    return this.sock?.buffered ?? 0;
+  }
+
   /** Opens a view (chat or terminal); it is re-opened after every reconnect. */
   open(view: object | null) {
     this.view = view;

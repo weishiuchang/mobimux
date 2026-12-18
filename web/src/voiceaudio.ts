@@ -1,0 +1,683 @@
+// Web Audio microphone capture (with OS echo cancellation, resampled to 16 kHz mono int16 PCM)
+// and low-latency streaming int16 PCM playback for mobimux's optional local voice concierge.
+
+const TARGET_IN_RATE = 16000;
+const CHUNK_SAMPLES = 1024; // 64 ms at 16 kHz
+const MAX_PLAYBACK_AHEAD_S = 12;
+const MAX_ACTIVE_SOURCES = 80;
+const MAX_INCOMING_B64_CHARS = 256 * 1024; // ~192 KiB raw (~4 s at 24 kHz int16)
+const MIN_SAMPLE_RATE = 8000;
+const MAX_SAMPLE_RATE = 96000;
+/** Acoustic echo tail after loudspeaker playback ends before reopening mic streaming on Android. */
+const HALF_DUPLEX_TAIL_S = 0.35;
+const ROUTE_STORAGE_KEY = "mobimux.voice.route";
+
+/** Android hands-free output route: loud media speaker (half-duplex) or private earpiece (AEC). */
+export type VoiceAudioRoute = "speaker" | "earpiece";
+
+/** Detects Android Chrome, where voice-communication getUserMedia routes audio to the earpiece. */
+export function isAndroidDevice(ua?: string): boolean {
+  const s = ua ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
+  return /\bAndroid\b/i.test(s);
+}
+
+/** Reads this device's saved Android audio route preference (defaults to `"speaker"`). */
+export function voiceAudioRoute(): VoiceAudioRoute {
+  try {
+    return localStorage.getItem(ROUTE_STORAGE_KEY) === "earpiece" ? "earpiece" : "speaker";
+  } catch {
+    return "speaker";
+  }
+}
+
+/** Saves this device's Android audio route preference. */
+export function setVoiceAudioRoute(route: VoiceAudioRoute): VoiceAudioRoute {
+  try {
+    localStorage.setItem(ROUTE_STORAGE_KEY, route);
+  } catch {
+    // ignore storage errors
+  }
+  return route;
+}
+
+/** Selects `getUserMedia` constraints and half-duplex gating for a platform and output route. */
+export function audioConstraintsForRoute(
+  android: boolean,
+  route: VoiceAudioRoute,
+): { constraints: MediaTrackConstraints; halfDuplex: boolean } {
+  // On Android Chrome, voice-communication effects put AudioManager into MODE_IN_COMMUNICATION
+  // (quiet top earpiece); disabling them keeps MODE_NORMAL (phone loudspeaker) with mic gating.
+  if (android && route === "speaker") {
+    return {
+      constraints: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        channelCount: 1,
+      },
+      halfDuplex: true,
+    };
+  }
+  return {
+    constraints: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    },
+    halfDuplex: false,
+  };
+}
+
+/** Whether outgoing mic PCM should be gated during loudspeaker playback without hardware AEC. */
+export function shouldGateMicForPlayback(
+  halfDuplex: boolean,
+  activeSources: number,
+  currentTime: number,
+  muteUntil: number,
+): boolean {
+  if (!halfDuplex) return false;
+  return activeSources > 0 || currentTime < muteUntil;
+}
+
+/** Validates whether an incoming audio chunk fits inside the bounded playback-ahead budget. */
+export function canSchedulePlayback(
+  activeCount: number,
+  currentTime: number,
+  nextPlayAt: number,
+  b64Len: number,
+  sampleRate: number,
+): boolean {
+  if (activeCount >= MAX_ACTIVE_SOURCES) return false;
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) return false;
+  if (b64Len <= 0 || b64Len > MAX_INCOMING_B64_CHARS) return false;
+  const approxBytes = Math.floor((b64Len * 3) / 4);
+  const approxDuration = approxBytes / 2 / sampleRate;
+  const startAt = Math.max(currentTime + 0.015, nextPlayAt);
+  return startAt + approxDuration - currentTime <= MAX_PLAYBACK_AHEAD_S;
+}
+
+/** Whether this browser can play Web Audio PCM streams (e.g. local Read aloud). */
+export function canPlayVoiceAudio(): boolean {
+  if (typeof window === "undefined") return false;
+  return "AudioContext" in window || "webkitAudioContext" in window;
+}
+
+/** Whether this browser can capture mic audio and play Web Audio PCM streams. */
+export function canStreamVoiceAudio(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return canPlayVoiceAudio() && Boolean(navigator.mediaDevices?.getUserMedia);
+}
+
+/** Downsamples mono float32 audio from `fromRate` to 16 kHz signed 16-bit PCM. */
+export function downsampleTo16kPcm16(input: Float32Array, fromRate: number): Int16Array {
+  if (!input.length) return new Int16Array(0);
+  if (fromRate <= 0 || fromRate === TARGET_IN_RATE) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) {
+      const s = Math.max(-1, Math.min(1, input[i]));
+      out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+    }
+    return out;
+  }
+  const ratio = fromRate / TARGET_IN_RATE;
+  const outLen = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    const a = input[idx] ?? 0;
+    const b = input[Math.min(idx + 1, input.length - 1)] ?? a;
+    const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
+    out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
+  }
+  return out;
+}
+
+/** Encodes raw bytes to base64 in bounded slices (avoids call-stack overflow on large buffers). */
+export function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+/** Decodes base64 little-endian signed 16-bit PCM into an `Int16Array`. */
+export function base64ToInt16(b64: string): Int16Array {
+  const bin = atob(b64);
+  const len = bin.length & ~1;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  const view = new DataView(bytes.buffer);
+  const out = new Int16Array(len / 2);
+  for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true);
+  return out;
+}
+
+function int16ToBase64(pcm: Int16Array): string {
+  const bytes = new Uint8Array(pcm.length * 2);
+  const view = new DataView(bytes.buffer);
+  for (let i = 0; i < pcm.length; i++) view.setInt16(i * 2, pcm[i], true);
+  return bytesToBase64(bytes);
+}
+
+function makeAudioContext(latencyHint: AudioContextLatencyCategory = "playback"): AudioContext {
+  const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  try {
+    return new Ctor({ latencyHint });
+  } catch {
+    return new Ctor();
+  }
+}
+
+const WORKLET_PATH = "/voice-worklet.js";
+
+/** Browser audio transport for one active local voice concierge session. */
+export class VoiceAudioTransport {
+  readonly route: VoiceAudioRoute;
+  readonly halfDuplex: boolean;
+  private readonly audioConstraints: MediaTrackConstraints;
+  private ctx: AudioContext | null = null;
+  private stream: MediaStream | null = null;
+  private source: MediaStreamAudioSourceNode | null = null;
+  private captureNode: AudioNode | null = null;
+  private playbackNode: AudioWorkletNode | null = null;
+  private muteGain: GainNode | null = null;
+  private activeSources = new Set<AudioBufferSourceNode>();
+  private workletPlaying = false;
+  private nextPlayAt = 0;
+  private playbackMuteUntil = 0;
+  private pending: Int16Array[] = [];
+  private pendingSamples = 0;
+  private closed = false;
+
+  constructor(route: VoiceAudioRoute = voiceAudioRoute()) {
+    this.route = route;
+    const cfg = audioConstraintsForRoute(isAndroidDevice(), route);
+    this.audioConstraints = cfg.constraints;
+    this.halfDuplex = cfg.halfDuplex;
+  }
+
+  /** Unlocks audio and begins streaming 16 kHz mic chunks to `onChunk`. */
+  async start(onChunk: (pcm16B64: string) => void): Promise<void> {
+    this.closed = false;
+    // Use "playback" latencyHint on Android Speaker mode so Android AAudio allocates a larger
+    // media output FIFO that stays glitch-free even after touch-boost CPU scaling drops.
+    const ctx = makeAudioContext(this.halfDuplex ? "playback" : "interactive");
+    this.ctx = ctx;
+    if (ctx.state === "suspended") await ctx.resume();
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: this.audioConstraints });
+    if (this.closed) {
+      for (const t of stream.getTracks()) t.stop();
+      return;
+    }
+    if (ctx.state === "suspended") await ctx.resume();
+    this.stream = stream;
+    const src = ctx.createMediaStreamSource(stream);
+    this.source = src;
+
+    const pushFloat = (samples: Float32Array) => {
+      if (this.closed) return;
+      const activeCount = this.activeSources.size + (this.workletPlaying ? 1 : 0);
+      if (shouldGateMicForPlayback(this.halfDuplex, activeCount, ctx.currentTime, this.playbackMuteUntil)) {
+        this.pending = [];
+        this.pendingSamples = 0;
+        return;
+      }
+      const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate);
+      if (!pcm.length) return;
+      this.pending.push(pcm);
+      this.pendingSamples += pcm.length;
+      if (this.pendingSamples < CHUNK_SAMPLES) return;
+      const merged = new Int16Array(this.pendingSamples);
+      let off = 0;
+      for (const p of this.pending) {
+        merged.set(p, off);
+        off += p.length;
+      }
+      this.pending = [];
+      this.pendingSamples = 0;
+      onChunk(int16ToBase64(merged));
+    };
+
+    let attachedWorklet = false;
+    if (ctx.audioWorklet) {
+      try {
+        // Load from same-origin `'self'` so strict `script-src 'self'` CSP allows it.
+        await ctx.audioWorklet.addModule(WORKLET_PATH);
+        if (this.closed) return;
+        const worklet = new AudioWorkletNode(ctx, "mobimux-pcm-capture");
+        worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+          if (ev.data instanceof Float32Array) pushFloat(ev.data);
+        };
+        const mute = ctx.createGain();
+        mute.gain.value = 0;
+        src.connect(worklet);
+        worklet.connect(mute);
+        mute.connect(ctx.destination);
+        this.captureNode = worklet;
+        this.muteGain = mute;
+
+        // Attach the continuous audio-thread playback processor from the same module.
+        const player = new AudioWorkletNode(ctx, "mobimux-pcm-playback", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        player.port.onmessage = (ev: MessageEvent<{ t?: string; playing?: boolean }>) => {
+          if (this.closed) return;
+          if (ev.data?.t === "state") {
+            const nowPlaying = Boolean(ev.data.playing);
+            if (!nowPlaying && this.workletPlaying && this.halfDuplex && this.ctx) {
+              this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+            }
+            this.workletPlaying = nowPlaying;
+          }
+        };
+        player.connect(ctx.destination);
+        this.playbackNode = player;
+        attachedWorklet = true;
+      } catch {
+        // Fall back cleanly to ScriptProcessorNode + AudioBufferSourceNode if AudioWorklet fails.
+      }
+    }
+    if (!attachedWorklet) {
+      if (this.closed) return;
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      proc.onaudioprocess = (ev) => pushFloat(ev.inputBuffer.getChannelData(0));
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      src.connect(proc);
+      proc.connect(mute);
+      mute.connect(ctx.destination);
+      this.captureNode = proc;
+      this.muteGain = mute;
+    }
+  }
+
+  /** Schedules one incoming 24 kHz int16 PCM chunk gaplessly for immediate playback. */
+  enqueuePcm16(pcm16B64: string, sampleRate: number) {
+    if (this.closed || !this.ctx) return;
+    const ctx = this.ctx;
+    if (ctx.state === "suspended") void ctx.resume();
+    if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) return;
+    if (pcm16B64.length <= 0 || pcm16B64.length > MAX_INCOMING_B64_CHARS) return;
+
+    if (this.playbackNode) {
+      const pcm = base64ToInt16(pcm16B64);
+      if (!pcm.length) return;
+      if (this.halfDuplex) {
+        const dur = pcm.length / sampleRate;
+        this.workletPlaying = true;
+        this.playbackMuteUntil = Math.max(this.playbackMuteUntil, ctx.currentTime + dur + HALF_DUPLEX_TAIL_S);
+        this.pending = [];
+        this.pendingSamples = 0;
+      }
+      this.playbackNode.port.postMessage({ t: "chunk", pcm, rate: sampleRate }, [pcm.buffer]);
+      return;
+    }
+
+    // Fallback when AudioWorklet is unavailable.
+    if (!canSchedulePlayback(this.activeSources.size, ctx.currentTime, this.nextPlayAt, pcm16B64.length, sampleRate)) {
+      return;
+    }
+    const pcm = base64ToInt16(pcm16B64);
+    if (!pcm.length) return;
+    const buf = ctx.createBuffer(1, pcm.length, sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+    const startAt = Math.max(ctx.currentTime + 0.015, this.nextPlayAt);
+    if (startAt + buf.duration - ctx.currentTime > MAX_PLAYBACK_AHEAD_S) return;
+    const node = ctx.createBufferSource();
+    node.buffer = buf;
+    node.connect(ctx.destination);
+    this.nextPlayAt = startAt + buf.duration;
+    if (this.halfDuplex) {
+      this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.nextPlayAt + HALF_DUPLEX_TAIL_S);
+      this.pending = [];
+      this.pendingSamples = 0;
+    }
+    this.activeSources.add(node);
+    node.onended = () => {
+      this.activeSources.delete(node);
+      node.disconnect();
+    };
+    node.start(startAt);
+  }
+
+  /** Flushes any short final utterance waiting in the worklet prebuffer. */
+  markUtteranceEnd() {
+    if (this.closed) return;
+    this.playbackNode?.port.postMessage({ t: "eos" });
+  }
+
+  /** Immediately cuts off all queued/playing audio (barge-in, Stop, lock, hide). */
+  interruptPlayback() {
+    this.playbackNode?.port.postMessage({ t: "clear" });
+    this.workletPlaying = false;
+    for (const node of this.activeSources) {
+      node.onended = null;
+      try {
+        node.stop();
+      } catch {
+        // already stopped
+      }
+      node.disconnect();
+    }
+    this.activeSources.clear();
+    this.nextPlayAt = 0;
+    this.playbackMuteUntil = 0;
+  }
+
+  /** Stops microphone capture, cuts playback, and releases every Web Audio resource. */
+  stop(): Promise<void> {
+    this.closed = true;
+    this.interruptPlayback();
+    this.pending = [];
+    this.pendingSamples = 0;
+    try {
+      this.captureNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.playbackNode?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.source?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.muteGain?.disconnect();
+    } catch {
+      // ignore
+    }
+    this.captureNode = null;
+    this.playbackNode = null;
+    this.source = null;
+    this.muteGain = null;
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) track.stop();
+      this.stream = null;
+    }
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx) {
+      return ctx.close().catch(() => {});
+    }
+    return Promise.resolve();
+  }
+}
+
+const MAX_READ_SCHEDULED_SOURCES = 6;
+const MAX_READ_QUEUE_SECONDS = 600;
+
+interface ReadChunk {
+  pcm: Int16Array;
+  sampleRate: number;
+  duration: number;
+}
+
+/** Playback-only streaming PCM16 player for per-reply Read aloud (never opens the microphone,
+ * so mobile browsers always play over the normal loudspeaker at full media volume). Prefers the
+ * continuous audio-thread AudioWorklet ring buffer with `"playback"` latencyHint to avoid mobile
+ * CPU-scaling underruns and AudioBufferSourceNode resampler seam clicks, with automatic fallback. */
+export class VoiceReadPlayer {
+  private ctx: AudioContext | null = null;
+  private playbackNode: AudioWorkletNode | null = null;
+  private workletMode: "init" | "loading" | "ready" | "fallback" = "init";
+  private readonly makeCtx: () => AudioContext;
+  private readonly onFinish: () => void;
+  private queue: ReadChunk[] = [];
+  private queuedSeconds = 0;
+  private activeSources = new Set<AudioBufferSourceNode>();
+  private nextPlayAt = 0;
+  private streamEnded = false;
+  private closed = false;
+  private _receivedAny = false;
+
+  constructor(onFinish: () => void, makeCtx: () => AudioContext = () => makeAudioContext("playback")) {
+    this.onFinish = onFinish;
+    this.makeCtx = makeCtx;
+  }
+
+  get receivedAny(): boolean {
+    return this._receivedAny;
+  }
+
+  /** Creates and resumes the AudioContext synchronously inside a user tap, and loads the worklet. */
+  unlock() {
+    if (this.closed) return;
+    if (!this.ctx || this.ctx.state === "closed") this.ctx = this.makeCtx();
+    if (this.ctx.state === "suspended") void this.ctx.resume().catch(() => {});
+    this.initWorklet();
+  }
+
+  private initWorklet() {
+    if (this.closed || this.workletMode !== "init" || !this.ctx) return;
+    const ctx = this.ctx;
+    if (!ctx.audioWorklet || typeof AudioWorkletNode === "undefined") {
+      this.workletMode = "fallback";
+      return;
+    }
+    this.workletMode = "loading";
+    void ctx.audioWorklet
+      .addModule(WORKLET_PATH)
+      .then(() => {
+        if (this.closed || this.ctx !== ctx) return;
+        const node = new AudioWorkletNode(ctx, "mobimux-pcm-playback", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        node.port.onmessage = (ev: MessageEvent<{ t?: string }>) => {
+          if (this.closed) return;
+          if (ev.data?.t === "ended") {
+            this.stop();
+            this.onFinish();
+          }
+        };
+        node.connect(ctx.destination);
+        this.playbackNode = node;
+        this.workletMode = "ready";
+        this.flushToWorklet();
+      })
+      .catch(() => {
+        if (this.closed) return;
+        this.workletMode = "fallback";
+        this.pumpFallback();
+        this.checkFallbackFinished();
+      });
+  }
+
+  private flushToWorklet() {
+    if (this.closed || !this.playbackNode) return;
+    while (this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      this.queuedSeconds = Math.max(0, this.queuedSeconds - next.duration);
+      this.playbackNode.port.postMessage({ t: "chunk", pcm: next.pcm, rate: next.sampleRate }, [next.pcm.buffer]);
+    }
+    if (this.streamEnded) {
+      this.playbackNode.port.postMessage({ t: "eos" });
+    }
+  }
+
+  /** Queues one incoming base64 int16 PCM chunk for continuous gapless playback. */
+  enqueue(pcm16B64: string, sampleRate: number) {
+    if (this.closed) return;
+    if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) return;
+    if (pcm16B64.length <= 0 || pcm16B64.length > MAX_INCOMING_B64_CHARS) return;
+    const pcm = base64ToInt16(pcm16B64);
+    if (!pcm.length) return;
+    const duration = pcm.length / sampleRate;
+    if (this.queuedSeconds + duration > MAX_READ_QUEUE_SECONDS) return;
+    this._receivedAny = true;
+    if (this.workletMode === "init") {
+      this.unlock();
+    }
+    if (this.workletMode === "ready" && this.playbackNode) {
+      if (this.ctx?.state === "suspended") void this.ctx.resume().catch(() => {});
+      this.playbackNode.port.postMessage({ t: "chunk", pcm, rate: sampleRate }, [pcm.buffer]);
+      return;
+    }
+    this.queue.push({ pcm, sampleRate, duration });
+    this.queuedSeconds += duration;
+    if (this.workletMode === "fallback") {
+      this.pumpFallback();
+    }
+  }
+
+  /** Marks that no more chunks will arrive; calls `onFinish` once all audio ends. */
+  markEnded() {
+    if (this.closed) return;
+    this.streamEnded = true;
+    if (this.workletMode === "ready" && this.playbackNode) {
+      this.playbackNode.port.postMessage({ t: "eos" });
+      return;
+    }
+    if (this.workletMode === "fallback") {
+      this.pumpFallback();
+      this.checkFallbackFinished();
+    } else if (this.workletMode === "init") {
+      this.stop();
+      this.onFinish();
+    }
+  }
+
+  private pumpFallback() {
+    if (this.closed || !this.queue.length) return;
+    if (!this.ctx || this.ctx.state === "closed") this.ctx = this.makeCtx();
+    const ctx = this.ctx;
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    while (this.activeSources.size < MAX_READ_SCHEDULED_SOURCES && this.queue.length > 0) {
+      const next = this.queue.shift()!;
+      this.queuedSeconds = Math.max(0, this.queuedSeconds - next.duration);
+      const buf = ctx.createBuffer(1, next.pcm.length, next.sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < next.pcm.length; i++) ch[i] = next.pcm[i] / 32768;
+      const startAt = Math.max(ctx.currentTime + 0.015, this.nextPlayAt);
+      const node = ctx.createBufferSource();
+      node.buffer = buf;
+      node.connect(ctx.destination);
+      this.nextPlayAt = startAt + buf.duration;
+      this.activeSources.add(node);
+      node.onended = () => {
+        this.activeSources.delete(node);
+        node.disconnect();
+        this.pumpFallback();
+        this.checkFallbackFinished();
+      };
+      node.start(startAt);
+    }
+  }
+
+  private checkFallbackFinished() {
+    if (this.closed || !this.streamEnded) return;
+    if (this.activeSources.size > 0 || this.queue.length > 0) return;
+    this.stop();
+    this.onFinish();
+  }
+
+  /** Stops playback immediately and releases Web Audio resources without calling `onFinish`. */
+  stop() {
+    this.closed = true;
+    this.queue = [];
+    this.queuedSeconds = 0;
+    if (this.playbackNode) {
+      try {
+        this.playbackNode.port.postMessage({ t: "clear" });
+        this.playbackNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.playbackNode = null;
+    }
+    for (const node of this.activeSources) {
+      node.onended = null;
+      try {
+        node.stop();
+      } catch {
+        // already stopped
+      }
+      node.disconnect();
+    }
+    this.activeSources.clear();
+    this.nextPlayAt = 0;
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
+  }
+}
+
+let previewCtx: AudioContext | null = null;
+let previewSource: AudioBufferSourceNode | null = null;
+let previewSeq = 0;
+
+/** Creates and resumes the preview AudioContext inside a user tap so async clips play on mobile. */
+export function unlockPreviewAudio() {
+  if (!previewCtx || previewCtx.state === "closed") previewCtx = makeAudioContext();
+  if (previewCtx.state === "suspended") void previewCtx.resume().catch(() => {});
+}
+
+/** Stops any playing Settings voice preview and releases its AudioContext. */
+export function stopPcm16Preview() {
+  previewSeq++;
+  if (previewSource) {
+    previewSource.onended = null;
+    try {
+      previewSource.stop();
+    } catch {
+      // ignore
+    }
+    previewSource.disconnect();
+    previewSource = null;
+  }
+  if (previewCtx) {
+    void previewCtx.close().catch(() => {});
+    previewCtx = null;
+  }
+}
+
+/** Plays a single short Settings preview clip, replacing any preview currently playing. */
+export async function playPcm16Preview(pcm16B64: string, sampleRate: number): Promise<void> {
+  if (!Number.isFinite(sampleRate) || sampleRate < MIN_SAMPLE_RATE || sampleRate > MAX_SAMPLE_RATE) return;
+  const pcm = base64ToInt16(pcm16B64);
+  if (!pcm.length) {
+    stopPcm16Preview();
+    return;
+  }
+  const mine = ++previewSeq;
+  if (previewSource) {
+    previewSource.onended = null;
+    try {
+      previewSource.stop();
+    } catch {
+      // ignore
+    }
+    previewSource.disconnect();
+    previewSource = null;
+  }
+  if (!previewCtx || previewCtx.state === "closed") previewCtx = makeAudioContext();
+  if (previewCtx.state === "suspended") await previewCtx.resume();
+  if (mine !== previewSeq || !previewCtx) return;
+  const buf = previewCtx.createBuffer(1, pcm.length, sampleRate);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const node = previewCtx.createBufferSource();
+  node.buffer = buf;
+  node.connect(previewCtx.destination);
+  previewSource = node;
+  node.onended = () => {
+    node.disconnect();
+    if (mine === previewSeq) stopPcm16Preview();
+  };
+  node.start();
+}

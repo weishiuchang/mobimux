@@ -18,6 +18,7 @@ import { currentTree } from "./tree";
 import { lockIcon, searchIcon, unlockIcon } from "./icons";
 import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
+import { playPcm16Preview, stopPcm16Preview, unlockPreviewAudio } from "./voiceaudio";
 import { settingsRow } from "./settingsrow";
 import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
 import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
@@ -706,7 +707,45 @@ export function settingsView(root: HTMLElement): () => void {
     );
   }
 
+  const formatVoiceName = (name: string) =>
+    name
+      .split(/[_\s-]+/)
+      .filter(Boolean)
+      .map((part) => part[0].toUpperCase() + part.slice(1))
+      .join(" ");
+
+  function activeLocalVoice(): string {
+    const tree = currentTree();
+    const info = tree?.voice;
+    if (!info?.ready || !info.voices.length) return "";
+    const saved = (tree?.settings.voice ?? "").trim().toLowerCase();
+    if (saved && info.voices.includes(saved)) return saved;
+    if (info.default_voice && info.voices.includes(info.default_voice)) return info.default_voice;
+    return info.voices[0];
+  }
+
   function showVoiceSettings() {
+    const tree = currentTree();
+    const voiceInfo = tree?.voice;
+    const localReady = Boolean(voiceInfo?.ready && voiceInfo.voices.length);
+    let chosenVoice = activeLocalVoice();
+    let voiceSelect: HTMLSelectElement | null = null;
+    if (localReady && voiceInfo) {
+      voiceSelect = h(
+        "select",
+        { "aria-label": "Local voice" },
+        ...voiceInfo.voices.map((v) =>
+          h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v)),
+        ),
+      ) as HTMLSelectElement;
+      voiceSelect.value = chosenVoice;
+      voiceSelect.addEventListener("change", () => {
+        chosenVoice = voiceSelect!.value;
+        conn.send({ t: "voice_set", voice: chosenVoice });
+        renderVoice();
+      });
+    }
+
     const speedValue = h("span", null, `${voiceRate().toFixed(1)}×`);
     const speed = h("input", { type: "range", min: "0.6", max: "1.6", step: "0.1", value: String(voiceRate()), "aria-label": "Speed" });
     speed.addEventListener("input", () => {
@@ -715,27 +754,85 @@ export function settingsView(root: HTMLElement): () => void {
       speedValue.textContent = `${value.toFixed(1)}×`;
       renderVoice();
     });
+
+    const testBtn = h("button", null, "Test voice") as HTMLButtonElement;
+    let testingLocal = false;
+    const resetTestBtn = () => {
+      testingLocal = false;
+      testBtn.disabled = false;
+      testBtn.textContent = "Test voice";
+    };
+    const offTestStatus = conn.onStatus((online) => {
+      if (!online && testingLocal) {
+        resetTestBtn();
+        toast("Connection lost during voice test", "error");
+      }
+    });
+    const offTest = conn.on((m: ServerMsg) => {
+      if (!testingLocal) return;
+      if (m.t === "voice.test_audio") {
+        resetTestBtn();
+        void playPcm16Preview(m.pcm16, m.sample_rate).catch((e) =>
+          toast(e instanceof Error ? e.message : "Could not play voice preview", "error"),
+        );
+      } else if (m.t === "voice.test_error") {
+        resetTestBtn();
+        toast(m.text, "error");
+      }
+    });
+    testBtn.addEventListener("click", () => {
+      if (localReady && chosenVoice) {
+        if (!conn.online) {
+          toast("Offline — cannot test local voice", "error");
+          return;
+        }
+        unlockPreviewAudio();
+        testingLocal = true;
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing…";
+        conn.send({ t: "voice_test", voice: chosenVoice });
+      } else {
+        speak("This is your hands-free voice. Pull request forty two is ready.", (problem) => problem && toast(problem, "error"));
+      }
+    });
+
+    const onHide = () => {
+      if (document.visibilityState !== "visible") stopPcm16Preview();
+    };
+    document.addEventListener("visibilitychange", onHide);
+    const offLockPreview = conn.onLocked(() => stopPcm16Preview());
+
     const close = openSheet(
       h("h2", null, "Hands-free voice"),
-      h("p", { class: "hint" }, "For this browser only. Also used by Read aloud. Voice comes from your device's text-to-speech settings."),
-      h("label", null, "Speed ", speedValue, speed),
-      h("div", { class: "sheet-actions" },
-        h(
-          "button",
-          {
-            onclick: () =>
-              speak("This is your hands-free voice. Pull request forty two is ready.", (problem) => problem && toast(problem, "error")),
-          },
-          "Test voice",
-        ),
-        h("button", { class: "primary", onclick: () => close() }, "Done"),
+      voiceSelect ? h("p", { class: "hint" }, "Global voice for your local hands-free concierge across every session.") : null,
+      voiceSelect ? h("label", null, "Voice", voiceSelect) : null,
+      voiceInfo && !voiceInfo.ready
+        ? h("p", { class: "hint" }, "Local voice service is offline — using browser speech.")
+        : null,
+      h(
+        "p",
+        { class: "hint" },
+        voiceSelect
+          ? "Browser speech speed (used for Read aloud and when local voice is unavailable)."
+          : "For this browser only. Also used by Read aloud. Voice comes from your device's text-to-speech settings.",
       ),
+      h("label", null, "Speed ", speedValue, speed),
+      h("div", { class: "sheet-actions" }, testBtn, h("button", { class: "primary", onclick: () => close() }, "Done")),
     );
-    void close.done.then(renderVoice);
+    void close.done.then(() => {
+      testingLocal = false;
+      offTest();
+      offTestStatus();
+      offLockPreview();
+      document.removeEventListener("visibilitychange", onHide);
+      stopPcm16Preview();
+      renderVoice();
+    });
   }
 
   function renderVoice() {
-    voicePopup.row.el.disabled = !canSpeak();
+    const localReady = Boolean(currentTree()?.voice?.ready && currentTree()?.voice?.voices.length);
+    voicePopup.row.el.disabled = !localReady && !canSpeak();
     voicePopup.update();
   }
 
@@ -747,12 +844,22 @@ export function settingsView(root: HTMLElement): () => void {
     chatGroup,
     "Hands-free voice",
     null,
-    () => (canSpeak() ? `Speed ${voiceRate().toFixed(1)}×` : "Not available in this browser"),
+    () => {
+      const local = activeLocalVoice();
+      if (local) return `Local · ${formatVoiceName(local)}`;
+      return canSpeak() ? `Speed ${voiceRate().toFixed(1)}×` : "Not available in this browser";
+    },
     showVoiceSettings,
-    () => [
-      { label: "Speed", text: `Hands-free voice Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
-      { label: "Test voice", text: "Hands-free voice Test voice Read aloud per browser only device text-to-speech" },
-    ],
+    () => {
+      const voices = currentTree()?.voice?.voices ?? [];
+      return [
+        ...(voices.length
+          ? [{ label: "Local voice", text: `Hands-free voice Local voice concierge speaker ${voices.join(" ")}` }]
+          : []),
+        { label: "Speed", text: `Hands-free voice Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
+        { label: "Test voice", text: "Hands-free voice Test voice Read aloud per browser only device text-to-speech" },
+      ];
+    },
   );
   const promptsPopup = mountPopup(chatGroup, "Saved prompts", promptsCard, () => {
     const tree = currentTree();
@@ -806,9 +913,9 @@ export function settingsView(root: HTMLElement): () => void {
     systemGroup,
     "Session recovery",
     null,
-    () => "Choose a snapshot and sessions to restore",
+    () => "Back up now or choose a snapshot to restore",
     openRecovery,
-    () => [{ label: "Session recovery", text: "Session recovery snapshots restore reboot crash Recover selected ordinary sessions Asides never restored Plain shells original folders Already running editable session name Cancel" }],
+    () => [{ label: "Session recovery", text: "Session recovery backup now save snapshot snapshots restore reboot crash Recover selected ordinary sessions Asides never restored Plain shells original folders Already running editable session name Cancel" }],
   );
   const lockPopup = mountPopup(systemGroup, "Passkey lock", lockCard, () => {
     const name = LOCK_RULES.find((item) => item.id === rule)?.name ?? rule;
@@ -831,6 +938,7 @@ export function settingsView(root: HTMLElement): () => void {
   applySearch();
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
+      renderVoice();
       renderPrompts();
       renderSuggest();
       renderStuck();
@@ -874,6 +982,7 @@ export function settingsView(root: HTMLElement): () => void {
   });
   return () => {
     stopped = true;
+    stopPcm16Preview();
     off();
     offSub();
     offZoomLock();

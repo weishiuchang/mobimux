@@ -1330,16 +1330,6 @@ export function treeView(root: HTMLElement): () => void {
     return git || followups ? h("span", { class: "status-marks" }, git, followups) : null;
   }
 
-  /** A session row's name, followed by when its session was created. */
-  function rowName(label: string, session: Session): HTMLElement {
-    return h(
-      "span",
-      { class: "row-name" },
-      h("span", { class: "row-title" }, label),
-      session.created ? timed("span", "row-created", "created", session.created) : null,
-    );
-  }
-
   function chips(session: Session): HTMLElement | null {
     return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l))) : null;
   }
@@ -1760,13 +1750,21 @@ export function treeView(root: HTMLElement): () => void {
     const tasksId = `${pane.key}:tasks`;
     const working = agent.state === "working";
     const model = modelLabel(agent);
+    const created = session.created ? timed("span", "row-created", "created", session.created) : null;
     const layout = sessionPanes(session);
     const children = layout.primary?.pane.key === pane.key ? layout.nested : [];
     const main = h(
       "a",
       { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
-      h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), rowName(label, session), stateTag(agent)),
-      model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
+      h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), h("span", { class: "row-title" }, label), stateTag(agent)),
+      model || created
+        ? h(
+            "div",
+            { class: "row-meta" },
+            model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
+            created,
+          )
+        : null,
       h(
         "div",
         { class: "row-bottom" },
@@ -1951,7 +1949,14 @@ export function treeView(root: HTMLElement): () => void {
     const row = h(
       "a",
       { class: `row other${session.pinned ? " pinned" : ""}`, href: `#/term/${pane.key}` },
-      h("div", { class: "row-top" }, pinMark(session), h("span", { class: "kind" }, pane.cmd), rowName(label, session)),
+      h(
+        "div",
+        { class: "row-top" },
+        pinMark(session),
+        h("span", { class: "kind" }, pane.cmd),
+        h("span", { class: "row-title" }, label),
+        session.created ? timed("span", "row-created", "created", session.created) : null,
+      ),
       h("div", { class: "row-bottom" }, h("div", { class: "row-cwd" }, shortPath(pane.cwd, home)), server ? h("span", { class: "row-label" }, `tmux: ${server}`) : null),
       chips(session),
     );

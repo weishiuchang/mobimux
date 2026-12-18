@@ -21,3 +21,6 @@ suggest/
 .env.*
 .DS_Store
 /web/.test-build/
+/voice/**/__pycache__/
+/voice/.pytest_cache/
+/voice/*.egg-info/

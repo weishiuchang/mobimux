@@ -39,6 +39,7 @@ mod tmux;
 mod uploads;
 mod usage;
 mod views;
+mod voice;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -94,6 +95,14 @@ struct Args {
     /// Do not listen on a port of mobimux's own: phones reach it only through --relay.
     #[arg(long, requires = "relay")]
     no_listen: bool,
+    /// Optional loopback URL of a local voice concierge daemon (e.g. `http://127.0.0.1:7878`).
+    /// When omitted, hands-free uses browser speech with zero local voice overhead.
+    #[arg(long, value_name = "URL")]
+    voice_url: Option<String>,
+    /// Optional path to a file holding the bearer token for `--voice-url` (also read from
+    /// `MOBIMUX_VOICE_TOKEN_FILE` when set).
+    #[arg(long, value_name = "PATH", requires = "voice_url")]
+    voice_token_file: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -271,6 +280,27 @@ async fn main() -> Result<()> {
         urls,
     ));
     tokio::spawn(auth::Auth::keep_saved(auth.clone()));
+    let voice_client = match &args.voice_url {
+        Some(url) => {
+            let token_path = args
+                .voice_token_file
+                .clone()
+                .or_else(|| std::env::var_os("MOBIMUX_VOICE_TOKEN_FILE").map(Into::into));
+            let token = match token_path {
+                Some(p) => Some(
+                    std::fs::read_to_string(&p)
+                        .with_context(|| {
+                            format!("could not read voice token file {}", p.display())
+                        })?
+                        .trim()
+                        .to_string(),
+                ),
+                None => None,
+            };
+            Some(std::sync::Arc::new(voice::VoiceClient::new(url, token)?))
+        }
+        None => None,
+    };
     let app = app::App::new(
         app::Net {
             allowed_hosts,
@@ -284,6 +314,10 @@ async fn main() -> Result<()> {
         auth.clone(),
         devices,
     );
+    if let Some(vc) = voice_client {
+        app.set_voice(vc.clone());
+        tokio::spawn(vc.poll_loop(app.clone()));
+    }
     tokio::spawn(bell::serve(app.clone(), state_dir));
     tokio::spawn(monitor::run(app.clone()));
     if let Some((r, key)) = relay {

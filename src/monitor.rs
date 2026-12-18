@@ -586,6 +586,9 @@ pub struct Tree {
     /// The project folder each label gives sessions when applied, by label.
     label_projects: std::collections::BTreeMap<String, String>,
     settings: Settings,
+    /// Local voice concierge status, present only when `--voice-url` is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice: Option<crate::voice::TreeVoice>,
     /// Recovery is offered when a recent snapshot survives an apparent host or tmux restart.
     recovery_offer: bool,
     /// Agents outside tmux, to read only, oldest first.
@@ -809,6 +812,7 @@ impl Tree {
             instructions: store.instructions(),
             label_projects: store.label_projects(),
             settings: store.settings(),
+            voice: None,
             recovery_offer: false,
             outside: Vec::new(),
             followups: Vec::new(),
@@ -1035,6 +1039,7 @@ fn build_tree(
         instructions: app.store.instructions(),
         label_projects: app.store.label_projects(),
         settings: app.store.settings(),
+        voice: app.voice().map(|v| v.tree_view()),
         recovery_offer: app
             .recovery
             .lock()
@@ -1536,6 +1541,8 @@ mod tests {
         let agent = pane.agent.as_ref().unwrap();
         assert_eq!(agent.kind, "claude");
         assert_eq!(agent.source, "transcript");
+        // Without --voice-url, `voice` is omitted from serialized Tree JSON.
+        assert!(serde_json::to_value(&tree).unwrap().get("voice").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
