@@ -580,8 +580,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Selected agent panes resume their verified conversations in their saved folders. Other panes
   reopen strictly as plain shells in those folders, without replaying anything that used to run
   in them. Recovery recreates all selected windows and splits and reapplies their layouts, session
-  names, labels, pins, archive marks and follow-up configuration. A name collision offers
-  `<name>-restored`, editable before recovery; a still-colliding name is refused. **Recover
+  names, labels, pins, archive marks and follow-up configuration. Each card shows its saved session
+  name (editable before recovery); if a chosen name already exists on that tmux server at recovery
+  time, mobimux automatically appends `-restored` (refusing if that name is also in use). **Recover
   selected** prompts for confirmation before creating or resuming any session.
 - Snapshots are recorded automatically at most once an hour and only when the tmux topology has
   changed from the previous snapshot (with a short settle window for the first snapshot or a layout

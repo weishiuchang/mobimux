@@ -235,8 +235,10 @@ the old one.
   recent, and an empty scan leaves the last useful snapshot intact. Kill only this private test
   server and invoke Settings → Session recovery or the home banner. Choosing a snapshot from the
   list shows its sessions without a date/time picker or redundant name header; asides do not
-  appear, reviewers start unchecked, live transcripts say Already running, and collisions offer an
-  editable `<name>-restored`. **Recover selected** prompts for confirmation before restoring.
+  appear, reviewers start unchecked, live transcripts say Already running, and cards show their
+  original saved session names without pre-appending `-restored` (colliding names automatically get
+  `-restored` on recovery, refusing if `-restored` is also in use). **Recover selected** prompts
+  for confirmation before restoring.
   Restore recreates every window/split and exact layout, applies
   labels/pins/archive/follow-up metadata, resumes verified agents in their original folders, and
   starts plain shells (never the old commands) in other panes. A transcript already live inside or

@@ -45,7 +45,7 @@ export function openRecovery() {
   const content = h("div", null, h("p", { class: "hint" }, "Loading snapshots…"));
   const close = openSheet(
     h("div", { class: "recovery-head" }, h("h2", null, "Session recovery"), backup),
-    h("p", { class: "hint" }, "Choose a snapshot. Asides are never restored; saved shells reopen as plain shells in their folders."),
+    h("p", { class: "hint" }, "Choose a snapshot. Colliding session names get -restored automatically. Asides are never restored; saved shells reopen as plain shells in their folders."),
     content,
   );
   const off = conn.on((m: ServerMsg) => {
@@ -151,7 +151,6 @@ export function openRecovery() {
 }
 
 function sessionRow(server: string, session: RecoverySession, live: Set<string>): HTMLElement {
-  const collision = currentTree()?.servers.some((s) => s.name === server && s.sessions.some((saved) => saved.name === session.name));
   const checkbox = h("input", {
     type: "checkbox",
     class: "recovery-check",
@@ -161,7 +160,7 @@ function sessionRow(server: string, session: RecoverySession, live: Set<string>)
   const name = h("input", {
     type: "text",
     class: "recovery-name",
-    value: collision ? `${session.name}-restored` : session.name,
+    value: session.name,
     "aria-label": `Session name for ${session.name}`,
   }) as HTMLInputElement;
   const metaParts: string[] = [];

@@ -1,6 +1,6 @@
 //! An hourly, topology-change journal of tmux sessions, and explicit recovery from a snapshot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -495,9 +495,14 @@ pub async fn recover(app: &Arc<App>, at: u64, choices: Vec<Choice>) -> Vec<Outco
             })
             .collect();
     };
+    let mut used_names: HashSet<(String, String)> = app
+        .panes()
+        .values()
+        .map(|rec| (rec.tmux_pane().server.name(), rec.info.name.clone()))
+        .collect();
     let mut outcomes = Vec::new();
     for choice in choices {
-        let result = recover_one(app, &snapshot, &choice).await;
+        let result = recover_one(app, &snapshot, &choice, &mut used_names).await;
         let (pane, terminal, error) = match result {
             Ok(pane) => {
                 let terminal = pane.as_ref().is_some_and(|pane| pane.terminal);
@@ -516,13 +521,37 @@ pub async fn recover(app: &Arc<App>, at: u64, choices: Vec<Choice>) -> Vec<Outco
     outcomes
 }
 
+fn resolve_recovery_name(raw: &str, in_use: impl Fn(&str) -> bool) -> Result<String> {
+    const SUFFIX: &str = "-restored";
+    let base = raw.trim();
+    if base.is_empty()
+        || base.chars().count() > 64
+        || base.chars().any(|c| c == ':' || c == '.' || c.is_control())
+    {
+        bail!("Choose a valid name for the restored session");
+    }
+    if !in_use(base) {
+        return Ok(base.to_string());
+    }
+    if base.ends_with(SUFFIX) {
+        bail!("That restored name is already in use");
+    }
+    let prefix: String = base.chars().take(64 - SUFFIX.len()).collect();
+    let candidate = format!("{prefix}{SUFFIX}");
+    if in_use(&candidate) {
+        bail!("That restored name is already in use");
+    }
+    Ok(candidate)
+}
+
 async fn recover_one(
     app: &Arc<App>,
     snapshot: &Snapshot,
     choice: &Choice,
+    used_names: &mut HashSet<(String, String)>,
 ) -> Result<Option<RecoveredPane>> {
     let mut resumes = RecoveryResumes::new(app);
-    let result = recover_one_inner(app, snapshot, choice, &mut resumes).await;
+    let result = recover_one_inner(app, snapshot, choice, &mut resumes, used_names).await;
     if result.is_ok() {
         resumes.keep();
     }
@@ -534,6 +563,7 @@ async fn recover_one_inner(
     snapshot: &Snapshot,
     choice: &Choice,
     resumes: &mut RecoveryResumes<'_>,
+    used_names: &mut HashSet<(String, String)>,
 ) -> Result<Option<RecoveredPane>> {
     let saved = snapshot
         .servers
@@ -551,23 +581,12 @@ async fn recover_one_inner(
     {
         bail!("That saved session name cannot be restored");
     }
-    let name = choice.new_name.trim();
-    if name.is_empty()
-        || name.chars().count() > 64
-        || name.chars().any(|c| c == ':' || c == '.' || c.is_control())
-    {
-        bail!("Choose a valid name for the restored session");
-    }
+    let name = resolve_recovery_name(&choice.new_name, |candidate| {
+        used_names.contains(&(choice.server.clone(), candidate.to_string()))
+    })?;
     let server = crate::tmux::Server {
         socket: crate::tmux::socket_dir(app.uid).join(&choice.server),
     };
-    if app
-        .panes()
-        .values()
-        .any(|rec| rec.tmux_pane().server.name() == choice.server && rec.info.name == name)
-    {
-        bail!("That restored name is already in use");
-    }
 
     let mut windows = Vec::new();
     let mut first_pane = None;
@@ -633,10 +652,11 @@ async fn recover_one_inner(
                 None => match target {
                     None => {
                         let new = server
-                            .new_owned_session(name, &saved_pane.cwd, &argv, &[])
+                            .new_owned_session(&name, &saved_pane.cwd, &argv, &[])
                             .await?;
+                        used_names.insert((choice.server.clone(), name.clone()));
                         target = Some(new.session.clone());
-                        apply_metadata(app, &server, &new.session, name, saved).await?;
+                        apply_metadata(app, &server, &new.session, &name, saved).await?;
                         new.pane
                     }
                     Some(ref session) => {
@@ -926,5 +946,32 @@ mod tests {
         assert_eq!(reloaded.snapshots().len(), 2);
         assert_eq!(reloaded.snapshots()[1].servers[0].sessions[0].name, "bravo");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn recovery_name_auto_appends_restored_only_on_collision() {
+        let mut live = HashSet::from([
+            "alpha".to_string(),
+            "gamma".to_string(),
+            "gamma-restored".to_string(),
+        ]);
+        assert_eq!(
+            resolve_recovery_name("beta", |n| live.contains(n)).unwrap(),
+            "beta"
+        );
+        assert_eq!(
+            resolve_recovery_name("alpha", |n| live.contains(n)).unwrap(),
+            "alpha-restored"
+        );
+        assert!(resolve_recovery_name("gamma", |n| live.contains(n)).is_err());
+        assert!(resolve_recovery_name("gamma-restored", |n| live.contains(n)).is_err());
+        assert!(resolve_recovery_name("bad:name", |n| live.contains(n)).is_err());
+
+        // A 64-char colliding name truncates the base cleanly to stay within 64 chars.
+        let long = "a".repeat(64);
+        live.insert(long.clone());
+        let resolved = resolve_recovery_name(&long, |n| live.contains(n)).unwrap();
+        assert_eq!(resolved.chars().count(), 64);
+        assert!(resolved.ends_with("-restored"));
     }
 }
