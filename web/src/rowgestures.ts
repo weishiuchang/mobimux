@@ -8,7 +8,7 @@ import { gearIcon, tagIcon } from "./icons";
 export interface RowAction {
   label: string;
   icon: Node;
-  /** Styles the button: `new`, `pin`, `rename` or `end`. */
+  /** Styles the button: `new`, `rename`, `free` or `end`. */
   kind: string;
   /** With this set, the first tap only arms the button, showing this label; the second runs it. */
   confirm?: string;

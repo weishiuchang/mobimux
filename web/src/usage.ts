@@ -3,6 +3,7 @@
 
 import { conn } from "./conn";
 import { duration, h } from "./dom";
+import { modelLabel } from "./modelsearch";
 import { openSheet } from "./sheet";
 import type { ChatMeta, Tokens, TurnUsage, Usage } from "./types";
 
@@ -83,13 +84,35 @@ function room(u: Usage, t: TurnUsage | null): string | null {
   return n >= 100 ? "Room for 100+ more turns like the last." : `Room for about ${n} more turn${n === 1 ? "" : "s"} like the last.`;
 }
 
+export interface UsageActions {
+  /** Sends the agent's compact command; omitted for read-only conversations. */
+  compact?: () => void;
+  /** Opens the running session's model picker; omitted when the session cannot change model. */
+  changeModel?: (onChosen: (model: string) => void) => void;
+}
+
 /** The Context and tokens sheet: how full the context is, the turn under way and the latest
  * finished one, and the whole session's time, requests, tokens and cost. `m` is the chat's meta.
- * `onCompact` sends the agent's compact command; omitted for read-only conversations. Returns
- * an update for the open sheet: false once it has been closed. */
-export function showUsage(u: Usage, m: ChatMeta | null, onCompact?: () => void) {
+ * `actions` supplies Compact and the model picker button; omitted for read-only conversations.
+ * Returns an update for the open sheet: false once it has been closed. */
+export function showUsage(u: Usage, m: ChatMeta | null, actions?: UsageActions) {
   let close: () => Promise<void> = () => Promise.resolve();
+  let latestU = u;
+  let latestM = m;
+  const liveModel = (u: Usage, m: ChatMeta | null) =>
+    modelLabel(m?.agent) ||
+    (u.model ? modelLabel({ kind: "", model: u.model, provider: u.provider ?? null }) : "");
+  let lastLive = liveModel(u, m);
+  let chosenModel: string | null = null;
+  let upTimer: number | null = null;
+  const clearTick = () => {
+    if (upTimer !== null) {
+      clearInterval(upTimer);
+      upTimer = null;
+    }
+  };
   const content = (u: Usage, m: ChatMeta | null) => {
+    clearTick();
     const share = fullness(u);
     const t = u.total;
     const working = m?.state !== "idle";
@@ -110,28 +133,52 @@ export function showUsage(u: Usage, m: ChatMeta | null, onCompact?: () => void) 
     const each = (x: string) => (u.turns > 1 ? `about ${x} a turn` : null);
     // Up counts on while the sheet is open.
     if (up && created !== null) {
-      const tick = window.setInterval(() => {
-        if (!up.isConnected) return clearInterval(tick);
+      upTimer = window.setInterval(() => {
+        if (!up.isConnected) return clearTick();
         up.textContent = upFor(created);
       }, 1000);
     }
+    const canModel = Boolean(actions?.changeModel && m?.agent && m.caps?.model !== false);
+    const modelText = chosenModel || liveModel(u, m) || "Model";
+    const titleActions = [
+      actions?.compact
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "usage-compact",
+              title: "Send /compact to the agent",
+              onclick: () => void close().then(actions.compact),
+            },
+            "Compact",
+          )
+        : null,
+      canModel
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "usage-model",
+              title: `Change model (${modelText})`,
+              "aria-haspopup": "dialog",
+              onclick: () => {
+                actions?.changeModel?.((chosen) => {
+                  chosenModel = chosen;
+                  renderBody();
+                });
+              },
+            },
+            h("span", { class: "usage-model-text" }, modelText),
+            h("span", { class: "model-picker-chevron", "aria-hidden": "true" }, "▾"),
+          )
+        : null,
+    ].filter((n): n is HTMLButtonElement => n !== null);
     return [
       h(
         "div",
         { class: "usage-title" },
         h("h2", null, "Context and tokens"),
-        onCompact
-          ? h(
-              "button",
-              {
-                type: "button",
-                class: "usage-compact",
-                title: "Send /compact to the agent",
-                onclick: () => void close().then(onCompact),
-              },
-              "Compact",
-            )
-          : null,
+        titleActions.length ? h("div", { class: "usage-actions" }, ...titleActions) : null,
       ),
       h(
         "div",
@@ -171,15 +218,25 @@ export function showUsage(u: Usage, m: ChatMeta | null, onCompact?: () => void) 
     ];
   };
   const body = h("div", { class: "usage-body" }, ...content(u, m));
-  close = openSheet(body);
+  const renderBody = () => {
+    if (!body.isConnected) return false;
+    const open = body.querySelector("details")?.open ?? false;
+    body.replaceChildren(...content(latestU, latestM).filter((n): n is HTMLElement => n !== null));
+    const details = body.querySelector<HTMLDetailsElement>("details");
+    if (details) details.open = open;
+    return true;
+  };
+  const opened = openSheet(body);
+  close = opened;
+  void opened.done.then(clearTick);
   return {
     update(u: Usage, m: ChatMeta | null): boolean {
-      if (!body.isConnected) return false;
-      const open = body.querySelector("details")?.open ?? false;
-      body.replaceChildren(...content(u, m).filter((n): n is HTMLElement => n !== null));
-      const details = body.querySelector<HTMLDetailsElement>("details");
-      if (details) details.open = open;
-      return true;
+      const nextLive = liveModel(u, m);
+      if (nextLive && nextLive !== lastLive) chosenModel = null;
+      lastLive = nextLive;
+      latestU = u;
+      latestM = m;
+      return renderBody();
     },
   };
 }

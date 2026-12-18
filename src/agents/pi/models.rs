@@ -15,6 +15,8 @@ use crate::agents::kit::str_field;
 
 /// How long the model list is kept before pi is asked again.
 const KEEP: Duration = Duration::from_secs(10 * 60);
+/// Upper bound on cached per-folder model catalogs.
+const MAX_FOLDERS: usize = 64;
 
 /// A model's context window from pi's own catalog of models (`~/.pi/agent/models-store.json`).
 /// Read only when the model changes.
@@ -41,11 +43,13 @@ impl Catalog {
     /// The models `pi --list-models` shows in `dir`, the user's pi as they run it (their
     /// extensions included). Empty when pi cannot list them.
     pub async fn list(&self, dir: &Path) -> Vec<String> {
-        let mut found = self.found.lock().await;
-        if let Some((at, models)) = found.get(dir)
-            && at.elapsed() < KEEP
         {
-            return models.clone();
+            let found = self.found.lock().await;
+            if let Some((at, models)) = found.get(dir)
+                && at.elapsed() < KEEP
+            {
+                return models.clone();
+            }
         }
         let started = Instant::now();
         let models = super::providers::pi(&["--list-models"], dir)
@@ -58,7 +62,19 @@ impl Catalog {
             "pi's models for a folder"
         );
         if !models.is_empty() {
-            found.insert(dir.to_path_buf(), (Instant::now(), models.clone()));
+            let mut found = self.found.lock().await;
+            let now = Instant::now();
+            found.retain(|_, (at, _)| now.saturating_duration_since(*at) < KEEP);
+            if !found.contains_key(dir)
+                && found.len() >= MAX_FOLDERS
+                && let Some(oldest) = found
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                found.remove(&oldest);
+            }
+            found.insert(dir.to_path_buf(), (now, models.clone()));
         }
         models
     }

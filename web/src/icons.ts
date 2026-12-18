@@ -118,13 +118,6 @@ export const reviewIcon = () =>
       evenodd: true,
     },
   ]);
-/** A chip: the model an agent is using. */
-export const modelIcon = () =>
-  icon([
-    "M7 7h10v10H7z",
-    "M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3",
-    "M10 10h4v4h-4z",
-  ]);
 
 /** A solid sparkle and a small plus: AI remediation. */
 export const sparkleIcon = () =>

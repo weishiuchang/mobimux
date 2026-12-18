@@ -277,8 +277,6 @@ body.moving-screen .swipe[data-drop-pane] { outline: 2px dashed var(--accent); o
 .swipe-act.rename { background: #5d6578; color: #fff; }
 .swipe-act.free { background: #3f6f8e; color: #fff; }
 .swipe-act.new { background: var(--ok); color: var(--on-ok); }
-.swipe-act.pin { background: #8a6d3b; color: #fff; }
-.swipe-act.model { background: #3f6f8e; color: #fff; }
 .swipe-act.end { background: var(--bad); color: var(--on-bad); }
 .swipe-act.armed { font-weight: 700; filter: brightness(1.25); }
 .row-actions-item.armed { background: var(--bad); color: var(--on-bad); }
@@ -1204,9 +1202,16 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .ctx-btn.bad .ctx-fill, .usage-context.bad .ctx-fill { background: var(--bad); }
 .ctx-btn.bad { border-color: var(--bad); }
 .usage-body { display: flex; flex-direction: column; gap: 12px; }
-.usage-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.usage-title { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .usage-title h2 { flex: 1; min-width: 0; }
+.usage-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; min-width: 0; max-width: 60%; }
 .usage-compact { flex: none; padding: 6px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit; cursor: pointer; }
+.usage-model {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0;
+  padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--panel2); color: var(--text); font: inherit; font-size: 0.875rem; cursor: pointer;
+}
+.usage-model-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .usage-context { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 4px; }
 .usage-context .ctx-bar { height: 10px; border-radius: 5px; }
 /* The share in large type, and beside it what it is of. */

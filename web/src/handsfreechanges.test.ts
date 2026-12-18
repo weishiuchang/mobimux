@@ -2,26 +2,36 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HandsFreeChanges, ListenRearm } from "./handsfreechanges.ts";
 
-test("consecutive asking dialogs each advance the hands-free controller", () => {
+test("consecutive asking dialogs each advance immediately without waiting on a timer", () => {
   let question = "First question?";
   const spoken: string[] = [];
-  const pending: Array<() => void> = [];
+  const pending: Array<{ cb: () => void; delay: number }> = [];
   const changes = new HandsFreeChanges(
     (read) => {
       if (read) spoken.push(question);
     },
-    (callback) => {
-      pending.push(callback);
+    (callback, delay) => {
+      pending.push({ cb: callback, delay });
       return pending.length;
     },
     () => {},
   );
   changes.changed("asking");
-  pending.pop()!();
+  assert.equal(pending.length, 0);
   question = "Second question?";
   changes.changed("asking");
-  pending.pop()!();
+  assert.equal(pending.length, 0);
   assert.deepEqual(spoken, ["First question?", "Second question?"]);
+
+  // Idle with immediate advances at once; idle without immediate uses the brief 250 ms fallback.
+  changes.changed("idle", { immediate: true });
+  assert.equal(pending.length, 0);
+  assert.equal(spoken.length, 3);
+  changes.changed("idle");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].delay, 250);
+  pending.pop()!.cb();
+  assert.equal(spoken.length, 4);
   changes.clear();
 });
 

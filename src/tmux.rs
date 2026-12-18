@@ -508,7 +508,8 @@ impl Server {
             .map(drop)
     }
 
-    /// Adds a detached window running `argv`, returning its pane id.
+    /// Adds a detached window running `argv`, returning its pane id. When `name` is empty, tmux
+    /// names the window automatically from what runs in it.
     pub async fn new_window(
         &self,
         session: &str,
@@ -516,21 +517,13 @@ impl Server {
         dir: &Path,
         argv: &[String],
     ) -> Result<String> {
+        let target = format!("{session}:");
         let dir = dir.to_string_lossy();
-        let mut args = vec![
-            "new-window",
-            "-d",
-            "-P",
-            "-F",
-            "#{pane_id}",
-            "-t",
-            session,
-            "-n",
-            name,
-            "-c",
-            &dir,
-            "--",
-        ];
+        let mut args = vec!["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &target];
+        if !name.is_empty() {
+            args.extend(["-n", name]);
+        }
+        args.extend(["-c", &dir, "--"]);
         args.extend(argv.iter().map(String::as_str));
         let out = self.run(&args).await?;
         Ok(out.trim().to_string())
@@ -658,6 +651,24 @@ impl Server {
     pub async fn kill_session(&self, session_id: &str) -> Result<()> {
         let result = self.run(&["kill-session", "-t", session_id]).await;
         if result.is_ok() || self.run(&["has-session", "-t", session_id]).await.is_err() {
+            return Ok(());
+        }
+        result.map(drop)
+    }
+
+    /// Ends one pane (and its window if it was the last pane in it). Already being gone is
+    /// success, matching `kill_session`.
+    pub async fn kill_pane(&self, pane_id: &str) -> Result<()> {
+        let result = self.run(&["kill-pane", "-t", pane_id]).await;
+        // tmux exits 0 with empty output from `display-message -p -t <gone> #{pane_id}`, so
+        // compare the printed id rather than checking only the exit status.
+        if result.is_ok()
+            || !matches!(
+                self.run(&["display-message", "-p", "-t", pane_id, "#{pane_id}"])
+                    .await,
+                Ok(ref out) if out.trim() == pane_id
+            )
+        {
             return Ok(());
         }
         result.map(drop)

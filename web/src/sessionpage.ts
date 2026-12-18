@@ -16,6 +16,7 @@ import {
 import { confirmSheet, openSheet } from "./sheet";
 import { archiveIcon, clearIcon, fileIcon, laptopIcon, pencilIcon, powerIcon, reloadIcon, searchIcon, shareIcon } from "./icons";
 import { continueOnComputer, currentTree, renameSession, sessionOf } from "./tree";
+import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { openIdle } from "./idle";
 import { effectiveIdle } from "./idleconfig";
 import { openFollowups, sessionFollowupSummary } from "./followups";
@@ -266,7 +267,20 @@ export function sessionPage(chat: SessionChat) {
           )
         : null,
       busy && commands?.clear ? h("p", { class: "hint" }, "Clear waits until the agent is idle.") : null,
-      m?.owned && !chat.readOnly ? item(powerIcon(), m.aside ? "End aside" : "End session", () => chat.endSession(), "danger") : null,
+      m?.owned && !chat.readOnly
+        ? item(
+            powerIcon(),
+            m.aside
+              ? "End aside"
+              : (() => {
+                  const s = sessionOf(chat.pane);
+                  const p = s ? sessionPanes(s).all.find((x) => x.pane.key === chat.pane)?.pane : null;
+                  return !s || endsWholeSession(s, p) ? "End session" : "End agent";
+                })(),
+            () => chat.endSession(),
+            "danger",
+          )
+        : null,
     ].filter((x) => x !== null);
     fill(actionsCard, h("h2", null, "Actions"), h("div", { class: "menu actions" }, ...items));
   }

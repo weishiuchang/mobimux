@@ -7,9 +7,9 @@
 import { conn } from "./conn";
 import { dialogView } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, modelIcon, pencilIcon, pinIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
-import { changeAgentModel, modelLabel } from "./modelaction";
+import { modelLabel } from "./modelsearch";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
 import { notifyBell } from "./notifications";
@@ -26,7 +26,15 @@ import {
   renameSessionFollowups,
   syncSessionFollowups,
 } from "./sessionstate";
-import { freeableShell, movableScreen, sessionPanes } from "./sessionpanes";
+import {
+  endsWholeSession,
+  endTargetsForSession,
+  freeableShell,
+  movableScreen,
+  nestShellTarget,
+  sessionPanes,
+  startReqFromPane,
+} from "./sessionpanes";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
 import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, PastSession, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
@@ -210,14 +218,26 @@ export function rememberModel(agent: string, model: string) {
 /** What to start: a template without its name. */
 type StartReq = Omit<Template, "name">;
 
-/** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. */
-function start(s: StartReq) {
-  localStorage.setItem(LAST_START_KEY, JSON.stringify({ agent: s.agent, dir: s.dir }));
+/** Starts an agent (or a shell) in a folder, and remembers where for the empty home page. When
+ * `inPane` is set with `agent === "shell"`, adds a new shell window inside that pane's session. */
+function start(s: StartReq, inPane?: string) {
+  if (!inPane) {
+    localStorage.setItem(LAST_START_KEY, JSON.stringify({ agent: s.agent, dir: s.dir }));
+  }
   if (s.agent !== "shell") {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
   }
-  conn.send({ t: "create", agent: s.agent, dir: s.dir, name: s.session, labels: s.labels, prompt: s.prompt, model: s.model ?? "" });
+  conn.send({
+    t: "create",
+    agent: s.agent,
+    dir: s.dir,
+    name: s.session,
+    labels: s.labels,
+    prompt: s.prompt,
+    model: s.model ?? "",
+    ...(inPane ? { in_pane: inPane } : {}),
+  });
 }
 
 /** Starts an agent in a folder, with nothing else. */
@@ -755,11 +775,12 @@ export function treeView(root: HTMLElement): () => void {
     }
     if (on) {
       const c = chosen();
+      const endTargets = selectedEndTargets();
       selCount.textContent = String(c.length);
       selCount.setAttribute("aria-label", `${c.length} selected`);
       pinAct.text.textContent = c.every((x) => x.session.pinned) ? "Unpin" : "Pin";
       followUpAct.el.hidden = !c.every((x) => x.pane.caps?.followups !== false);
-      endAct.el.hidden = !c.every((x) => x.pane.caps?.close !== false);
+      endAct.el.hidden = !endTargets.length || !endTargets.every((x) => x.pane.caps?.close !== false);
       if (endAct.el.hidden) endAct.disarm();
     }
   }
@@ -777,6 +798,19 @@ export function treeView(root: HTMLElement): () => void {
     return [...out.values()];
   }
 
+  /** Panes to close when ending the selection: whole-session rows once, else each selected nested
+   * or multi-pane shell row on its own. */
+  function selectedEndTargets(): { pane: Pane; session: Session }[] {
+    if (!selected?.size) return [];
+    const out: { pane: Pane; session: Session }[] = [];
+    for (const server of latest?.servers ?? []) {
+      for (const session of server.sessions) {
+        for (const pane of endTargetsForSession(session, selected)) out.push({ pane, session });
+      }
+    }
+    return out;
+  }
+
   function labelSelected() {
     endAct.disarm();
     const targets = chosen().map((c) => ({ pane: c.pane.key, session: c.session }));
@@ -784,7 +818,7 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   function endSelected() {
-    endSessions(chosen(), () => void endSelect());
+    endSessions(selectedEndTargets(), () => void endSelect());
   }
 
   /** Pins or archives the selected sessions, or, when all already are, takes it away. */
@@ -1221,7 +1255,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe an agent left for Model or End, right for Follow-up or Rename. Hold one to select several."),
+        h("p", null, "Swipe a session left for New or End, right for Follow-up or Rename. Hold one to select several."),
         h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
@@ -1235,7 +1269,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe an agent left for Model or End, right for Follow-up or Rename. Hold one to select several",
+        "Swipe a session left for New or End, right for Follow-up or Rename. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -1378,7 +1412,14 @@ export function treeView(root: HTMLElement): () => void {
         ? [{ label: "Continue on the computer", run: () => continueOnComputer(pane.key) }]
         : []),
       ...(caps?.close !== false
-        ? [{ label: "End session", danger: true, confirm: "Confirm", run: () => endSessions([{ pane, session }]) }]
+        ? [
+            {
+              label: endsWholeSession(session, pane) ? "End session" : pane.agent ? "End agent" : "End shell",
+              danger: true,
+              confirm: "Confirm",
+              run: () => endSessions([{ pane, session }]),
+            },
+          ]
         : []),
     ]);
   }
@@ -1404,31 +1445,49 @@ export function treeView(root: HTMLElement): () => void {
     toast("Ending process");
   }
 
-  /** Ends a session's nested agents and child processes, leaving the session itself and its own
-   * agent running. The caller's button has already armed its confirmation. */
+  /** Ends the nested agents and child processes scoped to `pane` (whole session for a primary or
+   * sole pane; only that pane for a nested pane), leaving the pane and its agent running. The
+   * caller's button has already armed its confirmation. */
   function endSubprocesses(pane: Pane) {
     conn.send({ t: "end_subprocesses", pane: pane.key });
     toast("Ending subprocesses");
   }
 
-  /** A session's row with its gestures: swipe left for end actions, right for follow-up/rename,
-   * Free for a nested shell, hold to select it, drag onto a label or a movable screen onto an
-   * agent. Reviewers have no right-side actions. */
+  /** Opens the start sheet pre-populated with this row's session settings: its agent (or shell),
+   * model, project path and labels. Starting a shell from an agent session or a pane inside it
+   * nests the new shell window inside that same session. */
+  function startLike(pane: Pane, session: Session) {
+    const req = startReqFromPane(pane, session);
+    if (req.agent !== "shell" && !latest?.agents.includes(req.agent)) {
+      return toast(`mobimux cannot start ${req.agent}`, "error");
+    }
+    openNew(
+      undefined,
+      req,
+      pane.agent ? pane.key : undefined,
+      nestShellTarget(session, pane) ?? undefined,
+    );
+  }
+
+  /** A session's row with its gestures: swipe left for New and end actions, right for
+   * follow-up/rename (or Free for a nested shell), hold to select it, drag onto a label or a
+   * movable screen onto an agent. Reviewers have no right-side actions. */
   function gestures(row: HTMLElement, pane: Pane, session: Session): HTMLElement {
+    const whole = endsWholeSession(session, pane);
     const agents = reviewersOf(session, pane).length;
     const nestedShell = freeableShell(session, pane);
-    const subprocesses = session.windows
-      .flatMap((w) => w.panes)
-      .reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0);
+    const subprocesses = whole
+      ? session.windows.flatMap((w) => w.panes).reduce((n, p) => n + (p.subprocesses?.length ?? 0), 0)
+      : (pane.subprocesses?.length ?? 0);
     const caps = pane.caps;
     const actions = [
-      ...(pane.agent && caps?.model !== false
+      ...(caps?.start !== false && !session.aside && !session.reviewer
         ? [
             {
-              label: "Model",
-              icon: modelIcon(),
-              kind: "model",
-              run: () => changeAgentModel(pane.key, pane.agent!),
+              label: "New",
+              icon: plusIcon(),
+              kind: "new",
+              run: () => startLike(pane, session),
             },
           ]
         : []),
@@ -1934,8 +1993,14 @@ export function treeView(root: HTMLElement): () => void {
   /** The start sheet: the templates to start with one tap, then a form for the agent, folder,
    * session name, labels and first prompt, which can be saved as a template. The form is filled in
    * from `template` (to change it), else from `fill` (a row's New), else with what this device
-   * started last. */
-  function openNew(template?: Template, fill?: StartReq) {
+   * started last. When `nestIn` is set and the chosen kind is a shell, the shell opens as a new
+   * window nested inside that session instead of a top-level session. */
+  function openNew(
+    template?: Template,
+    fill?: StartReq,
+    fillPane?: string,
+    nestIn?: { pane: string; session: string },
+  ) {
     const t = latest;
     if (!t) return;
     const from: StartReq | undefined = template ?? fill;
@@ -1958,21 +2023,26 @@ export function treeView(root: HTMLElement): () => void {
               .map((f) => `${bare(f)}/`),
         },
       },
-      () => {},
+      () => refreshFolderModels(),
     );
     const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+    const nameRow = h("label", null, "Session name", clearable(name));
     // Labels: a template's, else the label the home page shows.
     const shownLabel = chosenLabel(t.labels);
     const picked = new Set(from ? from.labels : shownLabel !== null && shownLabel !== UNLABELLED ? [shownLabel] : []);
     const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showInstructions() });
     const labelChips = h("div", { class: "start-labels" });
+    const labelField = h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, clearable(newLabel));
     const instructionsNote = h("p", { class: "hint" });
+    const nestNote = h("p", { class: "hint", hidden: true });
     const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
     const promptCompletion = pathCompletion(prompt, { rooted: true }, () => {});
     const promptRow = h("label", null, "First prompt", clearable(prompt));
     promptRow.append(promptCompletion.box);
+    const heading = h("h2", null, template ? `Template: ${template.name}` : "Start an agent");
     const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
     const isShell = () => agentSel.value === "shell";
+    const nestingShell = () => Boolean(nestIn && isShell());
     // The model depends on the agent: each harness offers its own, and the last one chosen for it.
     let modelTouched = false;
     const models = modelSelect(() => (modelTouched = true));
@@ -1980,31 +2050,60 @@ export function treeView(root: HTMLElement): () => void {
     let modelReq = 0;
     let modelWanted = "";
     let modelsReady = false;
+    let modelDir = "";
+    let saveBtn: HTMLButtonElement | null = null;
     function showInstructions() {
-      const told = isShell() ? "" : instructionsOf(labels());
+      const shell = isShell();
+      const nesting = nestingShell();
+      const told = shell ? "" : instructionsOf(labels());
       instructionsNote.hidden = !told;
       instructionsNote.textContent = told ? `The agent is also given its labels' instructions: ${told}` : "";
-      promptRow.hidden = isShell();
-      modelRow.hidden = isShell();
+      nestNote.hidden = !nesting;
+      nestNote.textContent = nesting && nestIn ? `Starts as a new window nested under ${nestIn.session}.` : "";
+      heading.textContent = template ? `Template: ${template.name}` : nesting ? "Start a shell" : "Start an agent";
+      nameRow.hidden = nesting;
+      labelField.hidden = nesting;
+      if (saveBtn) saveBtn.hidden = nesting;
+      promptRow.hidden = shell;
+      modelRow.hidden = shell;
     }
-    /** Asks the server for the agent's models: at opening with the template's model (or the one
-     * this device last chose), and on a change of agent with the one last chosen for it. */
-    function loadModels(first: boolean) {
+    /** Asks the server for the agent's models in the destination folder: at opening with the
+     * template's/row's model (or the one this device last chose), on a change of agent with the
+     * one last chosen for it, and on a folder change keeping the current choice. */
+    function loadModels(mode: "first" | "agent" | "folder") {
       const shell = isShell();
+      const folder = dir.value.trim();
       const req = ++modelReq;
       modelsReady = false;
-      modelTouched = false;
-      modelWanted = first && from ? (from.model ?? "") : modelFor(agentSel.value);
+      if (mode !== "folder") {
+        modelTouched = false;
+        modelWanted = mode === "first" && from ? (from.model ?? "") : modelFor(agentSel.value);
+      } else {
+        modelWanted = modelTouched ? models.value() : modelWanted;
+      }
+      modelDir = folder;
       modelRow.hidden = shell;
       if (shell) {
         models.setModels([], "", { resetSearch: true });
         models.setDisabled(true);
         return;
       }
-      models.setModels([], "", { defaultLabel: "Default (loading…)", resetSearch: true });
+      models.setModels([], modelWanted, { defaultLabel: "Default (loading…)", resetSearch: mode !== "folder" });
       models.setDisabled(true);
-      conn.send({ t: "models", agent: agentSel.value, req });
+      conn.send({
+        t: "models",
+        agent: agentSel.value,
+        req,
+        ...(folder ? { dir: folder } : {}),
+        ...(mode === "first" && fillPane ? { pane: fillPane } : {}),
+      });
     }
+    function refreshFolderModels() {
+      if (isShell()) return;
+      if (dir.value.trim() === modelDir) return;
+      loadModels("folder");
+    }
+    dir.addEventListener("change", refreshFolderModels);
     const offModels = conn.on((m: ServerMsg) => {
       if (m.t !== "models" || m.req !== modelReq || m.agent !== agentSel.value) return;
       const wanted = modelTouched ? models.value() : modelWanted;
@@ -2013,8 +2112,9 @@ export function treeView(root: HTMLElement): () => void {
       modelsReady = true;
     });
     function drawLabels() {
+      const choices = [...new Set([...t!.labels, ...picked])];
       labelChips.replaceChildren(
-        ...t!.labels.map((l) =>
+        ...choices.map((l) =>
           h(
             "button",
             {
@@ -2034,10 +2134,10 @@ export function treeView(root: HTMLElement): () => void {
     }
     agentSel.addEventListener("change", () => {
       showInstructions();
-      loadModels(false);
+      loadModels("agent");
     });
     drawLabels();
-    loadModels(true);
+    loadModels("first");
     const req = (): StartReq => ({
       agent: agentSel.value,
       dir: dir.value.trim(),
@@ -2062,13 +2162,18 @@ export function treeView(root: HTMLElement): () => void {
         ),
       );
     };
-    const templates = template ? [] : t.settings.templates;
+    const templates = from ? [] : t.settings.templates;
     /** Closes the sheet, ending the folder's completion with it. */
     const leave = () => {
       folderCompletion.stop();
       offModels();
       return close();
     };
+    saveBtn = h(
+      "button",
+      { type: "button", hidden: nestingShell(), onclick: saveTemplate },
+      template ? "Save template" : "Save as template",
+    ) as HTMLButtonElement;
     const close = openSheet(
       templates.length ? h("h2", null, "Start a template") : null,
       templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => leave().then(() => start(tp))))) : null,
@@ -2080,23 +2185,25 @@ export function treeView(root: HTMLElement): () => void {
           onsubmit: (e: Event) => {
             e.preventDefault();
             const r = req();
-            leave().then(() => start(r));
+            const target = nestingShell() ? nestIn!.pane : undefined;
+            leave().then(() => start(r, target));
           },
         },
-        h("h2", null, template ? `Template: ${template.name}` : "Start an agent"),
+        heading,
         h("label", null, "Agent", agentSel),
         modelRow,
         h("label", null, "Folder", clearable(dir)),
         folderCompletion.box,
-        h("label", null, "Session name", clearable(name)),
-        h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, clearable(newLabel)),
+        nestNote,
+        nameRow,
+        labelField,
         instructionsNote,
         promptRow,
         h(
           "div",
           { class: "sheet-actions" },
           h("button", { type: "button", onclick: () => leave() }, "Cancel"),
-          h("button", { type: "button", onclick: saveTemplate }, template ? "Save template" : "Save as template"),
+          saveBtn,
           h("button", { type: "submit", class: "primary" }, "Start"),
         ),
       ),

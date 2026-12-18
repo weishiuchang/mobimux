@@ -4,7 +4,7 @@
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import { crossIcon, micIcon, speakerIcon, stopIcon } from "./icons";
-import { speak, stopSpeaking } from "./speak";
+import { speak, speechQueue, type SpeechQueue, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
 import { asHandsFreePrompt, bargeInAction, isStopHandsFree, optionSaid, voiceQuestion } from "./voiceinput";
 import { HandsFreeChanges, ListenRearm } from "./handsfreechanges";
@@ -12,6 +12,9 @@ import type { Dialog } from "./types";
 const CONNECTION_CUE_MS = 4000;
 const CONNECTION_REPEAT_MS = 30000;
 const REARM_MS = 300;
+/** Silence after finalized / interim speech before submitting a hands-free prompt. */
+const LISTEN_SILENCE_MS = 900;
+const LISTEN_INTERIM_SILENCE_MS = 1250;
 /** Brief pause after cancelling speech/barge-in STT so Android Chrome releases audio cleanly before opening STT. */
 const BARGE_HANDOFF_MS = 250;
 const AFTER_BARGE_MS = 150;
@@ -22,7 +25,7 @@ interface HandsFreeChat {
   /** Shows this panel instead of the ordinary composer. */
   replaceComposer(on: boolean): void;
   state(): { state: string; dialog: Dialog | null };
-  lastReply(): string | null;
+  lastReply(): { index: number; text: string } | null;
   /** Whether a reply is being read by its own button. */
   reading(): boolean;
   send(text: string): void;
@@ -39,6 +42,7 @@ export function handsFree(chat: HandsFreeChat) {
   let wake: { release(): Promise<void> } | null = null;
   let hearing: { stop(): void; cancel(): void } | null = null;
   let bargeHearing: { stop(): void; cancel(): void } | null = null;
+  let queue: SpeechQueue | null = null;
   let listenSeq = 0;
   let bargeSeq = 0;
   let rearmTimer = 0;
@@ -48,10 +52,16 @@ export function handsFree(chat: HandsFreeChat) {
   let said = 0;
   let speaking = false;
   let lastSpoken = "";
+  let lastSpokenIndex = -1;
+  let queuedIndex = -1;
+  let spokeInTurn = false;
+  let prevPiece = "";
+  let curPiece = "";
   let missed = false;
   let suppressNextRead = false;
   let lastConnectionCue = -Infinity;
   let offlineAt = 0;
+  const pendingTools = new Set<string>();
   const rearm = new ListenRearm();
   const bargeRearm = new ListenRearm();
   const changes = new HandsFreeChanges(
@@ -68,6 +78,7 @@ export function handsFree(chat: HandsFreeChat) {
     class: "hands-action",
     onclick: () => {
       paused = true;
+      lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
       quiet();
       chat.stop();
       show("Stopped. Tap Talk to continue.", true);
@@ -130,6 +141,9 @@ export function handsFree(chat: HandsFreeChat) {
     stopListening();
     said++;
     speaking = false;
+    queue?.cancel();
+    queue = null;
+    queuedIndex = lastSpokenIndex;
     stopSpeaking();
   }
 
@@ -147,6 +161,8 @@ export function handsFree(chat: HandsFreeChat) {
     restored = false;
     paused = false;
     suppressNextRead = false;
+    spokeInTurn = false;
+    pendingTools.clear();
     rearm.reset();
     bargeRearm.reset();
     bar.hidden = !on;
@@ -162,6 +178,8 @@ export function handsFree(chat: HandsFreeChat) {
       lastSpoken = "";
       return;
     }
+    const existing = chat.lastReply();
+    if (existing && existing.index > lastSpokenIndex) lastSpokenIndex = existing.index;
     wakeLock();
     next_(false);
   }
@@ -191,6 +209,7 @@ export function handsFree(chat: HandsFreeChat) {
     } else {
       paused = false;
       rearm.reset();
+      lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
       quiet();
       hear();
     }
@@ -218,6 +237,7 @@ export function handsFree(chat: HandsFreeChat) {
           const act = bargeInAction(latest, spokenWindow());
           if (!act) return;
           if (act === "exit") {
+            lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
             quiet();
             heardText.textContent = latest.trim();
             show("Turning hands-free off…");
@@ -226,11 +246,14 @@ export function handsFree(chat: HandsFreeChat) {
             }, false);
             return;
           }
-          // Barge-in "stop": interrupt TTS (or stop the working agent) and start listening.
+          // Barge-in "stop": interrupt TTS (and the working agent if a turn is still running) and start listening.
+          const stillWorking = mode === "working" || chat.state().state === "working" || pendingTools.size > 0;
+          lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
           quiet();
           heardText.textContent = latest.trim();
           rearm.reset();
-          if (mode === "working") {
+          spokeInTurn = false;
+          if (stillWorking) {
             suppressNextRead = true;
             chat.stop();
             show("Stopping agent… Listening…");
@@ -280,13 +303,15 @@ export function handsFree(chat: HandsFreeChat) {
     let curPiece = "";
     speak(
       text,
-      (problem) => {
+      (problem, wasCancelled) => {
         if (!on || mine !== said) return;
         speaking = false;
         const hadBarge = stopBargeIn();
         if (problem) show(problem, true);
         else if (chat.reading()) show("Tap Talk when reading finishes", true);
-        else if (hadBarge) scheduleAfterBarge(then, AFTER_BARGE_MS);
+        else if (wasCancelled || document.visibilityState !== "visible") {
+          if (document.visibilityState !== "visible") missed = true;
+        } else if (hadBarge) scheduleAfterBarge(then, AFTER_BARGE_MS);
         else then();
       },
       allowBargeIn
@@ -304,6 +329,86 @@ export function handsFree(chat: HandsFreeChat) {
     );
   }
 
+  /** Speaks a newly appended reply block immediately via the incremental queue, without waiting
+   * for `idle`; mic re-opening waits until the turn settles and no tool calls remain pending. */
+  function speakReply(index: number, text: string) {
+    if (!on || restored || paused || conn.locked) return;
+    if (document.visibilityState !== "visible") {
+      missed = true;
+      return;
+    }
+    if (suppressNextRead || index <= queuedIndex) return;
+    const clean = text.trim();
+    if (!clean) return;
+    changes.clear();
+    clearBargeHandoff();
+    stopListening();
+    queuedIndex = Math.max(queuedIndex, index);
+    spokeInTurn = true;
+    if (queue?.active) {
+      lastSpoken = lastSpoken ? `${lastSpoken} ${clean}`.slice(-4000) : clean;
+      spokenText.textContent = clean;
+      queue.push(clean);
+      return;
+    }
+    stopBargeIn();
+    const mine = ++said;
+    speaking = true;
+    prevPiece = "";
+    curPiece = "";
+    lastSpoken = clean;
+    spokenText.textContent = clean;
+    show("Reading aloud…");
+    const q = speechQueue({
+      onPiece: (piece) => {
+        prevPiece = curPiece;
+        curPiece = piece;
+      },
+      onStart: () => {
+        if (!on || mine !== said || paused || conn.locked) return;
+        watchBargeIn("speaking", () => `${prevPiece} ${curPiece}`);
+      },
+      onDone: (problem, wasCancelled) => {
+        if (!on || mine !== said) return;
+        if (queue === q) queue = null;
+        speaking = false;
+        const hadBarge = stopBargeIn();
+        if (problem) {
+          show(problem, true);
+          return;
+        }
+        if (chat.reading()) {
+          show("Tap Talk when reading finishes", true);
+          return;
+        }
+        if (wasCancelled || document.visibilityState !== "visible") {
+          if (document.visibilityState !== "visible") missed = true;
+          return;
+        }
+        lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
+        const cur = chat.state();
+        if (cur.dialog) {
+          next_(true);
+          return;
+        }
+        if (cur.state === "working" || pendingTools.size > 0) {
+          show("Waiting for the agent…");
+          watchBargeIn("working", () => "");
+          return;
+        }
+        spokeInTurn = false;
+        if (hadBarge) scheduleAfterBarge(hear, AFTER_BARGE_MS);
+        else hear();
+      },
+    });
+    queue = q;
+    if (!q.push(clean)) {
+      queue = null;
+      speaking = false;
+      lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
+    }
+  }
+
   function next_(read: boolean) {
     if (!on || restored || paused || conn.locked) return;
     if (document.visibilityState !== "visible") {
@@ -319,6 +424,7 @@ export function handsFree(chat: HandsFreeChat) {
       // If the user already said "stop" and we are listening for their next prompt while the
       // interrupt settles, keep listening instead of restarting working-mode watch.
       if (suppressNextRead && (hearing || bargeHandoffTimer)) return;
+      if (speaking || queue?.active) return;
       quiet();
       show("Waiting for the agent…");
       watchBargeIn("working", () => "");
@@ -330,8 +436,15 @@ export function handsFree(chat: HandsFreeChat) {
       return hear();
     }
     const reply = read ? chat.lastReply() : null;
-    if (reply) say(reply, hear);
-    else hear();
+    if (reply && reply.index > lastSpokenIndex) {
+      queuedIndex = Math.max(queuedIndex, reply.index);
+      say(reply.text, () => {
+        lastSpokenIndex = Math.max(lastSpokenIndex, reply.index);
+        hear();
+      });
+    } else {
+      hear();
+    }
   }
 
   function hear() {
@@ -396,13 +509,16 @@ export function handsFree(chat: HandsFreeChat) {
         bigMic.classList.remove("on");
         show("Microphone paused by browser. Tap Talk to resume.", true);
       },
-      { once: true },
+      { silenceMs: LISTEN_SILENCE_MS, interimSilenceMs: LISTEN_INTERIM_SILENCE_MS },
     );
   }
 
   function answer(text: string) {
     // User action wins immediately over speech already playing or queued.
     suppressNextRead = false;
+    spokeInTurn = false;
+    pendingTools.clear();
+    lastSpokenIndex = Math.max(lastSpokenIndex, queuedIndex);
     quiet();
     const { dialog } = chat.state();
     if (dialog) {
@@ -466,12 +582,61 @@ export function handsFree(chat: HandsFreeChat) {
     restore,
     changed(state: string) {
       if (!on) return;
-      changes.clear();
       if (document.visibilityState !== "visible") {
+        changes.clear();
         missed = true;
         return;
       }
-      changes.changed(state);
+      if (state === "working") {
+        if (speaking || queue?.active) return;
+        changes.changed("working");
+        return;
+      }
+      if (state === "asking") {
+        pendingTools.clear();
+        spokeInTurn = false;
+        changes.changed("asking", { immediate: true });
+        return;
+      }
+      pendingTools.clear();
+      if (suppressNextRead) {
+        changes.clear();
+        suppressNextRead = false;
+        spokeInTurn = false;
+        if (!speaking && !hearing && !bargeHandoffTimer) hear();
+        return;
+      }
+      if (speaking || queue?.active) {
+        changes.clear();
+        return;
+      }
+      if (spokeInTurn) {
+        spokeInTurn = false;
+        changes.changed("idle", { immediate: true });
+        return;
+      }
+      changes.changed("idle");
+    },
+    /** Aligns the spoken cursor with loaded history on open or branch reset so history is never
+     * spoken automatically. */
+    syncCursor(index: number, initial: boolean) {
+      if (initial || index < Math.max(lastSpokenIndex, queuedIndex)) {
+        lastSpokenIndex = index;
+        queuedIndex = index;
+      }
+    },
+    onTurnStart() {
+      spokeInTurn = false;
+      pendingTools.clear();
+    },
+    onTool(id: string) {
+      if (id) pendingTools.add(id);
+    },
+    onToolResult(id: string) {
+      if (id) pendingTools.delete(id);
+    },
+    onReply(index: number, text: string) {
+      speakReply(index, text);
     },
     close() {
       // Leaving the view suspends, rather than clearing, this session's remembered choice.

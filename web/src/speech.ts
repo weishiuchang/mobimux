@@ -52,16 +52,17 @@ function trouble(error: string): string | null {
   }
 }
 
-/** Listens until `stop()` (or, with `once`, the first pause), calling `text` with what was said
- * so far (`said`: all results, or only the active `resultIndex` segment when `latestOnly` is set;
- * `latest`: only the results from `event.resultIndex` onward so continuous callers never
- * re-evaluate older finalized segments), and `done` once it stops, with a problem to show if any.
- * `cancel()` aborts immediately and suppresses any trailing final result the browser would
- * otherwise flush after `stop()`. */
+/** Listens until `stop()` (or, with `once`, the first pause; or, with `silenceMs`, after that much
+ * silence following recognized speech), calling `text` with what was said so far (`said`: all
+ * results, or only the active `resultIndex` segment when `latestOnly` is set; `latest`: only the
+ * results from `event.resultIndex` onward so continuous callers never re-evaluate older finalized
+ * segments), and `done` once it stops, with a problem to show if any. `cancel()` aborts
+ * immediately and suppresses any trailing final result the browser would otherwise flush after
+ * `stop()`. */
 export function listen(
   text: (said: string, latest: string) => void,
   done: (problem: string | null) => void,
-  opts: { once?: boolean; latestOnly?: boolean } = {},
+  opts: { once?: boolean; latestOnly?: boolean; silenceMs?: number; interimSilenceMs?: number } = {},
 ): { stop(): void; cancel(): void } {
   const R = recognitionClass();
   if (!R) {
@@ -70,15 +71,32 @@ export function listen(
   }
   const r = new R();
   r.lang = navigator.language;
-  r.continuous = !opts.once;
+  const silenceMs = opts.silenceMs && opts.silenceMs > 0 ? opts.silenceMs : 0;
+  const interimSilenceMs =
+    opts.interimSilenceMs && opts.interimSilenceMs > 0
+      ? opts.interimSilenceMs
+      : Math.max(silenceMs + 350, 1250);
+  // Silence-timed listening uses continuous mode so our own endpoint timer can submit sooner than
+  // Chrome's built-in pause timeout (~1.5–2.5 s) while still firing `onend` on empty silence.
+  r.continuous = silenceMs > 0 ? true : !opts.once;
   r.interimResults = true;
   let problem: string | null = null;
   let finished = false;
   let finalPrefix = "";
   let finalCount = 0;
+  let silenceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastHeard = "";
+  let lastFinal = false;
+  const clearSilence = () => {
+    if (silenceTimer !== null) {
+      clearTimeout(silenceTimer);
+      silenceTimer = null;
+    }
+  };
   const finish = (p: string | null) => {
     if (finished) return;
     finished = true;
+    clearSilence();
     done(p);
   };
   r.onresult = (e) => {
@@ -87,20 +105,49 @@ export function listen(
     for (let i = e.resultIndex; i < e.results.length; i++) {
       latest += e.results[i][0].transcript;
     }
+    let said: string;
     if (opts.latestOnly) {
+      said = latest;
       text(latest, latest);
-      return;
+    } else {
+      // Cache finalized prefix so long dictations do not rescan every prior result on each interim word.
+      if (e.resultIndex < finalCount) {
+        finalPrefix = "";
+        finalCount = 0;
+      }
+      while (finalCount < e.resultIndex && finalCount < e.results.length) {
+        finalPrefix += e.results[finalCount][0].transcript;
+        finalCount++;
+      }
+      said = finalPrefix + latest;
+      text(said, latest);
     }
-    // Cache finalized prefix so long dictations do not rescan every prior result on each interim word.
-    if (e.resultIndex < finalCount) {
-      finalPrefix = "";
-      finalCount = 0;
+    if (silenceMs > 0) {
+      const trimmed = said.trim();
+      if (!trimmed) return;
+      const finalized = e.results.length > 0 && e.results[e.results.length - 1].isFinal;
+      // Do not keep resetting the timer when Android Chrome re-emits the same interim transcript.
+      if (trimmed === lastHeard && finalized === lastFinal && silenceTimer !== null) return;
+      lastHeard = trimmed;
+      lastFinal = finalized;
+      clearSilence();
+      silenceTimer = setTimeout(
+        () => {
+          silenceTimer = null;
+          if (finished) return;
+          r.onresult = null;
+          r.onerror = null;
+          r.onend = null;
+          try {
+            r.stop();
+          } catch {
+            // Stopping an already-ended recognizer is safe to ignore.
+          }
+          finish(null);
+        },
+        finalized ? silenceMs : interimSilenceMs,
+      );
     }
-    while (finalCount < e.resultIndex && finalCount < e.results.length) {
-      finalPrefix += e.results[finalCount][0].transcript;
-      finalCount++;
-    }
-    text(finalPrefix + latest, latest);
   };
   r.onerror = (e) => {
     if (!finished) problem = trouble(e.error);
@@ -114,10 +161,14 @@ export function listen(
     return { stop() {}, cancel() {} };
   }
   return {
-    stop: () => r.stop(),
+    stop: () => {
+      clearSilence();
+      r.stop();
+    },
     cancel: () => {
       if (finished) return;
       finished = true;
+      clearSilence();
       r.onresult = null;
       r.onerror = null;
       r.onend = null;

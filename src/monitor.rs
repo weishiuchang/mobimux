@@ -195,7 +195,37 @@ pub async fn run(app: Arc<App>) {
                 .unwrap_or_else(|e| e.into_inner());
             *last = Some(live_instructions);
         }
+        #[derive(PartialEq)]
+        struct ChatSig<'a> {
+            state: State,
+            progress: u64,
+            dialog: Option<&'a str>,
+            model: Option<&'a str>,
+            provider: Option<&'a str>,
+            title: Option<&'a str>,
+        }
+        let changed_chats: Vec<String> = {
+            let prev = app.sessions();
+            fn sig(s: &Session) -> Option<ChatSig<'_>> {
+                s.agent.as_ref().map(|a| ChatSig {
+                    state: a.state,
+                    progress: a.progress,
+                    dialog: a.dialog.as_ref().map(|d| d.sig.as_str()),
+                    model: a.model.as_deref(),
+                    provider: a.provider.as_deref(),
+                    title: a.title.as_deref(),
+                })
+            }
+            sessions
+                .iter()
+                .filter(|(key, cur)| prev.get(*key).map(sig) != Some(sig(cur)))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
         app.set_scan(sessions, panes, outside);
+        for key in changed_chats {
+            let _ = app.chat_notify.send(key);
+        }
         crate::restore::reconcile(&app);
         // The app owns the maps now; these are cheap Arc clones for the tree and follow-ups.
         let panes = app.panes();

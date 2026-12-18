@@ -112,6 +112,10 @@ pub async fn chat(
     let mut remote_events: Vec<Ev> = Vec::new();
     let mut missing_since: Option<Instant> = None;
     let mut chat_rx = app.chat_notify.subscribe();
+    let mut transcript_watch: Option<(PathBuf, crate::fswatch::FileWatch)> = None;
+    let mut status_watch: Option<(PathBuf, crate::fswatch::FileWatch)> = None;
+    let mut status_proc: Option<(String, u32, u64)> = None;
+    let mut cached_status_path: Option<PathBuf> = None;
 
     loop {
         // A session is found by its connector key; an agent outside tmux is read only.
@@ -265,12 +269,42 @@ pub async fn chat(
             },
         })
         .to_string();
-        if meta != last_meta {
+        // First tick sends `chat.meta` before `chat.reset` so the page knows the session before
+        // rendering history; later ticks defer `chat.meta` until after `chat.append` so a reply
+        // arrives before the `idle` state flip.
+        let deferred_meta = if last_meta.is_empty() {
             if out.send(meta.clone()).await.is_err() {
                 return;
             }
             last_meta = meta;
+            None
+        } else if meta != last_meta {
+            Some(meta)
+        } else {
+            None
+        };
+
+        let watch_transcript = path.clone();
+        // Resolve the receipt path once per (harness, pid, start) so steady-state ticks never
+        // re-read process environments on every poll.
+        let cur_status_proc = sub
+            .is_none()
+            .then(|| {
+                agent.and_then(|a| {
+                    let (pid, start) = a.process()?;
+                    Some((a.harness.clone(), pid, start))
+                })
+            })
+            .flatten();
+        if cur_status_proc != status_proc {
+            cached_status_path = cur_status_proc.as_ref().and_then(|(_, pid, _)| {
+                agent
+                    .and_then(|a| a.plugin.as_ref())
+                    .and_then(|plugin| plugin.status_file(*pid))
+            });
+            status_proc = cur_status_proc;
         }
+        let watch_status = cached_status_path.clone();
 
         match path {
             Some(path) => {
@@ -537,13 +571,58 @@ pub async fn chat(
             }
         }
 
-        tokio::select! {
-            _ = tokio::time::sleep(CHAT_INTERVAL) => {}
-            notified = chat_rx.recv() => {
-                if let Ok(changed) = notified && changed != key {
-                    continue;
+        if let Some(meta) = deferred_meta {
+            if out.send(meta.clone()).await.is_err() {
+                return;
+            }
+            last_meta = meta;
+        }
+
+        // Keep OS file watches bound only to this view's active transcript and status receipt.
+        match &watch_transcript {
+            Some(p) => {
+                let keep = transcript_watch
+                    .as_ref()
+                    .is_some_and(|(cur, w)| cur == p && !w.needs_rebind());
+                if !keep {
+                    transcript_watch = crate::fswatch::FileWatch::file(p).map(|w| (p.clone(), w));
                 }
             }
+            None => transcript_watch = None,
+        }
+        match &watch_status {
+            Some(p) => {
+                let keep = status_watch
+                    .as_ref()
+                    .is_some_and(|(cur, w)| cur == p && !w.needs_rebind());
+                if !keep {
+                    status_watch =
+                        crate::fswatch::FileWatch::atomic_file(p).map(|w| (p.clone(), w));
+                }
+            }
+            None => status_watch = None,
+        }
+
+        let wait_transcript = async {
+            match &transcript_watch {
+                Some((_, w)) => w.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        let wait_status = async {
+            match &status_watch {
+                Some((_, w)) => w.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            _ = tokio::time::sleep(CHAT_INTERVAL) => {}
+            _ = wait_transcript => {}
+            _ = wait_status => {
+                app.refresh.notify_one();
+            }
+            _ = wait_chat_key(&mut chat_rx, &key) => {}
             Some(req) = requests.recv() => {
                 let (events, cur_first) = match &follower {
                     Some(f) => (f.parser.events(), &mut first),
@@ -593,13 +672,43 @@ fn markdown(events: &[Ev], agent: &str) -> String {
     out
 }
 
+/// Waits for `chat_notify` to mention `key`, ignoring updates for other sessions.
+async fn wait_chat_key(rx: &mut tokio::sync::broadcast::Receiver<String>, key: &str) {
+    loop {
+        match rx.recv().await {
+            Ok(changed) if changed == key => return,
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
 /// Terminal mode for a pane: its history once, then every change of its screen.
 pub async fn terminal(app: Arc<App>, key: String, out: Out) {
-    let Some(rec) = app.pane(&key) else {
-        let _ = out
-            .send(json!({"t": "gone", "pane": key}).to_string())
-            .await;
-        return;
+    let rec = match app.pane(&key) {
+        Some(rec) => rec,
+        None => {
+            // A newly created shell pane can open before the monitor's refresh finishes.
+            let mut tree = app.tree.subscribe();
+            let deadline = tokio::time::Instant::now() + GONE_AFTER;
+            loop {
+                if let Some(rec) = app.pane(&key) {
+                    break rec;
+                }
+                match tokio::time::timeout_at(deadline, tree.changed()).await {
+                    Ok(Ok(())) => continue,
+                    _ => {
+                        let _ = out
+                            .send(json!({"t": "gone", "pane": key}).to_string())
+                            .await;
+                        return;
+                    }
+                }
+            }
+        }
     };
     let history = rec
         .tmux_pane()

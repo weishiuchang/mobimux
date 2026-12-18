@@ -146,7 +146,14 @@ pub(crate) async fn prompt_tmux(app: &Arc<App>, rec: &Session, text: &str) -> Re
         );
     }
     tmux.server.paste(&tmux.pane.pane_id, text).await?;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Short single-line prompts settle quickly in the TUI input box; longer or multi-line pastes
+    // keep the full pause so bracketed-paste ingestion finishes before Enter.
+    let paste_wait = if text.len() <= 512 && !text.contains(['\n', '\r']) {
+        Duration::from_millis(40)
+    } else {
+        Duration::from_millis(150)
+    };
+    tokio::time::sleep(paste_wait).await;
     tmux.server
         .send_keys(&tmux.pane.pane_id, &["Enter"])
         .await?;
@@ -694,6 +701,40 @@ pub(crate) async fn start_tmux(app: &Arc<App>, request: StartRequest<'_>) -> Res
     Ok(create_on(app, &server, &s, &[]).await?.pane)
 }
 
+/// Resolves a start folder against `$HOME` (matching the start sheet's folder completion) and
+/// verifies it names an existing directory.
+fn resolve_start_dir(raw: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let base = home.clone().unwrap_or_else(|| PathBuf::from("/"));
+    let dir = crate::files::resolve(&base, home.as_deref(), raw.trim())
+        .with_context(|| format!("No such folder: {}", raw.trim()))?;
+    if !dir.is_absolute() || !dir.is_dir() {
+        bail!("No such folder: {}", dir.display());
+    }
+    Ok(dir)
+}
+
+/// Starts a new shell window nested inside the tmux session holding `in_pane`.
+pub async fn create_shell_window(app: &Arc<App>, in_pane: &str, dir: &str) -> Result<String> {
+    let rec = app.session(in_pane).context("That session is gone")?;
+    let caps = rec.caps();
+    if !caps.start || !caps.terminal {
+        bail!("A shell window cannot be started in that session");
+    }
+    if rec.info.aside.is_some() || rec.info.followup.is_some() {
+        bail!("Cannot add a shell window to an auxiliary session");
+    }
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    let dir = resolve_start_dir(dir)?;
+    let argv = vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())];
+    let pane_id = tmux
+        .server
+        .new_window(&tmux.pane.session_id, "", &dir, &argv)
+        .await?;
+    app.refresh.notify_one();
+    Ok(pane_key(&tmux.server, &pane_id))
+}
+
 /// Starts an agent (or a shell) on `server`, with extra tmux session options. Returns the new
 /// session and its first pane.
 pub async fn create_on(
@@ -702,14 +743,7 @@ pub async fn create_on(
     s: &Start<'_>,
     options: &[(&str, &str)],
 ) -> Result<Created> {
-    // `~/…` and relative folders are taken from the home folder, as the start sheet completes them.
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let base = home.clone().unwrap_or_else(|| PathBuf::from("/"));
-    let dir = crate::files::resolve(&base, home.as_deref(), s.dir.trim())
-        .with_context(|| format!("No such folder: {}", s.dir.trim()))?;
-    if !dir.is_absolute() || !dir.is_dir() {
-        bail!("No such folder: {}", dir.display());
-    }
+    let dir = resolve_start_dir(s.dir)?;
     let name = session_name(s.name, s.agent, &dir);
     let first = s.prompt.trim();
     let kill_on_failure = options
@@ -728,19 +762,16 @@ pub async fn create_on(
             .map(|text| instruction_file(app, server, &name, text))
             .transpose()?;
         let model = Some(s.model.trim()).filter(|m| !m.is_empty());
-        // Only a model the harness itself offers: no other argument can ride along.
-        if let Some(m) = model {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            if !plugin
-                .start_models(&home)
+        // Only a model the harness itself offers in the destination folder: no other argument can
+        // ride along, and project-scoped models match the picker.
+        if let Some(m) = model
+            && !plugin
+                .start_models(&dir)
                 .await
                 .iter()
                 .any(|known| known == m)
-            {
-                bail!("{} has no model {m}", plugin.id());
-            }
+        {
+            bail!("{} has no model {m}", plugin.id());
         }
         let mut argv = vec![program.to_string_lossy().into_owned()];
         argv.extend(plugin.start_args(model, instructions.as_deref()));
@@ -895,21 +926,58 @@ async fn create_resumed_on(app: &Arc<App>, resumed: ResumedSession<'_>) -> Resul
     })
 }
 
-/// Ends the OS processes under the session's panes, leaving the panes and their agents running:
-/// direct children of each pane and of its agent, each with its own subtree. The pane's own process
-/// is never signalled; when it wraps an agent, that agent is spared too.
-async fn end_process_tree(parent: &PaneRec, all: &HashMap<String, PaneRec>) -> usize {
-    let panes: Vec<PaneRec> = all
+/// All scanned tmux panes in `rec`'s session from one coherent `sessions` snapshot, in tmux
+/// window/pane order, and whether ending `rec` targets the whole session (its primary agent row or
+/// its sole pane) rather than just that pane. Mirrors `web/src/sessionpanes.ts`
+/// (`endsWholeSession`).
+fn tmux_close_scope(
+    rec: &PaneRec,
+    all_sessions: &HashMap<String, Session>,
+) -> (Vec<PaneRec>, bool) {
+    let socket = &rec.tmux_pane().server.socket;
+    let mut siblings: Vec<PaneRec> = all_sessions
         .values()
         .filter(|r| {
-            r.tmux_pane().server.socket == parent.tmux_pane().server.socket
-                && r.info.id == parent.info.id
+            r.tmux()
+                .is_some_and(|t| t.server.socket == *socket && r.info.id == rec.info.id)
         })
         .cloned()
         .collect();
+    siblings.sort_by(|a, b| {
+        (
+            a.tmux_pane().pane.window_index,
+            a.tmux_pane().pane.pane_index,
+            &a.tmux_pane().pane.pane_id,
+        )
+            .cmp(&(
+                b.tmux_pane().pane.window_index,
+                b.tmux_pane().pane.pane_index,
+                &b.tmux_pane().pane.pane_id,
+            ))
+    });
+    // If a newer scan already removed `rec`, return no process-teardown targets (preventing
+    // signals to stale or reused PIDs) and never promote to a whole-session close; killing the
+    // vanished pane id is a safe no-op.
+    let current = siblings.iter().find(|r| r.key == rec.key).cloned();
+    let primary = siblings.iter().find(|r| r.agent.is_some());
+    let whole_session =
+        current.is_some() && (siblings.len() <= 1 || primary.is_some_and(|p| p.key == rec.key));
+    if whole_session {
+        (siblings, true)
+    } else if let Some(pane) = current {
+        (vec![pane], false)
+    } else {
+        (Vec::new(), false)
+    }
+}
+
+/// Ends the OS processes under `panes`, leaving the panes and their agents running: direct
+/// children of each pane and of its agent, each with its own subtree. The pane's own process is
+/// never signalled; when it wraps an agent, that agent is spared too.
+fn end_process_tree(panes: &[PaneRec]) -> usize {
     let table = ProcTable::scan();
     let mut roots = Vec::new();
-    for rec in &panes {
+    for rec in panes {
         let agent = rec.agent.as_ref().and_then(|a| a.process()).map(|p| p.0);
         let mut direct: Vec<u32> = table
             .subtree(rec.tmux_pane().pane.pane_pid)
@@ -964,40 +1032,53 @@ fn asides_to_end(panes: &[PaneRec], all: &HashMap<String, PaneRec>) -> Vec<PaneR
         .collect()
 }
 
-/// Ends `parent`'s subprocesses and follow-up reviewer/remediation sessions, and, when `asides`
-/// is set, the asides of the parent and of those reviewer sessions: the whole tree the page shows.
-/// Returns how many processes and sessions it ended.
+/// Ends subprocesses and follow-up reviewer/remediation sessions in `target_panes`, and, when
+/// `asides` is set, the asides of those panes and of those reviewer sessions. All panes, reviewers
+/// and asides come from one coherent `all_sessions` snapshot. When `whole_session` is false (a
+/// nested pane or one pane of a multi-pane shell session), only that pane's own subprocesses,
+/// asides and reviewers are touched. Returns how many processes and sessions ended.
 async fn end_session_tree(
     app: &Arc<App>,
     parent: &PaneRec,
-    all_panes: &HashMap<String, PaneRec>,
+    target_panes: &[PaneRec],
+    whole_session: bool,
     all_sessions: &HashMap<String, Session>,
     asides: bool,
 ) -> usize {
-    let mut ended = end_process_tree(parent, all_panes).await;
+    let mut ended = end_process_tree(target_panes);
     if asides {
-        ended += end_asides(app, parent, all_sessions).await;
+        ended += end_asides(app, target_panes, all_sessions).await;
     }
     let mut subagents = HashSet::new();
-    for rec in all_panes.values() {
+    for rec in all_sessions.values() {
+        let Some(tmux) = rec.tmux() else {
+            continue;
+        };
         let Some(info) = rec.info.followup.as_ref() else {
             continue;
         };
         if info.parent == parent.info.id
-            && rec.tmux_pane().server.socket == parent.tmux_pane().server.socket
+            && tmux.server.socket == parent.tmux_pane().server.socket
+            && (whole_session || info.parent_pane == parent.key)
         {
             subagents.insert(rec.info.id.clone());
         }
     }
     for session_id in subagents {
-        if let Some(rec) = all_panes.values().find(|r| {
-            r.tmux_pane().server.socket == parent.tmux_pane().server.socket
-                && r.info.id == session_id
-        }) {
+        let rev_panes: Vec<PaneRec> = all_sessions
+            .values()
+            .filter(|r| {
+                r.tmux().is_some_and(|t| {
+                    t.server.socket == parent.tmux_pane().server.socket && r.info.id == session_id
+                })
+            })
+            .cloned()
+            .collect();
+        if let Some(rec) = rev_panes.first() {
             if asides {
-                ended += end_asides(app, rec, all_sessions).await;
+                ended += end_asides(app, &rev_panes, all_sessions).await;
             }
-            ended += end_process_tree(rec, all_panes).await;
+            ended += end_process_tree(&rev_panes);
             if rec
                 .tmux_pane()
                 .server
@@ -1012,14 +1093,14 @@ async fn end_session_tree(
     ended
 }
 
-/// Ends the asides started from `parent`'s conversation, through each aside's own connector.
+/// Ends the asides started from conversations in `panes`, through each aside's own connector.
 async fn end_asides(
     app: &Arc<App>,
-    parent: &PaneRec,
+    panes: &[PaneRec],
     all_sessions: &HashMap<String, Session>,
 ) -> usize {
     let mut ended = 0;
-    for aside in asides_to_end(std::slice::from_ref(parent), all_sessions) {
+    for aside in asides_to_end(panes, all_sessions) {
         if aside.connector.close(app, &aside).await.is_ok() {
             ended += 1;
         }
@@ -1027,15 +1108,27 @@ async fn end_asides(
     ended
 }
 
-/// Ends the session's subprocesses and its follow-up reviewer/remediation sessions, leaving the
-/// session's own panes and agents running. The pane's own process is never signalled; when it
-/// wraps an agent, that agent is spared too.
+/// Ends subprocesses and follow-up reviewer/remediation sessions under `key`: the whole session's
+/// tree for a primary/sole pane, or only that pane's own for a nested pane. The pane's own process
+/// is never signalled; when it wraps an agent, that agent is spared too.
 pub async fn end_subprocesses(app: &Arc<App>, key: &str) -> Result<usize> {
-    let parent = pane(app, key)?;
-    let all_panes = app.panes();
     let all_sessions = app.sessions();
-    let ended = end_session_tree(app, &parent, &all_panes, &all_sessions, false).await;
-    tracing::info!(session = %parent.info.name, ended, "ended subprocesses");
+    let parent = all_sessions
+        .get(key)
+        .filter(|s| s.tmux().is_some())
+        .cloned()
+        .context("That session is not in tmux")?;
+    let (target_panes, whole_session) = tmux_close_scope(&parent, &all_sessions);
+    let ended = end_session_tree(
+        app,
+        &parent,
+        &target_panes,
+        whole_session,
+        &all_sessions,
+        false,
+    )
+    .await;
+    tracing::info!(session = %parent.info.name, whole_session, ended, "ended subprocesses");
     app.refresh.notify_one();
     Ok(ended)
 }
@@ -1266,7 +1359,7 @@ pub async fn move_screen(app: &Arc<App>, source_key: &str, target_key: &str) -> 
     Ok(())
 }
 
-/// Ends a session.
+/// Ends a session (for a primary or sole pane) or just the targeted nested/multi-pane shell pane.
 pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
     // Ending a session also ends its asides, so a selection that names both may reach one that
     // is already gone. That is success, not an error.
@@ -1279,15 +1372,27 @@ pub async fn kill(app: &Arc<App>, key: &str) -> Result<()> {
     rec.connector.close(app, &rec).await
 }
 
-/// The tmux connector's close: end the whole tree the page shows under the session: its
-/// subprocesses, its reviewer/remediation sessions, and its asides, then the tmux session itself.
+/// The tmux connector's close: for a primary agent row or sole pane, end the whole session tree
+/// (its subprocesses, reviewer/remediation sessions, and asides) and kill the tmux session. For a
+/// nested pane or one pane of a multi-pane shell session, end only that pane's own tree and kill
+/// only that pane so sibling panes and the parent session keep running.
 pub(crate) async fn close_tmux(app: &Arc<App>, rec: &Session) -> Result<()> {
     let tmux = rec.tmux().context("That session is not in tmux")?;
-    let all_panes = app.panes();
     let all_sessions = app.sessions();
-    let ended = end_session_tree(app, rec, &all_panes, &all_sessions, true).await;
-    tmux.server.kill_session(&tmux.pane.session_id).await?;
-    tracing::info!(session = %rec.info.name, ended, "ended session tree");
+    let (target_panes, whole_session) = tmux_close_scope(rec, &all_sessions);
+    let ended = end_session_tree(app, rec, &target_panes, whole_session, &all_sessions, true).await;
+    if whole_session {
+        tmux.server.kill_session(&tmux.pane.session_id).await?;
+        tracing::info!(session = %rec.info.name, ended, "ended session tree");
+    } else {
+        tmux.server.kill_pane(&tmux.pane.pane_id).await?;
+        tracing::info!(
+            session = %rec.info.name,
+            pane = %tmux.pane.pane_id,
+            ended,
+            "ended pane"
+        );
+    }
     app.refresh.notify_one();
     Ok(())
 }
@@ -3058,5 +3163,751 @@ mod tests {
         assert!(!turn.contains("later"));
         assert!(selected_turn(&events, 1).is_ok());
         assert!(selected_turn(&events, 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn ending_a_nested_shell_leaves_its_agent_session_running() {
+        use crate::connector::{Agent, Location, State, Tmux};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("mobimux-nested-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_dir = PathBuf::from(format!("/tmp/mobimux-test-nclose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = Server {
+            socket: sock_dir.join("s"),
+        };
+        let _ = server.run(&["kill-server"]).await;
+
+        let main = server
+            .new_owned_session(
+                "main",
+                &dir,
+                &["bash".into(), "-c".into(), "sleep 300 & exec bash".into()],
+                &[],
+            )
+            .await
+            .unwrap();
+        // Nested shell in a separate window (window 1) with its own child process.
+        let nested_win_pane = server
+            .run(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &main.session,
+                "-c",
+                &dir.to_string_lossy(),
+                "bash",
+                "-c",
+                "sleep 300 & exec bash",
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+        // Nested shell split inside the primary window (window 0, pane 1) with its own child.
+        let nested_split_pane = server
+            .run(&[
+                "split-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &main.pane,
+                "-c",
+                &dir.to_string_lossy(),
+                "bash",
+                "-c",
+                "sleep 300 & exec bash",
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let main_key = crate::monitor::pane_key(&server, &main.pane);
+        let nested_win_key = crate::monitor::pane_key(&server, &nested_win_pane);
+        let nested_split_key = crate::monitor::pane_key(&server, &nested_split_pane);
+        let main_transcript = dir.join("main.jsonl");
+        let reviewer_info = serde_json::to_string(&crate::tmux::FollowupInfo {
+            run: "run".into(),
+            reviewer: "r0".into(),
+            name: "reviewer".into(),
+            parent: main.session.clone(),
+            parent_pane: main_key.clone(),
+            cwd: dir.to_string_lossy().into_owned(),
+        })
+        .unwrap();
+        let reviewer = server
+            .new_owned_session(
+                "reviewer",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[(tmux::FOLLOWUP_OPTION, &reviewer_info)],
+            )
+            .await
+            .unwrap();
+
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins[0].clone();
+
+        let child_of = |pane_pid: u32| -> Option<u32> {
+            ProcTable::scan()
+                .subtree(pane_pid)
+                .into_iter()
+                .find(|p| p.ppid == pane_pid && p.comm == "sleep")
+                .map(|p| p.pid)
+        };
+        let initial_panes = server.panes().await.unwrap();
+        let main_pid = initial_panes
+            .iter()
+            .find(|p| p.pane_id == main.pane)
+            .unwrap()
+            .pane_pid;
+        let win_pid = initial_panes
+            .iter()
+            .find(|p| p.pane_id == nested_win_pane)
+            .unwrap()
+            .pane_pid;
+        let split_pid = initial_panes
+            .iter()
+            .find(|p| p.pane_id == nested_split_pane)
+            .unwrap()
+            .pane_pid;
+        let ready = crate::testutil::until(Duration::from_secs(10), async || {
+            child_of(main_pid).is_some()
+                && child_of(win_pid).is_some()
+                && child_of(split_pid).is_some()
+        })
+        .await;
+        assert!(ready, "expected child sleep processes in all three panes");
+        let main_child = child_of(main_pid).unwrap();
+        let win_child = child_of(win_pid).unwrap();
+        let split_child = child_of(split_pid).unwrap();
+
+        struct SpyAside(Arc<AtomicBool>);
+        impl crate::connector::Connector for SpyAside {
+            fn id(&self) -> &'static str {
+                "aside"
+            }
+            fn title(&self) -> &'static str {
+                "Aside"
+            }
+            fn capabilities(&self) -> crate::connector::Capabilities {
+                crate::connector::Capabilities::aside()
+            }
+            fn scan<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+            ) -> crate::connector::BoxFuture<'a, Result<crate::connector::Scan>> {
+                Box::pin(async { Ok(Default::default()) })
+            }
+            fn start<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _r: crate::connector::StartRequest<'a>,
+            ) -> crate::connector::BoxFuture<'a, Result<String>> {
+                Box::pin(async { bail!("unused") })
+            }
+            fn read_conversation<'a>(
+                &'a self,
+                _s: &'a Session,
+                _sub: Option<&'a str>,
+                _after: Option<&'a str>,
+            ) -> crate::connector::BoxFuture<'a, Result<crate::connector::ConversationPage>>
+            {
+                Box::pin(async { bail!("unused") })
+            }
+            fn prompt<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _t: &'a str,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn answer<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _i: DialogInput<'a>,
+                _sig: &'a str,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn interrupt<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn close<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                self.0.store(true, Ordering::Relaxed);
+                Box::pin(async { Ok(()) })
+            }
+            fn rename<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _n: &'a str,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_archived<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _a: bool,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn set_labels<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _l: &'a [String],
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn aside<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _r: crate::connector::AsideRequest<'a>,
+            ) -> crate::connector::BoxFuture<'a, Result<String>> {
+                Box::pin(async { bail!("unused") })
+            }
+            fn stop_task<'a>(
+                &'a self,
+                _app: &'a Arc<App>,
+                _s: &'a Session,
+                _t: &'a str,
+            ) -> crate::connector::BoxFuture<'a, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let closed_aside = Arc::new(AtomicBool::new(false));
+        let mut sessions = HashMap::new();
+        let mut pane_map = HashMap::new();
+        for info in initial_panes {
+            let key = crate::monitor::pane_key(&server, &info.pane_id);
+            let agent = (info.pane_id == main.pane).then(|| {
+                Agent::local(
+                    plugin.clone(),
+                    (info.pane_pid, 0),
+                    crate::agents::Located {
+                        transcript: Some(main_transcript.clone()),
+                        ..Default::default()
+                    },
+                    State::Idle,
+                )
+            });
+            let rec = crate::connector::tmux::session(
+                connector.clone(),
+                key.clone(),
+                server.clone(),
+                info,
+                agent,
+            );
+            sessions.insert(key.clone(), rec.clone());
+            pane_map.insert(key, rec);
+        }
+        sessions.insert(
+            "aside:1".into(),
+            Session {
+                key: "aside:1".into(),
+                connector: Arc::new(SpyAside(closed_aside.clone())),
+                info: crate::connector::SessionInfo {
+                    id: "1".into(),
+                    name: "Aside: test".into(),
+                    created: 1,
+                    owned: true,
+                    archived: false,
+                    cwd: Some(dir.clone()),
+                    caps: crate::connector::Capabilities::aside(),
+                    labels_key: "aside:1".into(),
+                    followups: Default::default(),
+                    idle: Default::default(),
+                    followup: None,
+                    aside: Some(crate::connector::AsideInfo {
+                        of: crate::connector::ConversationRef::File(main_transcript.clone()),
+                        at: 0,
+                        question: "test".into(),
+                        seen: String::new(),
+                    }),
+                },
+                location: Location::Managed,
+                agent: None,
+            },
+        );
+        app.set_scan(sessions, pane_map, HashMap::new());
+
+        // 1. End subprocesses on the nested split shell: kills only split_child, spares everything else.
+        end_subprocesses(&app, &nested_split_key).await.unwrap();
+        let split_child_gone = crate::testutil::until(Duration::from_secs(10), async || {
+            !ProcTable::scan().all().any(|p| p.pid == split_child)
+        })
+        .await;
+        assert!(split_child_gone, "nested shell subprocess should end");
+        assert!(
+            ProcTable::scan().all().any(|p| p.pid == main_child),
+            "primary agent subprocess must survive nested end_subprocesses"
+        );
+        assert!(
+            ProcTable::scan().all().any(|p| p.pid == win_child),
+            "sibling nested shell subprocess must survive"
+        );
+        assert!(
+            server
+                .run(&["has-session", "-t", &reviewer.session])
+                .await
+                .is_ok(),
+            "primary reviewer session must survive nested end_subprocesses"
+        );
+
+        // 2. End the nested window shell: kills only that window/pane and its own child process.
+        kill(&app, &nested_win_key).await.unwrap();
+        // Ending an already-gone pane is idempotent and leaves sibling panes untouched.
+        kill(&app, &nested_win_key).await.unwrap();
+        let live_after_win = server.panes().await.unwrap();
+        assert!(
+            !live_after_win.iter().any(|p| p.pane_id == nested_win_pane),
+            "nested window shell pane should be gone"
+        );
+        let win_child_gone = crate::testutil::until(Duration::from_secs(10), async || {
+            !ProcTable::scan().all().any(|p| p.pid == win_child)
+        })
+        .await;
+        assert!(win_child_gone, "nested window shell child should stop");
+        assert!(
+            server
+                .run(&["has-session", "-t", &main.session])
+                .await
+                .is_ok(),
+            "parent agent session must stay running after ending nested window shell"
+        );
+        assert!(
+            live_after_win.iter().any(|p| p.pane_id == main.pane),
+            "primary agent pane must stay running"
+        );
+        assert!(
+            ProcTable::scan().all().any(|p| p.pid == main_child),
+            "primary agent subprocess must survive"
+        );
+        assert!(
+            !closed_aside.load(Ordering::Relaxed),
+            "primary agent aside must not close when a nested shell ends"
+        );
+        assert!(
+            server
+                .run(&["has-session", "-t", &reviewer.session])
+                .await
+                .is_ok(),
+            "primary agent reviewer must survive when a nested shell ends"
+        );
+
+        // 3. End the split nested shell too: primary agent session still survives.
+        kill(&app, &nested_split_key).await.unwrap();
+        let live_after_split = server.panes().await.unwrap();
+        assert!(
+            !live_after_split
+                .iter()
+                .any(|p| p.pane_id == nested_split_pane),
+            "split nested shell pane should be gone"
+        );
+        assert!(
+            live_after_split.iter().any(|p| p.pane_id == main.pane),
+            "primary agent pane must stay running after ending split nested shell"
+        );
+        assert!(
+            server
+                .run(&["has-session", "-t", &main.session])
+                .await
+                .is_ok(),
+            "parent agent session must stay running after ending split nested shell"
+        );
+
+        // 4. Ending the primary agent row now closes the whole session tree.
+        kill(&app, &main_key).await.unwrap();
+        assert!(
+            server
+                .run(&["has-session", "-t", &main.session])
+                .await
+                .is_err()
+        );
+        assert!(closed_aside.load(Ordering::Relaxed));
+        assert!(
+            server
+                .run(&["has-session", "-t", &reviewer.session])
+                .await
+                .is_err()
+        );
+
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[tokio::test]
+    async fn ending_one_pane_of_a_multi_pane_shell_session_keeps_the_other_pane() {
+        use crate::connector::Tmux;
+
+        let dir = std::env::temp_dir().join(format!("mobimux-shell-close-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_dir = PathBuf::from(format!("/tmp/mobimux-test-sclose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = Server {
+            socket: sock_dir.join("s"),
+        };
+        let _ = server.run(&["kill-server"]).await;
+
+        let first = server
+            .new_owned_session("shells", &dir, &["sleep".into(), "300".into()], &[])
+            .await
+            .unwrap();
+        let second_pane = server
+            .run(&[
+                "new-window",
+                "-d",
+                "-P",
+                "-F",
+                "#{pane_id}",
+                "-t",
+                &first.session,
+                "-c",
+                &dir.to_string_lossy(),
+                "sleep",
+                "300",
+            ])
+            .await
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let scan_into = |panes: Vec<crate::tmux::PaneInfo>| {
+            let mut sessions = HashMap::new();
+            let mut pane_map = HashMap::new();
+            for info in panes {
+                let key = crate::monitor::pane_key(&server, &info.pane_id);
+                let rec = crate::connector::tmux::session(
+                    connector.clone(),
+                    key.clone(),
+                    server.clone(),
+                    info,
+                    None,
+                );
+                sessions.insert(key.clone(), rec.clone());
+                pane_map.insert(key, rec);
+            }
+            app.set_scan(sessions, pane_map, HashMap::new());
+        };
+
+        scan_into(server.panes().await.unwrap());
+        let first_key = crate::monitor::pane_key(&server, &first.pane);
+        let second_key = crate::monitor::pane_key(&server, &second_pane);
+
+        kill(&app, &second_key).await.unwrap();
+        let remaining = server.panes().await.unwrap();
+        assert!(
+            !remaining.iter().any(|p| p.pane_id == second_pane),
+            "ended shell window should be gone"
+        );
+        assert!(
+            remaining.iter().any(|p| p.pane_id == first.pane),
+            "remaining shell window should stay alive"
+        );
+
+        scan_into(server.panes().await.unwrap());
+        kill(&app, &first_key).await.unwrap();
+        assert!(
+            server
+                .run(&["has-session", "-t", &first.session])
+                .await
+                .is_err(),
+            "ending the last shell pane ends the session"
+        );
+
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn stale_nested_pane_close_scope_never_targets_surviving_session() {
+        use crate::connector::{Agent, State, Tmux};
+        let dir = std::env::temp_dir().join(format!("mobimux-stale-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = test_app(&dir);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins[0].clone();
+        let server = Server {
+            socket: PathBuf::from("/tmp/mobimux-test-unused/s"),
+        };
+        let pane_info = |id: &str, win: u32, pane: u32| crate::tmux::PaneInfo {
+            session_name: "work".into(),
+            session_id: "$1".into(),
+            owned: true,
+            window_index: win,
+            window_name: format!("w{win}"),
+            window_layout: String::new(),
+            pane_index: pane,
+            pane_id: id.into(),
+            pane_pid: 100 + win * 10 + pane,
+            command: "bash".into(),
+            path: "/tmp".into(),
+            dead: false,
+            archived: false,
+            created: 1,
+            fitted: false,
+            pane_tty: String::new(),
+            activity: 0,
+            followups: Default::default(),
+            idle: Default::default(),
+            followup: None,
+        };
+        let primary = crate::connector::tmux::session(
+            connector.clone(),
+            "s:%0".into(),
+            server.clone(),
+            pane_info("%0", 0, 0),
+            Some(Agent::local(
+                plugin,
+                (100, 0),
+                crate::agents::Located {
+                    transcript: Some(dir.join("a.jsonl")),
+                    ..Default::default()
+                },
+                State::Idle,
+            )),
+        );
+        let vanished_shell = crate::connector::tmux::session(
+            connector,
+            "s:%1".into(),
+            server,
+            pane_info("%1", 1, 0),
+            None,
+        );
+        let only_primary = HashMap::from([(primary.key.clone(), primary.clone())]);
+        let (targets, whole) = tmux_close_scope(&vanished_shell, &only_primary);
+        assert!(
+            !whole,
+            "a vanished nested pane must never close the surviving session"
+        );
+        assert!(
+            targets.is_empty(),
+            "a vanished pane must not pass stale PIDs to process teardown"
+        );
+        // Closing the fresh primary against the coherent session snapshot includes only the
+        // surviving primary, never a sibling that disappeared in the new scan.
+        let (primary_targets, primary_whole) = tmux_close_scope(&primary, &only_primary);
+        assert!(primary_whole);
+        assert_eq!(primary_targets.len(), 1);
+        assert_eq!(primary_targets[0].key, primary.key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn creating_nested_shell_adds_window_in_same_session() {
+        use crate::connector::{Agent, State, Tmux};
+        let tmp = PathBuf::from(format!("/tmp/mobimux-test-nest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sub = tmp.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_canon = sub.canonicalize().unwrap();
+        let server = Server {
+            socket: tmp.join("s"),
+        };
+        struct Cleanup {
+            dir: PathBuf,
+            socket: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["-S", &self.socket.to_string_lossy(), "kill-server"])
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: tmp.clone(),
+            socket: server.socket.clone(),
+        };
+        let app = test_app(&tmp);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let plugin = app.plugins[0].clone();
+
+        let created = server
+            .new_owned_session("work", &tmp, &["sleep".into(), "60".into()], &[])
+            .await
+            .unwrap();
+        let nested_id = server
+            .new_window(&created.session, "", &tmp, &["sleep".into(), "60".into()])
+            .await
+            .unwrap();
+        let panes = server.panes().await.unwrap();
+        let primary_info = panes
+            .iter()
+            .find(|p| p.pane_id == created.pane)
+            .cloned()
+            .unwrap();
+        let nested_info = panes
+            .iter()
+            .find(|p| p.pane_id == nested_id)
+            .cloned()
+            .unwrap();
+        let primary_key = pane_key(&server, &created.pane);
+        let nested_key = pane_key(&server, &nested_id);
+        let primary = crate::connector::tmux::session(
+            connector.clone(),
+            primary_key.clone(),
+            server.clone(),
+            primary_info,
+            Some(Agent::local(
+                plugin,
+                (1, 0),
+                crate::agents::Located::default(),
+                State::Idle,
+            )),
+        );
+        let nested = crate::connector::tmux::session(
+            connector,
+            nested_key.clone(),
+            server.clone(),
+            nested_info,
+            None,
+        );
+        app.set_sessions(HashMap::from([
+            (primary_key.clone(), primary),
+            (nested_key.clone(), nested),
+        ]));
+
+        // Spawning from either the nested shell or the primary agent adds a window to the same session.
+        let from_shell = create_shell_window(&app, &nested_key, sub.to_str().unwrap())
+            .await
+            .unwrap();
+        let from_agent = create_shell_window(&app, &primary_key, tmp.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let after = server.panes().await.unwrap();
+        assert_eq!(after.len(), 4);
+        assert!(after.iter().all(|p| p.session_id == created.session));
+        let shell_pane = after
+            .iter()
+            .find(|p| pane_key(&server, &p.pane_id) == from_shell)
+            .expect("new shell from nested shell exists");
+        assert_eq!(
+            PathBuf::from(&shell_pane.path).canonicalize().unwrap(),
+            sub_canon
+        );
+        assert!(
+            after
+                .iter()
+                .any(|p| pane_key(&server, &p.pane_id) == from_agent),
+            "new shell from primary agent exists"
+        );
+        // Existing panes stayed intact in distinct windows.
+        assert!(after.iter().any(|p| p.pane_id == created.pane));
+        assert!(after.iter().any(|p| p.pane_id == nested_id));
+    }
+
+    #[tokio::test]
+    async fn creating_nested_shell_rejects_auxiliary_missing_and_bad_dir() {
+        use crate::connector::Tmux;
+        let tmp =
+            std::env::temp_dir().join(format!("mobimux-test-nest-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app = test_app(&tmp);
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let server = Server {
+            socket: tmp.join("unused"),
+        };
+
+        assert!(
+            create_shell_window(&app, "unused:99", tmp.to_str().unwrap())
+                .await
+                .is_err()
+        );
+
+        let mut aux_info = crate::tmux::PaneInfo {
+            session_name: "rev".into(),
+            session_id: "$2".into(),
+            owned: true,
+            window_index: 0,
+            window_name: "rev".into(),
+            window_layout: String::new(),
+            pane_index: 0,
+            pane_id: "%2".into(),
+            pane_pid: 200,
+            command: "bash".into(),
+            path: tmp.to_string_lossy().into_owned(),
+            dead: false,
+            archived: false,
+            created: 1,
+            fitted: false,
+            pane_tty: String::new(),
+            activity: 0,
+            followups: Default::default(),
+            idle: Default::default(),
+            followup: Some(crate::tmux::FollowupInfo {
+                run: "r1".into(),
+                reviewer: "code".into(),
+                name: "code".into(),
+                parent: "$1".into(),
+                parent_pane: "unused:1".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+            }),
+        };
+        let rev = crate::connector::tmux::session(
+            connector.clone(),
+            "unused:2".into(),
+            server.clone(),
+            aux_info.clone(),
+            None,
+        );
+        aux_info.followup = None;
+        aux_info.pane_id = "%3".into();
+        let plain =
+            crate::connector::tmux::session(connector, "unused:3".into(), server, aux_info, None);
+        app.set_sessions(HashMap::from([
+            ("unused:2".into(), rev),
+            ("unused:3".into(), plain),
+        ]));
+
+        assert!(
+            create_shell_window(&app, "unused:2", tmp.to_str().unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            create_shell_window(
+                &app,
+                "unused:3",
+                tmp.join("does-not-exist").to_str().unwrap(),
+            )
+            .await
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

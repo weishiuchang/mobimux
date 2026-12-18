@@ -221,6 +221,10 @@ impl AgentPlugin for Claude {
         }
     }
 
+    fn status_file(&self, pid: u32) -> Option<PathBuf> {
+        Some(config_dir(pid).join("sessions").join(format!("{pid}.json")))
+    }
+
     fn transcript(&self) -> Box<dyn Transcript> {
         Box::<ClaudeTranscript>::default()
     }

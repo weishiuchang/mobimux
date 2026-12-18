@@ -314,12 +314,22 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: agent sessions show **Model** and **End subs** when the session has nested
-    agents or child processes, otherwise **Model** and **End**; other panes show only **End subs**
-    or **End**. **Model** opens the running session's model picker (the same list as the start
-    sheet, without **Default**) and sends `/model <model>` to the agent. **End subs** ends the
-    session's reviewer/remediation sessions and their subprocesses, and stops its child processes,
-    but leaves the session and its own agent running; **End** ends the session. Each End button
+  - **Swipe left**: non-auxiliary rows show **New** and **End subs** when the row's scope has
+    nested agents or child processes, otherwise **New** and **End**; reviewer and remediation
+    sessions show only **End subs** or **End**. **New** opens the start sheet pre-populated with
+    that row's settings—its agent (or shell), current model, project folder (falling back to the
+    pane's working directory, and using the pane's working directory for shells), and labels, with
+    session name and first prompt blank. Starting a **shell** from an agent session or any pane
+    nested under it adds a new shell window nested inside that same session (showing a note and
+    hiding session name, labels and Save as template while shell is chosen; switching back to an
+    agent starts a new top-level session instead). **End subs** ends the row's reviewer/remediation sessions
+    and their subprocesses and stops child processes, leaving the pane and its agent running;
+    **End** closes it. For a primary agent row or a single-pane session, **End** and **End subs**
+    apply to the whole session tree; for a nested pane (such as a shell window or split pane under
+    an agent session, or a nested agent) or one pane of a multi-pane shell session, **End** closes
+    only that pane and its own subprocesses (and for a nested agent, its own asides and reviewers),
+    leaving the parent session and sibling panes running, and **End subs** likewise checks and ends
+    only that pane's own subprocesses and reviewers. Each End button
     becomes **Confirm** on the first tap, with a glow that fades over two seconds, and acts on the
     second, without opening a dialog. A tap on a button uses it; a tap anywhere else closes it, and
     it stays open when the page updates. Pinning and unpinning are not swipe actions; they stay in
@@ -334,14 +344,16 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     on a revealed action uses it; a tap anywhere else closes the tray. Follow-ups is also in the
     row menu. Free is refused while that session has a follow-up run in progress.
   - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
-    right of each row that has swipe actions opens the same actions in a menu: **Model** (agents),
-    **Follow-up** and **Rename** where the row has them, then **End subs** or **End**; a
+    right of each row that has swipe actions opens the same actions in a menu: **Follow-up** and
+    **Rename** (or **Free**) where the row has them, then **New** where offered, then **End subs**
+    or **End**; a
     subprocess row's gear has **End**. Each End item arms the same way, with the same glow. It is
     hidden on touch-only screens and in selection mode.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
   - **Right click**: its session's menu: select it, pin or unpin it, archive or unarchive it,
     rename the session, pick its labels, open its **Follow-ups** (agents), copy the folder path,
-    **Continue on the computer** (as on a chat's session page), and end the session.
+    **Continue on the computer** (as on a chat's session page), and end the session (or **End
+    shell** / **End agent** for a nested pane or one pane of a multi-pane shell session).
   - **Hold and drag** onto a label chip: gives the session that label (every selected session,
     when the row is selected). The chips are outlined while a row is dragged, the one under the
     finger lights up, and the row's name rides above the finger. Dropping it elsewhere does
@@ -376,6 +388,8 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
     remediation sessions are left out. Changes are saved to each session as they are made. The
     sheet stays open until dismissed; selection mode stays as it was.
   - **End** becomes **Confirm**; a second tap ends them all (and those mobimux did not start).
+    Ending selected nested panes (or panes of a multi-pane shell session) ends only those panes
+    unless the session's primary row is also selected.
   - ⋯ offers **Select all shown**, **Archive** (**Unarchive** when all are archived); for
     selected agents, **Send a prompt…** and **Reload harness…**; and for one session, **Rename
     session**, **Copy folder path** and **Continue on the computer**.
@@ -501,12 +515,15 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   the last of the offered folders in alphabetical order; a template fills in its own. mobimux
   creates a tmux session for it on the user's normal tmux server, so `tmux attach` from any
   terminal reaches it too.
-- **Model**: the start sheet's model list is the chosen agent's own. **Default** starts it with
+- **Model**: the start sheet's model list is the chosen agent's own for the destination folder
+  (falling back to the source session's folder or the home folder, and refreshing when the folder
+  changes while keeping the current selection). **Default** starts it with
   its own setting, as before; Claude Code offers its latest-model aliases (`opus`, `sonnet`,
   `haiku`, `fable`), and pi the models its own `/model` picker lists for the user's logins and
-  extensions. A shell has no model. The model of the last session this device created with an
-  agent is remembered for it and filled in first on that device; a template fills in its own, as
-  for its agent and folder.
+  extensions in that folder. Starting rejects any model not offered in the destination folder. A
+  shell has no model. The model of the last session this device created with an
+  agent is remembered for it and filled in first on that device; a template or a row's **New**
+  fills in its own, as for its agent and folder.
 - **Model picker**: every model choice, in the start sheet and in reviewer editors, is a button
   showing the current model (or **Default**) that opens a popup. The popup has a search field and
   a list: typing narrows it on this device to models whose names contain every
@@ -515,10 +532,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   reaches the rest. **Set**
   confirms the choice and closes the popup; with nothing chosen it says to select a model first
   and stays open. **Cancel** leaves the model as it was. A selected model stays selected while the
-  filter hides it, and clearing the search restores the whole list. A running session's **Model**
-  button (the home row's swipe left, and the model in the chat's session sheet) opens the same
-  popup without **Default**; **Set** sends `/model <model>` to the agent, and the row and sheet
-  follow the model the agent records.
+  filter hides it, and clearing the search restores the whole list. A running session's model
+  button under **Compact** in **Context and tokens** opens the same popup without **Default**;
+  **Set** sends `/model <model>` to the agent, and the button and sheet follow the model the agent
+  records.
 - **The start sheet's folder completes as it is typed**: focused, it lists the folders of running
   agents and the home folder; typing narrows them and adds the folders on the computer that match,
   read from the home folder for `~/…` or a relative path, and from the root for `/…`. Files are not
@@ -969,9 +986,11 @@ and ⌨ to the terminal (for agents in tmux).
     selection shows before its first reply), with its provider under it where the agent names one.
     Working, Requests and Cost show, smaller, about how much a turn, once there is more than one.
     The sheet updates while open as new records arrive, including model changes and replies, and
-    keeps **What these mean** open if it was. **Compact** at the top right, beside the title, sends
-    `/compact` to the agent and closes the sheet; it is not shown for subagents or view-only
-    chats.
+    keeps **What these mean** open if it was. At the top right, beside the title, **Compact** sends
+    `/compact` to the agent and closes the sheet, and a button directly under **Compact** shows the
+    current model and opens the running session's model picker (sending `/model <model>` on **Set**
+    and updating the button while the sheet stays open); neither button is shown for subagents or
+    view-only chats, and the model button is shown only when the session supports model changes.
   - Token counts are short ("5.4k", "352k", "1.21M"), and short times leave out empty units ("9s").
   - **What these mean**, folded until tapped, explains the figures: each request sends the whole
     conversation again, so Sent is large and mostly cheap cache reads; how the agent's records are
@@ -1040,8 +1059,7 @@ unreadable size by default.
 - **Share the conversation**, on the session page, shares the whole conversation as Markdown, as a
   file when it is long.
 - The title at the top is the session's name; tapping it opens a session sheet with a **Session
-  name** field (Save renames), the current **Model** (a tap opens the running session's model
-  picker and sends `/model <model>`), and the **Project folder** shared with Follow-ups (empty
+  name** field (Save renames) and the **Project folder** shared with Follow-ups (empty
   turns off that session's reviewers and actions). The agent's own name for the conversation, when
   different, is in the line under the title. For Claude Code, that is the name the session was
   given, but not one Claude Code made up for itself to address its sessions by; else the
@@ -1100,8 +1118,9 @@ applies:
   (prompts queued after it wait, held, when the reload starts a new agent process);
   **Clear session** (in red): after a confirmation, types the agent's command for starting over
   (`/clear` for Claude Code, `/new` for pi), the old conversation staying on disk, waiting while
-  the agent works, for agents that have one; **End session** (**End aside**; in red, for sessions
-  mobimux started), after a confirmation. Reload and Clear are for agents in tmux that have such a
+  the agent works, for agents that have one; **End session** (**End aside** for an aside; **End
+  agent** for a nested agent pane, closing only that pane and leaving the rest of the session
+  running; in red, for sessions mobimux started), after a confirmation. Reload and Clear are for agents in tmux that have such a
   command, not for chats that are view only. Pinning is on the home page's menus; time and tokens
   are in Context and tokens (the chat header's meter).
 
@@ -1277,11 +1296,13 @@ An aside asks about one reply without steering the main conversation.
   speech to text may send the audio to Google to transcribe.
 - **Hands-free**, started from the microphone button on the session page (with a confirmation sheet
   that returns straight to the chat once confirmed, and confirmation before turning off from there),
-  keeps the conversation usable without another tap after it starts: the user speaks, a pause sends
-  the prompt, the next reply is read aloud, and the microphone opens again. Saying an exact stop
-  phrase (such as **stop hands free**, **exit hands free**, **turn off hands free**, or **hands free
-  off**) confirms aloud and turns hands-free off without sending a prompt or tapping the screen. The
-  ordinary composer microphone remains tap-to-dictate, edit, then send.
+  keeps the conversation usable without another tap after it starts: the user speaks, a short pause
+  sends the prompt, each new reply block is read aloud as soon as it arrives (queued seamlessly
+  without cutting off speech already playing), and the microphone opens again once playback finishes
+  and the agent is idle. Saying an exact stop phrase (such as **stop hands free**, **exit hands
+  free**, **turn off hands free**, or **hands free off**) confirms aloud and turns hands-free off
+  without sending a prompt or tapping the screen. The ordinary composer microphone remains
+  tap-to-dictate, edit, then send.
   - Each spoken hands-free prompt carries a short prefix asking the agent to reply in one to three
     brief spoken sentences with no code blocks, paths, hashes or tables unless asked. Chat shows
     the user's own words with a **Hands-free** mark (stripping the prefix for display, copying and
@@ -1293,10 +1314,10 @@ An aside asks about one reply without steering the main conversation.
     speech at once.
   - **Audible barge-in**: while hands-free is reading aloud or waiting for a working agent, it keeps
     best-effort background listening open for stop phrases (such as **stop**, **cancel**,
-    **be quiet**, **stop talking**, **hold on**, or **abort**) and hands-free exit phrases. Saying
-    a stop phrase during audio playback cuts speech off immediately and opens the microphone for
-    your next prompt; saying one while the agent is working interrupts the agent turn, skips reading
-    the interrupted partial output aloud, and opens the microphone for your next prompt. Single-word
+    **be quiet**, **stop talking**, **hold on**, or **abort**) and hands-free exit phrases.     Saying a stop phrase during audio playback cuts speech off immediately (and interrupts the
+    agent turn too if it is still working) and opens the microphone for your next prompt; saying one
+    while the agent is working interrupts the agent turn, skips reading the interrupted partial
+    output aloud, and opens the microphone for your next prompt. Single-word
     stop commands present in the sentence currently being read aloud, and negated phrases such as
     **don't stop**, are ignored to prevent speaker echo and false triggers (multi-word phrases like
     **stop talking** or **be quiet** still cut through). If a browser blocks microphone capture

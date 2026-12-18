@@ -148,13 +148,11 @@
 :root[data-theme="8bit"] .msg.typing .stop,
 :root[data-theme="8bit"] .danger-btn { background-color: #ff8fa6 !important; color: var(--text) !important; }
 :root[data-theme="8bit"] .fab { box-shadow: var(--bevel), 5px 5px 0 var(--line); }
-/* A swiped row's actions keep their own colours: the main action is blue, the rest mint, butter,
-   lilac, and End in the danger pink. Each takes the text colour that reads on its own fill. */
+/* A swiped row's actions keep their own colours: mint for New/Follow-up, lilac for Rename, sky
+   for Free, and danger pink for End. Each takes the text colour that reads on its own fill. */
 :root[data-theme="8bit"] .swipe-act { color: var(--on-accent) !important; }
-:root[data-theme="8bit"] .swipe-act:is(.new, .pin, .model, .rename, .free, .end) { color: var(--text) !important; }
+:root[data-theme="8bit"] .swipe-act:is(.new, .rename, .free, .end) { color: var(--text) !important; }
 :root[data-theme="8bit"] .swipe-act.new { background-color: var(--mint) !important; }
-:root[data-theme="8bit"] .swipe-act.pin { background-color: var(--butter) !important; }
-:root[data-theme="8bit"] .swipe-act.model { background-color: var(--mint) !important; }
 :root[data-theme="8bit"] .swipe-act.rename { background-color: var(--lilac) !important; }
 :root[data-theme="8bit"] .swipe-act.free { background-color: var(--sky) !important; }
 :root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }

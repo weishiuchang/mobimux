@@ -255,9 +255,9 @@ the old one.
   the button background.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
-  until Start; the first prompt completes self-named paths; a row's swipe left shows Model and
-  End subs when it has nested agents or child processes, else Model and End, with no Rename, New,
-  Pin or Unpin. Each End or End subs becomes Confirm on the first tap, with a glow that fades over
+  until Start; the first prompt completes self-named paths; a row's swipe left shows New and
+  End subs when its scope has nested agents or child processes, else New and End, with no Model,
+  Rename, Pin or Unpin. Each End or End subs becomes Confirm on the first tap, with a glow that fades over
   two seconds, and acts on the second, without a dialog; a tap elsewhere closes it unarmed.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
@@ -361,26 +361,40 @@ the old one.
   non-repository folder, and reviewer sessions show none. Committing or reverting the change
   removes it within a scan or two; while an agent works in the folder the mark follows changes
   within a few seconds.
-- Gestures, with touches sent through CDP: a swipe left shows Model and End subs when the session
-  has nested agents or child processes, Model and End otherwise (just End subs or End for a pane
-  with no agent), and stays open across a tree update; a tap elsewhere closes it. Model opens the
-  running session's picker (no Default) and Set sends `/model <model>` to the agent; End subs
-  becomes Confirm, then ends the reviewer/remediation sessions and their subprocesses and stops
-  the child processes on the second tap, leaving the session and its own agent running. A swipe
+- Gestures, with touches sent through CDP: a swipe left shows **New** and **End subs** when the
+  row's scope has nested agents or child processes, **New** and **End** otherwise (reviewers show
+  only **End subs** or **End**), and stays open across a tree update; a tap elsewhere closes it.
+  **New** opens the start sheet pre-populated with that row's agent (or shell), current model,
+  project folder (or pane cwd), and labels, with session name and first prompt blank. Changing the
+  start sheet's folder reloads models for that destination folder while keeping the chosen model,
+  and starting rejects a model not offered in that folder (unit-tested with two distinct folders
+  and unset `HOME` in `models_list_and_create_validation_use_the_destination_folder`). **End subs**
+  becomes Confirm, then ends the scoped reviewer/remediation sessions and their subprocesses and stops
+  the child processes on the second tap, leaving the pane and its agent running. A swipe
   right shows Follow-up and Rename for an agent session, Rename for a free-standing shell, Free
   for a shell nested in an agent session, and nothing for a reviewer session; Follow-ups is also
   in the row menu; a hold
   and drag onto a chip lights it, does not scroll the page, and gives the label. On a touch screen,
   a tap on the revealed right-side **Follow-up** opens the Follow-ups sheet (the tray is not
   closed on pointerdown first). On a desktop (hover/fine-pointer) viewport, every row with swipe
-  actions has a gear at its bottom right: it opens the same actions (Model, Follow-up, Rename, End
-  subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End,
+  actions has a gear at its bottom right: it opens the same actions (Follow-up, Rename/Free, New,
+  End/End subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End,
   which becomes Confirm on the first tap and removes the process on the second while the session
   stays. The gear is hidden on touch-only
   screens and in selection mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯;
   Archive is under ⋯. Follow-up opens a sheet whose reviewer/action switches and ⚙ overrides
   apply to every selected agent session, reviewer and remediation sessions left out, and saves
   each one, replacing its own overrides.
+- Ending nested panes and multi-pane shell sessions, on a private tmux server with a primary agent
+  (with its own subprocess, aside, and reviewer) plus a nested shell window and a split nested
+  shell: ending a nested shell (window or split) ends only that pane and its own child processes,
+  leaving the parent agent session, its subprocesses, its aside, and its reviewer running; **End
+  subs** on a nested shell stops only that shell's child processes; ending one pane of a multi-pane
+  shell-only session leaves the remaining pane alive until the last pane is ended; ending the
+  primary agent row ends the whole session tree. Covered by
+  `ending_a_nested_shell_leaves_its_agent_session_running`,
+  `ending_one_pane_of_a_multi_pane_shell_session_keeps_the_other_pane`,
+  `stale_nested_pane_close_scope_never_targets_surviving_session`, and `sessionpanes.test.ts`.
 - Freeing a nested shell, on a private tmux server with an agent and a shell split into its
   window: the shell's swipe right shows **Free**, not Rename; a free-standing shell's shows
   Rename. Free confirms, then the shell and its processes become a top-level session while the
@@ -388,16 +402,21 @@ the old one.
   is unchanged, and terminal viewers split from any sibling viewers. The source session remains.
   `freeing_a_nested_shell_makes_a_top_level_session` covers the source/primary and labels, pane
   identity, and per-pane viewer counts; `sessionpanes.test.ts` covers which shells are freeable.
+- Spawning a nested shell from swipe-left **New**, on a private tmux server with an agent session
+  and a nested shell: swiping left → **New** on either the nested shell or the parent agent session
+  and starting a **shell** opens a new tmux window inside that same session at the chosen folder
+  (hiding Session name, Labels, and Save as template while shell is chosen; switching to an agent
+  restores those fields and starts a top-level session; standalone shell sessions start a new
+  top-level shell session). Covered by `creating_nested_shell_adds_window_in_same_session`,
+  `creating_nested_shell_rejects_auxiliary_missing_and_bad_dir`, and `sessionpanes.test.ts`.
 - Running model and session sheet, on a test server with a real pi in a private tmux socket (no
-  prompt sent): the home card shows pi's `provider/model` from its footer before any transcript;
-  the swipe-left **Model** picker lists pi's models with no Default, and **Set** sends
-  `/model <provider/model>`. Tapping the chat title opens a session sheet with Session name,
-  Model and Project folder: the model row opens the same picker, Save renames the session and
-  tree, and Project folder is the same value as the Follow-ups pane and the session settings
-  card (set it in one and see it in the others; clearing it switches off that session's
-  reviewers and actions); each project-folder field completes folders from the home folder. Unit tests: pi reads
-  its footer's model before the first reply, and Claude Code's `/model <alias>` names the model
-  before its next reply.
+  prompt sent): the home card shows pi's `provider/model` from its footer before any transcript.
+  Tapping the chat title opens a session sheet with only Session name and Project folder (no Model
+  row): Save renames the session and tree, and Project folder is the same value as the Follow-ups
+  pane and the session settings card (set it in one and see it in the others; clearing it switches
+  off that session's reviewers and actions); each project-folder field completes folders from the
+  home folder. Unit tests: pi reads its footer's model before the first reply, and Claude Code's
+  `/model <alias>` names the model before its next reply.
 - Selection mode, the same way: a hold selects a row and swaps the header for the selection bar;
   the back gesture leaves it, staying on the home page; a tap selects another without opening it;
   Label for two half-ticks a label one of them has and gives it to both; dragging a selected row
@@ -471,8 +490,10 @@ the old one.
 - Hands-free, with stand-in speech: tapping the session page's Quick controls microphone button
   prompts for confirmation, and confirming **Start** enables hands-free and returns straight to the
   chat (with the large panel replacing the composer). It hears and sends a prompt prefixed for brief
-  spoken replies (rendered in chat with a **Hands-free** mark and stripped on copy/edit), speaks the
-  cleaned reply at turn end, then listens again. Saying an exact exit phrase ("stop hands free",
+  spoken replies (rendered in chat with a **Hands-free** mark and stripped on copy/edit), speaks
+  each newly appended reply block immediately as it lands (queueing additional blocks without
+  cancelling playback), and re-opens listening once playback finishes and the agent is idle (with no
+  pending tool calls). Saying an exact exit phrase ("stop hands free",
   "turn off hands free", "exit hands free", "hands free off") speaks "Hands-free off" and closes
   the panel without sending to the agent; closing hands-free restores the composer at its normal
   full height. Say again repeats the last spoken text, Stop/Cancel stops current speech or work, ✕
@@ -487,10 +508,16 @@ the old one.
   advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
   permission speech, prompt prefix round-tripping, exact stop phrases, barge-in stop/exit matching
   (including speaker-echo and negation guards and multi-word cut-through), and pronunciation cleanup;
-  `handsfreechanges.test.ts` covers consecutive `asking` dialogs and silence rearming/rapid-refusal
-  cutoff; `speech.test.ts` verifies that `cancel()` (used when tapping Send while dictating)
-  ignores late final recognition results instead of repopulating the cleared composer and that
-  `latest` tracks only the active `resultIndex` segment in continuous mode.
+  `handsfreechanges.test.ts` covers immediate `asking` / spoken-`idle` advances, the 250 ms fallback
+  grace, and silence rearming/rapid-refusal cutoff; `speak.test.ts` verifies that idle
+  `stopSpeaking()` skips no-op browser cancellation and `speechQueue` appends seamlessly while
+  compacting consumed pieces; `speech.test.ts` verifies `silenceMs`
+  endpointing (finalized vs interim windows, duplicate interim suppression, and cancel cleanup),
+  that `cancel()` (used when tapping Send while dictating) ignores late final recognition results
+  instead of repopulating the cleared composer, and that `latest` tracks only the active
+  `resultIndex` segment in continuous mode; `fswatch.rs` unit tests verify immediate wakeups on
+  transcript appends and atomic status-receipt renames while ignoring read-only opens and sibling
+  writes.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
   server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
   checks those fields and that the start URL and icons survive.
@@ -618,8 +645,11 @@ the old one.
   Close returns to the chat; a stand-in Claude Code read from its screen has no meter. With the
   sheet left open, a model change updates the Model row before the new model replies, and a reply
   appended to the session updates the share, turn and totals in place; **What these mean** stays
-  open. **Compact** at the top right, beside **Context and tokens**, closes the sheet and sends
-  `/compact` to the agent; it is not offered for a subagent or an agent outside tmux. Unit tests: Claude Code's repeated records of a reply count once, a subagent's reply in the
+  open.   **Compact** at the top right, beside **Context and tokens**, closes the sheet and sends
+  `/compact` to the agent; directly under **Compact**, a button shows the current model and opens
+  the running session's model picker (no Default), sending `/model <provider/model>` on **Set** and
+  updating the button while the sheet stays open. Neither button is offered for a subagent or an
+  agent outside tmux. Unit tests: Claude Code's repeated records of a reply count once, a subagent's reply in the
   same file counts but does not size the context, a compaction's `postTokens` sizes it, and context
   windows by model name; pi's totals count every branch once while the context follows the shown
   branch and is unknown after a compaction; pi's model changes apply before the next reply and a

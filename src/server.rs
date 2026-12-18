@@ -764,7 +764,8 @@ enum In {
         sig: String,
     },
     /// Starts an agent or a shell: in `dir`, named `name` (or a made-up name when empty), with
-    /// these labels, asked `prompt` first; `model` empty lets the agent use its own.
+    /// these labels, asked `prompt` first; `model` empty lets the agent use its own. When `in_pane`
+    /// is set with `agent == "shell"`, adds a new shell window inside that pane's tmux session.
     Create {
         agent: String,
         dir: String,
@@ -776,6 +777,8 @@ enum In {
         prompt: String,
         #[serde(default)]
         model: String,
+        #[serde(default)]
+        in_pane: Option<String>,
     },
     /// Lists non-live stored conversations on demand; all home filtering stays client-side.
     PastSessions {
@@ -811,12 +814,14 @@ enum In {
         pane: String,
         config: crate::idle::SessionConfig,
     },
-    /// The models `agent` offers, for the start sheet or a running session. `pane` resolves
-    /// them in that session's folder, where its agent's own extensions may add models.
+    /// The models `agent` offers, for the start sheet or a running session. `dir` (when set) or
+    /// `pane` resolves them in that folder, where the agent's own extensions may add models.
     Models {
         agent: String,
         req: u64,
         pane: Option<String>,
+        #[serde(default)]
+        dir: Option<String>,
     },
     /// Pins the session holding the pane to the top of the home page, or unpins it.
     Pin {
@@ -831,7 +836,8 @@ enum In {
     Kill {
         pane: String,
     },
-    /// Ends the subprocesses of the session holding the pane, leaving the session and its agent.
+    /// Ends the subprocesses and nested agents scoped to `pane` (whole session for a primary or
+    /// sole pane; only that pane for a nested pane), leaving the pane and its agent running.
     EndSubprocesses {
         pane: String,
     },
@@ -1281,6 +1287,14 @@ impl PhaseGuard {
     }
 }
 
+#[derive(Clone)]
+struct ModelsReq {
+    agent: String,
+    req: u64,
+    pane: Option<String>,
+    dir: Option<String>,
+}
+
 /// Owns background request tasks for one unlocked phase so leaving that phase (lock, timeout,
 /// passkey removal, or disconnect) immediately cancels pending tasks and blocks late replies.
 struct UnlockedTasks {
@@ -1290,6 +1304,8 @@ struct UnlockedTasks {
     open: tokio::sync::watch::Sender<bool>,
     past_tx: Option<tokio::sync::watch::Sender<(u64, bool)>>,
     past_worker: Option<tokio::task::JoinHandle<()>>,
+    models_tx: Option<tokio::sync::watch::Sender<ModelsReq>>,
+    models_worker: Option<tokio::task::JoinHandle<()>>,
     handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1303,6 +1319,8 @@ impl UnlockedTasks {
             open,
             past_tx: None,
             past_worker: None,
+            models_tx: None,
+            models_worker: None,
             handles: Vec::new(),
         }
     }
@@ -1360,6 +1378,73 @@ impl UnlockedTasks {
         }));
     }
 
+    /// Coalesces model-list requests per connection and cancels superseded in-flight listings so
+    /// rapid folder or agent changes never pile up harness subprocesses.
+    fn request_models(&mut self, next: ModelsReq) {
+        if let Some(tx) = &self.models_tx {
+            let _ = tx.send(next);
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::watch::channel(next);
+        let app = self.app.clone();
+        let guard = self.guard();
+        let out = self.out.clone();
+        self.models_tx = Some(tx);
+        self.models_worker = Some(tokio::spawn(async move {
+            loop {
+                let current = rx.borrow_and_update().clone();
+                if !guard.is_open() {
+                    break;
+                }
+                let target_dir = resolve_models_dir(
+                    &app,
+                    &current.agent,
+                    current.pane.as_deref(),
+                    current.dir.as_deref(),
+                );
+                let fetch = async {
+                    match app.plugin(&current.agent) {
+                        Some(plugin) => plugin.start_models(&target_dir).await,
+                        None => Vec::new(),
+                    }
+                };
+                let models = tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    models = fetch => models,
+                };
+                if rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                let Ok(permit) = out.reserve().await else {
+                    break;
+                };
+                if rx.has_changed().unwrap_or(false) {
+                    continue;
+                }
+                if !guard.is_open() {
+                    break;
+                }
+                let msg = json!({
+                    "t": "models",
+                    "agent": current.agent,
+                    "req": current.req,
+                    "models": models,
+                })
+                .to_string();
+                permit.send(msg);
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn spawn_reply<F>(&mut self, work: F)
     where
         F: std::future::Future<Output = Option<String>> + Send + 'static,
@@ -1384,6 +1469,10 @@ impl UnlockedTasks {
         let _ = self.open.send(false);
         self.past_tx = None;
         if let Some(worker) = self.past_worker.take() {
+            worker.abort();
+        }
+        self.models_tx = None;
+        if let Some(worker) = self.models_worker.take() {
             worker.abort();
         }
         for h in self.handles.drain(..) {
@@ -1811,21 +1900,39 @@ async fn handle(
             labels,
             prompt,
             model,
+            in_pane,
         } => {
-            let start = actions::Start {
-                agent: &agent,
-                dir: &dir,
-                name: &name,
-                labels: &labels,
-                prompt: &prompt,
-                model: &model,
-            };
-            match actions::create(app, &start).await {
-                Ok(pane) => {
-                    reply(json!({"t": "created", "pane": pane, "agent": agent, "model": model}))
-                        .await
+            if let Some(in_pane) = in_pane.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if agent != "shell" {
+                    reply(failed(anyhow::anyhow!(
+                        "Only a shell can start inside an existing session"
+                    )))
+                    .await;
+                } else {
+                    match actions::create_shell_window(app, in_pane, &dir).await {
+                        Ok(pane) => reply(
+                            json!({"t": "created", "pane": pane, "agent": "shell", "model": ""}),
+                        )
+                        .await,
+                        Err(e) => reply(failed(e)).await,
+                    }
                 }
-                Err(e) => reply(failed(e)).await,
+            } else {
+                let start = actions::Start {
+                    agent: &agent,
+                    dir: &dir,
+                    name: &name,
+                    labels: &labels,
+                    prompt: &prompt,
+                    model: &model,
+                };
+                match actions::create(app, &start).await {
+                    Ok(pane) => {
+                        reply(json!({"t": "created", "pane": pane, "agent": agent, "model": model}))
+                            .await
+                    }
+                    Err(e) => reply(failed(e)).await,
+                }
             }
         }
         In::PastSessions { all, req } => {
@@ -1915,31 +2022,19 @@ async fn handle(
             )
             .await;
         }
-        // Listing models can start the harness, so the page's other messages go on meanwhile.
-        In::Models { agent, req, pane } => {
-            let app = app.clone();
-            tasks.spawn_reply(async move {
-                let home = std::env::var_os("HOME")
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_default();
-                let dir = pane
-                    .and_then(|key| {
-                        let sessions = app.sessions();
-                        let s = sessions.get(&key)?;
-                        let a = s.agent.as_ref()?;
-                        (a.harness == agent)
-                            .then(|| a.cwd.clone().or_else(|| s.info.cwd.clone()))
-                            .flatten()
-                    })
-                    .unwrap_or(home);
-                let models = match app.plugin(&agent) {
-                    Some(plugin) => plugin.start_models(&dir).await,
-                    None => Vec::new(),
-                };
-                Some(
-                    json!({"t": "models", "agent": agent, "req": req, "models": models})
-                        .to_string(),
-                )
+        // Listing models can start the harness; coalesce per connection so rapid folder or agent
+        // changes cancel superseded listings and keep the page responsive.
+        In::Models {
+            agent,
+            req,
+            pane,
+            dir,
+        } => {
+            tasks.request_models(ModelsReq {
+                agent,
+                req,
+                pane,
+                dir,
             });
         }
         In::Pin { pane, on } => {
@@ -2217,6 +2312,46 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
                 .await;
         }
     }
+}
+
+/// Resolves which folder `models` queries: the explicit destination `dir` when it names an
+/// existing folder (matching `actions::create_on`), else the running `pane`'s folder, else the
+/// home folder (or `/` when `HOME` is unset).
+fn resolve_models_dir(
+    app: &App,
+    agent: &str,
+    pane: Option<&str>,
+    dir: Option<&str>,
+) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    resolve_models_dir_with_home(app, agent, pane, dir, home.as_deref())
+}
+
+fn resolve_models_dir_with_home(
+    app: &App,
+    agent: &str,
+    pane: Option<&str>,
+    dir: Option<&str>,
+    home: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let base = home
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"));
+    dir.map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| crate::files::resolve(&base, home, d))
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .or_else(|| {
+            pane.and_then(|key| {
+                let sessions = app.sessions();
+                let s = sessions.get(key)?;
+                let a = s.agent.as_ref()?;
+                (a.harness == agent)
+                    .then(|| a.cwd.clone().or_else(|| s.info.cwd.clone()))
+                    .flatten()
+            })
+        })
+        .unwrap_or(base)
 }
 
 #[cfg(test)]
@@ -2603,5 +2738,201 @@ mod tests {
         assert!(lock_rx.try_recv().is_err());
         locked_tasks.abort_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn models_list_and_create_validation_use_the_destination_folder() {
+        use crate::agents::{AgentPlugin, LocateCtx, Located, Transcript};
+
+        struct DummyTranscript;
+        impl Transcript for DummyTranscript {
+            fn feed(&mut self, _line: &str) {}
+            fn events(&self) -> &[crate::agents::Ev] {
+                &[]
+            }
+            fn usage(&self) -> &crate::agents::Usage {
+                static EMPTY: std::sync::OnceLock<crate::agents::Usage> =
+                    std::sync::OnceLock::new();
+                EMPTY.get_or_init(crate::agents::Usage::default)
+            }
+            fn epoch(&self) -> u64 {
+                0
+            }
+        }
+
+        struct FolderModelsPlugin {
+            dir_a: std::path::PathBuf,
+            dir_b: std::path::PathBuf,
+        }
+        impl AgentPlugin for FolderModelsPlugin {
+            fn id(&self) -> &'static str {
+                "folder-test"
+            }
+            fn matches(&self, _p: &crate::procs::Proc) -> bool {
+                false
+            }
+            fn command(&self) -> &'static str {
+                "sh"
+            }
+            fn start_args(&self, _m: Option<&str>, _i: Option<&Path>) -> Vec<String> {
+                Vec::new()
+            }
+            fn locate(&self, _ctx: &LocateCtx<'_>) -> Located {
+                Located::default()
+            }
+            fn transcript(&self) -> Box<dyn Transcript> {
+                Box::new(DummyTranscript)
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            fn list_sessions(
+                &self,
+                _since: Option<SystemTime>,
+            ) -> Vec<crate::agents::SessionSummary> {
+                Vec::new()
+            }
+            fn resume_args(&self, _transcript: &Path) -> Option<Vec<String>> {
+                None
+            }
+            fn suggest_models(
+                &self,
+                _usage: &crate::agents::Usage,
+                _process: (u32, u64),
+            ) -> (Option<String>, Option<String>) {
+                (None, None)
+            }
+            fn clear_command(&self) -> Option<&'static str> {
+                None
+            }
+            fn reload_command(&self) -> Option<&'static str> {
+                None
+            }
+            fn start_models<'a>(
+                &'a self,
+                dir: &'a Path,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>>
+            {
+                let dir = dir.to_path_buf();
+                let a = self.dir_a.clone();
+                let b = self.dir_b.clone();
+                Box::pin(async move {
+                    if dir == a {
+                        vec!["model-a".into()]
+                    } else if dir == b {
+                        vec!["model-b".into()]
+                    } else {
+                        vec!["model-home".into()]
+                    }
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("mobimux-mdir-{}", std::process::id()));
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let dir_a = std::fs::canonicalize(&dir_a).unwrap();
+        let dir_b = std::fs::canonicalize(&dir_b).unwrap();
+
+        let plugin: Arc<dyn AgentPlugin> = Arc::new(FolderModelsPlugin {
+            dir_a: dir_a.clone(),
+            dir_b: dir_b.clone(),
+        });
+        let app = app_with_plugins(&root, vec![plugin]);
+        let connector = app.connector("tmux").unwrap();
+        let pane_session = Session {
+            key: "default:%1".into(),
+            connector,
+            info: crate::connector::SessionInfo {
+                id: "$1".into(),
+                name: "src".into(),
+                created: 1,
+                owned: true,
+                archived: false,
+                cwd: Some(dir_a.clone()),
+                caps: crate::connector::Capabilities::tmux(),
+                labels_key: "default/src".into(),
+                followups: Default::default(),
+                idle: Default::default(),
+                followup: None,
+                aside: None,
+            },
+            location: crate::connector::Location::Managed,
+            agent: Some(crate::connector::Agent::local(
+                app.plugin("folder-test").unwrap().clone(),
+                (1, 0),
+                Located::default(),
+                crate::connector::State::Idle,
+            )),
+        };
+        app.set_scan(
+            HashMap::from([(pane_session.key.clone(), pane_session)]),
+            HashMap::new(),
+            HashMap::new(),
+        );
+
+        // Destination dir overrides pane cwd; omitting dir falls back to pane cwd.
+        let resolved_b = super::resolve_models_dir(
+            &app,
+            "folder-test",
+            Some("default:%1"),
+            Some(&dir_b.to_string_lossy()),
+        );
+        assert_eq!(resolved_b, dir_b);
+        assert_eq!(
+            app.plugin("folder-test")
+                .unwrap()
+                .start_models(&resolved_b)
+                .await,
+            vec!["model-b"]
+        );
+
+        let resolved_pane =
+            super::resolve_models_dir(&app, "folder-test", Some("default:%1"), None);
+        assert_eq!(resolved_pane, dir_a);
+        assert_eq!(
+            app.plugin("folder-test")
+                .unwrap()
+                .start_models(&resolved_pane)
+                .await,
+            vec!["model-a"]
+        );
+
+        // When HOME is unset and neither dir nor pane is given, fall back to `/` as `create_on` does.
+        let resolved_no_home =
+            super::resolve_models_dir_with_home(&app, "folder-test", None, None, None);
+        assert_eq!(resolved_no_home, std::path::PathBuf::from("/"));
+
+        // create_on validates against the destination folder: model-a is rejected in dir_b.
+        let sock_dir =
+            std::path::PathBuf::from(format!("/tmp/mobimux-test-mdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sock_dir);
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let server = crate::tmux::Server {
+            socket: sock_dir.join("s"),
+        };
+        let err = crate::actions::create_on(
+            &app,
+            &server,
+            &crate::actions::Start {
+                agent: "folder-test",
+                dir: &dir_b.to_string_lossy(),
+                name: "s1",
+                labels: &[],
+                prompt: "",
+                model: "model-a",
+            },
+            &[],
+        )
+        .await
+        .err()
+        .expect("model-a should be rejected in dir_b");
+        assert!(err.to_string().contains("has no model model-a"), "{err:#}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }

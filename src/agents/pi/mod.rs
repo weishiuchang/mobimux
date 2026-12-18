@@ -222,6 +222,10 @@ impl AgentPlugin for Pi {
         }
     }
 
+    fn status_file(&self, pid: u32) -> Option<PathBuf> {
+        Some(receipt_dir().join(format!("{pid}.json")))
+    }
+
     fn transcript(&self) -> Box<dyn Transcript> {
         Box::<PiTranscript>::default()
     }

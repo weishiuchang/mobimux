@@ -3,19 +3,10 @@
 
 import { conn } from "./conn";
 import { toast } from "./dom";
+import { modelLabel, type ModelAgent } from "./modelsearch";
 import { modelSelect } from "./modelselect";
-import type { Agent } from "./types";
 
-/** Enough of an agent to name its model and ask its plugin for the choices. */
-type ModelAgent = Pick<Agent, "kind" | "model" | "provider">;
-
-/** The model as the agent's command line names it: pi's `provider/model`, else the model itself. */
-export function modelLabel(agent: ModelAgent | null | undefined): string {
-  const model = agent?.model?.trim();
-  if (!model) return "";
-  const provider = agent?.provider?.trim();
-  return provider && !model.startsWith(`${provider}/`) ? `${provider}/${model}` : model;
-}
+export { modelLabel };
 
 let nextReq = 1;
 

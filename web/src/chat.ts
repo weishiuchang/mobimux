@@ -29,6 +29,7 @@ import { renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
 import { agentIcon, currentTree, renameSessionTo, sessionOf } from "./tree";
+import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
@@ -404,7 +405,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     "button",
     {
       class: "titles tappable",
-      title: "Session name, model and project folder",
+      title: "Session name and project folder",
       onclick: () => meta && !readOnly && sessionSheet(),
     },
     title,
@@ -421,8 +422,20 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       class: "ctx-btn",
       hidden: true,
       onclick: () => {
-        if (usage)
-          usageSheet = showUsage(usage, meta, readOnly ? undefined : () => typeCommand("/compact"));
+        if (!usage) return;
+        usageSheet = showUsage(
+          usage,
+          meta,
+          readOnly
+            ? undefined
+            : {
+                compact: () => typeCommand("/compact"),
+                changeModel: (onChosen) => {
+                  if (!meta?.agent) return;
+                  changeAgentModel(pane, meta.agent, onChosen);
+                },
+              },
+        );
       },
     },
     ctxText,
@@ -443,15 +456,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     outside ? null : terminalLink,
   );
 
-  /** The chat title's popup: the session's name, its model, and the project folder Follow-ups
-   * uses. The model row opens the same picker as the home page's swipe action. */
+  /** The chat title's popup: the session's name and the project folder Follow-ups uses. */
   function sessionSheet() {
     if (!meta || readOnly) return;
     const sessionKey = meta.session_key;
     const followups =
       sessionKey && meta.followups ? sessionFollowups(sessionKey, meta.followups) : null;
     const canRename = meta.caps?.rename !== false;
-    const canModel = meta.caps?.model !== false;
     const name = h("input", {
       type: "text",
       value: meta.session,
@@ -461,25 +472,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       autofocus: true,
       disabled: !canRename,
     }) as HTMLInputElement;
-    const modelValue = h(
-      "span",
-      { class: "model-picker-value" },
-      modelLabel(meta.agent) || "Not known yet",
-    );
-    const modelButton = h(
-      "button",
-      {
-        type: "button",
-        class: "model-picker-button",
-        "aria-haspopup": "dialog",
-        onclick: () => {
-          if (!meta?.agent) return;
-          changeAgentModel(pane, meta.agent, (model) => (modelValue.textContent = model));
-        },
-      },
-      modelValue,
-      h("span", { class: "model-picker-chevron", "aria-hidden": "true" }, "▾"),
-    );
     const project =
       followups && sessionKey
         ? projectFolderInput(followups.project_dir, (dir) =>
@@ -500,9 +492,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         },
         h("h2", null, "Session"),
         h("label", null, "Session name", clearable(name)),
-        canModel
-          ? h("label", null, "Model", h("div", { class: "model-picker" }, modelButton))
-          : null,
         project ? h("label", null, "Project folder", project.input, project.box) : null,
         followups
           ? h("p", { class: "hint" }, PROJECT_FOLDER_HINT)
@@ -688,7 +677,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     lastReply: () => {
       const r = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
       const md = r?.el.querySelector<HTMLElement>(".md");
-      return r && md ? speakable(md) : null;
+      if (!r || !md) return null;
+      const text = speakable(md);
+      return text ? { index: r.index, text } : null;
     },
     reading: () => reading !== null,
     send: (text) => {
@@ -1692,6 +1683,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
     loaded = true;
+    const latestReplyIdx = [...replies.values()].reduce((max, r) => Math.max(max, r.index), -1);
+    hands.syncCursor(latestReplyIdx, !wasOpen);
     renderPrinted();
     showEmpty();
     if (!wasOpen) {
@@ -1733,6 +1726,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (stick) hasNew = false;
     else if (events.length) hasNew = true;
     noteThinking(events);
+    const base = next;
     for (const ev of events) {
       hear(ev, next);
       tail.add(ev, next++);
@@ -1748,6 +1742,23 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderTyping();
     if (stick) showEnd(true);
     else showJumps();
+    if (!readOnly && events.length) {
+      // Track turn/tool markers before handing replies to hands-free so a reply accompanied by a
+      // tool call in the same batch never re-opens the mic early.
+      for (const ev of events) {
+        if (ev.k === "user") hands.onTurnStart();
+        else if (ev.k === "tool") hands.onTool(ev.id);
+        else if (ev.k === "result") hands.onToolResult(ev.id);
+      }
+      if (hands.on) {
+        events.forEach((ev, i) => {
+          if (ev.k !== "assistant") return;
+          const r = replies.get(base + i);
+          const md = r?.el.querySelector<HTMLElement>(".md");
+          if (r && md) hands.onReply(r.index, speakable(md));
+        });
+      }
+    }
   }
 
   function prepend(start: number, events: Ev[]) {
@@ -1883,10 +1894,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (m.session_key) syncSessionFollowups(m.session_key, m.followups);
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
-    const stateChanged = meta?.state !== m.state;
+    const usageMetaChanged =
+      meta?.state !== m.state ||
+      modelLabel(meta?.agent) !== modelLabel(m.agent) ||
+      meta?.caps?.model !== m.caps?.model;
     meta = m;
     terminalLink.hidden = !(m.caps?.terminal ?? !m.outside);
-    if (stateChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
+    if (usageMetaChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {
       viewKey = m.session_key;
       refreshView();
@@ -1935,14 +1949,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderFooter();
     input.placeholder = !readOnly && m.agent && m.state !== "idle" ? "Hold ➤ to queue" : " ";
     if (!readOnly && m.state !== "working") markSeen();
-    renderDialog();
+    const dialogNotified = renderDialog();
     renderAlert();
     automationBox.hidden = !agent?.usage_limit && !agent?.idle?.enabled;
     automationBox.replaceChildren(...(automationBox.hidden || sub ? [] : [automationBanner(pane, agent!, sessionOf(pane) ?? undefined)].filter((el): el is HTMLElement => el !== null)));
     refreshAutomation(automationBox);
     renderPanel();
     renderPrinted();
-    flashForState(m.state);
+    flashForState(m.state, dialogNotified);
     page.changed();
   }
 
@@ -2063,11 +2077,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** Flashes on a change of the agent's state to waiting on the user: asking for input (its
    * question, else its latest bubble) or finished (its latest bubble). The bubble is looked up a
    * moment later: the reply that ends a turn can arrive just after the change. */
-  function flashForState(state: string) {
+  function flashForState(state: string, dialogNotified = false) {
     const was = shownState;
     shownState = state;
     if (readOnly || was === null || was === state) return;
-    hands.changed(state);
+    if (!dialogNotified) hands.changed(state);
     clearTimeout(flashTimer);
     if (state === "asking" && !dialogBox.hidden) return; // the new question flashes itself
     if (state === "asking" || state === "idle") flashTimer = window.setTimeout(() => flash(lastAgentBubble()), 800);
@@ -2168,21 +2182,22 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  function renderDialog() {
+  function renderDialog(): boolean {
     const d = readOnly ? null : meta?.dialog;
     const wasShown = !dialogBox.hidden;
     dialogBox.hidden = !d;
     if (!d) {
       if (wasShown) questionGone = Date.now();
-      return;
+      return false;
     }
     // The same question back within moments is the agent redrawing its screen, not a new one.
-    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return;
+    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return false;
     // A new question: flashed unless it was there when the chat opened.
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
     dialogBox.replaceChildren(...dialogView(pane, d));
     hands.changed(meta?.state ?? "idle");
+    return true;
   }
 
   // ---- prompts: shown with their files, and a long press to edit and send again ----
@@ -2951,9 +2966,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     location.hash = sub ? `#/chat/${pane}` : main ? `#/chat/${main}` : "#/";
   }
   function endSession() {
+    const s = sessionOf(pane);
+    const p = s ? sessionPanes(s).all.find((x) => x.pane.key === pane)?.pane : null;
+    const whole = !s || endsWholeSession(s, p);
     const what = meta?.aside
       ? "End this aside? Its subprocess stops and its conversation is discarded."
-      : `End the tmux session "${meta?.session}"? The agent, its subprocesses and any asides stop.`;
+      : whole
+        ? `End the tmux session "${meta?.session}"? The agent, its subprocesses and any asides stop.`
+        : `End this agent pane in "${meta?.session}"? Its subprocesses and asides stop; other panes in the session keep running.`;
     if (confirm(what)) {
       conn.send({ t: "kill", pane });
       goBack();

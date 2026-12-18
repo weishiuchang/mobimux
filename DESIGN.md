@@ -68,6 +68,7 @@ security relevant; nothing for what a few lines do.
 | the QR code `mobimux enroll` prints | `qrcode` (no default features: no image crates), drawn with Unicode half blocks |
 | command line | `clap` |
 | user id, host name, process groups and signals, clock ticks, mobimux's own CPU time | `rustix` (`process`, `system`, `param`, `time`) |
+| single-file event watching for open chats and status receipts | `notify` (`macos_kqueue`, no default features: `kqueue` on macOS, `inotify` on Linux) |
 | macOS: the process table, a process's arguments, environment, folder and owner, the status page's figures | `sysinfo` (`system` only; macOS builds only) |
 | errors, logging | `anyhow`, `tracing`, `tracing-subscriber` |
 | Web Push message encryption (RFC 8291) | `web-push-native` (no default features), pure Rust |
@@ -128,12 +129,12 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `app.rs` | shared state: connector sessions and their tmux/outside views, the tree (a `watch` channel), plugins and connectors, allowed hosts, store, listen address and relay, identity key, start time, devices, the stuck/loop detector |
 | `connectors/` | the connector contract (`mod.rs`), the tmux implementation (`tmux.rs`), and the ephemeral JSONL-backed asides connector (`aside.rs`), with [its README](src/connectors/README.md): sessions, capabilities, identity, conversation references and actions. Hosted platforms implement the same trait |
 | `devices.rs` | connections open now and the last 10 that ended, for the connected devices page |
-| `monitor.rs` | the refresh loop: every connector's scan, states, times and unread replies, stuck/loop alerts, the tree |
+| `monitor.rs` | the refresh loop: every connector's scan, states, times and unread replies, stuck/loop alerts, `App::chat_notify` wakes on agent state/dialog/progress changes, the tree |
 | `procs.rs` | process table, bounded subtree walk, start times, environment; `procs/linux.rs` (`/proc`) and `procs/macos.rs` (sysinfo); `terminate` sends SIGTERM through rustix |
 | `tmux.rs` | socket discovery and every tmux command mobimux runs |
 | `screen.rs` | tools for reading a screen: box-drawn tables (chat from the screen), an input box between rules; plugins pick theirs. The `Dialog` plugins read, and the inputs and keys that answer it |
 | `agents/` | the plugin contract (`mod.rs`), the events every plugin reports (`events.rs`), shared helpers (`kit.rs`, `discovery.rs`), and one folder per agent: `claude/`, `pi/` ([src/agents/README.md](src/agents/README.md)) |
-| `views.rs` | chat and terminal view tasks, one per open view; chat reads a session through its connector, and a terminal through tmux |
+| `views.rs` | chat and terminal view tasks, one per open view; chat reads a session through its connector, watches its active transcript and plugin `status_file` via `fswatch.rs`, emits `chat.append` ahead of `chat.meta` after initial open, and falls back to `CHAT_INTERVAL`; a terminal reads through tmux |
 | `actions.rs` | connector operations (prompt, answer, interrupt, start, close, rename, archive, labels, aside, stop task), the exactly-once prompt ledger, tmux-only terminal/subprocess actions, moving screens between sessions, and freeing nested shells |
 | `store.rs` | labels, settings and seen replies, one JSON file; the private-file writer |
 | `push.rs` | the push key, subscribers and what each wants, encrypting, signing and sending |
@@ -151,6 +152,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `stuck.rs` | stuck/loop detection: transcript progress and repeated tool cycles, the alert, and the corrective prompt |
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
+| `fswatch.rs` | event-driven single-file watching (`kqueue` on macOS, `inotify` on Linux) for active transcripts and atomically-replaced status receipts |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
@@ -880,15 +882,17 @@ and gear menus' End items, the selection bar's End, and an aside's End/Delete as
 bar's armed button disarms after a few seconds or on another selection action; closing a swipe
 tray or menu disarms its buttons. The armed Confirm label is highlighted by a CSS glow animation
 that fades over two seconds (disabled for reduced motion).
-`end_process_tree` is that walk for a whole session: direct children of each pane and of its
-agent, each subtree signalled, with the pane and its agent spared. **End subs**
-(`end_subprocesses`) runs it for the session and for each reviewer/remediation session of its
-follow-up runs, then kills those sessions. Ending a session (`kill` → the connector's `close`)
-does the same with asides: it ends the asides of the session and of its reviewer/remediation
-sessions, their process trees, those reviewer sessions, then the session itself: the whole tree
-the home page shows. Asides are found by matching their `AsideInfo.of` transcript against the
-transcripts of every pane in the session, on any tmux server. A session that is itself an aside
-or a reviewer has no such children, so ending it leaves its parent and siblings alone.
+`tmux_close_scope` (`actions.rs`) mirrors `endsWholeSession` (`web/src/sessionpanes.ts`):
+ending a primary agent row or a sole pane targets the whole session (all its panes, their
+subprocesses, reviewer/remediation sessions, asides, then `kill_session`), whereas ending a nested
+pane or one pane of a multi-pane shell session targets only that pane (its own subprocesses, any
+asides forked from its transcript, any reviewers whose `parent_pane` matches it, then `kill_pane`),
+so sibling panes and the parent agent session keep running. `end_process_tree` walks the target
+panes' direct children (and agent children), signalling each subtree while sparing the pane and its
+agent. **End subs** (`end_subprocesses`) runs that scoped tree without closing asides or killing
+the pane/session. Asides are found by matching their `AsideInfo.of` transcript against the target
+panes' transcripts on any tmux server. A session that is itself an aside or a reviewer has no such
+children, so ending it leaves its parent and siblings alone.
 
 **Tree and page.** A reviewer or remediation session's `FollowupInfo` gives its parent session id
 and pane; `build_tree` resolves the parent key and marks the session `parent`, `parent_pane`,
@@ -916,13 +920,14 @@ the filter excludes it. The list
 renders at most 200 matches at a time with a count, so a narrower search reaches the rest. **Set**
 commits the choice and closes; with no row chosen it shows "Select a model first." and stays
 open; **Cancel** changes nothing. `modelsearch.test.ts` covers the filter.
-`modelaction.ts` is the running session's variant: `modelLabel` names the model (`provider/model`
-where the agent names a provider), `changeAgentModel` asks `models {agent, req, pane}` (the server
+`modelaction.ts` is the running session's variant (sharing the pure `modelLabel` helper in
+`modelsearch.ts`): `changeAgentModel` asks `models {agent, req, pane}` (the server
 resolves the list in that pane's folder, so its agent's extensions count), opens the same popup
 with `allowDefault` off and loading updates, and sends `/model <model>` through the ordinary
 prompt path. `modelselect.ts` can open itself, update an open list in place, and show a loading
-line. The home row's swipe-left **Model** action uses it; the chat title's session sheet uses it
-for its model row. The session sheet (`chat.ts`) also edits the session name and the project
+line. **Context and tokens** (`usage.ts`) uses `changeAgentModel` for the current-model button
+directly under **Compact** (keeping the sheet open and updating live from `chat.usage` and
+`chat.meta`). The chat title's session sheet (`chat.ts`) edits only the session name and the project
 folder; `sessionstate.ts` keeps one `SessionFollowups` object per session key for all three
 surfaces (Follow-ups, the chat title's session sheet, and the session settings pane). Edits
 mutate that object, notify every open surface, and save through `followup_session_save`; the
@@ -1205,9 +1210,11 @@ idle aside whose preview is an answer (not the user's prompt) with another hash 
   cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane,
   client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
   option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
-  question), `dialog_close {pane, sig}` (Esc for the dialog), `create {agent, dir, name, labels, prompt, model}` (empty name, prompt and model for
-  none), `models {agent, req, pane?}` (answered by `models {agent, req, models}` from a task of
-  its own; `pane` resolves the list in that session's folder), `pin
+  question),   `dialog_close {pane, sig}` (Esc for the dialog), `create {agent, dir, name, labels, prompt, model, in_pane?}` (empty name, prompt and model for
+  none; with `in_pane` and `agent == "shell"`, `actions::create_shell_window` adds a detached tmux
+  window in that pane's non-auxiliary session via `Server::new_window`), `models {agent, req, pane?, dir?}` (coalesced per connection via a watch worker, cancelling
+  superseded listings, and answered by `models {agent, req, models}`; resolves the folder from
+  valid destination `dir`, then matching `pane` folder, then `$HOME` or `/`), `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
   `label_save {from | null, name, instructions, project_dir, add, remove}` (one store change:
   creates the label, or renames `from` (merging onto an existing one), sets its instructions and
@@ -1431,9 +1438,12 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   in first) `mobimux.lastStart` (`{agent, dir}`). The model last chosen for each agent is
   `mobimux.models` (`{agent: model}`; empty for the agent's own), written from the `created`
   reply to a session this device started, so a failed start changes nothing. + opens the start sheet
-  (`openNew()`). The start sheet asks `models` for the chosen agent's list (Claude
-  Code's aliases; pi runs `pi --list-models` in the home folder, cached for 10 minutes) and sends
-  `create` with the ticked labels, the prompt and the model, shows `instructionsOf` the labels
+  (`openNew()`). The start sheet asks `models` for the chosen agent's list in the destination
+  folder (falling back to the source pane's folder or the home folder, and refreshing when the
+  folder changes; Claude Code's aliases, and pi's `pi --list-models` cached per folder for 10
+  minutes, up to 64 folders), sends `create` with the ticked labels, the
+  prompt and the model (validated against the destination folder's model list), shows
+  `instructionsOf` the labels
   (`labels.ts`, from the tree's `instructions`), and saves templates with `template_save`.
   `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
   server other than `default`, the pane label as target, quoted for the shell when needed);
@@ -1483,9 +1493,14 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   target while the finger is over an agent. The click after any of these is
   swallowed. A tap on either open tray counts as inside the row: the document's outside-tap test
   uses `.swipe-actions`, so a right-hand Follow-up/Rename is not closed on pointerdown before its
-  click. A swipe left shows one button: End subs when the session has nested agents or child
-  processes, otherwise End; End subs ends the reviewer/remediation sessions and their
-  subprocesses and stops the child processes, leaving the session and its own agent running. End
+  click.   A swipe left shows **New** (for non-auxiliary rows, opening `openNew` pre-populated from
+  `startReqFromPane` with the row's agent/shell, model, project folder or cwd, and labels; when
+  `nestShellTarget` finds an agent session and **shell** is selected, it sends `in_pane` so the new
+  shell opens as a nested tmux window in that session, hiding session name, labels and Save as
+  template) and either **End subs** (when the row's close scope has nested agents or child processes) or **End**.
+  End subs ends only the scoped reviewer/remediation sessions and child processes, leaving the pane
+  and its agent running; End closes the whole session for a primary/sole pane or only that pane for
+  a nested/multi-pane shell pane. End
   and End subs in the swipe tray and the row/gear menus arm on the first tap, showing Confirm,
   and act on the second. A swipe right reveals Follow-up and Rename for agent sessions, Rename
   for free-standing shells, and Free for a shell nested in an agent session; reviewer sessions
@@ -1523,11 +1538,14 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   page can show every default's switch and how many of the user's own are left.
 - **Read aloud** (`speak.ts`): `speechSynthesis` with `pronounce` cleaning identifiers, paths,
   opaque ids, symbols and numbers, and rendered code blocks, tables and images named instead. Pieces
-  of about 220 characters go one at a time with a 120 ms pause; the selected per-device rate
+  of about 220 characters go one at a time with a 20 ms pause; the selected per-device rate
   applies on every utterance using the device's text-to-speech voice. One reader runs at a time and
-  only a visible tab speaks. Cancelling waits 250 ms before speaking again (a desktop engine can
-  drop immediate replacements), resumes a paused engine, and retries speech with neither a start
-  event nor `speaking` within 3 s once. Settings' **Hands-free voice** popup changes
+  only a visible tab speaks. `speechQueue` shares the same single-reader slot so hands-free can
+  append newly arrived reply blocks without cancelling active playback (capped at 200 queued
+  pieces). `stopSpeaking()` cancels only when speech is actually active or pending so idle calls
+  never arm the 250 ms cancel cooldown (`AFTER_CANCEL_MS`, kept only after real cancellations),
+  resumes a paused engine, and retries speech with neither a start event nor `speaking` within 3 s
+  once. Settings' **Hands-free voice** popup changes
   `mobimux.voiceRate` and offers Test voice. `voiceinput.ts` matches yes/always/no/deny, ordinals,
   labels, exact hands-free exit phrases (`isStopHandsFree`), and echo/negation-guarded barge-in
   commands (`bargeInAction`), and shortens permission questions. `speak.ts` accepts optional
@@ -1561,15 +1579,18 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   boxes dispatch `mobimux:session-settings` so the summaries stay current. Its own swipe right
   (same rules, no `.zbox` exception) goes back. **Reload harness** sends `queue_add {pane, text}` with
   `chat.meta.commands.reload`, so it goes out through the queue like a held ➤.
-- **Context and tokens** (`usage.ts`): `showUsage(usage, meta, compact?)`, from the chat header's
-  meter, returns `update(usage, meta)` for the open sheet. `compact` is the chat's `typeCommand`
-  callback for `/compact`, omitted for subagents and read-only chats; the **Compact** button at
-  the title's right closes the sheet and sends the command through the ordinary prompt path. The chat calls it on
-  every `chat.usage` and
-  when the agent's state changes, so a model change, reply or turn boundary appears without
-  reopening; it re-renders the sheet's `.usage-body`, keeps **What these mean** open, and returns
-  false once the sheet has closed. Up is `chat.meta.created` by `conn.serverNow`, re-texted every
-  second until the sheet leaves the DOM. `row(label, value, sub)` puts the sub-line under the
+- **Context and tokens** (`usage.ts`): `showUsage(usage, meta, actions?)`, from the chat header's
+  meter, returns `update(usage, meta)` for the open sheet. `actions` carries `compact` (the chat's
+  `typeCommand` callback for `/compact`) and `changeModel` (`changeAgentModel`), both omitted for
+  subagents and read-only chats. In `.usage-title`, `.usage-actions` stacks **Compact** above a
+  current-model button (`.usage-model`, hidden when `caps.model === false`) that opens the running
+  session's model picker over the sheet and updates its label immediately on **Set**. **Compact**
+  closes the sheet and sends `/compact` through the ordinary prompt path. The chat calls `update` on
+  every `chat.usage` and when the agent's state, model, or model capability changes, so a model
+  change, reply or turn boundary appears without reopening; it re-renders `.usage-body`, clears and
+  restarts the Up interval cleanly, keeps **What these mean** open, and returns false once the sheet
+  has closed. Up is `chat.meta.created` by `conn.serverNow`, re-texted every second until the sheet
+  leaves the DOM. `row(label, value, sub)` puts the sub-line under the
   value. The finished turn is `Usage.turn` when the chat is idle, else `previous_turn`, and while
   the agent works `turn` shows
   as This turn, so far; `turnRows` gives a turn's time, requests, context change (`context_to -
@@ -1639,21 +1660,31 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   panel without starting speech until the first tap after reload. The panel hides the ordinary
   composer (whose tap-to-dictate mic is unchanged, and `grow()` skips measuring while hidden and
   refits when shown again) and shows status, heard/spoken text, Say again, Stop/Cancel, Off and
-  Talk. The controller listens once (`once`: pause submits), rearms automatically after silence
-  (`no-speech`) timeouts via `ListenRearm` (stopping only on explicit pause/stop, errors, or three
-  consecutive rapid empty ends), prefixes outgoing voice prompts via `asHandsFreePrompt` so the
-  agent answers briefly (stripped cleanly in chat bubbles via `splitHandsFreePrompt`), speaks the
-  cleaned reply text at turn end, and listens again. Visibility changes suspend speech/listening and return only to the current question or latest reply; Conn
-  status produces delayed, rate-limited loss/restoration cues. Free-text options use the spoken
-  text, and forms advance while a step remains undone. New dialog signatures notify the controller
-  even while state remains `asking`; renderDialog's signature check suppresses redraws, and
-  `handsfreechanges.ts` owns delayed advances. While reading aloud (started from `speak`'s
-  `onStart`) or while `state === "working"`, `handsfree.ts` runs best-effort continuous
-  `SpeechRecognition` barge-in (`watchBargeIn`) matching `bargeInAction` against `latest` and the
-  sliding two-piece spoken window: `"stop"` cancels TTS (or interrupts the working agent with
-  `suppressNextRead`) and hands off to `hear()` after a short release pause (`BARGE_HANDOFF_MS` /
-  `AFTER_BARGE_MS`) so Android Chrome's recognizer releases cleanly; `"exit"` closes hands-free;
-  and mic errors or repeated fast-ends during playback degrade silently without disturbing TTS.
+  Talk. The controller listens in continuous mode with a short end-of-speech silence timer
+  (`silenceMs: 900` after finalized speech, `1250` after interim-only changes, ignoring duplicate
+  unchanged interim echoes), rearms automatically after silence (`no-speech`) timeouts via
+  `ListenRearm` (stopping only on explicit pause/stop, errors, or three consecutive rapid empty
+  ends), and prefixes outgoing voice prompts via `asHandsFreePrompt` so the agent answers briefly
+  (stripped cleanly in chat bubbles via `splitHandsFreePrompt`). Short single-line tmux prompts use
+  a 40 ms paste-to-Enter pause (`actions::prompt_tmux`, keeping 150 ms for longer or multi-line
+  pastes). Speaking and mic re-opening are decoupled: `chat.append` hands each new assistant reply
+  directly to `hands.onReply` (speaking immediately via `speechQueue` without waiting for `idle`,
+  tracked monotonically by event index via `syncCursor` so history is never re-read), while `idle`
+  (with no pending tool calls) opens the microphone immediately once playback finishes. Asking
+  dialogs and already-spoken `idle` transitions advance at 0 ms via `handsfreechanges.ts`, keeping a
+  250 ms fallback grace only when `idle` arrives without an earlier reply (e.g. screen-mode chats).
+  Visibility changes suspend speech/listening and return only to the current question or latest
+  unread reply; Conn status produces delayed, rate-limited loss/restoration cues. Free-text options
+  use the spoken text, and forms advance while a step remains undone. New dialog signatures notify
+  the controller even while state remains `asking`; renderDialog's signature check suppresses
+  redraws. While reading aloud (started from `speechQueue`/`speak`'s `onStart`) or while
+  `state === "working"`, `handsfree.ts` runs best-effort continuous `SpeechRecognition` barge-in
+  (`watchBargeIn`) matching `bargeInAction` against `latest` and the sliding two-piece spoken
+  window: `"stop"` cancels TTS (and interrupts the agent too if it is still working or has pending
+  tool calls, with `suppressNextRead`) and hands off to `hear()` after a short release pause
+  (`BARGE_HANDOFF_MS` / `AFTER_BARGE_MS`) so Android Chrome's recognizer releases cleanly; `"exit"`
+  closes hands-free; and mic errors or repeated fast-ends during playback degrade silently without
+  disturbing TTS.
   `conn.onLocked` suspends hands-free cleanly (cancelling speech, recognition, and timers without
   forgetting the session preference) so the microphone never stays active behind the lock screen.
   A wake lock is held only while active and every timer/listener is removed when the chat closes.
@@ -1739,10 +1770,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   ordinary prompt path and queues reload. **Find** walks the
   loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
   CSS Custom Highlight API (`find`, `find-now`), so the chat's DOM is never changed; a page of older
-  events re-runs it, keeping the current match. Tapping the chat title opens `sessionSheet`:
-  `renameSessionTo` moves the session's per-device view when the tree shows the new name, the model
-  row uses `modelaction.ts`, and the project folder edits the session's shared `sessionstate.ts`
-  object through the `projectfolder.ts` input, saved with `followup_session_save`.
+  events re-runs it, keeping the current match.   Tapping the chat title opens `sessionSheet`:
+  `renameSessionTo` moves the session's per-device view when the tree shows the new name, and the
+  project folder edits the session's shared `sessionstate.ts` object through the `projectfolder.ts`
+  input, saved with `followup_session_save`.
 - **Button icons** (`icons.ts`): inline SVG line drawings in the text colour, each button with a
   title and an `aria-label`. The status marks at the end of a session row's folder line are filled
   (`solid`) versions of their icons, so they stay legible at that size; their inner detail (a

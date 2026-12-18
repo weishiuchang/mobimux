@@ -2,12 +2,13 @@
 // time. No audio or transcript is sent anywhere by this module.
 
 const PIECE = 220;
-const BETWEEN_PIECES_MS = 120;
+const BETWEEN_PIECES_MS = 20;
 const AFTER_CANCEL_MS = 250;
 const START_MS = 3000;
+const MAX_QUEUED_PIECES = 200;
 const RATE_KEY = "mobimux.voiceRate";
 
-let current: ((problem: string | null) => void) | null = null;
+let current: ((problem: string | null, wasCancelled: boolean) => void) | null = null;
 let cancelled = -Infinity;
 
 function cancel() {
@@ -106,40 +107,60 @@ function trouble(error: string): string | null {
 export function stopSpeaking() {
   const stop = current;
   current = null;
-  cancel();
-  stop?.(null);
+  if (stop || ("speechSynthesis" in window && (speechSynthesis.speaking || speechSynthesis.pending))) {
+    cancel();
+  }
+  stop?.(null, true);
 }
 
-/** Speaks one sentence-sized piece at a time, with a short pause and the device voice/rate. */
-export function speak(
-  text: string,
-  ended: (problem: string | null) => void,
-  opts: { onStart?: () => void; onPiece?: (piece: string) => void } = {},
-) {
-  if (current || speechSynthesis.speaking || speechSynthesis.pending) stopSpeaking();
-  const queue = pieces(pronounce(text));
-  if (!queue.length) return ended(null);
-  let done = false;
+export interface SpeechQueue {
+  /** Appends text to the playback queue without interrupting speech already playing. Returns false
+   * if the text had nothing speakable. */
+  push(text: string): boolean;
+  /** Whether this queue is currently speaking or scheduled to speak. */
+  readonly active: boolean;
+  /** Cancels playback immediately and discards any queued pieces. */
+  cancel(): void;
+}
+
+/** Incremental speech queue: speaks sentence-sized pieces one at a time and lets callers append
+ * newly arrived reply blocks without cancelling playback already under way. Shares the single-reader
+ * slot with `speak()` so only one reader runs at a time. */
+export function speechQueue(
+  opts: {
+    onStart?: () => void;
+    onPiece?: (piece: string) => void;
+    onDone?: (problem: string | null, wasCancelled: boolean) => void;
+  } = {},
+): SpeechQueue {
+  let queue: string[] = [];
+  let index = 0;
+  let playing = false;
+  let started = false;
   let timer = 0;
   let pause = 0;
-  const finish = (problem: string | null) => {
-    if (done) return;
-    done = true;
+
+  const finish = (problem: string | null, wasCancelled = false) => {
+    if (!playing) return;
+    playing = false;
     clearTimeout(timer);
     clearTimeout(pause);
+    timer = 0;
+    pause = 0;
+    queue = [];
+    index = 0;
     if (current === finish) current = null;
-    ended(problem);
+    opts.onDone?.(problem, wasCancelled);
   };
-  current = finish;
-  let started = false;
+
   const start = (tries: number) => {
-    if (current !== finish) return;
-    if (document.visibilityState !== "visible") return finish(null);
+    if (current !== finish || !playing) return;
+    if (document.visibilityState !== "visible") return finish(null, true);
     speechSynthesis.resume();
-    let index = 0;
     const next = () => {
-      if (current !== finish) return;
-      if (document.visibilityState !== "visible") return finish(null);
+      if (current !== finish || !playing) return;
+      if (document.visibilityState !== "visible") return finish(null, true);
+      if (index >= queue.length) return finish(null, false);
       const piece = queue[index];
       opts.onPiece?.(piece);
       const u = new SpeechSynthesisUtterance(piece);
@@ -152,26 +173,74 @@ export function speak(
         }
       };
       u.onend = () => {
+        if (current !== finish || !playing) return;
         index++;
-        if (index === queue.length) finish(null);
-        else pause = window.setTimeout(next, BETWEEN_PIECES_MS);
+        if (index >= queue.length) finish(null, false);
+        else {
+          if (index >= 32) {
+            queue = queue.slice(index);
+            index = 0;
+          }
+          pause = window.setTimeout(next, BETWEEN_PIECES_MS);
+        }
       };
       u.onerror = (e) => {
-        if (current === finish) finish(trouble(e.error));
+        if (current === finish && playing) finish(trouble(e.error), false);
       };
       speechSynthesis.speak(u);
     };
     next();
     timer = window.setTimeout(() => {
-      if (started || speechSynthesis.speaking || current !== finish) return;
+      if (started || speechSynthesis.speaking || current !== finish || !playing) return;
       cancel();
       if (tries) pause = window.setTimeout(() => start(tries - 1), AFTER_CANCEL_MS);
-      else finish("The browser's speech did not start. Check the computer's sound output, or reload the page.");
+      else finish("The browser's speech did not start. Check the computer's sound output, or reload the page.", false);
     }, START_MS);
   };
-  const delay = Math.max(0, cancelled + AFTER_CANCEL_MS - performance.now());
-  if (delay === 0) start(1);
-  else pause = window.setTimeout(() => start(1), delay);
+
+  return {
+    push(text: string): boolean {
+      const more = pieces(pronounce(text));
+      if (!more.length) return false;
+      if (playing && current === finish) {
+        // Drop already-finished pieces before capping so long hands-free sessions stay bounded.
+        if (index > 0) {
+          queue = queue.slice(index);
+          index = 0;
+        }
+        const room = Math.max(0, MAX_QUEUED_PIECES - queue.length);
+        if (room > 0) queue.push(...more.slice(0, room));
+        return true;
+      }
+      if (current || speechSynthesis.speaking || speechSynthesis.pending) stopSpeaking();
+      queue = more.slice(0, MAX_QUEUED_PIECES);
+      index = 0;
+      started = false;
+      playing = true;
+      current = finish;
+      const delay = Math.max(0, cancelled + AFTER_CANCEL_MS - performance.now());
+      if (delay === 0) start(1);
+      else pause = window.setTimeout(() => start(1), delay);
+      return true;
+    },
+    get active(): boolean {
+      return playing && current === finish;
+    },
+    cancel() {
+      if (current === finish) stopSpeaking();
+      else if (playing) finish(null, true);
+    },
+  };
+}
+
+/** Speaks one sentence-sized piece at a time, with a short pause and the device voice/rate. */
+export function speak(
+  text: string,
+  ended: (problem: string | null, wasCancelled?: boolean) => void,
+  opts: { onStart?: () => void; onPiece?: (piece: string) => void } = {},
+) {
+  const q = speechQueue({ ...opts, onDone: ended });
+  if (!q.push(text)) ended(null, false);
 }
 
 if (typeof document !== "undefined") {

@@ -195,6 +195,11 @@ pub trait AgentPlugin: Send + Sync {
     fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String>;
     /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
     fn locate(&self, ctx: &LocateCtx) -> Located;
+    /// Optional status-receipt file written by this agent process, so open views can watch it
+    /// for immediate idle/working transitions instead of waiting for the next monitor poll.
+    fn status_file(&self, _pid: u32) -> Option<PathBuf> {
+        None
+    }
     /// A fresh reader for this agent's transcript format.
     fn transcript(&self) -> Box<dyn Transcript>;
     /// The question or permission prompt on this screen; None when there is none, or the agent

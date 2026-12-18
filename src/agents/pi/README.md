@@ -41,9 +41,11 @@ screen; the plugin contract is in [../README.md](../README.md).
   text is indexed. Resume is `--session <transcript path>`. Only an assistant error containing 429
   or `rate_limit_error` matches; nested reset timestamps and retry-after supply the schedule, and a
   generic one uses backoff. Auth errors and `insufficient_quota` without a reset never match.
-- **Models**: the start sheet's list is `pi --list-models` in the home folder (the user's
-  extensions, cached 10 minutes per folder), each row's provider and model as `provider/model`; `--model
-  <provider/model>` starts a session on one. Empty when pi cannot list. A running session's model
+- **Models**: the start sheet's list is `pi --list-models` in the destination folder (falling back
+  to the source session's folder or the home folder, with the user's extensions, cached 10 minutes
+  for up to 64 folders), each row's provider and model as `provider/model`; `--model
+  <provider/model>` starts a session on one after validating against the destination folder's list.
+  Empty when pi cannot list. A running session's model
   picker asks in the session's folder and sends `/model <provider/model>`; pi resolves the exact
   model and records `model_change`.
 - **Usage**: `message.usage` (`input`, `output`, `cacheRead`, `cacheWrite`, `cost.total`) with

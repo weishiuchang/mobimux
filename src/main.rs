@@ -12,6 +12,7 @@ mod connector;
 mod devices;
 mod files;
 mod followups;
+mod fswatch;
 mod git;
 mod idle;
 mod monitor;

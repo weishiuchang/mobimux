@@ -32,10 +32,14 @@ export class HandsFreeChanges {
     private readonly cancel: (timer: number) => void,
   ) {}
 
-  changed(state: string) {
+  /** Advances immediately for `working`, `asking` (dialogs ride in `chat.meta`), or when the
+   * caller already has the reply (`immediate`). Otherwise waits a brief fallback grace (`delayMs`,
+   * default 250 ms) in case `chat.append` arrives right after `chat.meta`. */
+  changed(state: string, opts: { immediate?: boolean; delayMs?: number } = {}) {
     this.clear();
     if (state === "working") this.advance(false);
-    else this.schedule(() => this.advance(true), 800);
+    else if (state === "asking" || opts.immediate) this.advance(true);
+    else this.schedule(() => this.advance(true), opts.delayMs ?? 250);
   }
 
   schedule(callback: () => void, delay: number) {

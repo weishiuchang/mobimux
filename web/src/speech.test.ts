@@ -149,4 +149,64 @@ describe("listen", () => {
       h.cancel();
     });
   });
+
+  it("silenceMs submits promptly after finalized speech and ignores duplicate interim echoes", async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    (globalThis as { window?: unknown }).window = { SpeechRecognition: FakeRecognition };
+    Object.defineProperty(globalThis, "navigator", { value: { language: "en-US", userAgent: "" }, configurable: true });
+    try {
+      let heard = "";
+      let doneCount = 0;
+      const h = listen(
+        (said) => {
+          heard = said;
+        },
+        () => {
+          doneCount++;
+        },
+        { silenceMs: 40, interimSilenceMs: 90 },
+      );
+      const r = FakeRecognition.latest!;
+      assert.equal(r.continuous, true);
+      // Interim result uses the longer interimSilenceMs window; repeated identical interims do not reset it.
+      r.emit("check the", false);
+      await new Promise((res) => setTimeout(res, 55));
+      assert.equal(doneCount, 0, "must not submit before interimSilenceMs");
+      r.emit("check the", false);
+      // Finalizing switches to the shorter silenceMs window.
+      r.emit("check the logs", true);
+      await new Promise((res) => setTimeout(res, 65));
+      assert.equal(heard, "check the logs");
+      assert.equal(doneCount, 1);
+      assert.equal(r.stopped, 1);
+      // Delayed browser onend after silence submit must not invoke done again.
+      r.end();
+      assert.equal(doneCount, 1);
+      h.cancel();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+    }
+  });
+
+  it("silenceMs cancel prevents timer from firing", async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    (globalThis as { window?: unknown }).window = { SpeechRecognition: FakeRecognition };
+    Object.defineProperty(globalThis, "navigator", { value: { language: "en-US", userAgent: "" }, configurable: true });
+    try {
+      let doneCount = 0;
+      const h = listen(() => {}, () => { doneCount++; }, { silenceMs: 30 });
+      const r = FakeRecognition.latest!;
+      r.emit("hello", true);
+      h.cancel();
+      assert.equal(doneCount, 1);
+      await new Promise((res) => setTimeout(res, 60));
+      assert.equal(doneCount, 1);
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+    }
+  });
 });
