@@ -3808,17 +3808,32 @@ mod tests {
             .await
             .unwrap();
 
-        let after = server.panes().await.unwrap();
+        // tmux returns from new-window before the forked pane child finishes chdir (and on
+        // Linux with systemd, tmux 3.6a+ waits on a D-Bus cgroup call first), so wait for
+        // #{pane_current_path} to settle on the requested folder.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let after = loop {
+            let panes = server.panes().await.unwrap();
+            let settled = panes
+                .iter()
+                .find(|p| pane_key(&server, &p.pane_id) == from_shell)
+                .and_then(|p| PathBuf::from(&p.path).canonicalize().ok())
+                .is_some_and(|p| p == sub_canon);
+            if settled || tokio::time::Instant::now() >= deadline {
+                break panes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
         assert_eq!(after.len(), 4);
         assert!(after.iter().all(|p| p.session_id == created.session));
         let shell_pane = after
             .iter()
             .find(|p| pane_key(&server, &p.pane_id) == from_shell)
             .expect("new shell from nested shell exists");
-        assert_eq!(
-            PathBuf::from(&shell_pane.path).canonicalize().unwrap(),
-            sub_canon
-        );
+        let actual = PathBuf::from(&shell_pane.path)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(&shell_pane.path));
+        assert_eq!(actual, sub_canon);
         assert!(
             after
                 .iter()

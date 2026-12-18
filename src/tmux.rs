@@ -1034,9 +1034,11 @@ mod tests {
         let servers = sockets.servers().await;
         sockets.failed(&servers[0]).await;
         assert!(sockets.servers().await.is_empty());
-        // A new server makes a new socket file in its place.
-        std::fs::remove_file(&path).unwrap();
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // A new server makes a new socket file in its place. Bind alongside the dead socket before
+        // replacing it so Linux cannot immediately reuse the same inode in the same mtime tick.
+        let replacement = dir.0.join("back-new");
+        let _listener = std::os::unix::net::UnixListener::bind(&replacement).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
         assert_eq!(sockets.servers().await.len(), 1);
     }
 
