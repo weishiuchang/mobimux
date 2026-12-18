@@ -1550,7 +1550,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   pieces). `stopSpeaking()` cancels only when speech is actually active or pending so idle calls
   never arm the 250 ms cancel cooldown (`AFTER_CANCEL_MS`, kept only after real cancellations),
   resumes a paused engine, and retries speech with neither a start event nor `speaking` within 3 s
-  once. Settings' **Hands-free voice** popup changes
+  once. Settings' **Voice** popup changes
   `mobimux.voiceRate` and offers Test voice. `voiceinput.ts` matches yes/always/no/deny, ordinals,
   labels, exact hands-free exit phrases (`isStopHandsFree`), and echo/negation-guarded barge-in
   commands (`bargeInAction`), and shortens permission questions. `speak.ts` accepts optional
@@ -1695,7 +1695,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   When mobimux is started with `--voice-url` (a strictly optional loopback HTTP URL, off by default
   so servers without local ML hardware run zero extra tasks or allocations, with optional
   `--voice-token-file` bearer authentication and redirects disabled), `voice.rs` probes `/health`
-  and publishes `tree.voice`; `settings.ts` shows the global local voice selector (stored in
+  (periodically and on demand via rate-limited `voice_probe`) and publishes `tree.voice` (including
+  its `kind`: `"local"` or `"hosted"`); `settings.ts`, `settingsrow.ts`, and `voicestatus.ts` show
+  a live green/red status indicator on the **Voice** row and inside the **Voice** popup when a
+  local or hosted voice service is configured (omitting it entirely when neither is configured),
+  along with the global voice selector (stored in
   `Settings.voice`, defaulting to `eponine`) and daemon-backed preview (`voice_test`); per-reply
   **Read aloud** in `chat.ts` streams the same local voice over `voice_read` / `voice_read_stop` →
   `POST /speak` (raw 24 kHz int16 PCM chunks framed into bounded base64 `voice.read_audio` messages
@@ -2101,7 +2105,8 @@ web/                 frontend (Vite)
                      recognition and canvas stripping, with imagemeta.test.ts), files.ts, pathcomplete.ts,
                      speech.ts (speech to text, with speech.test.ts), speak.ts (reading aloud), voiceinput.ts (voice
                      matching and voiceinput.test.ts), voiceaudio.ts (Web Audio AEC mic capture and streaming PCM16
-                     playback, with voiceaudio.test.ts), handsfree.ts, handsfreechanges.ts (delayed
+                     playback, with voiceaudio.test.ts), voicestatus.ts (Voice settings health status and
+                     summary helpers, with voicestatus.test.ts), handsfree.ts, handsfreechanges.ts (delayed
                      controller advances and its test), asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),

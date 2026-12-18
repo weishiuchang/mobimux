@@ -507,7 +507,7 @@ the old one.
   Reloading with the session flag on restores the panel silently until its first tap. Only a
   visible tab speaks, and returning speaks only the current question or latest reply. A connection
   loss longer than four seconds and its restoration are announced at most every 30 seconds.
-  Settings → Hands-free voice changes speed and Test voice uses it. The ordinary composer mic still
+  Settings → Voice changes speed and Test voice uses it. The ordinary composer mic still
   dictates without sending until Send. On the asking stand-in, "yes", "always", "deny", "no",
   "option two", ordinals and option labels answer the matching choice; multiple-question forms
   advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
@@ -528,7 +528,11 @@ the old one.
   Bearer token authentication on `/health`, `/speak_test`, and `/speak` streaming (including odd-byte
   HTTP chunk alignment and lock-during-backpressure frame suppression), and exact dialog-signature
   matching;
-  `monitor.rs` tests verify omitting `tree.voice` when `--voice-url` is absent; `voiceaudio.test.ts`
+  `voice.rs` tests verify local vs. hosted `TreeVoice.kind` handling and rate-limited `probe_fresh`
+  on-demand `/health` probing;
+  `monitor.rs` tests verify omitting `tree.voice` when `--voice-url` is absent; `voicestatus.test.ts`
+  verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
+  `voiceaudio.test.ts`
   verifies 48 kHz → 16 kHz PCM16 resampling, base64 little-endian round-tripping, bounded
   playback-ahead checks, `VoiceReadPlayer` chunk queueing and end-of-stream completion, Android
   Speaker vs. Earpiece `getUserMedia` constraints, and half-duplex
@@ -542,7 +546,8 @@ the old one.
   `"stop hands free"`, audio-worker failure reporting, Nemotron `list[str]` token accumulation,
   GPU-thread VAD materialization, and TTS speech gain/soft-limiting against mocked engines.
   Manual Playwright phone check (ad-hoc against a private tmux socket and local server): verify
-  Settings → Hands-free voice global selector (default `Serena`) and preview, per-reply Read aloud
+  Settings → Voice green/red health status (local healthy, local offline, hosted healthy/offline,
+  and omitted when neither is configured), global selector (default `Eponine`) and preview, per-reply Read aloud
   local TTS streaming and Stop, local hands-free audio streaming under strict CSP via
   `/voice-worklet.js`, the active Stop icon on the hands-free panel and Session sheet triggers,
   live Android Speaker ↔ Earpiece switching without dropping the voice session (and hiding the
@@ -1013,7 +1018,7 @@ second card; `/settings` is a panel and adds
 ## Settings, status and updates
 
 - Settings: Search settings, Theme, Text size and Notifications stay inline. Chat & prompts holds
-  What chats show, Hands-free voice, Saved prompts and Suggested prompts; Automation holds Stuck &
+  What chats show, Voice, Saved prompts and Suggested prompts; Automation holds Stuck &
   loop detection, Follow-ups and Idle re-prompting; System & security holds Session recovery,
   Passkey lock and About. Every row has a current one-line summary and ›, opens its own sheet, and
   returns to Settings on Back. Each theme (System, Dark, Light, High contrast, LCARS, 8 bit),

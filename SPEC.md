@@ -1349,9 +1349,10 @@ An aside asks about one reply without steering the main conversation.
   - Code blocks and tables are named rather than read; hashes, UUIDs and tool ids are omitted,
     identifiers such as `read_file` become separate words, and references such as `PR #42` are spoken
     as words. Speech plays one sentence-sized piece at a time with a brief pause.
-  - Settings → **Hands-free voice** opens this browser's **Speed** slider and **Test voice** (the
-    voice itself comes from the device's text-to-speech settings). The same speed applies to Read
-    aloud.
+  - Settings → **Voice** opens this browser's **Speed** slider and **Test voice** (the voice
+    itself comes from the device's text-to-speech settings). The same speed applies to Read aloud.
+    When neither a local nor a hosted voice service is configured, no service health indicator is
+    shown.
   - **Optional local voice concierge**: when mobimux is pointed at a local loopback voice service
     (`--voice-url`), hands-free automatically switches from browser speech to a low-latency
     duplex local voice pipeline (local voice detection, streaming transcription, a small
@@ -1370,10 +1371,13 @@ An aside asks about one reply without steering the main conversation.
       playback (muting mic capture while the concierge speaks; tap **Stop** to interrupt), while
       **Earpiece** uses call mode for private receiver playback with hardware echo cancellation and
       full-duplex voice barge-in.
-    - Settings → **Hands-free voice** gains a global **Voice** selector (defaulting to **Serena**)
-      shared across every session (used by both hands-free and per-reply **Read aloud**) and a
-      **Test voice** button that previews the selected local voice; the browser **Speed** slider
-      remains available for browser speech and fallback.
+    - Settings → **Voice** shows a green/red health indicator on the row and inside the popup
+      identifying whether the configured local voice models or hosted voice service is healthy or
+      offline, adds a global **Voice** selector (defaulting to **Eponine**) shared across every
+      session (used by both hands-free and per-reply **Read aloud**), and provides a **Test voice**
+      button that previews the selected voice; the browser **Speed** slider remains available for
+      browser speech fallback. When neither local nor hosted voice is configured, no health
+      indicator is shown.
     - If the local voice service is not configured, goes offline, or fails mid-session, hands-free
       falls back automatically to browser speech.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
@@ -1502,8 +1506,8 @@ An aside asks about one reply without steering the main conversation.
 ## Settings
 
 **Search settings**, **Theme**, **Text size** and **Notifications** stay inline. The other
-settings open in popups from rows grouped under **Chat & prompts** (What chats show, Hands-free
-voice, Saved prompts, Suggested prompts), **Automation** (Stuck & loop detection, Follow-ups,
+settings open in popups from rows grouped under **Chat & prompts** (What chats show, Voice,
+Saved prompts, Suggested prompts), **Automation** (Stuck & loop detection, Follow-ups,
 Idle re-prompting), and **System & security** (Session recovery, Passkey lock, About). Every row
 has a current one-line summary and **›**.
 
@@ -1542,11 +1546,14 @@ has a current one-line summary and **›**.
 - **What chats show** (see What chats show): the four switches, this device's default for every
   session. Under them, **Sessions with their own settings**, newest change first: each with what
   it shows and **Reset to default**.
-- **Hands-free voice** (see Talking to the agent): a popup with this browser's **Speed** slider
-  and **Test voice** (when no local voice service is configured, the voice follows the device's
-  text-to-speech settings). When mobimux is connected to a local voice service, the popup also
-  shows a global **Voice** selector shared across every session (defaulting to **Serena**) and
-  **Test voice** previews that local voice.
+- **Voice** (see Talking to the agent): a popup covering hands-free and Read aloud voice settings,
+  with this browser's **Speed** slider and **Test voice** (when neither a local nor a hosted voice
+  service is configured, no status indicator appears and speech follows the device's text-to-speech
+  settings). When a local or hosted voice service is configured, both the **Voice** row and the
+  popup show a green (healthy) or red (offline) status indicator labeled for the configured
+  service (**Local voice models** or **Hosted voice**); while healthy, the popup also shows a
+  global **Voice** selector shared across every session (defaulting to **Eponine**) and **Test
+  voice** previews that voice.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,

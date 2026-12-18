@@ -182,11 +182,18 @@ button.titles:active { background: var(--panel2); }
 .settings-row-title { font-size: 1.0625rem; }
 .settings-row-summary, .settings-row-match { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-row-match { color: var(--accent); }
+.settings-row-dot { flex: none; margin: 0; }
 .settings-row-badge {
   flex: none; max-width: 40%; padding: 2px 8px; border-radius: 99px; background: var(--accent); color: var(--on-accent);
   font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .settings-row-chevron { flex: none; color: var(--dim); font-size: 1.75rem; line-height: 1; }
+.voice-status {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel2); font-size: 0.9375rem; font-weight: 500;
+}
+.voice-status[hidden] { display: none; }
+.voice-status .dot { flex: none; margin: 0; }
 .search-stack, .search-section { display: flex; flex-direction: column; gap: 10px; }
 /* The update bar: across the top of every page, over anything open; the page moves down for it. */
 .update-banner {

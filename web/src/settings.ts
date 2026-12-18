@@ -19,7 +19,8 @@ import { lockIcon, searchIcon, unlockIcon } from "./icons";
 import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { playPcm16Preview, stopPcm16Preview, unlockPreviewAudio } from "./voiceaudio";
-import { settingsRow } from "./settingsrow";
+import { activeServiceVoice, formatVoiceName, voiceRowSummary, voiceStatus } from "./voicestatus";
+import { settingsRow, type SettingsRowStatus } from "./settingsrow";
 import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
 import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
 
@@ -236,6 +237,7 @@ export function settingsView(root: HTMLElement): () => void {
     summary: () => string,
     open?: () => void,
     index?: () => SettingsSearchEntry[],
+    status?: () => SettingsRowStatus,
   ) {
     const row = settingsRow(title, summary(), open ?? (() => content && openSheet(content)));
     group.append(row.el);
@@ -243,7 +245,8 @@ export function settingsView(root: HTMLElement): () => void {
       row,
       update() {
         const current = summary();
-        row.update(current);
+        const st = status?.() ?? null;
+        row.update(current, "", st);
         row.el.dataset.settingsSearch = `${title} ${current}`;
         searchPopup(row.el, index?.() ?? (content ? indexSettingsPopup(content) : []));
         applySearch();
@@ -707,45 +710,32 @@ export function settingsView(root: HTMLElement): () => void {
     );
   }
 
-  const formatVoiceName = (name: string) =>
-    name
-      .split(/[_\s-]+/)
-      .filter(Boolean)
-      .map((part) => part[0].toUpperCase() + part.slice(1))
-      .join(" ");
-
-  function activeLocalVoice(): string {
-    const tree = currentTree();
-    const info = tree?.voice;
-    if (!info?.ready || !info.voices.length) return "";
-    const saved = (tree?.settings.voice ?? "").trim().toLowerCase();
-    if (saved && info.voices.includes(saved)) return saved;
-    if (info.default_voice && info.voices.includes(info.default_voice)) return info.default_voice;
-    return info.voices[0];
+  let voiceProbed = false;
+  function probeVoiceHealth() {
+    if (!currentTree()?.voice) return;
+    voiceProbed = true;
+    conn.send({ t: "voice_probe" });
   }
 
   function showVoiceSettings() {
-    const tree = currentTree();
-    const voiceInfo = tree?.voice;
-    const localReady = Boolean(voiceInfo?.ready && voiceInfo.voices.length);
-    let chosenVoice = activeLocalVoice();
-    let voiceSelect: HTMLSelectElement | null = null;
-    if (localReady && voiceInfo) {
-      voiceSelect = h(
-        "select",
-        { "aria-label": "Local voice" },
-        ...voiceInfo.voices.map((v) =>
-          h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v)),
-        ),
-      ) as HTMLSelectElement;
-      voiceSelect.value = chosenVoice;
-      voiceSelect.addEventListener("change", () => {
-        chosenVoice = voiceSelect!.value;
-        conn.send({ t: "voice_set", voice: chosenVoice });
-        renderVoice();
-      });
-    }
+    probeVoiceHealth();
+    let chosenVoice = activeServiceVoice(currentTree()?.voice, currentTree()?.settings.voice);
+    let renderedVoicesKey = "";
 
+    const statusDot = h("span", { class: "dot", "aria-hidden": "true" });
+    const statusText = h("span", { class: "voice-status-text" });
+    const statusBox = h("div", { class: "voice-status", role: "status", hidden: true }, statusDot, statusText);
+    const fallbackNote = h("p", { class: "hint", hidden: true });
+    const voiceHint = h("p", { class: "hint", hidden: true }, "Shared voice for hands-free and Read aloud across every session.");
+    const voiceSelect = h("select", { "aria-label": "Voice" }) as HTMLSelectElement;
+    const voiceLabel = h("label", { hidden: true }, "Voice", voiceSelect);
+    voiceSelect.addEventListener("change", () => {
+      chosenVoice = voiceSelect.value;
+      conn.send({ t: "voice_set", voice: chosenVoice });
+      renderVoice();
+    });
+
+    const speedHint = h("p", { class: "hint" });
     const speedValue = h("span", null, `${voiceRate().toFixed(1)}×`);
     const speed = h("input", { type: "range", min: "0.6", max: "1.6", step: "0.1", value: String(voiceRate()), "aria-label": "Speed" });
     speed.addEventListener("input", () => {
@@ -756,20 +746,72 @@ export function settingsView(root: HTMLElement): () => void {
     });
 
     const testBtn = h("button", null, "Test voice") as HTMLButtonElement;
-    let testingLocal = false;
+    let testingService = false;
+    const isServiceReady = () => Boolean(voiceStatus(currentTree()?.voice)?.healthy);
+    const syncTestBtn = () => {
+      if (testingService) {
+        testBtn.disabled = true;
+        testBtn.textContent = "Testing…";
+      } else {
+        testBtn.disabled = !isServiceReady() && !canSpeak();
+        testBtn.textContent = "Test voice";
+      }
+    };
+    const syncSheet = () => {
+      const tree = currentTree();
+      const info = tree?.voice;
+      const st = voiceStatus(info);
+      if (st) {
+        statusBox.hidden = false;
+        statusDot.classList.toggle("online", st.healthy);
+        statusText.textContent = st.label;
+      } else {
+        statusBox.hidden = true;
+      }
+      if (st?.fallbackHint) {
+        fallbackNote.hidden = false;
+        fallbackNote.textContent = st.fallbackHint;
+      } else {
+        fallbackNote.hidden = true;
+      }
+      const ready = Boolean(st?.healthy && info);
+      voiceHint.hidden = !ready;
+      voiceLabel.hidden = !ready;
+      if (ready && info) {
+        const nextKey = info.voices.join("\0");
+        const active = activeServiceVoice(info, tree?.settings.voice);
+        if (nextKey !== renderedVoicesKey) {
+          renderedVoicesKey = nextKey;
+          chosenVoice = info.voices.includes(chosenVoice) ? chosenVoice : active;
+          voiceSelect.replaceChildren(
+            ...info.voices.map((v) => h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v))),
+          );
+          voiceSelect.value = chosenVoice;
+        } else if (active && document.activeElement !== voiceSelect) {
+          chosenVoice = active;
+          voiceSelect.value = chosenVoice;
+        }
+      }
+      speedHint.textContent = ready
+        ? "Browser speech speed (used when voice service is unavailable)."
+        : "For this browser only. Used by hands-free and Read aloud. Voice comes from your device's text-to-speech settings.";
+      syncTestBtn();
+    };
+    syncSheet();
+
     const resetTestBtn = () => {
-      testingLocal = false;
-      testBtn.disabled = false;
-      testBtn.textContent = "Test voice";
+      testingService = false;
+      syncTestBtn();
     };
     const offTestStatus = conn.onStatus((online) => {
-      if (!online && testingLocal) {
+      if (!online && testingService) {
         resetTestBtn();
         toast("Connection lost during voice test", "error");
       }
     });
-    const offTest = conn.on((m: ServerMsg) => {
-      if (!testingLocal) return;
+    const offSheet = conn.on((m: ServerMsg) => {
+      if (m.t === "tree") syncSheet();
+      if (!testingService) return;
       if (m.t === "voice.test_audio") {
         resetTestBtn();
         void playPcm16Preview(m.pcm16, m.sample_rate).catch((e) =>
@@ -778,21 +820,21 @@ export function settingsView(root: HTMLElement): () => void {
       } else if (m.t === "voice.test_error") {
         resetTestBtn();
         toast(m.text, "error");
+        probeVoiceHealth();
       }
     });
     testBtn.addEventListener("click", () => {
-      if (localReady && chosenVoice) {
+      if (isServiceReady() && chosenVoice) {
         if (!conn.online) {
-          toast("Offline — cannot test local voice", "error");
+          toast("Offline — cannot test voice service", "error");
           return;
         }
         unlockPreviewAudio();
-        testingLocal = true;
-        testBtn.disabled = true;
-        testBtn.textContent = "Testing…";
+        testingService = true;
+        syncTestBtn();
         conn.send({ t: "voice_test", voice: chosenVoice });
       } else {
-        speak("This is your hands-free voice. Pull request forty two is ready.", (problem) => problem && toast(problem, "error"));
+        speak("This is your voice preview. Pull request forty two is ready.", (problem) => problem && toast(problem, "error"));
       }
     });
 
@@ -803,25 +845,18 @@ export function settingsView(root: HTMLElement): () => void {
     const offLockPreview = conn.onLocked(() => stopPcm16Preview());
 
     const close = openSheet(
-      h("h2", null, "Hands-free voice"),
-      voiceSelect ? h("p", { class: "hint" }, "Global voice for your local hands-free concierge across every session.") : null,
-      voiceSelect ? h("label", null, "Voice", voiceSelect) : null,
-      voiceInfo && !voiceInfo.ready
-        ? h("p", { class: "hint" }, "Local voice service is offline — using browser speech.")
-        : null,
-      h(
-        "p",
-        { class: "hint" },
-        voiceSelect
-          ? "Browser speech speed (used for Read aloud and when local voice is unavailable)."
-          : "For this browser only. Also used by Read aloud. Voice comes from your device's text-to-speech settings.",
-      ),
+      h("h2", null, "Voice"),
+      statusBox,
+      fallbackNote,
+      voiceHint,
+      voiceLabel,
+      speedHint,
       h("label", null, "Speed ", speedValue, speed),
       h("div", { class: "sheet-actions" }, testBtn, h("button", { class: "primary", onclick: () => close() }, "Done")),
     );
     void close.done.then(() => {
-      testingLocal = false;
-      offTest();
+      testingService = false;
+      offSheet();
       offTestStatus();
       offLockPreview();
       document.removeEventListener("visibilitychange", onHide);
@@ -831,8 +866,7 @@ export function settingsView(root: HTMLElement): () => void {
   }
 
   function renderVoice() {
-    const localReady = Boolean(currentTree()?.voice?.ready && currentTree()?.voice?.voices.length);
-    voicePopup.row.el.disabled = !localReady && !canSpeak();
+    voicePopup.row.el.disabled = !currentTree()?.voice && !canSpeak();
     voicePopup.update();
   }
 
@@ -842,23 +876,31 @@ export function settingsView(root: HTMLElement): () => void {
   });
   const voicePopup = mountPopup(
     chatGroup,
-    "Hands-free voice",
+    "Voice",
     null,
     () => {
-      const local = activeLocalVoice();
-      if (local) return `Local · ${formatVoiceName(local)}`;
-      return canSpeak() ? `Speed ${voiceRate().toFixed(1)}×` : "Not available in this browser";
+      const tree = currentTree();
+      return voiceRowSummary(tree?.voice, tree?.settings.voice, canSpeak(), voiceRate());
     },
     showVoiceSettings,
     () => {
-      const voices = currentTree()?.voice?.voices ?? [];
+      const voice = currentTree()?.voice;
+      const st = voiceStatus(voice);
+      const voices = voice?.voices ?? [];
       return [
-        ...(voices.length
-          ? [{ label: "Local voice", text: `Hands-free voice Local voice concierge speaker ${voices.join(" ")}` }]
+        ...(st
+          ? [{ label: "Service status", text: `Voice hands-free read aloud ${st.label} ${st.source} status health llm models` }]
           : []),
-        { label: "Speed", text: `Hands-free voice Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
-        { label: "Test voice", text: "Hands-free voice Test voice Read aloud per browser only device text-to-speech" },
+        ...(voices.length
+          ? [{ label: "Voice", text: `Voice hands-free read aloud concierge speaker ${voices.join(" ")}` }]
+          : []),
+        { label: "Speed", text: `Voice hands-free read aloud Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
+        { label: "Test voice", text: "Voice hands-free read aloud Test voice per browser only device text-to-speech" },
       ];
+    },
+    () => {
+      const st = voiceStatus(currentTree()?.voice);
+      return st ? (st.healthy ? "ok" : "bad") : null;
     },
   );
   const promptsPopup = mountPopup(chatGroup, "Saved prompts", promptsCard, () => {
@@ -934,10 +976,12 @@ export function settingsView(root: HTMLElement): () => void {
   recoveryPopup.update();
   aboutPopup.update();
   conn.send({ t: "auth_keys" });
+  probeVoiceHealth();
   void load();
   applySearch();
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
+      if (!voiceProbed && currentTree()?.voice) probeVoiceHealth();
       renderVoice();
       renderPrompts();
       renderSuggest();
@@ -951,6 +995,8 @@ export function settingsView(root: HTMLElement): () => void {
       aboutPopup.update();
       void load();
       conn.send({ t: "auth_keys" });
+      voiceProbed = false;
+      probeVoiceHealth();
     }
     if (m.t === "auth_state") {
       keys = m.keys;

@@ -316,6 +316,7 @@ interface Server {
 }
 
 export interface TreeVoice {
+  kind?: "local" | "hosted";
   ready: boolean;
   voices: string[];
   default_voice: string;

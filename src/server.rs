@@ -1049,6 +1049,8 @@ enum In {
     VoiceTest {
         voice: String,
     },
+    /// Triggers a rate-limited live health check for the configured voice service.
+    VoiceProbe,
     /// Opens a local voice concierge session for `pane`.
     VoiceStart {
         pane: String,
@@ -1738,6 +1740,18 @@ async fn handle(
                         Some(json!({"t": "voice.test_error", "text": e.to_string()}).to_string())
                     }
                 }
+            });
+        }
+        In::VoiceProbe => {
+            let Some(vc) = app.voice() else {
+                return;
+            };
+            let app = app.clone();
+            tasks.spawn_reply(async move {
+                if vc.probe_fresh().await {
+                    app.refresh.notify_one();
+                }
+                None
             });
         }
         In::VoiceStart { pane, sid } => {

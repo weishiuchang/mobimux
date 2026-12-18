@@ -30,6 +30,8 @@ use crate::views::Out;
 const HEALTH_POLL_READY: Duration = Duration::from_secs(60);
 /// Health poll interval while the local voice daemon is starting or offline.
 const HEALTH_POLL_RETRY: Duration = Duration::from_secs(10);
+/// Minimum interval between on-demand `/health` probes triggered by Settings.
+const PROBE_MIN_GAP: Duration = Duration::from_secs(2);
 /// HTTP request timeout for `/health` probes.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// HTTP request timeout for `/speak_test` synthesis.
@@ -81,9 +83,21 @@ pub fn truncate_reply(s: &str) -> String {
 /// Shared handle letting `views::chat` push live agent events into an active voice session.
 pub type VoiceTap = Arc<Mutex<Option<mpsc::Sender<AgentEvent>>>>;
 
-/// Public voice capability status published in `Tree.voice` only when `--voice-url` is configured.
+/// Whether a configured voice service runs local models or a hosted provider.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceKind {
+    #[default]
+    Local,
+    Hosted,
+}
+
+/// Public voice capability status published in `Tree.voice` only when a voice service is
+/// configured.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TreeVoice {
+    #[serde(default)]
+    pub kind: VoiceKind,
     pub ready: bool,
     pub voices: Vec<String>,
     pub default_voice: String,
@@ -93,6 +107,8 @@ pub struct TreeVoice {
 
 #[derive(Debug, Deserialize)]
 struct DaemonHealth {
+    #[serde(default)]
+    kind: Option<VoiceKind>,
     #[serde(default)]
     ready: bool,
     #[serde(default)]
@@ -202,6 +218,8 @@ pub struct VoiceClient {
     token: Option<String>,
     http: reqwest::Client,
     status: RwLock<TreeVoice>,
+    last_probe: tokio::sync::Mutex<Option<std::time::Instant>>,
+    poll_wake: tokio::sync::Notify,
 }
 
 impl VoiceClient {
@@ -222,12 +240,15 @@ impl VoiceClient {
             token,
             http,
             status: RwLock::new(TreeVoice {
+                kind: VoiceKind::Local,
                 ready: false,
                 voices: Vec::new(),
                 default_voice: default_voice_name(),
                 sample_rate_in: default_in_rate(),
                 sample_rate_out: default_out_rate(),
             }),
+            last_probe: tokio::sync::Mutex::new(None),
+            poll_wake: tokio::sync::Notify::new(),
         })
     }
 
@@ -262,6 +283,10 @@ impl VoiceClient {
         }
     }
 
+    fn last_kind(&self) -> VoiceKind {
+        self.status.read().unwrap_or_else(|e| e.into_inner()).kind
+    }
+
     /// Probes `/health` once and updates the cached status. Returns true if status changed.
     pub async fn probe_once(&self) -> bool {
         let url = format!("{}/health", self.url.http_base);
@@ -273,6 +298,7 @@ impl VoiceClient {
             Ok(resp) if resp.status().is_success() => match read_bounded(resp).await {
                 Ok(bytes) => match serde_json::from_slice::<DaemonHealth>(&bytes) {
                     Ok(h) => TreeVoice {
+                        kind: h.kind.unwrap_or_else(|| self.last_kind()),
                         ready: h.ready && !h.voices.is_empty(),
                         voices: h.voices,
                         default_voice: h.default_voice,
@@ -311,6 +337,7 @@ impl VoiceClient {
 
     fn offline_status(&self) -> TreeVoice {
         TreeVoice {
+            kind: self.last_kind(),
             ready: false,
             voices: Vec::new(),
             default_voice: default_voice_name(),
@@ -319,10 +346,37 @@ impl VoiceClient {
         }
     }
 
+    /// Probes `/health` on demand when Settings asks for live status, coalescing concurrent
+    /// callers and rate-limiting repeated probes to `PROBE_MIN_GAP`.
+    pub async fn probe_fresh(&self) -> bool {
+        let Ok(mut last) = self.last_probe.try_lock() else {
+            return false;
+        };
+        if last.is_some_and(|t| t.elapsed() < PROBE_MIN_GAP) {
+            return false;
+        }
+        // Record the timestamp before awaiting so disconnecting mid-probe cannot bypass the limit.
+        *last = Some(std::time::Instant::now());
+        let changed = self.probe_once().await;
+        if changed {
+            self.poll_wake.notify_one();
+        }
+        changed
+    }
+
     /// Background poller loop started ONLY when `--voice-url` is provided.
     pub async fn poll_loop(self: Arc<Self>, app: Arc<App>) {
         loop {
-            if self.probe_once().await {
+            let changed = {
+                let mut last = self.last_probe.lock().await;
+                if last.is_some_and(|t| t.elapsed() < PROBE_MIN_GAP) {
+                    false
+                } else {
+                    *last = Some(std::time::Instant::now());
+                    self.probe_once().await
+                }
+            };
+            if changed {
                 app.refresh.notify_one();
             }
             let delay = if self.tree_view().ready {
@@ -330,7 +384,10 @@ impl VoiceClient {
             } else {
                 HEALTH_POLL_RETRY
             };
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = self.poll_wake.notified() => {}
+            }
         }
     }
 
@@ -1188,6 +1245,121 @@ mod tests {
         task.await.unwrap().unwrap();
         // Zero voice.read_audio / voice.read_end frames may leak after lock!
         assert!(rx.try_recv().is_err());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn health_tracks_local_and_hosted_kind_and_rate_limits_on_demand_probes() {
+        use axum::Router;
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let hits = hits_c.clone();
+                async move {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        axum::Json(json!({
+                            "ready": true,
+                            "voices": ["eponine"],
+                            "default_voice": "eponine",
+                            "sample_rate_in": 16000,
+                            "sample_rate_out": 24000
+                        }))
+                    } else {
+                        axum::Json(json!({
+                            "kind": "hosted",
+                            "ready": true,
+                            "voices": ["nova"],
+                            "default_voice": "nova",
+                            "sample_rate_in": 16000,
+                            "sample_rate_out": 24000
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = VoiceClient::new(&format!("http://{addr}"), None).unwrap();
+        assert_eq!(client.tree_view().kind, VoiceKind::Local);
+        assert!(!client.tree_view().ready);
+
+        // First on-demand probe hits /health and defaults omitted kind to Local.
+        assert!(client.probe_fresh().await);
+        let tv = client.tree_view();
+        assert_eq!(tv.kind, VoiceKind::Local);
+        assert!(tv.ready);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Immediate second on-demand probe is coalesced/rate-limited without another HTTP call.
+        assert!(!client.probe_fresh().await);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Direct probe picks up explicit hosted kind when reported.
+        assert!(client.probe_once().await);
+        let tv = client.tree_view();
+        assert_eq!(tv.kind, VoiceKind::Hosted);
+        assert!(tv.ready);
+        assert_eq!(tv.default_voice, "nova");
+
+        // When the hosted service becomes unreachable, offline status preserves Hosted kind.
+        srv.abort();
+        let _ = srv.await;
+        assert!(client.probe_once().await);
+        let tv = client.tree_view();
+        assert_eq!(tv.kind, VoiceKind::Hosted);
+        assert!(!tv.ready);
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_fresh_still_enforces_rate_limit() {
+        use axum::Router;
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = hits.clone();
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let hits = hits_c.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    axum::Json(json!({
+                        "ready": true,
+                        "voices": ["eponine"],
+                        "default_voice": "eponine"
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(VoiceClient::new(&format!("http://{addr}"), None).unwrap());
+        let c = client.clone();
+        let task = tokio::spawn(async move { c.probe_fresh().await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        task.abort();
+        let _ = task.await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Immediately probing again after cancellation must stay rate-limited.
+        assert!(!client.probe_fresh().await);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
         srv.abort();
     }
 }
