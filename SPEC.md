@@ -1005,9 +1005,10 @@ and ⌨ to the terminal (for agents in tmux).
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Two opposing highlights travel slowly around the bubble's border, whether it
   shows the dots or the expanded thinking; less motion leaves the border still. A tap on the dots
-  expands the same bubble to the latest thinking in the conversation, updating as newer thinking
+  expands the same bubble to the latest thinking in the current turn, updating as newer thinking
   arrives; another tap collapses it back to the dots.
-  It shows only thinking, not tool calls or replies, and says so when there is none. Beside the
+  It shows only thinking from the current turn (never stale thinking from an earlier turn, tool
+  calls, or replies), and says so when the current turn has none yet. Beside the
   dots, a stop button interrupts the agent's turn, as Esc does in the agent; chats that are view
   only show the dots alone. It interrupts once however often it is tapped (the button rests,
   dimmed, until the agent stops), never presses anything while the agent is not working, and works
@@ -1320,8 +1321,9 @@ An aside asks about one reply without steering the main conversation.
     immediately without an extra summarization call.
   - Permission prompts are read concisely with **Approve or deny?**; other questions include their
     options. **yes**, **always**, **no**, **deny**, option numbers and ordinals, and option labels
-    answer by voice. Multi-question forms advance through their questions. Acting on an answer stops
-    speech at once.
+    answer by voice. Multi-question forms advance without skipping the next question: single-choice
+    picks advance on their own, while browser fallback advances a navigable checkbox step once the
+    toggle lands. Acting on an answer stops speech at once.
   - **Audible barge-in**: while hands-free is reading aloud or waiting for a working agent, it keeps
     best-effort background listening open for stop phrases (such as **stop**, **cancel**,
     **be quiet**, **stop talking**, **hold on**, or **abort**) and hands-free exit phrases.     Saying a stop phrase during audio playback cuts speech off immediately (and interrupts the
@@ -1364,7 +1366,15 @@ An aside asks about one reply without steering the main conversation.
     - The concierge follows quiet-worker etiquette: it briefly confirms prompts, stays silent
       while the agent runs tools, speaks proactively when the agent asks a question or finishes a
       reply, and keeps the microphone open so you can ask status, steer, or cancel while the agent
-      works. On desktop browsers with hardware echo cancellation you can also talk over active
+      works. When an interactive dialog or multiple-choice tool question is open, the concierge
+      reads the numbered options (noting when multiple checkboxes may be picked) and deterministically
+      answers conversational option numbers and ordinals (such as **let's go with option two**),
+      full or unambiguous partial labels, custom free-text entries (such as **other: …** or
+      **option three …**, prompting for text if only the custom option's number is spoken),
+      multi-select checkbox combinations (such as **options one and three** or **small and large**,
+      staying on the step until you say **next** or **submit**), and form navigation (**next**,
+      **submit**, **back**, **cancel**), while rejecting conditional/unmatched selection attempts
+      without speaking a false confirmation. On desktop browsers with hardware echo cancellation you can also talk over active
       speech. On Android phones, the hands-free panel adds a **Speaker** / **Earpiece** control
       (remembered per device, defaulting to **Speaker**) so you can switch live without ending the
       conversation: **Speaker** keeps the phone in normal media mode for full-volume loudspeaker
@@ -1452,7 +1462,8 @@ An aside asks about one reply without steering the main conversation.
 - **Suggested prompts**: after a turn ends with a reply, while a chat of it is open, the agent's own
   program is asked once, in the background, for likely next prompts (3 by default, configurable from
   1 to 10 in Settings), shown first in the chip row
-  (marked ✦, dashed). A tap puts one in the composer to change or send: suggestions are model output
+  (marked ✦, dashed, on one line with no width cap so long suggestions stay fully visible by
+  scrolling sideways without truncation). A tap puts one in the composer to change or send: suggestions are model output
   and are never sent on their own. Gone while the agent works, while the composer has text, and for
   subagents, agents outside tmux and chats read from the screen. Never a saved prompt again. Each
   turn is asked about once, whoever has it open; reopening the chat asks nothing new. **On by

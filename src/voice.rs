@@ -661,6 +661,8 @@ enum DaemonMsg {
         #[serde(default)]
         option: Option<u32>,
         #[serde(default)]
+        options: Vec<u32>,
+        #[serde(default)]
         sig: String,
     },
     #[serde(rename = "exit")]
@@ -670,7 +672,20 @@ enum DaemonMsg {
 }
 
 fn dialog_json(d: &Dialog) -> serde_json::Value {
-    let options: Vec<String> = d.options.iter().map(|o| o.label.clone()).collect();
+    let options: Vec<serde_json::Value> = d
+        .options
+        .iter()
+        .map(|o| {
+            json!({
+                "n": o.n,
+                "label": o.label,
+                "description": o.description,
+                "picked": o.picked,
+                "check": o.check,
+                "free": o.free,
+            })
+        })
+        .collect();
     json!({
         "sig": d.sig,
         "question": d.question,
@@ -881,7 +896,7 @@ async fn run_session(
                                     "spoken": spoken,
                                 }).to_string()).await;
                             }
-                            DaemonMsg::Action { op, text, option, sig } => {
+                            DaemonMsg::Action { op, text, option, options, sig } => {
                                 if actions.len() >= MAX_CONCURRENT_ACTIONS {
                                     tracing::warn!(pane = %pane, op = %op, "dropping concierge action: too many in flight");
                                     continue;
@@ -891,7 +906,7 @@ async fn run_session(
                                 let out_c = out.clone();
                                 let open_c = is_open.clone();
                                 actions.spawn(async move {
-                                    if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &sig).await {
+                                    if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
                                         tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
                                         let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
                                     }
@@ -929,15 +944,54 @@ fn dialog_sig_matches(expected_sig: &str, live_sig: &str) -> bool {
     !expected_sig.is_empty() && expected_sig == live_sig
 }
 
+/// Maximum checkbox toggles executed from one spoken multi-select utterance.
+const MAX_MULTI_SELECT_OPTIONS: usize = 16;
+
+fn collect_dialog_targets(option: Option<u32>, options: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let iter = if options.is_empty() {
+        option.into_iter().collect::<Vec<_>>()
+    } else {
+        options.to_vec()
+    };
+    for n in iter {
+        if !out.contains(&n) {
+            out.push(n);
+            if out.len() >= MAX_MULTI_SELECT_OPTIONS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// True when `next` is the exact same checkbox dialog as `orig` (same question, nav, step titles,
+/// and ordered `(n, label, check, free)` options — permitting only `picked` and `sig` changes).
+fn same_checkbox_dialog(orig: &Dialog, next: &Dialog) -> bool {
+    orig.question == next.question
+        && orig.nav == next.nav
+        && orig.options.iter().any(|o| o.check)
+        && orig.steps.len() == next.steps.len()
+        && orig
+            .steps
+            .iter()
+            .zip(&next.steps)
+            .all(|(a, b)| a.title == b.title)
+        && orig.options.len() == next.options.len()
+        && orig.options.iter().zip(&next.options).all(|(a, b)| {
+            a.n == b.n && a.label == b.label && a.check == b.check && a.free == b.free
+        })
+}
+
 /// Executes one validated concierge action against `pane` via mobimux's normal capability-checked
-/// actions, mirroring normal user prompt bookkeeping, exact dialog-signature binding, and
-/// multi-question form advancement.
+/// actions, mirroring normal user prompt bookkeeping and exact dialog-signature binding.
 async fn execute_concierge_action(
     app: &Arc<App>,
     pane: &str,
     op: &str,
     text: &str,
     option: Option<u32>,
+    options: &[u32],
     expected_sig: &str,
 ) -> Result<()> {
     match op {
@@ -953,14 +1007,33 @@ async fn execute_concierge_action(
             Ok(())
         }
         "interrupt" => crate::actions::interrupt(app, pane).await,
-        "answer_dialog" => {
-            let Some(opt) = option else {
+        "dialog_next" | "dialog_back" | "dialog_cancel" => {
+            let Some(dialog) = app
+                .session(pane)
+                .and_then(|r| r.agent.and_then(|a| a.dialog))
+            else {
                 return Ok(());
             };
-            let current = app
+            if !dialog_sig_matches(expected_sig, &dialog.sig) {
+                return Ok(());
+            }
+            let input = match op {
+                "dialog_next" if dialog.nav => DialogInput::Next,
+                "dialog_back" if dialog.nav => DialogInput::Back,
+                "dialog_cancel" => DialogInput::Cancel,
+                _ => return Ok(()),
+            };
+            crate::actions::answer(app, pane, input, &dialog.sig).await
+        }
+        "answer_dialog" => {
+            let targets = collect_dialog_targets(option, options);
+            if targets.is_empty() {
+                return Ok(());
+            }
+            let Some(dialog) = app
                 .session(pane)
-                .and_then(|r| r.agent.and_then(|a| a.dialog));
-            let Some(dialog) = current else {
+                .and_then(|r| r.agent.and_then(|a| a.dialog))
+            else {
                 return Ok(());
             };
             // Bind answer strictly to the exact dialog the user answered so a replaced permission
@@ -969,25 +1042,69 @@ async fn execute_concierge_action(
                 return Ok(());
             }
             let trimmed = text.trim();
-            let input = if trimmed.is_empty() {
-                DialogInput::Pick(opt)
-            } else {
-                DialogInput::Text(opt, trimmed)
-            };
-            let was_nav_incomplete = dialog.nav && dialog.steps.iter().any(|s| !s.done);
-            crate::actions::answer(app, pane, input, &dialog.sig).await?;
-            // Mirror browser hands-free: advance multi-question navigable forms when steps remain.
-            if was_nav_incomplete {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                if let Some(next_dialog) = app
-                    .session(pane)
-                    .and_then(|r| r.agent.and_then(|a| a.dialog))
-                    && next_dialog.nav
-                    && next_dialog.steps.iter().any(|s| !s.done)
-                {
-                    let _ = crate::actions::answer(app, pane, DialogInput::Next, &next_dialog.sig)
-                        .await;
+            let has_checks = dialog.options.iter().any(|o| o.check);
+            if !has_checks {
+                let opt = targets[0];
+                let Some(info) = dialog.options.iter().find(|o| o.n == opt) else {
+                    return Ok(());
+                };
+                let input = if info.free {
+                    if trimmed.is_empty() {
+                        return Ok(());
+                    }
+                    DialogInput::Text(opt, trimmed)
+                } else {
+                    DialogInput::Pick(opt)
+                };
+                // Single-choice picks already advance or submit inside the agent's TUI; never send
+                // an extra DialogInput::Next that would skip the following form question.
+                return crate::actions::answer(app, pane, input, &dialog.sig).await;
+            }
+
+            // Multi-select checkboxes: toggle each requested option sequentially, re-verifying
+            // that the exact same checkbox dialog (question, steps, and option labels/flags)
+            // remains on screen as its signature updates.
+            let orig_dialog = dialog.clone();
+            let mut cur_dialog = dialog;
+            for (i, &opt) in targets.iter().enumerate() {
+                if i > 0 {
+                    let prev_sig = cur_dialog.sig.clone();
+                    let mut updated = None;
+                    for _ in 0..24 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let Some(d) = app
+                            .session(pane)
+                            .and_then(|r| r.agent.and_then(|a| a.dialog))
+                        else {
+                            bail!("dialog closed before all selected options were toggled");
+                        };
+                        if !same_checkbox_dialog(&orig_dialog, &d) {
+                            bail!("dialog changed before all selected options were toggled");
+                        }
+                        if d.sig != prev_sig {
+                            updated = Some(d);
+                            break;
+                        }
+                    }
+                    let Some(next) = updated else {
+                        bail!(
+                            "timed out waiting for dialog update before toggling remaining options"
+                        );
+                    };
+                    cur_dialog = next;
                 }
+                let Some(info) = cur_dialog.options.iter().find(|o| o.n == opt) else {
+                    continue;
+                };
+                let input = if info.free {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    DialogInput::Text(opt, trimmed)
+                } else {
+                    DialogInput::Pick(opt)
+                };
+                crate::actions::answer(app, pane, input, &cur_dialog.sig).await?;
             }
             Ok(())
         }
@@ -1017,6 +1134,72 @@ mod tests {
         assert!(dialog_sig_matches("sig-a", "sig-a"));
         assert!(!dialog_sig_matches("", "sig-a"));
         assert!(!dialog_sig_matches("sig-a", "sig-b"));
+    }
+
+    #[test]
+    fn dialog_json_preserves_structured_option_metadata_and_targets_dedupe() {
+        use crate::screen::{DialogOption, DialogStep};
+
+        let d = Dialog {
+            question: "Which sizes?".into(),
+            options: vec![
+                DialogOption {
+                    n: 1,
+                    label: "Small".into(),
+                    description: "Compact".into(),
+                    picked: true,
+                    check: true,
+                    free: false,
+                },
+                DialogOption {
+                    n: 2,
+                    label: "Type something".into(),
+                    description: String::new(),
+                    picked: false,
+                    check: true,
+                    free: true,
+                },
+            ],
+            sig: "sig-1".into(),
+            steps: vec![DialogStep {
+                title: "Size".into(),
+                done: false,
+            }],
+            nav: true,
+        };
+        let v = dialog_json(&d);
+        assert_eq!(v["sig"], "sig-1");
+        assert_eq!(v["nav"], true);
+        assert_eq!(v["options"][0]["n"], 1);
+        assert_eq!(v["options"][0]["label"], "Small");
+        assert_eq!(v["options"][0]["description"], "Compact");
+        assert_eq!(v["options"][0]["picked"], true);
+        assert_eq!(v["options"][0]["check"], true);
+        assert_eq!(v["options"][0]["free"], false);
+        assert_eq!(v["options"][1]["n"], 2);
+        assert_eq!(v["options"][1]["free"], true);
+
+        assert_eq!(collect_dialog_targets(Some(2), &[]), vec![2]);
+        assert_eq!(
+            collect_dialog_targets(Some(2), &[3, 1, 3, 2]),
+            vec![3, 1, 2]
+        );
+        assert_eq!(collect_dialog_targets(None, &[]), Vec::<u32>::new());
+
+        // Toggling `picked` keeps checkbox dialog identity intact, while changing an option label
+        // or step title aborts remaining multi-select toggles.
+        let mut toggled = d.clone();
+        toggled.sig = "sig-2".into();
+        toggled.options[0].picked = false;
+        assert!(same_checkbox_dialog(&d, &toggled));
+
+        let mut substituted = toggled.clone();
+        substituted.options[0].label = "Delete everything".into();
+        assert!(!same_checkbox_dialog(&d, &substituted));
+
+        let mut restepped = toggled;
+        restepped.steps[0].title = "Confirm".into();
+        assert!(!same_checkbox_dialog(&d, &restepped));
     }
 
     #[tokio::test]

@@ -55,3 +55,44 @@ export class HandsFreeChanges {
     this.timer = null;
   }
 }
+
+/** Coordinates advancing a navigable checkbox step once the post-toggle dialog signature lands,
+ * independent of HandsFreeChanges' narration timer so incoming dialog updates never cancel it. */
+export class CheckboxAdvance {
+  private pending: { question: string; prevSig: string } | null = null;
+  private timer: number | null = null;
+
+  constructor(
+    private readonly defer: (callback: () => void, delay: number) => number,
+    private readonly cancel: (timer: number) => void,
+    private readonly timeoutMs = 2500,
+  ) {}
+
+  arm(question: string, prevSig: string) {
+    this.clear();
+    this.pending = { question, prevSig };
+    this.timer = this.defer(() => {
+      this.timer = null;
+      this.pending = null;
+    }, this.timeoutMs);
+  }
+
+  /** Returns true when the dialog updated to a fresh post-toggle signature on the same checkbox
+   * question and the caller should advance to the next step instead of re-reading this one. */
+  onDialog(dialog: { question: string; sig: string; options: Array<{ check: boolean }> } | null): boolean {
+    if (!this.pending) return false;
+    if (!dialog || dialog.question !== this.pending.question || !dialog.options.some((o) => o.check)) {
+      this.clear();
+      return false;
+    }
+    if (dialog.sig === this.pending.prevSig) return false;
+    this.clear();
+    return true;
+  }
+
+  clear() {
+    if (this.timer !== null) this.cancel(this.timer);
+    this.timer = null;
+    this.pending = null;
+  }
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { HandsFreeChanges, ListenRearm } from "./handsfreechanges.ts";
+import { CheckboxAdvance, HandsFreeChanges, ListenRearm } from "./handsfreechanges.ts";
 
 test("consecutive asking dialogs each advance immediately without waiting on a timer", () => {
   let question = "First question?";
@@ -50,4 +50,42 @@ test("hands-free listening rearms across silence timeouts and stops on rapid ref
   assert.equal(rearm.onEmptyEnd(50), true);
   assert.equal(rearm.onEmptyEnd(50), true);
   assert.equal(rearm.onEmptyEnd(50), false);
+});
+
+test("CheckboxAdvance triggers once a fresh post-toggle signature arrives and expires cleanly on timeout", () => {
+  const timers = new Map<number, () => void>();
+  let nextId = 1;
+  const adv = new CheckboxAdvance(
+    (cb) => {
+      const id = nextId++;
+      timers.set(id, cb);
+      return id;
+    },
+    (id) => {
+      timers.delete(id);
+    },
+    2500,
+  );
+
+  const checkOpts = [{ check: true }];
+  adv.arm("Which sizes?", "sig-1");
+  // Same pre-toggle signature does not advance prematurely.
+  assert.equal(adv.onDialog({ question: "Which sizes?", sig: "sig-1", options: checkOpts }), false);
+  // Fresh post-toggle signature advances once and disarms.
+  assert.equal(adv.onDialog({ question: "Which sizes?", sig: "sig-2", options: checkOpts }), true);
+  assert.equal(adv.onDialog({ question: "Which sizes?", sig: "sig-3", options: checkOpts }), false);
+  assert.equal(timers.size, 0);
+
+  // If the dialog never updates before timeout, timer expiry clears pending advance cleanly.
+  adv.arm("Which sizes?", "sig-3");
+  assert.equal(timers.size, 1);
+  const [[expiredId, expiredCb]] = [...timers.entries()];
+  timers.delete(expiredId);
+  expiredCb();
+  assert.equal(adv.onDialog({ question: "Which sizes?", sig: "sig-4", options: checkOpts }), false);
+
+  // Moving to a different question cancels the pending advance.
+  adv.arm("Which sizes?", "sig-4");
+  assert.equal(adv.onDialog({ question: "Which color?", sig: "sig-5", options: checkOpts }), false);
+  assert.equal(timers.size, 0);
 });

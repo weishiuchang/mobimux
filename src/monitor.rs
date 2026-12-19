@@ -1470,11 +1470,34 @@ mod tests {
                     text: "older".into()
                 },
                 tool.clone(),
-                thinking,
-                tool,
+                thinking.clone(),
+                tool.clone(),
             ])
             .as_deref(),
             Some("first line")
+        );
+        // A new user prompt or dialog answer starts a fresh turn: stale earlier thinking is hidden.
+        assert!(
+            latest_thinking(&[
+                thinking.clone(),
+                Ev::User {
+                    text: "next question".into(),
+                    at: None,
+                },
+                tool.clone(),
+            ])
+            .is_none()
+        );
+        assert!(
+            latest_thinking(&[
+                thinking,
+                Ev::Answer {
+                    answers: vec![],
+                    at: None,
+                },
+                tool,
+            ])
+            .is_none()
         );
         assert!(
             latest_thinking(&[Ev::Assistant {

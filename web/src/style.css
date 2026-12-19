@@ -1273,8 +1273,8 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .own-reset { flex: none; }
 .own-reset.wide { margin-top: 8px; }
 
-/* Suggested next prompts: before the saved ones, marked, and a step quieter. */
-.quick-prompt.suggested { border-style: dashed; }
+/* Suggested next prompts: before the saved ones, marked, and uncapped so long prompts stay fully readable by scrolling sideways. */
+.quick-prompt.suggested { border-style: dashed; max-width: none; overflow: visible; text-overflow: clip; }
 .suggested-mark { color: var(--accent); margin-right: 6px; }
 /* A switch with a gear beside it, for its settings. */
 .switch-gear { display: flex; align-items: center; gap: 4px; }

@@ -514,7 +514,8 @@ the old one.
   permission speech, prompt prefix round-tripping, exact stop phrases, barge-in stop/exit matching
   (including speaker-echo and negation guards and multi-word cut-through), and pronunciation cleanup;
   `handsfreechanges.test.ts` covers immediate `asking` / spoken-`idle` advances, the 250 ms fallback
-  grace, and silence rearming/rapid-refusal cutoff; `speak.test.ts` verifies that idle
+  grace, silence rearming/rapid-refusal cutoff, and `CheckboxAdvance` post-toggle signature ordering
+  and timeout cleanup; `speak.test.ts` verifies that idle
   `stopSpeaking()` skips no-op browser cancellation and `speechQueue` appends seamlessly while
   compacting consumed pieces; `speech.test.ts` verifies `silenceMs`
   endpointing (finalized vs interim windows, duplicate interim suppression, and cancel cleanup),
@@ -526,8 +527,9 @@ the old one.
 - Optional local voice concierge:   `voice.rs` unit tests verify loopback URL validation (rejecting
   non-loopback hosts, credentials, queries, and unsupported schemes), blocking HTTP 302 redirects,
   Bearer token authentication on `/health`, `/speak_test`, and `/speak` streaming (including odd-byte
-  HTTP chunk alignment and lock-during-backpressure frame suppression), and exact dialog-signature
-  matching;
+  HTTP chunk alignment and lock-during-backpressure frame suppression), structured `dialog_json`
+  option metadata, multi-select target deduplication and checkbox dialog identity verification across
+  toggles, and exact dialog-signature matching;
   `voice.rs` tests verify local vs. hosted `TreeVoice.kind` handling and rate-limited `probe_fresh`
   on-demand `/health` probing;
   `monitor.rs` tests verify omitting `tree.voice` when `--voice-url` is absent; `voicestatus.test.ts`
@@ -540,8 +542,12 @@ the old one.
   `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
   Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
   raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, fast-path stop/exit
-  commands, `ActionStreamParser` split-token and truncated `SAY:` prefix safety, deterministic
-  prompt-injection defense on untrusted replies, `SentenceBuffer` chunking, quiet-worker tool
+  and multiple-choice dialog selection (spoken number words, ordinals, STT homophones, partial and
+  parenthetical labels, free-text answers and empty-text prompts, multi-select checkbox
+  combinations and silent checkbox re-updates, form navigation and review-screen submit/cancel, and
+  no false LLM confirmation on rejected dialog actions), `ActionStreamParser` split-token and
+  truncated `SAY:` prefix safety, deterministic prompt-injection defense on untrusted replies,
+  `SentenceBuffer` chunking, quiet-worker tool
   silence, proactive dialog narration, audio barge-in with silent `"stop"` and audible farewell on
   `"stop hands free"`, audio-worker failure reporting, Nemotron `list[str]` token accumulation,
   GPU-thread VAD materialization, and TTS speech gain/soft-limiting against mocked engines.
@@ -574,12 +580,17 @@ the old one.
   8-bit themes, the agent's question card (its question and options) is at the chat's size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
-- Typing dots, by touch: the dots expand the same bubble to the latest thinking and a second tap
-  collapses them back to dots. Two opposing highlights rotate slowly around the bubble's border
-  in both states and are still under `prefers-reduced-motion`. A transcript that gains a tool call
-  then thinking shows only the thinking, not the tool call or reply; new thinking updates the open
-  bubble, and with none it says so. The stop button beside it still interrupts rather than
-  toggling the bubble.
+- Typing dots, by touch: the dots expand the same bubble to the current turn's latest thinking and
+  a second tap collapses them back to dots. Two opposing highlights rotate slowly around the
+  bubble's border in both states and are still under `prefers-reduced-motion`. A transcript that
+  gains a tool call then thinking shows only the thinking, not the tool call or reply; new thinking
+  (including live streaming excerpts) updates the open bubble; starting a new turn or answering a
+  dialog clears earlier thinking so stale thinking from previous turns is never shown, and with
+  none in the current turn it says so (`thinking.test.ts` and `monitor.rs` tests). The stop button
+  beside it still interrupts rather than toggling the bubble.
+- Suggested prompts: long suggestions above the composer stay on one line with no width cap inside
+  `.quick-prompt.suggested` chips without ellipsis truncation, scrolling sideways alongside saved
+  prompts.
 - Stop button, on a test server with a real Claude Code (`--model haiku`) running a 40-second
   foreground loop: five taps 120 ms apart interrupt it once ("Interrupted"), the button is dimmed
   meanwhile, and no Rewind menu opens; in vim mode's INSERT the same, and INSERT is back after; in

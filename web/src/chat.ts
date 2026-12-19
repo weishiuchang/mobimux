@@ -29,6 +29,7 @@ import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
 import { renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
+import { ThinkingState } from "./thinking";
 import { agentIcon, currentTree, renameSessionTo, sessionOf } from "./tree";
 import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { sessionPage } from "./sessionpage";
@@ -542,8 +543,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // The agent is working: its typing dots, with its interrupt beside them. mobimux presses the
   // agent's Esc once, so the button rests until the agent stops (or mobimux gives up waiting).
   let stopTimer = 0;
-  /** The latest thinking in the loaded conversation, for the typing bubble's expansion. */
-  let latestThinking: string | null = null;
+  /** The latest thinking in the current turn, for the typing bubble's expansion. */
+  const thinking = new ThinkingState(Boolean(sub));
   let typingOpen = false;
   const stopReady = () => {
     clearTimeout(stopTimer);
@@ -593,12 +594,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     typingToggle,
     readOnly ? "" : stopBtn,
   );
-  /** The latest thinking for this chat: loaded events for a subagent, else those or the monitor's
-   * excerpt for the main conversation. */
-  function thinkingNow(): string | null {
-    if (sub) return latestThinking;
-    return latestThinking ?? meta?.agent?.thinking ?? null;
-  }
   function renderTyping() {
     typingToggle.setAttribute("aria-expanded", String(typingOpen));
     const label = typingOpen ? "Hide latest thinking" : "Show latest thinking";
@@ -606,7 +601,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     typingToggle.setAttribute("aria-label", label);
     typingDots.hidden = typingOpen;
     typingText.hidden = !typingOpen;
-    if (typingOpen) typingText.textContent = thinkingNow() ?? "No thinking yet.";
+    if (typingOpen) typingText.textContent = thinking.current() ?? "No thinking yet.";
   }
   renderTyping();
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
@@ -1697,10 +1692,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (ev.k === "user") said.set(index, ev.text);
     else if (ev.k === "answer") said.set(index, ev.answers.flatMap((a) => [a.answer, a.note ?? ""]).join("\n"));
   };
-  /** The last non-empty thinking in `events`. */
-  function noteThinking(events: Ev[]) {
-    for (const ev of events) if (ev.k === "thinking" && ev.text.trim()) latestThinking = ev.text;
-  }
   /** Where a prompt sent now will show up: at the conversation's next index or later. Unknown
    * before the conversation has loaded, and in a subagent's (whose indices are its own). */
   const sentAfter = () => (loaded && !sub ? next : undefined);
@@ -1714,8 +1705,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const wasOpen = openMode !== null;
     const keep = wasOpen && !following() ? capturePosition() : null;
     pendingRestore = null;
-    latestThinking = null;
-    noteThinking(events);
+    thinking.onReset(events);
     list.replaceChildren();
     cards.clear();
     orphanResults.clear();
@@ -1783,7 +1773,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const stick = following();
     if (stick) hasNew = false;
     else if (events.length) hasNew = true;
-    noteThinking(events);
+    thinking.onAppend(events);
     const base = next;
     for (const ev of events) {
       hear(ev, next);
@@ -1820,8 +1810,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function prepend(start: number, events: Ev[]) {
-    // Older pages only fill in thinking when the loaded newer events had none.
-    if (latestThinking === null) noteThinking(events);
+    thinking.onPrepend(events);
     const holder = h("div");
     const r = new Renderer(holder, true);
     events.forEach((ev, i) => {
@@ -1957,6 +1946,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       modelLabel(meta?.agent) !== modelLabel(m.agent) ||
       meta?.caps?.model !== m.caps?.model;
     meta = m;
+    thinking.onMeta(m.state, m.agent?.thinking ?? null);
     terminalLink.hidden = !(m.caps?.terminal ?? !m.outside);
     if (usageMetaChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {

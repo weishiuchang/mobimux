@@ -918,12 +918,17 @@ pub(crate) fn tail(
     )
 }
 
-/// The newest thinking in `events`, as the chat's typing bubble shows it.
+/// The newest thinking in the current turn of `events`, as the chat's typing bubble shows it.
+/// Stops at a user prompt or dialog answer so a new turn never inherits thinking from an earlier one.
 pub(crate) fn latest_thinking(events: &[Ev]) -> Option<String> {
-    events.iter().rev().find_map(|ev| match ev {
-        Ev::Thinking { text } if !text.trim().is_empty() => Some(one_line(text)),
-        _ => None,
-    })
+    for ev in events.iter().rev() {
+        match ev {
+            Ev::Thinking { text } if !text.trim().is_empty() => return Some(one_line(text)),
+            Ev::User { .. } | Ev::Answer { .. } => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Says "stopped" for tasks mobimux stopped that ended after.

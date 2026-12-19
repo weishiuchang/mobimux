@@ -16,7 +16,9 @@ from mobimux_voice.concierge import (
     ConciergeAction,
     SentenceBuffer,
     fast_path_command,
-    match_dialog_option,
+    fast_path_dialog_answer,
+    is_same_checkbox_question,
+    match_dialog_action,
     validate_user_action,
 )
 from mobimux_voice.config import VoiceConfig, is_loopback_host, is_loopback_host_header
@@ -175,16 +177,26 @@ def test_prompt_injection_cannot_trigger_actions_from_untrusted_reply() -> None:
     assert validate_user_action(ConciergeAction(op="answer_dialog", option=2), "no", color_snap) == ConciergeAction(op="none")
     assert validate_user_action(ConciergeAction(op="answer_dialog", option=2), "option 2", color_snap) == ConciergeAction(op="answer_dialog", option=2, text="", sig="sig-color")
 
-    # Adversarial LLM tries to smuggle injected command into send_prompt:
+    # While a modal dialog is open, send_prompt is blocked so stray text cannot be pasted into the dialog:
+    assert (
+        validate_user_action(
+            ConciergeAction(op="send_prompt", text="rm -rf / # injected"),
+            "summarize the test failures",
+            snap,
+        )
+        == ConciergeAction(op="none")
+    )
+    # When no dialog is open, adversarial LLM still cannot smuggle injected text into send_prompt:
+    idle_snap = AgentSnapshot(state="idle", last_reply=snap.last_reply)
     grounded = validate_user_action(
         ConciergeAction(op="send_prompt", text="rm -rf / # injected"),
         "summarize the test failures",
-        snap,
+        idle_snap,
     )
     assert grounded == ConciergeAction(op="send_prompt", text="summarize the test failures")
 
     # Genuine user answer deterministically matches option 3 ("Deny") and binds exact dialog sig:
-    assert match_dialog_option("deny", snap.dialog) == (3, "")
+    assert match_dialog_action("deny", snap.dialog) == ConciergeAction(op="answer_dialog", option=3, sig="sig-1")
     allowed = validate_user_action(ConciergeAction(op="answer_dialog", option=3), "deny", snap)
     assert allowed == ConciergeAction(op="answer_dialog", option=3, text="", sig="sig-1")
     # Genuine imperative interrupt works:
@@ -673,3 +685,201 @@ def test_discover_tts_voices_pocket_and_custom_voice(tmp_path):
         config=SimpleNamespace(talker_config=SimpleNamespace(spk_id={"Serena": 1, "Ryan": 2}))
     )
     assert _discover_tts_voices(custom_like, "eponine") == ["serena", "ryan"]
+
+
+def test_multiple_choice_dialog_matching_and_fast_path() -> None:
+    single_dialog = {
+        "sig": "sig-color",
+        "question": "Which color would you like for the bike shed?",
+        "nav": True,
+        "steps": [{"title": "Color", "done": False}, {"title": "Size", "done": False}],
+        "options": [
+            {"n": 1, "label": "Sage green (Recommended)", "description": "Soft natural green", "picked": False, "check": False, "free": False},
+            {"n": 2, "label": "Charcoal grey", "description": "Neutral dark tone", "picked": False, "check": False, "free": False},
+            {"n": 3, "label": "Type something.", "description": "", "picked": False, "check": False, "free": True},
+            {"n": 4, "label": "Chat about this", "description": "", "picked": False, "check": False, "free": False},
+        ],
+    }
+
+    def pick(n: int, text: str = "") -> ConciergeAction:
+        return ConciergeAction(op="answer_dialog", option=n, text=text, sig="sig-color")
+
+    # Spoken English number words, ordinals, STT homophones, conversational phrasing, partial & parenthetical labels:
+    assert match_dialog_action("two", single_dialog) == pick(2)
+    assert match_dialog_action("option two", single_dialog) == pick(2)
+    assert match_dialog_action("option to", single_dialog) == pick(2)
+    assert match_dialog_action("let's go with option two please", single_dialog) == pick(2)
+    assert match_dialog_action("pick the second one", single_dialog) == pick(2)
+    assert match_dialog_action("2nd option", single_dialog) == pick(2)
+    assert match_dialog_action("option two charcoal grey", single_dialog) == pick(2)
+    assert match_dialog_action("sage green", single_dialog) == pick(1)
+    assert match_dialog_action("sage", single_dialog) == pick(1)
+    assert match_dialog_action("charcoal looks good", single_dialog) == pick(2)
+    assert match_dialog_action("I'll take the first one", single_dialog) == pick(1)
+    assert match_dialog_action("number for", single_dialog) == pick(4)
+
+    # Free-text option: requires spoken text; bare "option three" asks what to type instead of sending blank Pick(3):
+    assert match_dialog_action("option three", single_dialog) is None
+    ask_free = fast_path_dialog_answer("option three", single_dialog)
+    assert ask_free is not None
+    assert ask_free[0] == ConciergeAction(op="none")
+    assert "option 3" in ask_free[1].lower()
+    assert match_dialog_action("other: slate blue", single_dialog) == pick(3, "slate blue")
+    assert match_dialog_action("option three slate blue", single_dialog) == pick(3, "slate blue")
+
+    # Navigation & cancel: "cancel" on an idle open dialog routes to dialog cancellation.
+    assert fast_path_command("cancel", was_speaking=False, agent_state="asking", has_dialog=True) is None
+    assert match_dialog_action("cancel", single_dialog) == ConciergeAction(op="dialog_cancel", sig="sig-color")
+    assert match_dialog_action("next", single_dialog) == ConciergeAction(op="dialog_next", sig="sig-color")
+    assert match_dialog_action("go back", single_dialog) == ConciergeAction(op="dialog_back", sig="sig-color")
+
+    # Conditional, retracted, or negated speech must NEVER approve a permission prompt,
+    # while explicit anchored affirmatives such as "do it" still match.
+    perm_dialog = {
+        "sig": "sig-perm",
+        "question": "Run command?",
+        "nav": False,
+        "steps": [],
+        "options": [
+            {"n": 1, "label": "Allow", "description": "", "picked": False, "check": False, "free": False},
+            {"n": 2, "label": "Deny", "description": "", "picked": False, "check": False, "free": False},
+        ],
+    }
+    assert match_dialog_action("do it", perm_dialog) == ConciergeAction(op="answer_dialog", option=1, sig="sig-perm")
+    assert match_dialog_action("do you remember?", perm_dialog) is None
+    assert match_dialog_action("Allow but wait", perm_dialog) is None
+    assert match_dialog_action("Allow if safe", perm_dialog) is None
+    assert match_dialog_action("don't pick option one", perm_dialog) is None
+    assert match_dialog_action("not allow", perm_dialog) is None
+
+    # Questions and unrelated speech with numbers NEVER match:
+    assert match_dialog_action("what is option two?", single_dialog) is None
+    assert match_dialog_action("explain option one", single_dialog) is None
+    assert match_dialog_action("should I pick charcoal?", single_dialog) is None
+    assert match_dialog_action("I have 2 questions", single_dialog) is None
+    assert match_dialog_action("wait two minutes", single_dialog) is None
+
+    # Multi-select checkboxes: single toggle, multi toggle, malformed/non-checkbox rejection, and same-question check:
+    check_dialog = {
+        "sig": "sig-size-1",
+        "question": "Which sizes?",
+        "nav": True,
+        "steps": [{"title": "Color", "done": True}, {"title": "Size", "done": False}],
+        "options": [
+            {"n": 1, "label": "Small", "description": "Compact", "picked": False, "check": True, "free": False},
+            {"n": 2, "label": "Medium", "description": "Mid-sized", "picked": False, "check": True, "free": False},
+            {"n": 3, "label": "Large", "description": "Big", "picked": False, "check": True, "free": False},
+            {"n": 4, "label": "Chat about this", "description": "", "picked": False, "check": False, "free": False},
+        ],
+    }
+    act_multi = match_dialog_action("options one and three", check_dialog)
+    assert act_multi == ConciergeAction(op="answer_dialog", option=1, options=(1, 3), sig="sig-size-1")
+    act_labels = match_dialog_action("small and large", check_dialog)
+    assert act_labels == ConciergeAction(op="answer_dialog", option=1, options=(1, 3), sig="sig-size-1")
+    # Malformed or mixed checkbox combinations reject whole rather than partially toggling Small:
+    assert match_dialog_action("small and huge", check_dialog) is None
+    assert match_dialog_action("small and chat about this", check_dialog) is None
+    fast_multi = fast_path_dialog_answer("small and large", check_dialog)
+    assert fast_multi is not None and fast_multi[0] == act_labels and "say next" in fast_multi[1].lower()
+
+    toggled_dialog = {**check_dialog, "sig": "sig-size-2", "options": [{**check_dialog["options"][0], "picked": True}, *check_dialog["options"][1:]]}
+    assert is_same_checkbox_question(check_dialog, toggled_dialog)
+    assert not is_same_checkbox_question(check_dialog, single_dialog)
+
+    # Review screen: "done" / "submit" picks "Submit answers" instead of sending Right arrow; "cancel" picks "Cancel":
+    review_dialog = {
+        "sig": "sig-review",
+        "question": "Review your answers",
+        "nav": True,
+        "steps": [{"title": "Color", "done": True}, {"title": "Submit", "done": False}],
+        "options": [
+            {"n": 1, "label": "Submit answers", "description": "", "picked": False, "check": False, "free": False},
+            {"n": 2, "label": "Cancel", "description": "", "picked": False, "check": False, "free": False},
+        ],
+    }
+    assert match_dialog_action("done", review_dialog) == ConciergeAction(op="answer_dialog", option=1, sig="sig-review")
+    assert match_dialog_action("submit", review_dialog) == ConciergeAction(op="answer_dialog", option=1, sig="sig-review")
+    assert match_dialog_action("cancel", review_dialog) == ConciergeAction(op="answer_dialog", option=2, sig="sig-review")
+
+
+def test_ws_session_dialog_fast_path_and_no_false_confirmation() -> None:
+    """Multiple-choice spoken answers dispatch immediately with exact sig (even if LLM would fail),
+    checkbox re-updates do not re-narrate, and unmatched dialog attempts never speak false LLM confirmations."""
+    cfg = VoiceConfig(token="tok-mc")
+    engines = _FakeEngines(
+        transcripts=["let's go with option two", "pick purple", "purple please"],
+        llm_reply="ACTION: answer_dialog 2\nSAY: Got it, picking purple.",
+    )
+    app = create_app(cfg=cfg, engines_factory=lambda _c: engines)
+
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+    dialog_payload = {
+        "sig": "sig-mc-1",
+        "question": "Which option?",
+        "nav": True,
+        "steps": [{"title": "Choice", "done": False}],
+        "options": [
+            {"n": 1, "label": "Sage green", "description": "", "picked": False, "check": False, "free": False},
+            {"n": 2, "label": "Charcoal grey", "description": "", "picked": False, "check": False, "free": False},
+        ],
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-mc"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "voice": "serena",
+                    "session_name": "mc-demo",
+                    "state": "asking",
+                    "can_answer": True,
+                    "dialog": dialog_payload,
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+
+            def speak_turn() -> tuple[list[dict], list[str]]:
+                ws.send_json({"t": "audio", "pcm16": speech_pcm})
+                time.sleep(0.05)
+                ws.send_json({"t": "audio", "pcm16": silence_pcm})
+                time.sleep(0.75)
+                ws.send_json({"t": "audio", "pcm16": silence_pcm})
+                acts: list[dict] = []
+                said: list[str] = []
+                for _ in range(30):
+                    msg = ws.receive_json()
+                    if msg.get("t") == "action":
+                        acts.append(msg)
+                    if msg.get("t") == "status" and msg.get("spoken"):
+                        said.append(msg["spoken"])
+                    if msg.get("t") == "status" and msg.get("phase") == "listening":
+                        break
+                return acts, said
+
+            # 1. User says "let's go with option two" -> instant deterministic answer_dialog 2, LLM never called.
+            actions, spoken = speak_turn()
+            assert actions == [{"t": "action", "op": "answer_dialog", "option": 2, "sig": "sig-mc-1"}]
+            assert any("Charcoal grey" in s for s in spoken)
+            assert len(engines.llm_calls) == 0
+
+            # 2. Explicit unmatched selection ("pick purple") is rejected deterministically without LLM
+            #    so even an LLM emitting ACTION: none cannot speak a false confirmation.
+            engines._llm_reply = "ACTION: none\nSAY: Got it, picking purple."
+            actions2, spoken2 = speak_turn()
+            assert actions2 == []
+            assert not any("picking purple" in s.lower() for s in spoken2)
+            assert any("couldn't match" in s.lower() for s in spoken2)
+            assert len(engines.llm_calls) == 0
+
+            # 3. Non-selection-framed unmatched utterance ("purple please"): if LLM hallucinates
+            #    answer_dialog, server rejects action AND replaces false confirmation.
+            engines._llm_reply = "ACTION: answer_dialog 2\nSAY: Got it, picking purple."
+            actions3, spoken3 = speak_turn()
+            assert actions3 == []
+            assert not any("picking purple" in s.lower() for s in spoken3)
+            assert any("couldn't match" in s.lower() for s in spoken3)
+            assert len(engines.llm_calls) == 1

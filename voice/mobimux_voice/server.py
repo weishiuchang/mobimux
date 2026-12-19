@@ -30,6 +30,11 @@ from .concierge import (
     build_user_messages,
     clean_for_speech,
     fast_path_command,
+    fast_path_dialog_answer,
+    format_dialog_event,
+    is_question_utterance,
+    is_same_checkbox_question,
+    is_selection_attempt,
     validate_user_action,
 )
 from .config import VoiceConfig, is_loopback_host_header
@@ -346,13 +351,16 @@ class _SessionRuntime:
             return
 
         if kind == "dialog":
+            prev_dialog = self.snapshot.dialog
             dialog = msg.get("dialog")
             self.snapshot.dialog = dialog if isinstance(dialog, dict) else None
             if not self.snapshot.dialog or self._in_speech:
                 return
-            q = str(self.snapshot.dialog.get("question") or "")
-            opts = self.snapshot.dialog.get("options") or []
-            desc = f"Agent opened a dialog/permission prompt: {q}\nOptions: {opts}"
+            # Toggling a checkbox updates the dialog signature on the same question; avoid
+            # re-reading the entire question aloud after each individual toggle.
+            if is_same_checkbox_question(prev_dialog, self.snapshot.dialog):
+                return
+            desc = format_dialog_event(self.snapshot.dialog)
             await self.cancel_speech(notify_client=True)
             self._start_generation(self._narrate_event(desc))
             return
@@ -477,6 +485,29 @@ class _SessionRuntime:
                 await self.send({"t": "status", "phase": "listening"})
             return
 
+        if self.snapshot.dialog and self.snapshot.can_answer:
+            dialog_fast = fast_path_dialog_answer(final_text, self.snapshot.dialog)
+            if dialog_fast is not None:
+                action, reply = dialog_fast
+                if action.op != "none":
+                    await self.send(action.to_wire())
+                self.snapshot.append_history("user", final_text)
+                if reply:
+                    self.snapshot.append_history("assistant", reply)
+                    self._start_generation(self._speak_plain_text(reply))
+                else:
+                    await self.send({"t": "status", "phase": "listening"})
+                return
+            if is_selection_attempt(final_text):
+                # Deterministically reject unmatched selection attempts ("pick purple", "option 9")
+                # without invoking the LLM so it can never hallucinate a false confirmation even
+                # when emitting ACTION: none.
+                reply = "I couldn't match that to an option. Say the option number or name."
+                self.snapshot.append_history("user", final_text)
+                self.snapshot.append_history("assistant", reply)
+                self._start_generation(self._speak_plain_text(reply))
+                return
+
         self._start_generation(self._handle_user_turn(final_text))
 
     def _start_generation(self, coro) -> None:
@@ -543,15 +574,24 @@ class _SessionRuntime:
         parser = ActionStreamParser()
         sbuf = SentenceBuffer()
         emitted_action = False
+        rejected_dialog_msg: str | None = None
 
         async def _emit_validated(raw_action: ConciergeAction) -> None:
-            nonlocal emitted_action
+            nonlocal emitted_action, rejected_dialog_msg
             if emitted_action:
                 return
             emitted_action = True
             safe = validate_user_action(raw_action, user_text, self.snapshot)
             if safe.op != "none":
                 await self.send(safe.to_wire())
+            elif (
+                self.snapshot.dialog
+                and raw_action.op in ("answer_dialog", "dialog_next", "dialog_back", "dialog_cancel", "send_prompt")
+                and not is_question_utterance(user_text)
+            ):
+                # Never speak an LLM confirmation ("Got it, picking option 2") after rejecting the
+                # action; replace it with an explicit clarification prompt.
+                rejected_dialog_msg = "I couldn't match that to an option. Say the option number or name."
 
         async def _sentences() -> AsyncIterator[str]:
             async for tok in _iter_thread_gen(
@@ -563,13 +603,21 @@ class _SessionRuntime:
                 act, speech_piece = parser.feed(tok)
                 if act is not None and not emitted_action:
                     await _emit_validated(act)
+                    if rejected_dialog_msg is not None:
+                        break
                 if speech_piece:
                     for sent in sbuf.push(speech_piece):
                         yield sent
+            if rejected_dialog_msg is not None and not cancel.is_set():
+                yield rejected_dialog_msg
+                return
             if not cancel.is_set():
                 act, tail = parser.flush()
                 if act is not None and not emitted_action:
                     await _emit_validated(act)
+                    if rejected_dialog_msg is not None:
+                        yield rejected_dialog_msg
+                        return
                 if tail:
                     for sent in sbuf.push(tail):
                         yield sent

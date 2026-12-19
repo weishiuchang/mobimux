@@ -500,8 +500,9 @@ last 64 KiB of the transcript run through a fresh parser, re-read only when the 
 changed (one cached entry per live transcript), and the full text of the last reply found there
 (up to 4000 characters), for notifications, and whether the transcript ends in a failed turn: its
 last event other than thinking and notes is an error or an interruption (`Agent.failed`). The
-same parse keeps `Agent.thinking`: the newest non-empty `Ev::Thinking` (its first line),
-serialized to the page as `thinking` for the chat's typing bubble; `TreeAgent` carries it, so a
+  same parse keeps `Agent.thinking`: the newest non-empty `Ev::Thinking` in the current turn (its
+  first line, stopping at `Ev::User` or `Ev::Answer` so earlier turns never leak across),
+  serialized to the page as `thinking` for the chat's typing bubble; `TreeAgent` carries it, so a
 change publishes a new tree. Each agent also carries its process as `(pid, start time)`. State: a
 dialog
 on screen or a reported asking state is
@@ -1399,15 +1400,18 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   signature back within `REDRAW_MS` (3 s) of leaving is a redraw (an agent clearing its screen
   between scans): not re-rendered, so not flashed and its tapped buttons stay disabled; later, it
   is a new question.
-- **Typing dots** (`chat.ts`): the dots are a button in the working bubble. A tap toggles
-  `typingOpen` and swaps the dots for the latest thinking in the same bubble; another tap restores
-  the dots. A registered `--typing-border-angle` custom property drives two opposing conic-gradient
-  highlights around the bubble in both states; the animation is 8 s linear, and
-  `prefers-reduced-motion` stops it. `latestThinking` is tracked from `reset`/`append`, and from
-  `prepend` only when newer events had none; the main chat falls back to `chat.meta`'s
-  `agent.thinking`, while a subagent uses its own loaded events. `renderTyping` updates the text as
-  new thinking arrives and when the state changes; leaving working collapses it again. Tool calls
-  and replies are not shown.
+- **Typing dots** (`chat.ts`, `thinking.ts`): the dots are a button in the working bubble. A tap
+  toggles `typingOpen` and swaps the dots for the current turn's latest thinking in the same bubble;
+  another tap restores the dots. A registered `--typing-border-angle` custom property drives two
+  opposing conic-gradient highlights around the bubble in both states; the animation is 8 s linear,
+  and `prefers-reduced-motion` stops it. `ThinkingState` tracks finalized thinking from
+  `reset`/`append` (and `prepend` only before a turn boundary has been seen), clearing on `user`,
+  `answer`, and `idle → working` transitions so a new turn never shows outdated thinking from an
+  earlier turn, while letting genuinely newer streaming `chat.meta` `agent.thinking` updates show
+  immediately without downgrading matching multi-line finalized text to its one-line summary;
+  subagents use only their own loaded events. `renderTyping` updates the text as new thinking
+  arrives and when the state changes; leaving working collapses it again. Tool calls and replies
+  are not shown.
 - **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
@@ -1724,7 +1728,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   `voice/install-macos.sh`, self-contained under `~/.local/share/mobimux-voice/` with Silero VAD,
   Nemotron 0.6B streaming STT, Qwen3-4B-Instruct concierge, and Kyutai Pocket-TTS on Apple
   Silicon MLX; it enforces loopback `Host`, rejects browser `Origin` headers, validates bearer auth,
-  separates untrusted agent context from system instructions, deterministically grounds every
+  separates untrusted agent context from system instructions, sends structured dialog option
+  metadata (`n`, `label`, `description`, `picked`, `check`, `free`) over the voice WebSocket,
+  fast-paths deterministic dialog answers/navigation/multi-select checkbox toggles without LLM
+  round-trips or false confirmations (preserving exact dialog-signature verification and avoiding
+  extra `Next` keypresses on single-choice form steps), deterministically grounds every
   concierge action against the user's spoken words, serializes all MLX operations one frame/token/
   chunk at a time on one dedicated GPU worker thread so Metal streams never cross threads while VAD
   interleaves mid-generation, and disables HTTP access logs so idle health polls write nothing to
@@ -2098,6 +2106,7 @@ web/                 frontend (Vite)
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
+                     thinking.ts (current-turn thinking state for the typing bubble, with thinking.test.ts),
                      chatview.ts (what chats show), install.ts, update.ts, drafts.ts, filestore.ts
                      (unsent attachments' bytes in IndexedDB), servers.ts, notifications.ts,
                      notifydefaults.ts (default push prefs and auto-enable policy, with

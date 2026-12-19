@@ -16,7 +16,7 @@ import {
   type VoiceAudioRoute,
 } from "./voiceaudio";
 import { asHandsFreePrompt, bargeInAction, isStopHandsFree, optionSaid, voiceQuestion } from "./voiceinput";
-import { HandsFreeChanges, ListenRearm } from "./handsfreechanges";
+import { CheckboxAdvance, HandsFreeChanges, ListenRearm } from "./handsfreechanges";
 import type { Dialog, ServerMsg } from "./types";
 
 /** Whether hands-free can run via either the optional local voice concierge or browser speech. */
@@ -94,6 +94,10 @@ export function handsFree(chat: HandsFreeChat) {
   const bargeRearm = new ListenRearm();
   const changes = new HandsFreeChanges(
     (read) => next_(read),
+    (callback, delay) => window.setTimeout(callback, delay),
+    (timer) => clearTimeout(timer),
+  );
+  const checkboxAdvance = new CheckboxAdvance(
     (callback, delay) => window.setTimeout(callback, delay),
     (timer) => clearTimeout(timer),
   );
@@ -349,6 +353,7 @@ export function handsFree(chat: HandsFreeChat) {
 
   function quiet() {
     changes.clear();
+    checkboxAdvance.clear();
     clearBargeHandoff();
     stopLocal(true);
     stopBargeIn();
@@ -757,7 +762,11 @@ export function handsFree(chat: HandsFreeChat) {
       const n = free?.n ?? optionSaid(text, dialog.options);
       if (n === null) return say(`"${text}" is not one of the answers. Say its number or label.`, hear);
       chat.answer(n, free ? text : undefined);
-      if (dialog.nav && dialog.steps.some((step) => !step.done)) changes.schedule(() => on && chat.nextQuestion(), 350);
+      // Single-choice picks already advance navigable forms; only checkbox steps wait for the
+      // post-toggle signature and then advance to the next step.
+      if (dialog.nav && dialog.options.some((o) => o.check) && dialog.steps.some((step) => !step.done)) {
+        checkboxAdvance.arm(dialog.question, dialog.sig);
+      }
     } else {
       chat.send(asHandsFreePrompt(text));
     }
@@ -908,11 +917,16 @@ export function handsFree(chat: HandsFreeChat) {
         return;
       }
       if (state === "asking") {
+        if (checkboxAdvance.onDialog(chat.state().dialog)) {
+          chat.nextQuestion();
+          return;
+        }
         pendingTools.clear();
         spokeInTurn = false;
         changes.changed("asking", { immediate: true });
         return;
       }
+      checkboxAdvance.clear();
       pendingTools.clear();
       if (suppressNextRead) {
         changes.clear();
