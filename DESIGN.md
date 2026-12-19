@@ -2015,14 +2015,16 @@ Description=mobimux
 [Service]
 ExecStart=%h/.local/bin/mobimux --allow-host your-machine.your-tailnet.ts.net
 Restart=always
+KillMode=process
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]
 WantedBy=default.target
 ```
 
-and run `systemctl --user enable --now mobimux` (and `loginctl enable-linger $USER` once, so it
-runs while you are logged out).
+`KillMode=process` keeps systemd from killing a `tmux` server that mobimux itself started when
+mobimux restarts or upgrades. Run `systemctl --user enable --now mobimux` (and
+`loginctl enable-linger $USER` once, so it runs while you are logged out).
 
 On a Mac, save this as `~/Library/LaunchAgents/mobimux.plist`, with `you` replaced by your user
 name (launchd does not understand `~`), and with the folders that hold tmux and your agents in
