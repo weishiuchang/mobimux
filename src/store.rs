@@ -651,15 +651,19 @@ pub struct LabelEdit<'a> {
     pub remove: &'a [String],
 }
 
+/// The folder mobimux keeps its state in: `$XDG_STATE_HOME/mobimux`, or `~/.local/state/mobimux`.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("mobimux")
+}
+
 impl Store {
-    /// Opens the store at its usual place: `$XDG_STATE_HOME/mobimux/state.json`, or
-    /// `~/.local/state/mobimux/state.json`.
+    /// Opens the store at its usual place: `state.json` in `default_dir()`.
     pub fn open_default() -> Self {
-        let base = std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self::open(&base.join("mobimux").join("state.json"))
+        Self::open(&default_dir().join("state.json"))
     }
 
     pub fn open(path: &Path) -> Self {

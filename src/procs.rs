@@ -17,6 +17,23 @@ use macos as platform;
 pub use platform::cwd;
 pub use platform::{env_var, owner};
 
+/// The process and its ancestors, read one process at a time (cheaper than a [`ProcTable`] scan
+/// for one process), within `MAX_ANCESTORS` levels.
+pub fn ancestors(pid: u32) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let mut at = pid;
+    for _ in 0..MAX_ANCESTORS {
+        if at == 0 || !out.insert(at) {
+            break;
+        }
+        match platform::parent(at) {
+            Some(p) => at = p,
+            None => break,
+        }
+    }
+    out
+}
+
 /// Walks stop after this many processes, so a fork bomb in a pane cannot stall a scan.
 pub const MAX_WALK_NODES: usize = 256;
 /// Walks stop this many levels below the pane's process.

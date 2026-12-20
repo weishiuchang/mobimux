@@ -5,6 +5,7 @@
 //   #/aside/<pane>/<at>    a new aside about the reply at event <at> of a pane's conversation
 //   #/status               connection status
 //   #/devices              connected devices, now and lately
+//   #/connections          the accounts the agents reach through mobimux (see connectionsPage.ts)
 //   #/settings             settings
 //   #/labels               every label, to create or edit one
 //   #/label[/<name>]       the label editor: a new label, or the one named
@@ -14,6 +15,7 @@
 
 import { newAsideView } from "./aside";
 import { chatView } from "./chat";
+import "./connections";
 import { devicesView } from "./devices";
 import { followupsView } from "./followups";
 import { pruneDrafts } from "./drafts";
@@ -70,6 +72,20 @@ function route() {
   } else if (mode === "devices") {
     app.className = "view-page";
     cleanup = devicesView(app);
+  } else if (mode === "connections") {
+    app.className = "view-page";
+    // Loaded when it opens; the approval sheet and the bar (connections.ts) are on every page.
+    let stop: (() => void) | null = null;
+    let left = false;
+    import("./connectionsPage")
+      .then(({ connectionsView }) => {
+        if (!left) stop = connectionsView(app);
+      })
+      .catch(() => toast("Could not load Connections. Reload mobimux and try again.", "error"));
+    cleanup = () => {
+      left = true;
+      stop?.();
+    };
   } else if (mode === "share") {
     app.className = "view-page";
     cleanup = shareView(app);

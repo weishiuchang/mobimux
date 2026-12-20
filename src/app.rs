@@ -110,6 +110,8 @@ pub struct App {
     voice: OnceLock<Arc<crate::voice::VoiceClient>>,
     /// Passkeys and logins.
     pub auth: Arc<Auth>,
+    /// The MCP gateway: the agents' way to the owner's accounts elsewhere.
+    pub gateway: Arc<crate::gateway::Gateway>,
     /// Connections open now, and the last few that ended.
     pub devices: crate::devices::Devices,
 }
@@ -180,6 +182,12 @@ impl App {
         let usage_file = store.path().with_file_name("usage-limits.json");
         let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
         let (chat_notify, _) = tokio::sync::broadcast::channel(128);
+        let push = push.map(Arc::new);
+        let gateway = crate::gateway::Gateway::open(
+            store.path().parent().unwrap_or(Path::new(".")),
+            plugins.clone(),
+            push.clone(),
+        );
         Arc::new(App {
             uid,
             hostname,
@@ -211,7 +219,7 @@ impl App {
             relay,
             identity,
             started: Instant::now(),
-            push: push.map(Arc::new),
+            push,
             bell_hooks: tokio::sync::Mutex::new(bell_hooks),
             stuck: Mutex::default(),
             auto_fix_seq: AtomicU64::new(1),
@@ -227,6 +235,7 @@ impl App {
             voice: OnceLock::new(),
             terminal_clears,
             auth,
+            gateway,
             devices,
         })
     }

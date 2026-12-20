@@ -134,6 +134,9 @@ pub enum Kind {
     Held,
     /// A follow-up run's reviewers all finished.
     Followup,
+    /// The MCP gateway needs the owner: a call waits for approval or an unlock, or a sign-in
+    /// ended.
+    Gateway,
     Test,
 }
 
@@ -161,7 +164,7 @@ impl Note {
     fn wanted_by(&self, p: &Prefs) -> bool {
         match self.kind {
             // A held queue needs the user, as a question does.
-            Kind::Asking | Kind::Held => p.asking,
+            Kind::Asking | Kind::Held | Kind::Gateway => p.asking,
             Kind::Reply => p.replies,
             Kind::Stopped => p.stopped && !(self.repeats_reply && p.replies),
             Kind::Bell => p.bell,
@@ -810,6 +813,7 @@ mod tests {
             Kind::Bell,
             Kind::Held,
             Kind::Followup,
+            Kind::Gateway,
             Kind::Test,
         ] {
             assert_eq!(urgency(kind), "high");

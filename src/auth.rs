@@ -563,7 +563,7 @@ impl Auth {
         Ok((self.remember(who, Ceremony::Login(state))?, options))
     }
 
-    /// Finishes unlocking: `device` is logged in.
+    /// Finishes unlocking: `device` is logged in. Gives the passkey it was.
     pub fn login_finish(
         &self,
         who: &str,
@@ -571,7 +571,7 @@ impl Auth {
         id: &str,
         credential: &PublicKeyCredential,
         device: &str,
-    ) -> Result<()> {
+    ) -> Result<String> {
         self.attempt(who, || {
             let Ceremony::Login(state) = self.recall(id)? else {
                 bail!("That was not an unlock.");
@@ -588,7 +588,8 @@ impl Auth {
             k.passkey.update_credential(&result);
             k.last_used = now();
             Self::new_login(&mut data, &key, device);
-            self.save(&data)
+            self.save(&data)?;
+            Ok(key)
         })
     }
 

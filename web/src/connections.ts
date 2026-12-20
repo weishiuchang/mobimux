@@ -1,0 +1,193 @@
+// Connections, the part on every page: the sheet for a call that waits for the owner's approval,
+// a bar while calls wait for the connections to be unlocked, the sign-in's way back
+// (`/oauth/callback`), and the requests the Connections page (connectionsPage.ts, loaded when it
+// opens) makes. The owner's accounts elsewhere are reached by the agents on mobimux's machine
+// through its MCP server (see MCP.md).
+
+import { conn } from "./conn";
+import { h, toast } from "./dom";
+import { getPasskey } from "./passkey";
+import { openSheet } from "./sheet";
+import type { GatewayAnswer, GatewayBrief, GatewayPending, GatewayState, ServerMsg, ToolClass } from "./types";
+
+export const CLASSES: { id: ToolClass; name: string; hint: string }[] = [
+  { id: "read", name: "Read", hint: "Search, read and list." },
+  { id: "write", name: "Write", hint: "Change, file, label, draft, trash." },
+  { id: "outbound", name: "Send to others", hint: "Mail sent and files shared under your name." },
+];
+export const className = (c: ToolClass) => CLASSES.find((x) => x.id === c)?.name ?? c;
+
+// ---- Requests ----
+
+let nextId = 1;
+const ANSWERS = new Set(["gateway", "gateway_error", "gateway_sign_in", "gateway_vault_options", "gateway_log"]);
+const isAnswer = (m: ServerMsg): m is GatewayAnswer => ANSWERS.has(m.t);
+
+/** Sends one request of the Connections page and waits for its answer. `ms` for slow ones:
+ * listing an agent's own servers checks each of them. */
+export function ask(req: object, ms = 60_000): Promise<GatewayAnswer> {
+  if (!conn.online) return Promise.reject(new Error("Not connected to mobimux: try again in a moment."));
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      off();
+      reject(new Error("mobimux did not answer."));
+    }, ms);
+    const off = conn.on((m) => {
+      if (!isAnswer(m) || m.id !== id) return;
+      clearTimeout(timer);
+      off();
+      if (m.t === "gateway_error") reject(new Error(m.text));
+      else resolve(m);
+    });
+    conn.send({ t: "gateway", id, req });
+  });
+}
+
+/** The state after a request, or an error when the answer was another. */
+export async function askState(req: object, ms?: number): Promise<GatewayState> {
+  const r = await ask(req, ms);
+  if (r.t !== "gateway") throw new Error("mobimux answered out of turn.");
+  return r;
+}
+
+/** Opens (or makes) the connections' vault with this device's passkey. */
+export async function unlockConnections(): Promise<void> {
+  const r = await ask({ op: "vault_start" });
+  if (r.t !== "gateway_vault_options") throw new Error("mobimux answered out of turn.");
+  const { credential, prf } = await getPasskey(r.options, r.prf);
+  if (!prf) throw new Error("This passkey cannot lock connections: it gives no WebAuthn PRF secret. Use a device whose passkey can, or set this device up again for a new passkey.");
+  await ask({ op: "vault_finish", step: r.step, credential, prf });
+  toast("Connections unlocked");
+}
+
+/** Goes to an authorization server's sign-in page; it sends the browser back to the callback. */
+export function signInAt(r: GatewayAnswer) {
+  if (r.t !== "gateway_sign_in") throw new Error("mobimux answered out of turn.");
+  location.assign(r.url);
+}
+
+// ---- The way back from a sign-in ----
+
+/** A sign-in's answer from the address, until an unlocked page hands it to mobimux. */
+let callback: { state: string; code: string | null; iss: string | null; error: string | null } | null = null;
+if (location.pathname === "/oauth/callback") {
+  const q = new URLSearchParams(location.search);
+  const state = q.get("state");
+  if (state) callback = { state, code: q.get("code"), iss: q.get("iss"), error: q.get("error_description") ?? q.get("error") };
+  // The code leaves the address (and the history) at once.
+  history.replaceState(null, "", "/#/connections");
+}
+
+async function finishSignIn() {
+  const c = callback;
+  if (!c) return;
+  callback = null;
+  try {
+    if (c.code) {
+      await askState({ op: "signed_in", state: c.state, code: c.code, iss: c.iss }, 120_000);
+      toast("Signed in");
+    } else {
+      await ask({ op: "sign_in_failed", state: c.state, error: c.error ?? "" });
+    }
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), "error");
+  }
+}
+
+// ---- On every page: what waits for the owner ----
+
+let brief: GatewayBrief | null = null;
+const briefListeners = new Set<() => void>();
+
+/** What the gateway needs of the owner, as the server last said; null while locked out. */
+export function gatewayBrief(): GatewayBrief | null {
+  return brief;
+}
+
+/** Calls `l` whenever the brief changes. */
+export function onGatewayBrief(l: () => void): () => void {
+  briefListeners.add(l);
+  return () => briefListeners.delete(l);
+}
+
+const bar = h("div", { class: "gateway-bar", role: "status", hidden: true });
+document.body.append(bar);
+/** Calls the owner put off answering (the sheet closed without an answer). */
+const putOff = new Set<string>();
+let sheetFor: string | null = null;
+let closeSheet: (() => Promise<void>) | null = null;
+
+function showApproval(p: GatewayPending) {
+  sheetFor = p.id;
+  const who = p.session ? `${p.agent} in ${p.session}` : p.agent;
+  const answer = (a: "allow" | "once" | "deny") => {
+    void close().then(() =>
+      ask({ op: "answer", id: p.id, answer: a }).catch((e: Error) => toast(e.message, "error")),
+    );
+  };
+  const close = openSheet(
+    h("h2", null, `${p.connection}: ${className(p.class)}`),
+    h("p", { class: "sheet-text" }, `${who} wants to run ${p.tool}.`),
+    p.args.length
+      ? h(
+          "dl",
+          { class: "gateway-args" },
+          ...p.args.flatMap((a) => [h("dt", null, a.name), h("dd", null, a.cut ? `${a.value}…` : a.value)]),
+        )
+      : h("p", { class: "hint" }, "No arguments."),
+    h("p", { class: "hint" }, `Allow always lets every ${className(p.class).toLowerCase()} call on ${p.connection} run from now on.`),
+    h(
+      "div",
+      { class: "sheet-actions" },
+      h("button", { class: "danger-btn", onclick: () => answer("deny") }, "Deny"),
+      h("button", { onclick: () => answer("once") }, "Just this once"),
+      h("button", { class: "primary", onclick: () => answer("allow") }, "Allow always"),
+    ),
+  );
+  closeSheet = close;
+  void close.done.then(() => {
+    // Closed without an answer: the bar offers it again.
+    if (brief?.pending.some((x) => x.id === p.id)) putOff.add(p.id);
+    sheetFor = null;
+    closeSheet = null;
+    showBrief();
+  });
+}
+
+function showBrief() {
+  const pending = brief?.pending ?? [];
+  for (const id of [...putOff]) if (!pending.some((p) => p.id === id)) putOff.delete(id);
+  if (sheetFor && !pending.some((p) => p.id === sheetFor)) void closeSheet?.();
+  const next = pending.find((p) => !putOff.has(p.id));
+  if (!sheetFor && next) showApproval(next);
+  const waiting = pending.filter((p) => putOff.has(p.id));
+  const locked = (brief?.waiting_unlock ?? 0) > 0 && brief?.vault !== "open";
+  bar.replaceChildren();
+  bar.hidden = !waiting.length && !locked;
+  if (waiting.length) {
+    bar.append(
+      h("span", null, waiting.length === 1 ? "An agent waits for your answer." : `${waiting.length} calls wait for your answer.`),
+      h("button", { class: "primary", onclick: () => (putOff.delete(waiting[0].id), showBrief()) }, "Answer"),
+    );
+  } else if (locked) {
+    bar.append(
+      h("span", null, "An agent waits for your connections to be unlocked."),
+      h("button", { class: "primary", onclick: () => void unlockConnections().catch((e: Error) => toast(e.message, "error")) }, "Unlock"),
+    );
+  }
+}
+
+conn.on((m: ServerMsg) => {
+  if (m.t !== "gateway_brief") return;
+  brief = m;
+  showBrief();
+  for (const l of briefListeners) l();
+  void finishSignIn();
+});
+conn.onLocked(() => {
+  brief = null;
+  showBrief();
+  for (const l of briefListeners) l();
+});
+

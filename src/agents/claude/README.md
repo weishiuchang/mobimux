@@ -107,3 +107,10 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   agent's `CLAUDE_CONFIG_DIR` is inherited so the run uses the same login.
 - **Commands**: `/clear` starts over; `/restart` restarts Claude Code in place, keeping the
   conversation (Reload harness).
+- **MCP servers** (Connections): `claude mcp add --scope user <name> -- <command…>` and `claude mcp
+  remove --scope user <name>` change Claude Code's own settings for every folder. `claude mcp list`
+  checks each server's health (seconds) and prints `<name>: <command or URL> - <status>`, one per
+  line, claude.ai connectors included (`claude.ai Gmail: https://gmailmcp.googleapis.com/mcp/v1 -
+  ✔ Connected`); it exits non-zero when one is down, with the list still printed. Claude Code
+  waits `MCP_TOOL_TIMEOUT` for a tool call, so a call waiting for the owner's approval needs it
+  raised.

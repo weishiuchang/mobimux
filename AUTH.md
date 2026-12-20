@@ -47,8 +47,8 @@ page's locked and unlocked phases), [web/src/passkey.ts](web/src/passkey.ts) (pa
 ### Ceremonies
 
 `auth_register_start {code}`, `auth_register_finish {id, name, credential}`, `auth_login_start`
-and `auth_login_finish {id, credential}`: messages on a locked page's channel, answered
-`auth_options {id, options}`, `auth_error {text, wait}` or `unlocked`. A finish is taken only on
+and `auth_login_finish {id, credential, prf?}`: messages on a locked page's channel, answered
+`auth_options {id, options, prf?}`, `auth_error {text, wait}` or `unlocked`. A finish is taken only on
 the channel that started its step, and logs in that channel's device key. The relying party is the
 host name of the page's `Origin` (for example `box.tailnet.ts.net`, without the port, or the
 relay's name), so a passkey belongs to the name the page was opened at, which must already be an
@@ -61,6 +61,11 @@ relay's name), so a passkey belongs to the name the page was opened at, which mu
 - **Unlock**: `start_passkey_authentication` with every passkey set up, user verification required.
   The page uses `PublicKeyCredential.parseCreationOptionsFromJSON` / `parseRequestOptionsFromJSON`
   and `toJSON()`, so it needs no base64 code of its own.
+- **PRF, for connections** ([MCP.md](MCP.md)): set up asks for the `prf` extension (a security key
+  gives PRF output only for a passkey made with it), and an unlock evaluates it on the input the
+  server sends as `auth_options.prf`. The output goes beside the credential as `prf`, never inside
+  it, and opens the connections' vault; an unlock succeeds or fails exactly as without it. The
+  Connections page runs the same unlock steps on an unlocked page to open the vault.
 - **Setup codes**: 8 letters from 32 (no 0/O, 1/I), shown as `XXXX-XXXX`, made by
   `getrandom`. The server keeps only their SHA-256 hashes, in memory, for 10 minutes, at most 5 at
   once (a sixth ends the oldest).

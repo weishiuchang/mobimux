@@ -3,7 +3,7 @@
 //! router serves what comes through the relay (`relay.rs`).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Extension;
@@ -1040,6 +1040,15 @@ enum In {
     AuthLoginFinish {
         id: String,
         credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+        /// The passkey's PRF output (base64url), when the authenticator gave one: it opens the
+        /// connections' vault.
+        #[serde(default)]
+        prf: Option<String>,
+    },
+    /// A request of the Connections page (the MCP gateway); its answer carries the same `id`.
+    Gateway {
+        id: u64,
+        req: crate::gateway::page::Req,
     },
     /// Saves the global preferred speaker voice for the optional local voice concierge.
     VoiceSet {
@@ -1265,13 +1274,24 @@ async fn locked_page(
                 .login_start(&who, &peer.origin)
                 .map(|(id, options)| {
                     started.push(id.clone());
-                    Some(json!({"t": "auth_options", "id": id, "options": options}))
+                    // With the PRF input whose output opens the connections' vault.
+                    let prf = crate::gateway::vault::PRF_SALT;
+                    Some(json!({"t": "auth_options", "id": id, "options": options, "prf": prf}))
                 }),
-            In::AuthLoginFinish { id, credential } => {
+            In::AuthLoginFinish {
+                id,
+                credential,
+                prf,
+            } => {
                 if started.contains(&id) {
                     app.auth
                         .login_finish(&who, &peer.origin, &id, &credential, device)
-                        .map(|()| None)
+                        .map(|key| {
+                            if let Some(prf) = prf {
+                                offer_prf(app, &key, &prf);
+                            }
+                            None
+                        })
                 } else {
                     Err(anyhow::anyhow!(STEP_ENDED))
                 }
@@ -1343,6 +1363,8 @@ struct UnlockedTasks {
     voice: Option<crate::voice::ActiveVoice>,
     voice_read: Option<(u64, tokio::task::JoinHandle<()>)>,
     handles: Vec<tokio::task::JoinHandle<()>>,
+    /// The passkey prompts this page started to unlock the connections' vault.
+    gateway_steps: Arc<Mutex<Vec<String>>>,
 }
 
 impl UnlockedTasks {
@@ -1360,6 +1382,7 @@ impl UnlockedTasks {
             voice: None,
             voice_read: None,
             handles: Vec::new(),
+            gateway_steps: Arc::default(),
         }
     }
 
@@ -1566,6 +1589,22 @@ async fn unlocked_page(
             }
         })
     };
+    // What the gateway needs of the owner (an approval, an unlock), on every page.
+    let gateway = {
+        let out = out.clone();
+        let gw = app.gateway.clone();
+        let mut changed = gw.changed.subscribe();
+        tokio::spawn(async move {
+            loop {
+                changed.borrow_and_update();
+                if out.send(gw.brief().to_string()).await.is_err()
+                    || changed.changed().await.is_err()
+                {
+                    break;
+                }
+            }
+        })
+    };
     let mut view: Option<View> = None;
     let mut tasks = UnlockedTasks::new(app, device, out);
     for req in first {
@@ -1637,6 +1676,7 @@ async fn unlocked_page(
         v.task.abort();
     }
     tree.abort();
+    gateway.abort();
     ended
 }
 
@@ -1648,6 +1688,20 @@ const LOCK_CHECK: Duration = Duration::from_secs(20);
 
 fn locked_msg() -> String {
     json!({"t": "locked"}).to_string()
+}
+
+/// Opens the connections' vault with a passkey's PRF output, given with an unlock by it. An
+/// unlock never fails for it.
+fn offer_prf(app: &App, key: &str, prf: &str) {
+    use base64::Engine;
+    let decoded =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(prf.trim_end_matches('='));
+    let offered = decoded
+        .map_err(anyhow::Error::from)
+        .and_then(|prf| app.gateway.offer_prf(key, &prf, false));
+    if let Err(e) = offered {
+        tracing::warn!("the passkey's secret did not open the connections' vault: {e:#}");
+    }
 }
 
 /// The passkeys and lock rule, for the settings page.
@@ -1889,6 +1943,22 @@ async fn handle(
         | In::AuthRegisterFinish { .. }
         | In::AuthLoginStart
         | In::AuthLoginFinish { .. } => {}
+        In::Gateway { id, req } => {
+            let ctx = crate::gateway::page::Ctx {
+                who: peer.who(),
+                origin: peer.origin.clone(),
+                device: device.to_string(),
+                steps: tasks.gateway_steps.clone(),
+            };
+            let app = app.clone();
+            tasks.spawn_reply(async move {
+                Some(
+                    crate::gateway::page::handle(app, ctx, id, req)
+                        .await
+                        .to_string(),
+                )
+            });
+        }
         In::Look { pane, paths } => {
             let Some((cwd, home)) = folders(app, Some(&pane)) else {
                 reply(json!({"t": "found", "pane": pane, "files": {}})).await;
@@ -1930,8 +2000,13 @@ async fn handle(
         }
         In::AuthKeys => reply(auth_state(app, device)).await,
         In::AuthRemove { id } => {
-            if let Err(e) = app.auth.remove(&id) {
-                reply(failed(e)).await;
+            let removed = app
+                .gateway
+                .check_passkey_removal(&id)
+                .and_then(|()| app.auth.remove(&id));
+            match removed {
+                Ok(()) => app.gateway.forget_passkey(&id),
+                Err(e) => reply(failed(e)).await,
             }
             reply(auth_state(app, device)).await;
         }

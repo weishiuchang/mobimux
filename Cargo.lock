@@ -1946,6 +1946,7 @@ name = "mobimux"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "chrono",
@@ -1978,8 +1979,10 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "web-push-native",
  "webauthn-rs",
+ "zeroize",
 ]
 
 [[package]]
@@ -2601,6 +2604,8 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "serde",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

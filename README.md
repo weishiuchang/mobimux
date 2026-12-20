@@ -44,6 +44,10 @@ view of agents running outside of tmuxes.
 - **Labels with instructions**: a label's instructions go to every agent started with it.
 - **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
   which a suspect passkey can be revoked.
+- **Your accounts, without handing over the keys**: connect your Gmail and Google Drive (or any MCP
+  server) once in **Settings → Connections**, and your agents use them through mobimux. You choose
+  per kind of action whether they may, or must ask your phone first, and every call is logged. An
+  agent that already has its own way in keeps it.
 - **Encrypted end to end**, phone to server, whatever carries it.
 - **Reach it from anywhere**, optionally, through a relay of your own on Cloudflare's free plan:
   for a laptop that moves between networks and sleeps, with no VPN on the phone.
@@ -133,9 +137,13 @@ laptop has been away; it connects again by itself when the laptop is back.
   passes only what it cannot read; the relay remembers only when mobimux was last connected.
 - **Notifications** are standard Web Push, signed with the server's own key; they pass through
   Chrome's push service encrypted.
+- **Connections' sign-ins are sealed by your passkey.** They are encrypted with a secret only your
+  passkey gives, so a copy of mobimux's files is useless, and they stay locked after a restart
+  until you next unlock. Google needs an OAuth client of your own (made once, in Google's Personal
+  mode); the Connections page walks you through it.
 
 More: [SPEC.md](SPEC.md) (what it does), [DESIGN.md](DESIGN.md) (how), [AUTH.md](AUTH.md) (the
-passkey lock), [RELAY.md](RELAY.md) (the relay and the encryption).
+passkey lock), [RELAY.md](RELAY.md) (the relay and the encryption), [MCP.md](MCP.md) (connections).
 
 ## Licence
 

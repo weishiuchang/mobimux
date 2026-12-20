@@ -13,6 +13,7 @@ mod devices;
 mod files;
 mod followups;
 mod fswatch;
+mod gateway;
 mod git;
 mod idle;
 mod monitor;
@@ -120,6 +121,17 @@ enum Command {
     /// Prints the public half of mobimux's relay key (made on first use), for the relay's
     /// HOST_KEY secret.
     RelayKey,
+    /// The MCP server through which an agent on this machine reaches the owner's connections
+    /// (their accounts elsewhere), on standard input and output. Agents start it themselves once
+    /// it is added from mobimux's Settings, Connections.
+    Mcp {
+        /// The agent that starts it, by its plugin's id.
+        #[arg(long, default_value = "")]
+        agent: String,
+        /// The running mobimux's state folder, when not the usual one.
+        #[arg(long)]
+        state: Option<std::path::PathBuf>,
+    },
     /// Internal: a tmux bell hook's message to the running mobimux.
     #[command(hide = true)]
     Bell {
@@ -189,6 +201,11 @@ async fn main() -> Result<()> {
         let _ = bell::send(socket, &event);
         return Ok(());
     }
+    // Standard output is the agent's MCP channel: nothing else may be written there, so no logging.
+    if let Some(Command::Mcp { agent, state }) = &args.command {
+        let dir = state.clone().unwrap_or_else(store::default_dir);
+        return gateway::mcp::stdio(&dir, agent).await;
+    }
     // Before logging starts: the key alone on standard output, to pipe into `wrangler secret put`.
     if let Some(Command::RelayKey) = args.command {
         let state = store::Store::open_default();
@@ -216,7 +233,8 @@ async fn main() -> Result<()> {
         .context("the state file has no folder")?;
     match args.command {
         Some(Command::Enroll { url }) => return auth::enroll(&state_dir, url.as_deref()),
-        Some(Command::RelayKey) | Some(Command::Bell { .. }) | None => {}
+        Some(Command::RelayKey) | Some(Command::Bell { .. }) | Some(Command::Mcp { .. }) | None => {
+        }
     }
     if !args.bind.is_loopback() && !args.allow_plain_http {
         bail!(
@@ -318,6 +336,7 @@ async fn main() -> Result<()> {
         app.set_voice(vc.clone());
         tokio::spawn(vc.poll_loop(app.clone()));
     }
+    tokio::spawn(gateway::mcp::serve(app.clone(), state_dir.clone()));
     tokio::spawn(bell::serve(app.clone(), state_dir));
     tokio::spawn(monitor::run(app.clone()));
     if let Some((r, key)) = relay {

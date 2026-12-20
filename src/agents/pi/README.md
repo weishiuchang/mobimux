@@ -96,6 +96,11 @@ screen; the plugin contract is in [../README.md](../README.md).
   mobimux does not signal, since SIGUSR2 would terminate the process.
 - **Commands**: `/new` starts over; `/reload` reloads pi's settings, extensions and skills, keeping
   the conversation (Reload harness).
+- **MCP servers** (Connections, built into pi since 0.99.0): `pi mcp add <name> -- <command…>`
+  and `pi mcp remove <name>` change `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`),
+  `{"mcpServers": {<name>: {command, args} | {url}, enabled?}}`, which mobimux reads directly:
+  `pi mcp list` connects to every server first. pi waits 60 s for a request, reset by each
+  progress notification, and handles `notifications/tools/list_changed`.
 - **The extension** ([extension/](extension/)) is TypeScript that pi loads itself; nothing builds
   it. Its receipt folder must match `receipt_dir` in [mod.rs](mod.rs). Release archives carry it
   as `pi-extension/`.

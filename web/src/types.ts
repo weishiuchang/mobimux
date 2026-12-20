@@ -749,8 +749,11 @@ export type ServerMsg =
   /** This page's login is locked: unlock with a passkey. */
   | { t: "locked" }
   | { t: "unlocked" }
-  /** A passkey step's options for the browser, and the step's id. */
-  | { t: "auth_options"; id: string; options: { publicKey: unknown } }
+  /** A passkey step's options for the browser, and the step's id; for an unlock, the PRF input
+   * whose output opens the connections' vault. */
+  | { t: "auth_options"; id: string; options: { publicKey: unknown }; prf?: string }
+  | GatewayBrief
+  | GatewayAnswer
   /** A passkey step refused; `wait` when this address must wait before trying again. */
   | { t: "auth_error"; text: string; wait: boolean }
   | { t: "auth_state"; keys: PasskeyInfo[]; rule: LockRule }
@@ -807,3 +810,125 @@ export interface PushPrefs {
   /** A follow-up run's reviewers all finished. */
   followups: boolean;
 }
+
+/** The connections' vault: never made, locked (after a restart, until a passkey opens it), or open. */
+export type VaultStatus = "missing" | "locked" | "open";
+
+/** A class of tools, granted as one. */
+export type ToolClass = "read" | "write" | "outbound";
+
+/** Whether a class of tools runs. */
+export type Grant = "allowed" | "ask" | "denied";
+
+/** A call waiting for the owner's answer. */
+export interface GatewayPending {
+  id: string;
+  at: number;
+  agent: string;
+  session: string | null;
+  connection: string;
+  tool: string;
+  class: ToolClass;
+  /** Its arguments, whom it reaches first, each cut short (`cut`). */
+  args: { name: string; value: string; cut: boolean }[];
+}
+
+/** What every page hears of the gateway: whether it needs the owner. */
+export interface GatewayBrief {
+  t: "gateway_brief";
+  /** Counts changes to what the Connections page shows (other than the log). */
+  generation: number;
+  /** Calls logged since mobimux started. */
+  calls: number;
+  vault: VaultStatus;
+  connections: number;
+  pending: GatewayPending[];
+  /** Calls waiting for the vault to open. */
+  waiting_unlock: number;
+  /** Accounts that need a sign-in again. */
+  problems: number;
+}
+
+export interface GatewayAccount {
+  id: string;
+  email: string | null;
+  signed_in: boolean;
+  problem: string | null;
+}
+
+export interface GatewayTool {
+  name: string;
+  title: string | null;
+  class: ToolClass;
+  /** The class is mobimux's own guess, not the owner's. */
+  auto: boolean;
+}
+
+/** Whether one agent sees a connection: `chosen` is the owner's choice (else automatic), `own`
+ * the agent's own server for the same upstream, which hides it automatically. */
+export interface GatewayOffer {
+  agent: string;
+  own: string | null;
+  chosen: boolean | null;
+}
+
+export interface GatewayConnection {
+  name: string;
+  description: string;
+  account: string | null;
+  upstream: { kind: "remote"; url: string } | { kind: "google_drive" };
+  tools: GatewayTool[];
+  tools_error: string | null;
+  grants: Record<ToolClass, Grant>;
+  agents: GatewayOffer[];
+}
+
+/** An agent that takes MCP servers, and whether mobimux's is among them. */
+export interface GatewayAgent {
+  id: string;
+  installed: boolean;
+  registered: boolean;
+  /** When its own servers were last listed (seconds). */
+  checked: number | null;
+  error: string | null;
+  /** Its own servers' names, mobimux's aside. */
+  servers: string[] | null;
+}
+
+/** The Connections page's whole state. */
+export interface GatewayState {
+  t: "gateway";
+  id: number;
+  generation: number;
+  vault: VaultStatus;
+  /** This page's passkey opens the vault. */
+  unlocks_here: boolean;
+  accounts: GatewayAccount[];
+  connections: GatewayConnection[];
+  agents: GatewayAgent[];
+  /** The path the authorization servers send the browser back to. */
+  callback: string;
+}
+
+/** One call in the log. */
+export interface GatewayEntry {
+  at: number;
+  agent: string;
+  session: string | null;
+  connection: string;
+  tool: string;
+  class: ToolClass | null;
+  outcome: "ok" | "failed" | "denied" | "refused" | "timeout" | "cancelled";
+  ids: string[];
+  ms: number;
+}
+
+/** The answer to one request of the Connections page, by its `id`. */
+export type GatewayAnswer =
+  | GatewayState
+  | { t: "gateway_error"; id: number; text: string }
+  /** Open this address to sign in. */
+  | { t: "gateway_sign_in"; id: number; url: string }
+  | { t: "gateway_vault_options"; id: number; step: string; options: { publicKey: unknown }; prf: string }
+  /** The newest calls asked for, newest first, and how many the log holds. */
+  | { t: "gateway_log"; id: number; entries: GatewayEntry[]; total: number };

@@ -49,6 +49,11 @@ fn parse_stat(s: &str) -> Option<Proc> {
     })
 }
 
+/// The process's parent.
+pub fn parent(pid: u32) -> Option<u32> {
+    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).map(|p| p.ppid)
+}
+
 /// The user id owning the process.
 pub fn owner(pid: u32) -> Option<u32> {
     use std::os::unix::fs::MetadataExt;

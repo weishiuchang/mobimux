@@ -3,7 +3,7 @@
 
 import { conn } from "./conn";
 import { shortKey } from "./devices";
-import { clearable, copyText, h, switchRow, toast } from "./dom";
+import { clearable, copyField, h, switchRow, toast } from "./dom";
 import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, onSubscriptionChange, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
@@ -13,6 +13,7 @@ import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults,
 import { renderFollowupSettings } from "./followups";
 import { idleDefaultsSearchText, idleDefaultsSummary, openIdleDefaults } from "./idle";
 import { openRecovery } from "./recovery";
+import { gatewayBrief, onGatewayBrief } from "./connections";
 import { currentTheme, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { lockIcon, searchIcon, unlockIcon } from "./icons";
@@ -51,22 +52,6 @@ function showCode(code: string) {
       "On the other phone or computer, open mobimux, tap Set up this device on the lock screen, and type this code. It works once, for 10 minutes.",
     ),
     h("div", { class: "sheet-actions" }, h("button", { class: "primary", onclick: () => close() }, "Done")),
-  );
-}
-
-/** An address to read, with a button to copy it and, when `open`, one to open it. */
-function copyField(label: string, value: string, open: boolean): HTMLElement {
-  return h(
-    "div",
-    { class: "copy-field" },
-    h("div", { class: "copy-label" }, label),
-    h("input", { type: "text", readonly: true, value, onfocus: (e: Event) => (e.target as HTMLInputElement).select() }),
-    h(
-      "div",
-      { class: "copy-actions" },
-      h("button", { class: "primary", onclick: () => copyText(value, `${label} copied`) }, "Copy"),
-      open ? h("a", { class: "button", href: value, target: "_blank", rel: "noopener noreferrer" }, "Open") : null,
-    ),
   );
 }
 
@@ -963,6 +948,20 @@ export function settingsView(root: HTMLElement): () => void {
     const name = LOCK_RULES.find((item) => item.id === rule)?.name ?? rule;
     return keys === null ? "Loading…" : `${name} · ${keys.length} passkey${keys.length === 1 ? "" : "s"}`;
   });
+  const connectionsPopup = mountPopup(
+    systemGroup,
+    "Connections",
+    null,
+    () => {
+      const b = gatewayBrief();
+      if (!b) return "Your accounts the agents reach through mobimux";
+      const n = `${b.connections} connection${b.connections === 1 ? "" : "s"}`;
+      return b.vault === "locked" ? `${n} · locked` : b.problems ? `${n} · sign in again` : n;
+    },
+    () => (location.hash = "#/connections"),
+    () => [{ label: "Connections", text: "Connections Gmail Google Drive MCP server accounts agents sign in grants" }],
+  );
+  const offGateway = onGatewayBrief(() => connectionsPopup.update());
   const aboutPopup = mountPopup(systemGroup, "About", aboutCard, () => `mobimux ${conn.version ?? "—"} · ${AUTHOR}`);
   renderThemes();
   renderView();
@@ -974,6 +973,7 @@ export function settingsView(root: HTMLElement): () => void {
   renderFollowupSettings(followupsCard, () => followupsPopup.update());
   idlePopup.update();
   recoveryPopup.update();
+  connectionsPopup.update();
   aboutPopup.update();
   conn.send({ t: "auth_keys" });
   probeVoiceHealth();
@@ -1031,6 +1031,7 @@ export function settingsView(root: HTMLElement): () => void {
     stopPcm16Preview();
     off();
     offSub();
+    offGateway();
     offZoomLock();
     window.removeEventListener("mobimux:textsize", onTextSize);
   };

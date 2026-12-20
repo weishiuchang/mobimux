@@ -54,6 +54,13 @@ fn one<T>(
     read(sys.process(pid)?)
 }
 
+/// The process's parent.
+pub fn parent(pid: u32) -> Option<u32> {
+    one(pid, ProcessRefreshKind::nothing(), |p| {
+        p.parent().map(Pid::as_u32)
+    })
+}
+
 /// The user id owning the process.
 pub fn owner(pid: u32) -> Option<u32> {
     one(

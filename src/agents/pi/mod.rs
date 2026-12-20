@@ -20,6 +20,7 @@ use serde_json::Value;
 
 mod aside;
 mod editor;
+mod mcp;
 mod models;
 mod panel;
 mod providers;
@@ -50,6 +51,18 @@ impl Pi {
 }
 
 impl AgentPlugin for Pi {
+    fn mcp_add(&self, name: &str, command: &[String]) -> Option<Vec<String>> {
+        Some(mcp::add(name, command))
+    }
+
+    fn mcp_remove(&self, name: &str) -> Option<Vec<String>> {
+        Some(mcp::remove(name))
+    }
+
+    fn mcp_servers(&self) -> super::McpServers<'_> {
+        Box::pin(async { Some(mcp::servers().await) })
+    }
+
     fn list_sessions(&self, since: Option<SystemTime>) -> Vec<SessionSummary> {
         self.sessions
             .lock()

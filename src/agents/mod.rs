@@ -15,12 +15,24 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::procs::Proc;
 use crate::screen::{Dialog, DialogInput, Key};
 
 pub use crate::connector::{Reported, Subagent, Task};
+
+/// One of an agent's own MCP servers: its name, and what it runs or reaches (a command line or a
+/// web address), as the agent describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    pub target: String,
+}
+
+/// An agent's own MCP servers, when it lists them.
+pub type McpServers<'a> =
+    Pin<Box<dyn Future<Output = Option<anyhow::Result<Vec<McpServer>>>> + Send + 'a>>;
 
 /// A conversation stored on disk, found through one plugin's own files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -312,6 +324,19 @@ pub trait AgentPlugin: Send + Sync {
     /// The command, typed as a prompt, that reloads the agent program itself (its settings,
     /// extensions and skills), keeping the conversation.
     fn reload_command(&self) -> Option<&'static str>;
+    /// The command that adds an MCP server named `name`, started with `command`, to the agent's
+    /// own settings for every folder. None when the agent takes no MCP servers.
+    fn mcp_add(&self, _name: &str, _command: &[String]) -> Option<Vec<String>> {
+        None
+    }
+    /// The command that removes the MCP server named `name` that `mcp_add` added.
+    fn mcp_remove(&self, _name: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// The agent's own MCP servers, from its settings and its account. None when it takes none.
+    fn mcp_servers(&self) -> McpServers<'_> {
+        Box::pin(async { None })
+    }
 }
 
 /// Every supported agent.

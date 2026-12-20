@@ -1215,6 +1215,61 @@ second card; `/settings` is a panel and adds
 - Post-quantum TLS: the same rustls and aws-lc-rs versions negotiate `X25519MLKEM768` with
   fcm.googleapis.com and updates.push.services.mozilla.com, and `X25519` with web.push.apple.com.
 
+## Connections
+
+- Unit tests (`src/gateway/`, with a stand-in MCP server and its OAuth server on loopback, axum):
+  a server that answers 401 is discovered (resource metadata, then its authorization server's),
+  mobimux registers as a public client, the sign-in address carries PKCE S256, `state`,
+  `resource` and the listed scopes; a sign-in finishes only on the device that started it, once,
+  and for a known `state`; the tools appear as `<connection>_<tool>` with the connection's
+  description; a call reaches the server; a token the server stopped taking is refreshed once
+  unasked; no file in the state folder holds a token, and each is 0600; Denied fails at once;
+  Ask shows a pending call with its class, session and each argument (the recipient first, a long
+  body cut), and Once, Deny and Allow do what they say; the owner's class for a tool wins over
+  mobimux's; the log has every outcome and ids, never arguments, and pages through (`log(2)`);
+  removing the connection revokes the refresh token. A call cancelled while it waits leaves the
+  sheet and is logged `cancelled`. Tokens that expire at once are refreshed before each call;
+  `invalid_grant` signs the account out with the reason, and later calls fail at once without
+  asking the server or saving. After a restart the vault is locked, the tools are still listed, a
+  call waits (and says so in progress); removing the account's last connection is refused until
+  unlocked; a class Denied meanwhile fails the waiting call once the vault opens; only the passkey
+  that made the vault opens it (another passkey cannot, a wrong PRF cannot); a passkey used while
+  open is added, and the last one needed cannot go. An unlock without **Turn on** makes no vault;
+  an unreadable `vault.json` refuses unlocks and changes, saying so, and is never written. Bad
+  names, plain `http` to another host, a taken name, a locked vault, resource metadata for another
+  server, metadata from another issuer, and a sign-in answer naming another `iss` are refused, and metadata naming loopback for a server
+  elsewhere; a server without sign-in works at once and needs no unlock. Classes: Gmail's sending
+  tools and Drive's share are outbound, a sending verb elsewhere too, read-only hints read, the
+  rest (Drive's download included) write. An agent's own server for the same upstream (any case,
+  trailing slash) hides the connection; the owner's choice wins; what is kept of its servers holds
+  no key from their command lines or addresses. Drive: hidden files and folders and mobimux's
+  state folder are out of reach, through links too; a download makes a new `0600` file, never over
+  one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the search
+  stopped.
+  `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
+  socket is up the agent's next request reaches it, after `tools/list_changed`; calls run, with a
+  progress token; unknown methods get -32601; a change to a connection announces
+  `tools/list_changed`; a call the agent cancels stops waiting, is logged, and gets no answer; a
+  new session's instructions name the connections; an unknown protocol revision gets the newest. The agents' plugins
+  parse `claude mcp list` and pi's `mcp.json`, and give their add and remove commands.
+- In a browser (phone profile, Chrome's virtual authenticator with `hasPrf`), on a test server
+  with its own `HOME`, `XDG_STATE_HOME`, `TMUX_TMPDIR` and `PI_CODING_AGENT_DIR`, stand-in `claude`
+  and `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and
+  a stand-in MCP server with its own OAuth server on loopback: set up a passkey; Settings shows
+  Connections; **Turn on** opens the vault; the agents list shows the stand-in's own servers;
+  **Add mobimux** writes the command line to the stand-in's file; **Another MCP server** goes to
+  the stand-in's authorization page and back to `/#/connections` with **Signed in**, its tools,
+  and no code left in the address; the Google sheet shows `<origin>/oauth/callback`; with **Send to
+  others** on Ask me, a `mobimux mcp --agent claude` call waits, the approval sheet shows on the
+  page, **Just this once** lets the call finish, and progress came while it waited; Recent calls
+  lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
+  and the call finishes once it is used; after another restart, Lock now and Unlock with the
+  passkey open the vault too. No page errors.
+- With the real accounts (the owner, once): a Personal mode Google client; sign in from the
+  tailnet name; `gmail` and `drive` list their tools; Claude Code (`MCP_TOOL_TIMEOUT` raised) and
+  pi each search mail and read a Drive file through mobimux; an unticked box on Google's consent
+  page is reported; Remove revokes the grant in the Google account's third-party access list.
+
 ## Speed and footprint
 
 - On a test server with a stand-in pi, in headless Chrome with the cache off: opening the home

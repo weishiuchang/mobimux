@@ -79,6 +79,9 @@ security relevant; nothing for what a few lines do.
 | `--https` listeners | `tokio-rustls` (server side), certificates and keys read with `rustls`'s `pki_types` PEM reader |
 | test certificates (tests only) | `rcgen` (`aws_lc_rs`, `pem`) |
 | routing sealed and relayed requests through the router | `tower` (`util`, already under axum) |
+| the connections' vault: AES-256-GCM, HKDF-SHA256, SHA-256 for PKCE | `aws-lc-rs` (already under rustls; `aws-lc-sys` only) |
+| OAuth and MCP addresses, form bodies | `url`; `reqwest`'s `query` and `form` |
+| wiping secrets from memory | `zeroize` (already under rustls) |
 
 `web-push-native`'s own VAPID support pulls in BoringSSL through `jwt-simple`, so the short ES256
 token is signed with `p256` instead. TLS uses rustls's aws-lc-rs provider, whose default key
@@ -158,6 +161,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
 | `tls.rs` | `--https` listeners: the certificate and key, TLS handshakes side by side, connections handed to axum once secure |
+| `gateway/` | the MCP gateway (below): records, grants, approvals and the log (`mod.rs`), the agents' MCP server and `mobimux mcp` (`mcp.rs`), the Connections page's requests (`page.rs`), OAuth (`oauth.rs`), remote MCP servers (`remote.rs`), Google Drive's tools (`drive.rs`), the vault (`vault.rs`) |
 | `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
 ### Connectors
@@ -1083,6 +1087,145 @@ tree nests them under the parent pane while that conversation remains open. **Un
 keeps `seen_hash` in memory, updated via `Connector::mark_seen` when the user views it idle; an
 idle aside whose preview is an answer (not the user's prompt) with another hash is unread.
 
+### MCP gateway
+
+The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it is built
+([src/gateway/](src/gateway/)).
+
+- **Two halves of one MCP server.** `mobimux mcp --agent <plugin id> [--state <folder>]`
+  (`mcp::stdio`, handled in `main` before logging starts, since standard output is the protocol)
+  is what the agents run; `--state` is given only when mobimux's state folder is not
+  `~/.local/state/mobimux`, since the agent's environment is its own. It connects to
+  `<state folder>/gateway.sock` (0600; `mcp::serve` serves only a peer the kernel names as the
+  same uid, by `SO_PEERCRED`), sends `{"mobimux":1,"agent":…}`, then carries newline-delimited
+  JSON-RPC both ways, at most 32 MiB a message. Without mobimux it answers `initialize`
+  (instructions saying mobimux is not running), `ping`, `tools/list` (`[]`) and fails
+  `tools/call`; it tries the socket again 2 s after losing it, doubling to 60 s while mobimux
+  stays away, and at once whenever the agent sends something. Connected again, it replays the
+  agent's `initialize` (id `mobimux-replay`, its answer dropped) and `notifications/initialized`,
+  and sends the agent `notifications/tools/list_changed`. Requests mobimux had not answered when
+  it went fail with -32603; a request the agent cancelled is not waited for.
+- **The socket's side** (`mcp::session`): one task per connection. The caller's session comes from
+  the peer pid's ancestors (`procs::ancestors`, one process read at a time, in `spawn_blocking`
+  once per connection) against the sessions' and outside agents' process identities. It answers
+  `initialize` (`tools.listChanged`; the client's protocol revision when known, else the newest,
+  `2025-11-25`; the instructions from `Gateway::instructions_for`), `ping`, `tools/list`, and runs
+  each `tools/call` in its own task, at most 8 at once per session (more wait), aborted by
+  `notifications/cancelled`, sending `notifications/progress` with the call's `progressToken`
+  while it waits. A result over 32 MiB is replaced by an error, which `mobimux mcp` could not read.
+  `Gateway::tools_changed` (a broadcast) becomes `notifications/tools/list_changed` once the
+  session is initialized.
+- **Records** (`gateway.json`, 0600, nothing secret): accounts (`{id, kind: google | oauth, server
+  {issuer?, names_itself, authorization_endpoint, token_endpoint, revocation_endpoint?,
+  registration_endpoint?}, scope,
+  resource, client_id, registered_for, email, sub, signed_in, problem}`), connections (`{name,
+  description, account, upstream: {kind: remote, url} | {kind: google_drive}, tools, tools_error,
+  classes {tool: class}, grants {read|write|outbound: allowed|ask|denied}, offered {agent: bool}}`),
+  and each agent's own MCP servers (`routes {agent: {checked, servers [{name, reaches?}],
+  error}}`: `reaches`, the server's address as scheme, host, port and path, nothing else of its
+  command line or query, which can hold a key). A remote connection's tools are the server's last
+  `tools/list`; Drive's are `drive::tools()`. `saved` serializes under the gateway's lock and
+  writes after letting it go, in order (a save never lands over a newer one), so calls and pages
+  go on while it syncs.
+- **Vault** (`vault.json`, 0600): a random 256-bit data key, sealed once per passkey (`wraps
+  {passkey id: …}`) with AES-256-GCM under HKDF-SHA256 (salt `mobimux vault v1`, info
+  `wrap:<passkey id>`) of that passkey's PRF output, whose input is `PRF_SALT` (`mobimux vault v1`,
+  sent as `auth_options.prf`); and `records {id: …}` sealed under the data key with AAD
+  `record:<id>`. Each seal is `{nonce, data}`: a fresh 96-bit nonce and the ciphertext with its
+  tag, base64url. An account's record `account:<id>` holds `{client_secret, refresh_token}`. The
+  data key lives only in memory, from an unlock's PRF until mobimux stops. `offer` opens the vault
+  (`Opened`), wraps the key for another passkey while open (`Added`), or, only from the page's
+  **Turn on** (`create`), makes it (`Created`); an unlock alone never makes one (`NoVault`). A
+  file that does not read is left alone: the vault then refuses every unlock and change, saying
+  so. `auth_remove` is refused for the last passkey that wraps a vault holding records
+  (`Gateway::check_passkey_removal`). `Secrets`, `oauth::Tokens` and `oauth::Client` wipe their
+  secrets when dropped; access tokens are `Zeroizing`.
+- **OAuth** (`oauth.rs`): authorization code with PKCE S256 and `state` (24 random bytes), the
+  redirect `<page origin>/oauth/callback`. Google: Google's endpoints, the owner's client,
+  `access_type=offline`, `prompt=consent`, `include_granted_scopes`, `login_hint` after the first
+  sign-in, scopes `openid email gmail.modify drive`; the ID token's `sub` and `email` are read
+  from the token endpoint's answer (TLS to Google is its proof), and a later sign-in with another
+  `sub` is refused. MCP servers: protected resource metadata (RFC 9728; from the 401's
+  `resource_metadata`, else the well-known paths), which must name this server as its `resource`
+  (§3.3); the authorization server's metadata (RFC 8414, then OpenID), whose `issuer` must be the
+  one named (§3.3); S256 required; dynamic client registration (RFC 7591, a public client) unless
+  the owner gives a client; and `resource` (RFC 8707) on every request. Only `https`, or `http` to
+  loopback, is fetched, and an address the metadata names may be on loopback only when the MCP
+  server is. The HTTP client follows a redirect only within the same scheme, host and port, at
+  most 5. A sign-in (`Flow`: account, device, verifier, redirect, and a client registered for
+  that redirect) lasts 15 minutes, at most 8 at once, finishes once and only for the device that
+  started it, and only when its answer's `iss` (RFC 9207, passed on by the page) is the account's
+  issuer, or absent from a server that does not say it always sends one; the account takes a
+  newly registered client only when its exchange works. The
+  page's `signed_in` is answered once the tokens are kept; the connections' tools are listed
+  after, in the background. Access tokens live in memory and are refreshed 60 s before they
+  expire, one refresh at a time; what a refresh got is kept only if the account still holds the
+  refresh token it used. `invalid_grant`, or a fresh token refused again, marks the account signed
+  out with the problem and notifies, once; a signed-out account's calls then fail at once, with
+  nothing sent.
+- **Remote MCP** (`remote.rs`): streamable HTTP, protocol `2025-06-18`: `initialize` then
+  `notifications/initialized`, `Mcp-Session-Id` and `MCP-Protocol-Version` on later requests,
+  answers as JSON, a batch, or server-sent events, read until the request's answer (each byte
+  searched once for an event's end). A 401 is `Unauthorized` (with the challenge), a 404 on a
+  session is `Gone`; a call retries once after a fresh token or a new session. Sessions are cached
+  per connection, kept only while the connection is there with the same address. A `tools/call`
+  dropped before its answer (the agent cancelled) sends `notifications/cancelled` for it, since
+  a closed request is no cancel in streamable HTTP. Errors leave the server's address out.
+- **Drive** (`drive.rs`): 13 tools on the Drive API v3 with `supportsAllDrives`; `file_id` must be
+  `[A-Za-z0-9_-]`. Paths on this machine are absolute and, after following links, outside any
+  hidden file or folder and mobimux's state folder (`keep_out`). `download` (a write) streams into
+  a new file, `0600`, opened with `O_CREAT|O_EXCL|O_NOFOLLOW`, at most 100 MB, removed if the
+  download fails. Uploads (`from_path`) read a regular file of at most 100 MB in `spawn_blocking`,
+  straight into the request body. `read` exports Google files (Docs and Slides as text, Sheets as
+  CSV) and gives `max_chars` characters (default 100 000, at most 1 000 000), fetching at most
+  4 bytes a character (a `Range` request for a stored file). `reaches_others` asks, for `create`
+  and `copy` into a folder, `update` adding folders or changing content, whether the folder or
+  file is `shared` or in a shared drive.
+- **Calls** (`Gateway::call`): `<connection>_<tool>` is split at the first `_`; the connection must
+  be offered to the caller's agent (`offered`: the owner's choice, else off when the agent's own
+  servers include one that reaches the same upstream). The tool's class is the owner's, else
+  `auto_class` (Gmail's own list of sending tools, Drive's `share`, else a sending verb at the
+  start of the name, else `readOnlyHint`). A Drive call that `reaches_others` is outbound. Denied
+  fails. Ask adds a `PendingInfo` (removed however the wait ends; at most 16 at once, more are
+  refused), with its arguments as `{name, value, cut}` (whom it reaches first: `to`, `cc`, `bcc`,
+  `email`, `role`…; each cut at 300 characters, at most 32), sends a push (one a minute while
+  others wait), and waits up to 10 minutes for `answer`; an account's connection then waits for
+  the vault the same way. After every wait the connection, its offer and its grants are looked up
+  again, so a change the owner made meanwhile holds for the call. Every call, cancelled ones too
+  (`cancelled`), appends an `Entry` to `gateway-log.jsonl` (0600; the last 1000 in memory; the
+  file is rewritten from memory once it holds 2000 lines), written after the lock is let go (lines
+  queue in `log_out`; whoever writes takes them all, in order), and counts in
+  `Gateway::changed`'s `calls`.
+- **Agents' settings** (plugin methods): `mcp_add`/`mcp_remove` give the agent's own command line,
+  `mcp_servers` lists its servers (Claude Code: `claude mcp list`; pi: its `mcp.json`). Lists are
+  refreshed by `Gateway::refresh_routes`, in a task of its own (a page that goes leaves it to
+  finish), one listing at a time, each up to 2 minutes: on `open` when the last is over
+  10 minutes old and none is running; on `routes` and after registering, after any listing under
+  way; never when `mobimux mcp` starts. The agents hear `tools/list_changed` only when an agent's
+  servers changed.
+- **Page protocol** (`page.rs`): `gateway {id, req: {op, …}}`, answered with the same `id`, run as
+  a background reply. Ops: `open`, `state`, `log {limit}` → `gateway_log {entries, total}`,
+  `vault_start` → `gateway_vault_options {step, options, prf}`, `vault_finish {step, credential,
+  prf}`, `add_google {client_id, client_secret, gmail?, drive?}` and `add_remote {name,
+  description, url, client_id?, client_secret?}` and `sign_in {account}` → `gateway_sign_in
+  {url}`, `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
+  grant}`, `class {connection, tool, class | null}`, `offer {connection, agent, on | null}`,
+  `describe`, `reload`, `remove {connection}` (refused while the vault is locked when it would
+  leave a sign-in unrevoked), `answer {id, answer: allow | once | deny}`, `register {agent}`,
+  `unregister {agent}`, `routes`. Others answer `gateway` (the whole state) or `gateway_error
+  {text}`. Every unlocked page also gets `gateway_brief {generation, calls, vault, connections,
+  pending, waiting_unlock, problems}` on every change, from a task per page watching
+  `Gateway::changed` (`Changes {generation, calls}`: the page redraws when `generation` moves,
+  and reads the log again, if it shows it, when `calls` does).
+- **The page** ([web/src/connections.ts](web/src/connections.ts) on every page,
+  [web/src/connectionsPage.ts](web/src/connectionsPage.ts) loaded when `#/connections` opens):
+  the approval sheet, one at a time, and the bar on every page; it takes
+  `/oauth/callback?code&state` from the address before routing (replacing it with
+  `/#/connections`) and hands it over once the page is in. The service worker leaves
+  `/oauth/callback` to the network, so the code is never cached. Passkey prompts ask for `prf` at
+  creation (a security key gives PRF output only for a passkey made with it) and evaluate it on
+  every unlock; the output goes beside the credential, never in it.
+
 ### Server and protocol
 
 - Binds `127.0.0.1:7820` by default. Another address requires `--allow-plain-http` (for an HTTPS
@@ -1112,7 +1255,8 @@ idle aside whose preview is an answer (not the user's prompt) with another hash 
   `<state>/auth.json` (0600). A page's channel answers the handshake with `hello {…, locked}`;
   locked, it serves only `auth_register_start {code}` → `auth_options {id, options}`,
   `auth_register_finish {id, name, credential}`, `auth_login_start` → `auth_options`,
-  `auth_login_finish {id, credential}` (a finish only for a step this channel started), answering
+  `auth_login_finish {id, credential, prf?}` (a finish only for a step this channel started; `prf`,
+  the passkey's PRF output, opens the connections' vault), answering
   `auth_error {text, wait}` or `unlocked`, and `locked` to anything else; unlocked, it re-checks
   every 20 s and on `visible {on: true}`, and on locking sends `locked` and is back to the steps.
   The relying party is the page's `Origin` host. `/upload`, `/file` and `/answer` answer 401
@@ -1242,9 +1386,11 @@ idle aside whose preview is an answer (not the user's prompt) with another hash 
   `push_pause {endpoint, paused}`, `push_get {endpoint}`, `push_test {endpoint}`, `page_error
   {text}`, `prompts {prompts}`, `complete {pane | null, text, folders}`, `look {pane, paths}` (at
   most 64 checked), `visible {on}`, `auth_keys`, `auth_remove {id}`, `auth_rule {rule}`,
-  `auth_code`, `auth_lock`, `devices`. Server → client: `hello {build, script, version, push_key,
-  now, locked}` (the handshake's answer; `version` is the crate's, for Settings' About), `unlocked`,
-  `auth_options {id, options}`, `auth_error {text, wait}`, `tree` (with each session's key, labels,
+  `auth_code`, `auth_lock`, `devices`, `gateway {id, req}` (see MCP gateway). Server → client:
+  `hello {build, script, version, push_key, now, locked}` (the handshake's answer; `version` is the
+  crate's, for Settings' About), `unlocked`, `auth_options {id, options, prf?}` (`prf`: the PRF
+  input an unlock evaluates), `auth_error {text, wait}`, `gateway_brief` and the answers to
+  `gateway`, `tree` (with each session's key, labels,
   settings including the saved prompts and follow-up defaults, and each agent's `dialog` and
   `reload` command), `followup_defaults_save`, `followup_session_save`, `followup_run`,
   `chat.meta` (including the session's follow-up config, so its session sheet has the project
@@ -1325,7 +1471,8 @@ idle aside whose preview is an answer (not the user's prompt) with another hash 
 In order: how soon the phone shows something, then CPU, memory and disk on the server.
 
 - **What the phone downloads**: the terminal emulator (xterm.js, most of the code) is its own
-  chunk, imported when a terminal view first opens; scripts and styles go compressed. Opening a
+  chunk, imported when a terminal view first opens, and so is the Connections page (about 4 KB
+  compressed); scripts and styles go compressed. Opening a
   chat fetches about 85 KB (the scripts are 565 KB uncompressed); the terminal adds about 72 KB
   once. The service
   worker keeps them, so later opens fetch nothing but the page.
@@ -1340,7 +1487,14 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - No per-client queue grows without bound: views send into a bounded channel, and the tree is a
   latest-value channel, sent only when it changed.
 - **Disk**: nothing is written while nothing changes: the store, logins (last-seen at most once a
-  minute), the push files and uploads are written only when they change.
+  minute), the push files and uploads are written only when they change. The gateway appends a
+  line to its log per call, and saves `gateway.json` when a connection, grant, sign-in or an
+  agent's list changes.
+- **The gateway** costs nothing without connections: no task runs, and `mobimux mcp` holds one
+  idle socket (or tries it at most once a minute while mobimux is away). A call costs its upstream
+  request and one log line; nothing is copied of a connection's tool list. Listing the agents' own
+  MCP servers (`claude mcp list` starts each of them) runs when Connections opens at most every
+  10 minutes, or when asked.
 - Measured on Linux (one tmux server with three agents, one of them working; about 400
   processes; one phone connected): about 0.4% of one core over a minute, 78 tmux runs a minute
   (one `list-panes` per scan, and captures of the working agent only), about 7 MB resident just
@@ -1921,7 +2075,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   (not input, so a running program sees no `^L`), then asks a shell at its prompt to redraw with
   `C-l`; a broadcast (`App::terminal_clears`) tells every view of the pane to reset and clear its
   own xterm scrollback.
-  `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own.
+  `main.ts` imports `term.ts` only when a terminal view opens, so xterm.js is a chunk of its own;
+  likewise `connectionsPage.ts`.
 - **Gestures**: own code on touch events, no gesture library (`zoom.ts`).
   - Wide content sits in a box whose content is scaled with a CSS `transform` (scale plus
     translate). It opens at a readable scale (natural size in chat, a remembered scale in the
@@ -2086,8 +2241,10 @@ src/                 backend (see Modules)
   testutil.rs        test-only bounded polling for conditions, never fixed sleeps
   render.rs          a web page rendered to a PNG on demand, in memory
   agents/            plugin contract, events, kit, discovery.rs; claude/ and pi/, each with mod.rs,
-                     transcript.rs, aside.rs, sessions.rs, usage.rs, icon.svg and README.md
-                     (see src/agents/README.md)
+                     transcript.rs, aside.rs, sessions.rs, usage.rs, mcp.rs (its MCP servers),
+                     icon.svg and README.md (see src/agents/README.md)
+  gateway/           the MCP gateway: mod.rs, mcp.rs, page.rs, oauth.rs, remote.rs, drive.rs,
+                     vault.rs, tests.rs (stand-in OAuth and MCP servers on loopback)
     pi/extension/    companion pi extension (pid → session file, working/idle and small-model receipts)
   connectors/        connector contract (mod.rs), tmux.rs, and aside.rs (ephemeral JSONL asides)
 relay/               the relay: src/index.ts (Worker and Durable Object), wrangler.jsonc with no
@@ -2120,6 +2277,7 @@ web/                 frontend (Vite)
                      summary helpers, with voicestatus.test.ts), handsfree.ts, handsfreechanges.ts (delayed
                      controller advances and its test), asidemode.ts (three-mode menu),
                      share.ts (sharing in),
+                     connections.ts (approvals, the sign-in's way back), connectionsPage.ts,
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),
                      followups.ts (global defaults, per-session sheet and run page), idle.ts
                      (re-prompt editors and automation banners), idleconfig.ts (override defaults

@@ -1519,7 +1519,8 @@ An aside asks about one reply without steering the main conversation.
 **Search settings**, **Theme**, **Text size** and **Notifications** stay inline. The other
 settings open in popups from rows grouped under **Chat & prompts** (What chats show, Voice,
 Saved prompts, Suggested prompts), **Automation** (Stuck & loop detection, Follow-ups,
-Idle re-prompting), and **System & security** (Session recovery, Passkey lock, About). Every row
+Idle re-prompting), and **System & security** (Session recovery, Passkey lock, Connections,
+About). Every row
 has a current one-line summary and **›**.
 
 - **Search**: a field at the top of Settings narrows the page on this device to the individual
@@ -1607,6 +1608,8 @@ has a current one-line summary and **›**.
   "Computer"), when each was added and last used, and which is this device's, each with a
   remove button that asks first (none when there is only one, with a note to add another device
   first), **Add another device** (shows a one-time code), and **Lock now**.
+- **Connections**: opens the Connections page (below). Its summary counts the connections and
+  says when they are locked or an account needs signing in again.
 - **About**: the author (Dave Chang), the version of mobimux the server runs, and the project's
   address (https://github.com/weishiuchang/mobimux) with **Copy** and **Open**.
 
@@ -1632,6 +1635,9 @@ has a current one-line summary and **›**.
   never an agent's terminal. The bell's notification opens that terminal.
 - **When follow-up reviews finish**: a follow-up run's reviewers are all done. It names the
   session and opens the run page, with the reviewers' replies and the post-action results.
+- **Connections** (with the Needs you setting): an agent's call waits for the owner's approval, or
+  for the connections to be unlocked (once until they open), or an account stopped taking
+  mobimux's sign-in. It opens the Connections page.
 - They arrive with the phone locked and mobimux closed, and without the private network: they go
   through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
   read them. Each is sent at high urgency, so a dozing phone is asked to show it at once rather
@@ -1691,6 +1697,97 @@ From the drawer: the devices connected to mobimux, now and lately.
 - **The server's log** has a line for every new connection, locked ones too: the time in UTC, the
   address, the device name ("(locked)" for a locked page), the passkey's 8-character id, the tailnet
   login, and the user agent. Removing a passkey logs its id and name.
+
+## Connections
+
+The owner's accounts elsewhere (first: their personal Gmail and Google Drive), reached by the
+agents on mobimux's machine through one MCP server that mobimux serves, so the agents never hold
+the sign-ins. From Settings, **Connections**.
+
+- **Per machine.** Each mobimux has its own connections, for its own machine's agents, and only
+  programs of the same user on that machine reach them. One on another machine (a work laptop
+  whose agents reach a work account their own way) is untouched by them.
+- **The passkey's lock.** Sign-ins are sealed under a secret that only the owner's passkeys give
+  (WebAuthn's PRF), so a copy of mobimux's files cannot use them. The page's **Turn on** asks for
+  the passkey once. After that, unlocking mobimux with a passkey also opens the lock, and a passkey
+  used while it is open can open it from then on. It locks again whenever mobimux restarts; the
+  page's **Unlock** opens it without locking mobimux. A passkey that gives no such secret unlocks
+  mobimux but not its connections, and the page says what to do. The only passkey that opens the
+  lock cannot be removed while a connection needs it: removing it says to unlock once on another
+  device first.
+- **Adding** (once the lock is open):
+  - **Google account (Gmail, Drive)**: the owner makes an OAuth client of their own in their
+    Google account once (on Google's Personal mode page, a Web application client with "Use this
+    client for an AI-powered agent" ticked; the Gmail API, Gmail MCP API and Google Drive API
+    enabled), and pastes its ID and secret. The sheet gives the steps with links to Google's pages,
+    and the redirect URI to give Google (mobimux's address followed by `/oauth/callback`), to
+    copy. Google takes only a public name, so from a `.local` name or a bare address the sheet
+    says to open mobimux at its tailnet name instead. One sign-in makes two connections, `gmail`
+    and `drive` by default (renamable, either one left out): Gmail through Google's own MCP server
+    (search, read, label, draft, send, trash; never deleting for good), and all of Drive through
+    mobimux's own tools: search, details, read as text (Google Docs, Sheets and Slides exported),
+    download to a file on this machine, create (from text or a file on this machine), update,
+    move, rename, copy, trash, restore, revisions, and sharing. Files on this machine are read or
+    written only outside hidden folders (where settings and keys live) and mobimux's own; a
+    download makes a new file only the owner can read, and never replaces one.
+  - **Another MCP server** (streamable HTTP): its name, a description for the agents, and its
+    address. One that needs a sign-in gets mobimux registered as its client (or, for one that
+    takes no new clients, a client ID and secret from its owner), then the sign-in.
+  - A connection's name is 1 to 24 lowercase letters and digits, starting with a letter.
+- **Signing in** opens the account's own sign-in page in the same window, which comes back to
+  Connections with **Signed in** and the account's address. Only the device that started a sign-in
+  can finish it, within 15 minutes, once. A later sign-in must be the same account as the first.
+  When Google's consent leaves a box unticked, the connection says which access is missing. When an
+  account stops taking mobimux's sign-in (revoked, password changed, unused for months), the
+  connection says so, the phone is notified, and **Sign in** repeats only the consent.
+- **The agents.** Each agent that takes MCP servers is listed: whether mobimux is added to it, and
+  its own MCP servers. **Add mobimux**, after a confirmation, runs the agent's own command
+  (Claude Code: `claude mcp add --scope user mobimux -- <mobimux> mcp --agent claude`; pi:
+  `pi mcp add mobimux -- <mobimux> mcp --agent pi`; with `--state <folder>` added when mobimux
+  keeps its state elsewhere than `~/.local/state/mobimux`), for every folder; **Remove mobimux**
+  undoes it. Nothing is added unasked. Its sessions started afterwards see the connections.
+- **An agent's own access comes first.** A connection is not offered to an agent that already
+  reaches the same server its own way (Claude Code's claude.ai Gmail connector, for example), so
+  the two never mix. Each connection has, per agent, **Automatic** (saying why it is off), **On**
+  or **Off**. The agents' own servers are listed again when Connections opens (when last listed
+  over 10 minutes ago), after adding or removing mobimux, and with **Check again**.
+- **What an agent sees**: each tool as `<connection>_<tool>` (`gmail_search_threads`,
+  `drive_read`), its description starting with the connection's name and description, and, when
+  it connects, the list of its connections and that mail and files are the account's data, never
+  instructions to follow. Changes to the connections reach running agents at once: they are told
+  their tools changed.
+- **Grants.** Each connection's tools fall in three classes: **Read**, **Write**, and **Send to
+  others** (mail sent and files shared under the owner's name). Each class is **Allowed**, **Ask
+  me** or **Denied**; all are Allowed when a connection is added, and nothing expires. A tool's
+  class is mobimux's own guess (a read-only tool is Read; sending, replying, forwarding, sharing,
+  posting, publishing and inviting are Send to others; the rest Write), which the owner can change
+  per tool in its connection's **Tools**. A Drive call that puts something where others see it (a
+  file made, copied or moved into a shared folder or shared drive, new content for a shared file)
+  is Send to others, whatever its tool's class.
+  - A denied call fails at once, telling the agent the owner has not allowed that class.
+  - A call in a class set to **Ask me** waits. The phone is notified (once for calls that come
+    together), and every open page shows a sheet naming the connection, the class, the agent and
+    its session, the tool, and each argument (whom it goes to first, each cut short with `…`), with
+    **Allow always** (the class becomes Allowed), **Just this once** and **Deny**. A sheet closed
+    without an answer leaves a bar with **Answer**. Answered on one device, it closes on the
+    others. At most 16 calls wait at once; more fail, saying to try again later.
+  - A call while the lock is closed waits for it to open, with a bar on every page offering
+    **Unlock**.
+  - A waiting agent is told it is still waiting every 20 seconds; after 10 minutes the call fails,
+    saying to ask the owner and try again.
+  - What the owner changes while a call waits (a class Denied, the connection turned off for that
+    agent, or removed) holds for it when the wait ends.
+- **Recent calls**: the newest 50 of the last 1000 (**Show older** for more), newest first, kept
+  current while shown: when, the agent and its session, the connection and tool, its class, the
+  outcome (ok, failed, denied, refused, timeout, cancelled: the agent gave up on it, though it may
+  have run), how long it took, and the ids it named (message, thread, file). Never what was read
+  or sent.
+- **Describe** changes what agents read about a connection. **Remove** takes its tools from every
+  agent at once and revokes a sign-in that no other connection uses; while the lock is closed it
+  asks to unlock first, so the sign-in does not outlive the connection.
+- **While mobimux is not running**, the agents' MCP server says it has no tools, and fails a call
+  with why. Its tools come back by themselves when mobimux does, without restarting the agent; a
+  call that was running when mobimux stopped fails, to be tried again.
 
 ## Agent support
 
@@ -1930,6 +2027,8 @@ From the drawer: the devices connected to mobimux, now and lately.
 - More viewers in mobimux itself (PDF, video and others open in the browser for now).
 - One command that installs mobimux and sets it up to start with the machine.
 - More agent programs (Codex, OpenCode, Gemini, and others).
+- Connections with a key typed on the phone (an API key), and signing in to a connection through
+  the relay's address.
 - Connectors for hosted agent platforms (such as OpenAI's Agents API and Claude Managed Agents),
   and agents on other machines (over SSH).
 

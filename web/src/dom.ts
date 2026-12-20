@@ -284,3 +284,19 @@ export async function shareRendered(title: string, content: RenderedShare, fileN
   }
   await copyRendered(content, "Copied to the clipboard");
 }
+
+/** An address to read, with a button to copy it and, when `open`, one to open it. */
+export function copyField(label: string, value: string, open: boolean): HTMLElement {
+  return h(
+    "div",
+    { class: "copy-field" },
+    h("div", { class: "copy-label" }, label),
+    h("input", { type: "text", readonly: true, value, onfocus: (e: Event) => (e.target as HTMLInputElement).select() }),
+    h(
+      "div",
+      { class: "copy-actions" },
+      h("button", { class: "primary", onclick: () => copyText(value, `${label} copied`) }, "Copy"),
+      open ? h("a", { class: "button", href: value, target: "_blank", rel: "noopener noreferrer" }, "Open") : null,
+    ),
+  );
+}

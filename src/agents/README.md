@@ -94,6 +94,10 @@ a shared helper to behave differently writes its own instead of changing the sha
      summaries (with `reusable: true` when one warm worker can be reused via `encode_reset` and
      `encode_headless_setup`, reusing `aside_session()` as the wire adapter); `suggest_models`
      names the conversation's model and cheapest model for that provider.
+   - `mcp_add` and `mcp_remove` give the agent's own command lines that add and remove an MCP
+     server for every folder, and `mcp_servers` lists the agent's own MCP servers with what each
+     runs or reaches (Connections uses them; [MCP.md](../../MCP.md)). Leave all three out for an
+     agent that takes no MCP servers: Connections then does not list it.
 3. Add it to `registry()` in `mod.rs`.
 4. Test it on its own: transcripts and screens written by hand (never a real conversation), in
    its own `tests` modules.

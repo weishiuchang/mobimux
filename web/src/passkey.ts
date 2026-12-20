@@ -76,9 +76,38 @@ async function step(m: object): Promise<ServerMsg> {
 }
 
 /** A step's options for the browser. */
-function optionsOf(r: ServerMsg): { id: string; options: { publicKey: unknown } } {
+function optionsOf(r: ServerMsg): Extract<ServerMsg, { t: "auth_options" }> {
   if (r.t !== "auth_options") throw new Error("mobimux answered out of turn.");
   return r;
+}
+
+function base64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+/** Asks for a passkey with the server's `options`. With `prf`, the authenticator also gives the
+ * passkey's secret for that input (WebAuthn's PRF), which opens the connections' vault. Gives the
+ * credential for the server, and that secret (base64url) beside it, not in it, when there is one. */
+export async function getPasskey(options: { publicKey: unknown }, prf?: string): Promise<{ credential: unknown; prf?: string }> {
+  const why = passkeysUnsupported();
+  if (why) throw new Error(why);
+  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(options.publicKey as PublicKeyCredentialRequestOptionsJSON);
+  if (prf) publicKey.extensions = { ...publicKey.extensions, prf: { eval: { first: new TextEncoder().encode(prf) } } };
+  let cred: Credential | null;
+  try {
+    cred = await navigator.credentials.get({ publicKey });
+  } catch (e) {
+    throw new Error(trouble(e, true));
+  }
+  if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was given.");
+  const first = cred.getClientExtensionResults().prf?.results?.first;
+  const credential = cred.toJSON() as AuthenticationResponseJSON;
+  delete (credential.clientExtensionResults as { prf?: unknown }).prf;
+  if (!first) return { credential };
+  const bytes = first instanceof ArrayBuffer ? new Uint8Array(first) : new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+  return { credential, prf: base64url(bytes) };
 }
 
 /** A message a person can act on, for a failed passkey prompt. */
@@ -112,6 +141,8 @@ async function createPasskey(name: string, code: string): Promise<void> {
   if (why) throw new Error(why);
   const start = optionsOf(await step({ t: "auth_register_start", code }));
   const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(start.options.publicKey as PublicKeyCredentialCreationOptionsJSON);
+  // A security key gives the PRF secret that locks connections only for a passkey made with it.
+  publicKey.extensions = { ...publicKey.extensions, prf: {} };
   let cred: Credential | null;
   try {
     cred = await navigator.credentials.create({ publicKey });
@@ -119,24 +150,20 @@ async function createPasskey(name: string, code: string): Promise<void> {
     throw new Error(trouble(e, false));
   }
   if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was made.");
-  await step({ t: "auth_register_finish", id: start.id, name, credential: cred.toJSON() });
+  const credential = cred.toJSON() as RegistrationResponseJSON;
+  delete (credential.clientExtensionResults as { prf?: unknown }).prf;
+  await step({ t: "auth_register_finish", id: start.id, name, credential });
   localStorage.setItem(HAS_PASSKEY, "1");
 }
 
-/** Asks for the fingerprint (or screen lock) and logs this page in. */
+/** Asks for the fingerprint (or screen lock) and logs this page in. The same prompt opens the
+ * connections' vault, when the passkey can. */
 async function unlock(): Promise<void> {
   const why = passkeysUnsupported();
   if (why) throw new Error(why);
   const start = optionsOf(await step({ t: "auth_login_start" }));
-  const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(start.options.publicKey as PublicKeyCredentialRequestOptionsJSON);
-  let cred: Credential | null;
-  try {
-    cred = await navigator.credentials.get({ publicKey });
-  } catch (e) {
-    throw new Error(trouble(e, true));
-  }
-  if (!(cred instanceof PublicKeyCredential)) throw new Error("No passkey was given.");
-  await step({ t: "auth_login_finish", id: start.id, credential: cred.toJSON() });
+  const { credential, prf } = await getPasskey(start.options, start.prf);
+  await step({ t: "auth_login_finish", id: start.id, credential, prf });
   localStorage.setItem(HAS_PASSKEY, "1");
 }
 

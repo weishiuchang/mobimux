@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -15,6 +16,7 @@ use serde_json::Value;
 
 mod aside;
 mod dialog;
+mod mcp;
 mod sessions;
 mod tasks;
 mod transcript;
@@ -43,6 +45,18 @@ pub struct Claude {
 }
 
 impl AgentPlugin for Claude {
+    fn mcp_add(&self, name: &str, command: &[String]) -> Option<Vec<String>> {
+        Some(mcp::add(name, command))
+    }
+
+    fn mcp_remove(&self, name: &str) -> Option<Vec<String>> {
+        Some(mcp::remove(name))
+    }
+
+    fn mcp_servers(&self) -> super::McpServers<'_> {
+        Box::pin(async { Some(mcp::servers().await) })
+    }
+
     fn list_sessions(&self, since: Option<SystemTime>) -> Vec<SessionSummary> {
         self.sessions
             .lock()

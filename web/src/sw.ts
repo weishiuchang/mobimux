@@ -36,7 +36,8 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(sealedFetch(e.request).catch((err: Error) => new Response(err.message, { status: 502 })));
     return;
   }
-  if (e.request.method !== "GET" || url.pathname === "/ws" || url.pathname === "/key") return;
+  // A sign-in's way back carries its code: never kept in the cache.
+  if (e.request.method !== "GET" || url.pathname === "/ws" || url.pathname === "/key" || url.pathname === "/oauth/callback") return;
   // Built assets never change under the same name: cache first. Everything else: network first,
   // so a new version is picked up, with the cache for when the server is unreachable.
   if (url.pathname.startsWith("/assets/")) {
