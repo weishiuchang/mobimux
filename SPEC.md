@@ -1700,36 +1700,51 @@ From the drawer: the devices connected to mobimux, now and lately.
 
 ## Connections
 
-The owner's accounts elsewhere (first: their personal Gmail and Google Drive), reached by the
-agents on mobimux's machine through one MCP server that mobimux serves, so the agents never hold
-the sign-ins. From Settings, **Connections**.
+The owner's accounts elsewhere (first: their personal Gmail, Google Drive, Google Calendar, and
+Google Docs), reached by the agents on mobimux's machine through one MCP server that mobimux
+serves, so the agents never hold the sign-ins. From Settings, **Connections**.
 
 - **Per machine.** Each mobimux has its own connections, for its own machine's agents, and only
   programs of the same user on that machine reach them. One on another machine (a work laptop
   whose agents reach a work account their own way) is untouched by them.
 - **The passkey's lock.** Sign-ins are sealed under a secret that only the owner's passkeys give
-  (WebAuthn's PRF), so a copy of mobimux's files cannot use them. The page's **Turn on** asks for
-  the passkey once. After that, unlocking mobimux with a passkey also opens the lock, and a passkey
-  used while it is open can open it from then on. It locks again whenever mobimux restarts; the
-  page's **Unlock** opens it without locking mobimux. A passkey that gives no such secret unlocks
+  (WebAuthn's PRF), so a copy of mobimux's files cannot use them. It turns on automatically when
+  the owner submits their first connection, by asking for the passkey once (opening and cancelling
+  an add sheet on a machine with no connections never creates the lock). After that, unlocking
+  mobimux with a passkey also opens the lock, and a passkey used while it is open can open it from
+  then on. It locks again whenever mobimux restarts; the page's **Unlock** (or submitting an add or
+  sign-in action) opens it without locking mobimux. A passkey that gives no such secret unlocks
   mobimux but not its connections, and the page says what to do. The only passkey that opens the
   lock cannot be removed while a connection needs it: removing it says to unlock once on another
   device first.
-- **Adding** (once the lock is open):
-  - **Google account (Gmail, Drive)**: the owner makes an OAuth client of their own in their
-    Google account once (on Google's Personal mode page, a Web application client with "Use this
-    client for an AI-powered agent" ticked; the Gmail API, Gmail MCP API and Google Drive API
-    enabled), and pastes its ID and secret. The sheet gives the steps with links to Google's pages,
-    and the redirect URI to give Google (mobimux's address followed by `/oauth/callback`), to
-    copy. Google takes only a public name, so from a `.local` name or a bare address the sheet
-    says to open mobimux at its tailnet name instead. One sign-in makes two connections, `gmail`
-    and `drive` by default (renamable, either one left out): Gmail through Google's own MCP server
-    (search, read, label, draft, send, trash; never deleting for good), and all of Drive through
-    mobimux's own tools: search, details, read as text (Google Docs, Sheets and Slides exported),
-    download to a file on this machine, create (from text or a file on this machine), update,
-    move, rename, copy, trash, restore, revisions, and sharing. Files on this machine are read or
-    written only outside hidden folders (where settings and keys live) and mobimux's own; a
-    download makes a new file only the owner can read, and never replaces one.
+- **Adding** (automatically turns on or unlocks the passkey's lock if needed):
+  - **Google account (Gmail, Drive, Calendar, Docs)**: the owner makes an OAuth client of their own
+    in their Google account once (on Google's Personal mode page, a Web application client with
+    "Use this client for an AI-powered agent" ticked; Personal mode enables the core Workspace APIs
+    and MCP services automatically, or for manual setup enable the Gmail, Drive, Calendar, and Docs
+    APIs plus the Gmail, Calendar, and Docs MCP APIs), and pastes its ID and secret. The sheet
+    gives the steps with links to Google's pages (pre-filling Personal mode for a Web application
+    AI-powered agent client with the Workspace and MCP APIs), and the redirect URI to give Google
+    (mobimux's address followed by `/oauth/callback`), to copy. Google takes only a public name, so
+    from a `.local` name or a bare address the sheet says to open mobimux at its tailnet name
+    instead. One sign-in makes up to four connections, `gmail`, `drive`, `calendar`, and `docs` by
+    default (renamable, any left out):
+    - **Gmail** through Google's own MCP server (search, read, label, draft, send, trash; never
+      deleting for good).
+    - **Google Drive** through mobimux's own tools: search, details, read as text (Google Docs,
+      Sheets and Slides exported), download to a file on this machine, create (from text or a file
+      on this machine), update, move, rename, copy, trash, restore, revisions, and sharing. Files
+      on this machine are read or written only outside hidden folders (where settings and keys
+      live) and mobimux's own; a download makes a new file only the owner can read, and never
+      replaces one.
+    - **Google Calendar** through Google's own MCP server: list calendars, list/get/search events,
+      suggest meeting times, create, update, delete, and respond to events.
+    - **Google Docs** through Google's own MCP server: read document text, structure, and comments,
+      and apply structured batch updates (text, styles, tables, tabs, headers/footers, comments,
+      and suggestions) by document ID (the same ID as Drive's `file_id`).
+    - When a Google account is already connected and missing any of those four services, the **Add**
+      card offers a button to add the missing services to that existing account without re-entering
+      its client ID and secret, opening Google's sign-in page to grant the added access.
   - **Another MCP server** (streamable HTTP): its name, a description for the agents, and its
     address. One that needs a sign-in gets mobimux registered as its client (or, for one that
     takes no new clients, a client ID and secret from its owner), then the sign-in.
@@ -1757,13 +1772,17 @@ the sign-ins. From Settings, **Connections**.
   instructions to follow. Changes to the connections reach running agents at once: they are told
   their tools changed.
 - **Grants.** Each connection's tools fall in three classes: **Read**, **Write**, and **Send to
-  others** (mail sent and files shared under the owner's name). Each class is **Allowed**, **Ask
-  me** or **Denied**; all are Allowed when a connection is added, and nothing expires. A tool's
-  class is mobimux's own guess (a read-only tool is Read; sending, replying, forwarding, sharing,
-  posting, publishing and inviting are Send to others; the rest Write), which the owner can change
-  per tool in its connection's **Tools**. A Drive call that puts something where others see it (a
-  file made, copied or moved into a shared folder or shared drive, new content for a shared file)
-  is Send to others, whatever its tool's class.
+  others** (mail sent, calendar invites and responses, and files or docs shared with others under
+  the owner's name). Each class is **Allowed**, **Ask me** or **Denied**; all are Allowed when a
+  connection is added, and nothing expires. A tool's class is mobimux's own guess (a read-only tool
+  is Read; sending, replying, forwarding, sharing, posting, publishing, inviting, and responding to
+  calendar invites are Send to others; the rest Write), which the owner can change per tool in its
+  connection's **Tools**. A Drive call that puts something where others see it (a   file made, copied or moved into a shared folder or shared drive, new content for a shared file),
+  a Calendar write that reaches other people (adding or removing attendees, writing on any shared
+  calendar—primary included—or changing or deleting an event with other attendees or another
+  organizer), or a Docs update that mentions someone, posts or replies to a comment, or edits a
+  shared document (or any document whose sharing cannot be verified) is Send to others, whatever
+  its tool's class.
   - A denied call fails at once, telling the agent the owner has not allowed that class.
   - A call in a class set to **Ask me** waits. The phone is notified (once for calls that come
     together), and every open page shows a sheet naming the connection, the class, the agent and

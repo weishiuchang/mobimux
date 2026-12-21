@@ -161,7 +161,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
 | `tls.rs` | `--https` listeners: the certificate and key, TLS handshakes side by side, connections handed to axum once secure |
-| `gateway/` | the MCP gateway (below): records, grants, approvals and the log (`mod.rs`), the agents' MCP server and `mobimux mcp` (`mcp.rs`), the Connections page's requests (`page.rs`), OAuth (`oauth.rs`), remote MCP servers (`remote.rs`), Google Drive's tools (`drive.rs`), the vault (`vault.rs`) |
+| `gateway/` | the MCP gateway (below): records, grants, approvals and the log (`mod.rs`), the agents' MCP server and `mobimux mcp` (`mcp.rs`), the Connections page's requests (`page.rs`), OAuth (`oauth.rs`), remote MCP servers (`remote.rs`), Google Drive's tools (`drive.rs`), Google Calendar and Docs outbound checks (`google.rs`), the vault (`vault.rs`) |
 | `server.rs` | HTTP, Host/Origin guard, CSP, embedded assets, agent icons, uploads, page pictures, the client's address, `/ws` as a channel's carrier, a page's locked and unlocked phases and its messages |
 
 ### Connectors
@@ -1133,9 +1133,9 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   sent as `auth_options.prf`); and `records {id: …}` sealed under the data key with AAD
   `record:<id>`. Each seal is `{nonce, data}`: a fresh 96-bit nonce and the ciphertext with its
   tag, base64url. An account's record `account:<id>` holds `{client_secret, refresh_token}`. The
-  data key lives only in memory, from an unlock's PRF until mobimux stops. `offer` opens the vault
-  (`Opened`), wraps the key for another passkey while open (`Added`), or, only from the page's
-  **Turn on** (`create`), makes it (`Created`); an unlock alone never makes one (`NoVault`). A
+  data key lives only in memory, from an unlock's PRF until mobimux stops.   `offer` opens the vault (`Opened`), wraps the key for another passkey while open (`Added`), or,
+  when asked (`create`, triggered automatically when adding a first connection), makes it
+  (`Created`); an unlock alone never makes one (`NoVault`). A
   file that does not read is left alone: the vault then refuses every unlock and change, saying
   so. `auth_remove` is refused for the last passkey that wraps a vault holding records
   (`Gateway::check_passkey_removal`). `Secrets`, `oauth::Tokens` and `oauth::Client` wipe their
@@ -1143,7 +1143,11 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
 - **OAuth** (`oauth.rs`): authorization code with PKCE S256 and `state` (24 random bytes), the
   redirect `<page origin>/oauth/callback`. Google: Google's endpoints, the owner's client,
   `access_type=offline`, `prompt=consent`, `include_granted_scopes`, `login_hint` after the first
-  sign-in, scopes `openid email gmail.modify drive`; the ID token's `sub` and `email` are read
+  sign-in, scopes computed per chosen Google service (`openid email` plus `gmail.modify`, `drive`,
+  `calendar`, and/or `documents`, adding `drive.metadata.readonly` for Docs-only accounts so shared
+  documents are detected); `Account.granted_scopes` records the scopes actually granted on the last
+  completed sign-in, and an in-memory monotonic `auth_rev` rejects older overlapping sign-in flows
+  before and after token exchange; the ID token's `sub` and `email` are read
   from the token endpoint's answer (TLS to Google is its proof), and a later sign-in with another
   `sub` is refused. MCP servers: protected resource metadata (RFC 9728; from the 401's
   `resource_metadata`, else the well-known paths), which must name this server as its `resource`
@@ -1184,11 +1188,19 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
 - **Calls** (`Gateway::call`): `<connection>_<tool>` is split at the first `_`; the connection must
   be offered to the caller's agent (`offered`: the owner's choice, else off when the agent's own
   servers include one that reaches the same upstream). The tool's class is the owner's, else
-  `auto_class` (Gmail's own list of sending tools, Drive's `share`, else a sending verb at the
-  start of the name, else `readOnlyHint`). A Drive call that `reaches_others` is outbound. Denied
-  fails. Ask adds a `PendingInfo` (removed however the wait ends; at most 16 at once, more are
-  refused), with its arguments as `{name, value, cut}` (whom it reaches first: `to`, `cc`, `bcc`,
-  `email`, `role`…; each cut at 300 characters, at most 32), sends a push (one a minute while
+  `auto_class` (Gmail's sending tools, Calendar's `respond_to_event`, Drive's `share`, else a
+  sending verb at the start of the name, else `readOnlyHint`). Calls that reach others are upgraded
+  to outbound: Drive writes into a shared folder/file (`drive::reaches_others`), Calendar writes
+  with other attendees (never trusting caller-supplied `self`), on any shared calendar (primary
+  included, paginating ACLs, concurrent with existing-event inspection via `tokio::join!`), or on
+  an event with other attendees/organizer (`google::calendar_reaches_others`), and Docs
+  `update_doc` calls with person mentions/comments or on a shared document (checked via Drive
+  metadata from `granted_scopes`, failing closed if unverified, `google::docs_reaches_others`).
+  Both local argument checks and dynamic checks resolve before `Grant::Ask` so shared writes prompt
+  at most once. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait ends;
+  at most 16 at once, more are refused), with its arguments as `{name, value, cut}` (extracted
+  Calendar attendees and Docs mentions/assignees first as `reaches`, then `to`, `cc`, `bcc`,
+  `attendees`, `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32), sends a push (one a minute while
   others wait), and waits up to 10 minutes for `answer`; an account's connection then waits for
   the vault the same way. After every wait the connection, its offer and its grants are looked up
   again, so a change the owner made meanwhile holds for the call. Every call, cancelled ones too
@@ -1206,7 +1218,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
 - **Page protocol** (`page.rs`): `gateway {id, req: {op, …}}`, answered with the same `id`, run as
   a background reply. Ops: `open`, `state`, `log {limit}` → `gateway_log {entries, total}`,
   `vault_start` → `gateway_vault_options {step, options, prf}`, `vault_finish {step, credential,
-  prf}`, `add_google {client_id, client_secret, gmail?, drive?}` and `add_remote {name,
+  prf}`, `add_google {client_id, client_secret, gmail?, drive?, calendar?, docs?}`,
+  `add_google_services {account, gmail?, drive?, calendar?, docs?}`, `add_remote {name,
   description, url, client_id?, client_secret?}` and `sign_in {account}` → `gateway_sign_in
   {url}`, `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
   grant}`, `class {connection, tool, class | null}`, `offer {connection, agent, on | null}`,

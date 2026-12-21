@@ -959,7 +959,7 @@ export function settingsView(root: HTMLElement): () => void {
       return b.vault === "locked" ? `${n} · locked` : b.problems ? `${n} · sign in again` : n;
     },
     () => (location.hash = "#/connections"),
-    () => [{ label: "Connections", text: "Connections Gmail Google Drive MCP server accounts agents sign in grants" }],
+    () => [{ label: "Connections", text: "Connections Gmail Google Drive Calendar Docs MCP server accounts agents sign in grants" }],
   );
   const offGateway = onGatewayBrief(() => connectionsPopup.update());
   const aboutPopup = mountPopup(systemGroup, "About", aboutCard, () => `mobimux ${conn.version ?? "—"} · ${AUTHOR}`);

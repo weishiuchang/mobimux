@@ -5,7 +5,7 @@
 import { ask, askState, CLASSES, className, gatewayBrief, onGatewayBrief, signInAt, unlockConnections } from "./connections";
 import { clearable, copyField, h, toast } from "./dom";
 import { askText, confirmSheet, openSheet } from "./sheet";
-import type { GatewayAgent, GatewayAnswer, GatewayConnection, GatewayEntry, GatewayState, Grant } from "./types";
+import type { GatewayAccount, GatewayAgent, GatewayAnswer, GatewayConnection, GatewayEntry, GatewayState, Grant } from "./types";
 
 const GRANTS: { id: Grant; name: string }[] = [
   { id: "allowed", name: "Allowed" },
@@ -15,6 +15,92 @@ const GRANTS: { id: Grant; name: string }[] = [
 /** Calls the log shows at first, and how many more each Show older adds (the log keeps 1000). */
 const LOG_FIRST = 50;
 const LOG_MORE = 100;
+
+type GoogleServiceKey = "gmail" | "drive" | "calendar" | "docs";
+
+interface GoogleServiceDef {
+  key: GoogleServiceKey;
+  label: string;
+  shortLabel: string;
+  defaultName: string;
+  description: string;
+  matches: (u: GatewayConnection["upstream"]) => boolean;
+}
+
+function sameUrl(a: string, b: string): boolean {
+  const norm = (s: string) => {
+    try {
+      const u = new URL(s.trim());
+      return `${u.protocol}//${u.host.toLowerCase()}${u.pathname.replace(/\/+$/, "")}`;
+    } catch {
+      return s.trim().replace(/\/+$/, "").toLowerCase();
+    }
+  };
+  return norm(a) === norm(b);
+}
+
+const GOOGLE_SERVICES: GoogleServiceDef[] = [
+  {
+    key: "gmail",
+    label: "Gmail",
+    shortLabel: "Gmail",
+    defaultName: "gmail",
+    description: "The owner's personal Gmail.",
+    matches: (u) => u.kind === "remote" && sameUrl(u.url, "https://gmailmcp.googleapis.com/mcp/v1"),
+  },
+  {
+    key: "drive",
+    label: "Google Drive",
+    shortLabel: "Drive",
+    defaultName: "drive",
+    description: "The owner's personal Google Drive, all of it: use these tools for changes that other Drive tools refuse.",
+    matches: (u) => u.kind === "google_drive",
+  },
+  {
+    key: "calendar",
+    label: "Google Calendar",
+    shortLabel: "Calendar",
+    defaultName: "calendar",
+    description: "The owner's personal Google Calendar.",
+    matches: (u) => u.kind === "remote" && sameUrl(u.url, "https://calendarmcp.googleapis.com/mcp/v1"),
+  },
+  {
+    key: "docs",
+    label: "Google Docs",
+    shortLabel: "Docs",
+    defaultName: "docs",
+    description: "The owner's personal Google Docs, for structured reading and editing by document ID (same as Drive file_id).",
+    matches: (u) => u.kind === "remote" && sameUrl(u.url, "https://docsmcp.googleapis.com/mcp/v1"),
+  },
+];
+
+function missingGoogleServices(s: GatewayState, accountId: string): GoogleServiceDef[] {
+  const conns = s.connections.filter((c) => c.account === accountId);
+  return GOOGLE_SERVICES.filter((svc) => !conns.some((c) => svc.matches(c.upstream)));
+}
+
+function serviceInputs(services: GoogleServiceDef[]) {
+  const rows = services.map((svc) => {
+    const box = h("input", { type: "checkbox", checked: true });
+    const name = h("input", { type: "text", value: svc.defaultName, autocapitalize: "off", spellcheck: "false" });
+    const sync = () => (name.disabled = !box.checked);
+    box.addEventListener("change", sync);
+    sync();
+    return { svc, box, name };
+  });
+  const elements = rows.flatMap(({ svc, box, name }) => [
+    h("label", { class: "check-row" }, box, svc.label),
+    h("label", null, "Its name, for the agents", clearable(name)),
+  ]);
+  const payload = (): Partial<Record<GoogleServiceKey, { name: string; description: string } | null>> => {
+    const out: Partial<Record<GoogleServiceKey, { name: string; description: string } | null>> = {};
+    for (const { svc, box, name } of rows) {
+      out[svc.key] = box.checked ? { name: name.value.trim(), description: svc.description } : null;
+    }
+    return out;
+  };
+  return { elements, payload };
+}
 
 /** A Google name for the redirect address: Google takes no `.local` name nor a bare address. */
 function publicName(): boolean {
@@ -80,19 +166,16 @@ export function connectionsView(root: HTMLElement): () => void {
     if (stopped) return;
     state = s;
     logShown = logCard();
-    body.replaceChildren(vaultCard(s), agentsCard(s), ...s.connections.map((c) => connectionCard(s, c)), addCard(s), logShown);
+    const lock = vaultCard(s);
+    body.replaceChildren(...(lock ? [lock] : []), agentsCard(s), ...s.connections.map((c) => connectionCard(s, c)), addCard(s), logShown);
   }
 
-  function vaultCard(s: GatewayState): HTMLElement {
+  function vaultCard(s: GatewayState): HTMLElement | null {
+    if (s.vault === "missing") return null;
     const card = h("section", { class: "card" }, h("h3", null, "Your passkey's lock"));
     const unlock = (label: string) =>
-      h("button", { class: "primary wide", onclick: () => void run(async () => (await unlockConnections(), ask({ op: "state" }))) }, label);
-    if (s.vault === "missing") {
-      card.append(
-        h("p", { class: "hint" }, "Sign-ins are kept sealed under a secret only your passkey gives, so nobody who copies mobimux's files can use them. Turn this on first."),
-        unlock("Turn on"),
-      );
-    } else if (s.vault === "locked") {
+      h("button", { class: "primary wide", onclick: () => void run(() => unlockConnections()) }, label);
+    if (s.vault === "locked") {
       card.append(
         h("p", { class: "hint" }, "Locked since mobimux started. Agents' calls wait until it opens: unlocking mobimux with your passkey opens it too."),
         unlock("Unlock"),
@@ -104,6 +187,12 @@ export function connectionsView(root: HTMLElement): () => void {
       }
     }
     return card;
+  }
+
+  /** Creates or unlocks the passkey vault if it is not already open. */
+  async function ensureVaultOpen(): Promise<void> {
+    if (state?.vault === "open") return;
+    show(await unlockConnections());
   }
 
   function agentRow(a: GatewayAgent): HTMLElement {
@@ -150,7 +239,11 @@ export function connectionsView(root: HTMLElement): () => void {
   function connectionCard(s: GatewayState, c: GatewayConnection): HTMLElement {
     const account = s.accounts.find((a) => a.id === c.account) ?? null;
     const where = c.upstream.kind === "google_drive" ? "Google Drive" : new URL(c.upstream.url).host;
-    const signIn = () => void run(async () => signInAt(await ask({ op: "sign_in", account: account?.id }, 60_000)));
+    const signIn = () =>
+      void run(async () => {
+        await ensureVaultOpen();
+        signInAt(await ask({ op: "sign_in", account: account?.id }, 60_000));
+      });
     const offers = c.agents.map((o) => {
       const auto = o.own ? `Automatic: off, it has ${o.own}` : "Automatic: on";
       const value = o.chosen === null ? "auto" : o.chosen ? "on" : "off";
@@ -212,21 +305,11 @@ export function connectionsView(root: HTMLElement): () => void {
     );
   }
 
-  function googleSheet() {
-    const redirect = `${location.origin}${state?.callback ?? "/oauth/callback"}`;
+  function googleSheet(s: GatewayState) {
+    const redirect = `${location.origin}${s.callback ?? "/oauth/callback"}`;
     const clientId = h("input", { type: "text", autocapitalize: "off", spellcheck: "false", placeholder: "….apps.googleusercontent.com" });
     const secret = h("input", { type: "password", autocomplete: "off", spellcheck: "false" });
-    const gmail = h("input", { type: "checkbox", checked: true });
-    const gmailName = h("input", { type: "text", value: "gmail", autocapitalize: "off", spellcheck: "false" });
-    const drive = h("input", { type: "checkbox", checked: true });
-    const driveName = h("input", { type: "text", value: "drive", autocapitalize: "off", spellcheck: "false" });
-    const follow = (box: HTMLInputElement, name: HTMLInputElement) => {
-      const set = () => (name.disabled = !box.checked);
-      box.addEventListener("change", set);
-      set();
-    };
-    follow(gmail, gmailName);
-    follow(drive, driveName);
+    const { elements, payload } = serviceInputs(GOOGLE_SERVICES);
     const ok = publicName();
     const close = openSheet(
       h("h2", null, "Add a Google account"),
@@ -237,14 +320,22 @@ export function connectionsView(root: HTMLElement): () => void {
         h(
           "li",
           null,
-          "On Google's Personal mode page, make a Web application client, with “Use this client for an AI-powered agent” ticked: ",
-          h("a", { href: "https://console.cloud.google.com/auth/overview/personal", target: "_blank", rel: "noopener noreferrer" }, "console.cloud.google.com/auth/overview/personal"),
+          "Open Google's Personal mode page (pre-fills Web application, “Use this client for an AI-powered agent”, and the Workspace/MCP APIs): ",
+          h(
+            "a",
+            {
+              href: "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true",
+              target: "_blank",
+              rel: "noopener noreferrer",
+            },
+            "console.cloud.google.com/auth/overview/personal",
+          ),
         ),
         h("li", null, "Give it this redirect URI:", copyField("Redirect URI", redirect, false)),
         h(
           "li",
           null,
-          "In the same project, enable the Gmail API, the Gmail MCP API and the Google Drive API: ",
+          "Personal mode enables the core Workspace APIs and MCP services automatically. For manual setup, enable the Gmail, Drive, Calendar, and Docs APIs plus the Gmail, Calendar, and Docs MCP APIs: ",
           h("a", { href: "https://console.cloud.google.com/apis/library", target: "_blank", rel: "noopener noreferrer" }, "console.cloud.google.com/apis/library"),
         ),
         h("li", null, "Paste the client's ID and secret here."),
@@ -252,10 +343,7 @@ export function connectionsView(root: HTMLElement): () => void {
       ok ? null : h("p", { class: "hint gateway-problem" }, "Google takes only a public name: open mobimux at its tailnet name (….ts.net) to add a Google account."),
       h("label", null, "Client ID", clearable(clientId)),
       h("label", null, "Client secret", clearable(secret)),
-      h("label", { class: "check-row" }, gmail, "Gmail"),
-      h("label", null, "Its name, for the agents", clearable(gmailName)),
-      h("label", { class: "check-row" }, drive, "Google Drive"),
-      h("label", null, "Its name, for the agents", clearable(driveName)),
+      ...elements,
       h(
         "div",
         { class: "sheet-actions" },
@@ -267,13 +355,52 @@ export function connectionsView(root: HTMLElement): () => void {
             disabled: !ok,
             onclick: () =>
               void run(async () => {
+                await ensureVaultOpen();
                 const r = await ask(
                   {
                     op: "add_google",
                     client_id: clientId.value,
                     client_secret: secret.value,
-                    gmail: gmail.checked ? { name: gmailName.value.trim(), description: "The owner's personal Gmail." } : null,
-                    drive: drive.checked ? { name: driveName.value.trim(), description: "The owner's personal Google Drive, all of it: use these tools for changes that other Drive tools refuse." } : null,
+                    ...payload(),
+                  },
+                  60_000,
+                );
+                await close();
+                signInAt(r);
+              }),
+          },
+          "Sign in with Google",
+        ),
+      ),
+    );
+  }
+
+  function googleServicesSheet(account: GatewayAccount, missing: GoogleServiceDef[]) {
+    const { elements, payload } = serviceInputs(missing);
+    const ok = publicName();
+    const who = account.email ?? account.id;
+    const close = openSheet(
+      h("h2", null, `Add to ${who}`),
+      h("p", { class: "hint" }, "Reuses your saved Google OAuth client and opens Google to grant the added access."),
+      ok ? null : h("p", { class: "hint gateway-problem" }, "Google takes only a public name: open mobimux at its tailnet name (….ts.net) to sign in with Google."),
+      ...elements,
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("button", { onclick: () => close() }, "Cancel"),
+        h(
+          "button",
+          {
+            class: "primary",
+            disabled: !ok,
+            onclick: () =>
+              void run(async () => {
+                await ensureVaultOpen();
+                const r = await ask(
+                  {
+                    op: "add_google_services",
+                    account: account.id,
+                    ...payload(),
                   },
                   60_000,
                 );
@@ -317,6 +444,7 @@ export function connectionsView(root: HTMLElement): () => void {
             class: "primary",
             onclick: () =>
               void run(async () => {
+                await ensureVaultOpen();
                 const r = await ask(
                   {
                     op: "add_remote",
@@ -340,14 +468,29 @@ export function connectionsView(root: HTMLElement): () => void {
   }
 
   function addCard(s: GatewayState): HTMLElement {
-    const open = s.vault === "open";
+    const existingGoogle = s.accounts
+      .filter((a) => a.kind === "google")
+      .map((a) => ({ account: a, missing: missingGoogleServices(s, a.id) }))
+      .filter((x) => x.missing.length > 0);
     return h(
       "section",
       { class: "card" },
       h("h3", null, "Add"),
-      open ? null : h("p", { class: "hint" }, "Unlock with your passkey first."),
-      h("button", { class: "wide", disabled: !open, onclick: googleSheet }, "Google account (Gmail, Drive)"),
-      h("button", { class: "wide", disabled: !open, onclick: remoteSheet }, "Another MCP server"),
+      s.vault === "missing"
+        ? h("p", { class: "hint" }, "Sign-ins are sealed under your passkey automatically when you add your first connection.")
+        : null,
+      ...existingGoogle.map(({ account, missing }) =>
+        h(
+          "button",
+          {
+            class: "wide",
+            onclick: () => googleServicesSheet(account, missing),
+          },
+          `Add ${missing.map((m) => m.shortLabel).join(", ")} to ${account.email ?? account.id}`,
+        ),
+      ),
+      h("button", { class: "wide", onclick: () => googleSheet(s) }, "Google account (Gmail, Drive, Calendar, Docs)"),
+      h("button", { class: "wide", onclick: () => remoteSheet() }, "Another MCP server"),
     );
   }
 

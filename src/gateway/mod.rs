@@ -10,6 +10,7 @@
 //! content), all 0600.
 
 pub mod drive;
+pub mod google;
 pub mod mcp;
 pub mod oauth;
 pub mod page;
@@ -57,12 +58,27 @@ const TOKEN_MARGIN: Duration = Duration::from_secs(60);
 const GMAIL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
 /// All of Drive.
 const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
-/// The scopes a Google account asks for: who it is, and Gmail and Drive.
-pub const GOOGLE_SCOPE: &str = "openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive";
+/// Read-only Drive metadata scope, requested for Docs-only accounts so shared-document detection
+/// works without requiring full Drive access.
+const DRIVE_META_SCOPE: &str = "https://www.googleapis.com/auth/drive.metadata.readonly";
+const DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+/// Full Google Calendar access.
+const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar";
+/// Full Google Docs access.
+const DOCS_SCOPE: &str = "https://www.googleapis.com/auth/documents";
 /// Google's Gmail MCP server.
 pub const GMAIL_MCP: &str = "https://gmailmcp.googleapis.com/mcp/v1";
+/// Google's Calendar MCP server.
+pub const CALENDAR_MCP: &str = "https://calendarmcp.googleapis.com/mcp/v1";
+/// Google's Docs MCP server.
+pub const DOCS_MCP: &str = "https://docsmcp.googleapis.com/mcp/v1";
 /// Tools of Google's Gmail MCP server that send mail under the owner's name.
 const GMAIL_OUTBOUND: &[&str] = &["send_message", "send_draft", "reply", "forward"];
+/// Tools of Google's Calendar MCP server that always contact other people under the owner's name.
+const CALENDAR_OUTBOUND: &[&str] = &["respond_to_event"];
+/// Tools of Google's Docs MCP server that are statically outbound (none; `update_doc` is checked
+/// dynamically for person mentions, comments, and shared documents).
+const DOCS_OUTBOUND: &[&str] = &[];
 /// For other servers: tool names that start so send something to other people.
 const OUTBOUND_VERBS: &[&str] = &[
     "send", "reply", "forward", "share", "post", "publish", "invite",
@@ -145,9 +161,15 @@ pub struct Account {
     pub sub: Option<String>,
     #[serde(default)]
     pub signed_in: bool,
+    /// Scopes granted by the last completed sign-in (distinct from requested `scope`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted_scopes: Vec<String>,
     /// Why it needs the owner, when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Monotonic in-memory revision preventing older OAuth flows from overwriting newer consents.
+    #[serde(skip)]
+    pub auth_rev: u64,
 }
 
 fn all_allowed() -> BTreeMap<Class, Grant> {
@@ -197,12 +219,85 @@ impl Connection {
     }
 }
 
+/// Which built-in Google service and OAuth scope an upstream represents.
+fn google_service_of(upstream: &Upstream) -> Option<(&'static str, &'static str)> {
+    match upstream {
+        Upstream::GoogleDrive => Some(("Drive", DRIVE_SCOPE)),
+        Upstream::Remote { url } if same_url(url, GMAIL_MCP) => Some(("Gmail", GMAIL_SCOPE)),
+        Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
+            Some(("Calendar", CALENDAR_SCOPE))
+        }
+        Upstream::Remote { url } if same_url(url, DOCS_MCP) => Some(("Docs", DOCS_SCOPE)),
+        Upstream::Remote { .. } => None,
+    }
+}
+
+fn google_scope_for<'a>(upstreams: impl Iterator<Item = &'a Upstream>) -> String {
+    let mut scopes = vec!["openid", "email"];
+    let mut has_drive = false;
+    let mut has_docs = false;
+    for u in upstreams {
+        if let Some((_, scope)) = google_service_of(u) {
+            if scope == DRIVE_SCOPE {
+                has_drive = true;
+            } else if scope == DOCS_SCOPE {
+                has_docs = true;
+            }
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    if has_docs && !has_drive && !scopes.contains(&DRIVE_META_SCOPE) {
+        scopes.push(DRIVE_META_SCOPE);
+    }
+    scopes.join(" ")
+}
+
+fn has_drive_meta_scope(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|s| s == DRIVE_SCOPE || s == DRIVE_META_SCOPE || s == DRIVE_READONLY_SCOPE)
+}
+
+fn missing_google_services(
+    conns: &[Connection],
+    acct_id: &str,
+    granted: &[String],
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    let drive_meta = has_drive_meta_scope(granted);
+    for c in conns
+        .iter()
+        .filter(|c| c.account.as_deref() == Some(acct_id))
+    {
+        if let Some((what, scope)) = google_service_of(&c.upstream) {
+            let ok = granted.iter().any(|g| g == scope) && (scope != DOCS_SCOPE || drive_meta);
+            if !ok && !missing.contains(&what) {
+                missing.push(what);
+            }
+        }
+    }
+    missing
+}
+
+fn is_scope_problem(problem: Option<&str>) -> bool {
+    problem.is_some_and(|p| {
+        p.starts_with("Sign in again to grant access to ")
+            || p.starts_with("Google gave no access to ")
+    })
+}
+
 /// The class mobimux gives a tool by itself.
 fn auto_class(upstream: &Upstream, tool: &Value) -> Class {
     let name = tool.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let outbound = match upstream {
         Upstream::GoogleDrive => drive::OUTBOUND.contains(&name),
         Upstream::Remote { url } if same_url(url, GMAIL_MCP) => GMAIL_OUTBOUND.contains(&name),
+        Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
+            CALENDAR_OUTBOUND.contains(&name)
+        }
+        Upstream::Remote { url } if same_url(url, DOCS_MCP) => DOCS_OUTBOUND.contains(&name),
         Upstream::Remote { .. } => OUTBOUND_VERBS.iter().any(|v| {
             let lower = name.to_ascii_lowercase();
             lower == *v
@@ -321,6 +416,13 @@ const RECIPIENTS: &[&str] = &[
     "cc",
     "bcc",
     "recipients",
+    "attendees",
+    "attendeeEmails",
+    "addedAttendees",
+    "addedAttendeeEmails",
+    "removedAttendeeEmails",
+    "assigneeEmailAddress",
+    "assigneeEmail",
     "email",
     "emailAddress",
     "email_address",
@@ -360,6 +462,10 @@ struct Flow {
     verifier: String,
     redirect_uri: String,
     started: Instant,
+    /// Snapshot of `Account.auth_rev` when this sign-in started.
+    rev: u64,
+    /// Scope string requested when this sign-in started.
+    requested_scope: Option<String>,
     /// A client registered for this sign-in's address, which the account takes once it works.
     registered: Option<oauth::Client>,
 }
@@ -608,13 +714,57 @@ impl Drop for UnlockWait<'_> {
     }
 }
 
+/// Which Google connections to create (each as `(name, description)`).
+#[derive(Default)]
+pub struct GoogleChoices {
+    pub gmail: Option<(String, String)>,
+    pub drive: Option<(String, String)>,
+    pub calendar: Option<(String, String)>,
+    pub docs: Option<(String, String)>,
+}
+
+impl GoogleChoices {
+    fn into_entries(self) -> Vec<(String, String, Upstream)> {
+        let mut out = Vec::new();
+        if let Some((name, description)) = self.gmail {
+            out.push((
+                name,
+                description,
+                Upstream::Remote {
+                    url: GMAIL_MCP.into(),
+                },
+            ));
+        }
+        if let Some((name, description)) = self.drive {
+            out.push((name, description, Upstream::GoogleDrive));
+        }
+        if let Some((name, description)) = self.calendar {
+            out.push((
+                name,
+                description,
+                Upstream::Remote {
+                    url: CALENDAR_MCP.into(),
+                },
+            ));
+        }
+        if let Some((name, description)) = self.docs {
+            out.push((
+                name,
+                description,
+                Upstream::Remote {
+                    url: DOCS_MCP.into(),
+                },
+            ));
+        }
+        out
+    }
+}
+
 /// What to make when connecting a Google account: the client, and which connections.
 pub struct GoogleSetup {
     pub client_id: String,
     pub client_secret: String,
-    /// The Gmail connection's name and description, if wanted.
-    pub gmail: Option<(String, String)>,
-    pub drive: Option<(String, String)>,
+    pub services: GoogleChoices,
 }
 
 impl Gateway {
@@ -822,6 +972,7 @@ impl Gateway {
             .map(|a| {
                 json!({
                     "id": a.id,
+                    "kind": a.kind,
                     "email": a.email,
                     "signed_in": a.signed_in,
                     "problem": a.problem,
@@ -890,7 +1041,7 @@ impl Gateway {
     // ---- The vault ----
 
     /// A passkey's PRF output, given with a successful unlock by that passkey.
-    /// `create`: make the vault when there is none (the page's Turn on); an unlock alone does not.
+    /// `create`: make the vault when there is none (when adding a connection); an unlock alone does not.
     pub fn offer_prf(&self, passkey: &str, prf: &[u8], create: bool) -> Result<vault::Offered> {
         let offered = self.lock().vault.offer(passkey, prf, create)?;
         match offered {
@@ -982,21 +1133,26 @@ impl Gateway {
         if client_id.is_empty() || client_secret.is_empty() {
             bail!("Give the OAuth client's ID and secret.");
         }
-        if setup.gmail.is_none() && setup.drive.is_none() {
-            bail!("Choose Gmail, Drive or both.");
+        let entries = setup.services.into_entries();
+        if entries.is_empty() {
+            bail!("Choose at least one Google service.");
         }
         let mut inner = self.lock();
         if inner.vault.status() != vault::Status::Open {
             bail!("Unlock your connections with your passkey first.");
         }
         let mut names = Vec::new();
-        for (name, _) in setup.gmail.iter().chain(setup.drive.iter()) {
+        for (name, _, _) in &entries {
             Self::check_new_name(&inner.data, name)?;
             if names.contains(name) {
-                bail!("Give the two connections different names.");
+                bail!("Give each connection a different name.");
             }
             names.push(name.clone());
         }
+        if inner.data.connections.len() + entries.len() > MAX_CONNECTIONS {
+            bail!("That is as many connections as mobimux keeps.");
+        }
+        let scope = google_scope_for(entries.iter().map(|(_, _, u)| u));
         let id = Self::new_account_id(&inner.data, "google");
         Self::put_secrets(
             &mut inner,
@@ -1010,19 +1166,21 @@ impl Gateway {
             id: id.clone(),
             kind: AccountKind::Google,
             server: oauth::google(),
-            scope: Some(GOOGLE_SCOPE.into()),
+            scope: Some(scope),
             resource: None,
             client_id,
             registered_for: None,
             email: None,
             sub: None,
             signed_in: false,
+            granted_scopes: Vec::new(),
             problem: None,
+            auth_rev: 0,
         });
-        let mut add = |name: String, description: String, upstream: Upstream| {
+        for (name, description, upstream) in entries {
             inner.data.connections.push(Connection {
                 name,
-                description,
+                description: description.trim().to_string(),
                 account: Some(id.clone()),
                 upstream,
                 tools: Vec::new(),
@@ -1031,22 +1189,109 @@ impl Gateway {
                 grants: all_allowed(),
                 offered: BTreeMap::new(),
             });
-        };
-        if let Some((name, description)) = setup.gmail {
-            add(
-                name,
-                description,
-                Upstream::Remote {
-                    url: GMAIL_MCP.into(),
-                },
-            );
-        }
-        if let Some((name, description)) = setup.drive {
-            add(name, description, Upstream::GoogleDrive);
         }
         self.saved(inner, true)?;
         tracing::info!(account = %id, "a Google account was added");
         Ok(id)
+    }
+
+    /// Adds more Google services to an existing Google account, reusing its OAuth client; the
+    /// owner signs in again next to grant the new scopes.
+    pub fn add_google_services(&self, account: &str, services: GoogleChoices) -> Result<String> {
+        let entries = services.into_entries();
+        if entries.is_empty() {
+            bail!("Choose at least one Google service.");
+        }
+        let mut inner = self.lock();
+        if inner.vault.status() != vault::Status::Open {
+            bail!("Unlock your connections with your passkey first.");
+        }
+        let acct = inner
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .context("No such account.")?;
+        if acct.kind != AccountKind::Google {
+            bail!("That account is not a Google account.");
+        }
+        let mut names = Vec::new();
+        for (name, _, upstream) in &entries {
+            Self::check_new_name(&inner.data, name)?;
+            if names.contains(name) {
+                bail!("Give each connection a different name.");
+            }
+            let duplicate_service = inner.data.connections.iter().any(|c| {
+                c.account.as_deref() == Some(account)
+                    && google_service_of(&c.upstream) == google_service_of(upstream)
+            });
+            if duplicate_service {
+                let what = google_service_of(upstream).map_or("that service", |(w, _)| w);
+                bail!("This Google account already has {what}.");
+            }
+            names.push(name.clone());
+        }
+        if inner.data.connections.len() + entries.len() > MAX_CONNECTIONS {
+            bail!("That is as many connections as mobimux keeps.");
+        }
+        if let Some(a) = inner.data.accounts.iter_mut().find(|a| a.id == account) {
+            // Seed granted scopes for pre-existing signed-in accounts saved before granted_scopes
+            // existed, so removing an unconsented addition restores a clean state.
+            if a.signed_in && a.granted_scopes.is_empty() {
+                a.granted_scopes = a
+                    .scope
+                    .as_deref()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+            }
+            a.auth_rev = a.auth_rev.saturating_add(1);
+        }
+        for (name, description, upstream) in entries {
+            inner.data.connections.push(Connection {
+                name,
+                description: description.trim().to_string(),
+                account: Some(account.to_string()),
+                upstream,
+                tools: Vec::new(),
+                tools_error: None,
+                classes: BTreeMap::new(),
+                grants: all_allowed(),
+                offered: BTreeMap::new(),
+            });
+        }
+        let scope = google_scope_for(
+            inner
+                .data
+                .connections
+                .iter()
+                .filter(|c| c.account.as_deref() == Some(account))
+                .map(|c| &c.upstream),
+        );
+        let granted = inner
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .map(|a| a.granted_scopes.clone())
+            .unwrap_or_default();
+        let missing = missing_google_services(&inner.data.connections, account, &granted);
+        if let Some(a) = inner.data.accounts.iter_mut().find(|a| a.id == account) {
+            a.scope = Some(scope);
+            if a.signed_in
+                && !missing.is_empty()
+                && (a.problem.is_none() || is_scope_problem(a.problem.as_deref()))
+            {
+                a.problem = Some(format!(
+                    "Sign in again to grant access to {}.",
+                    missing.join(", ")
+                ));
+            }
+        }
+        self.saved(inner, true)?;
+        tracing::info!(account, "added Google services to account");
+        Ok(account.to_string())
     }
 
     /// Adds a remote MCP server. One that needs no sign-in is ready at once; one that does gets
@@ -1129,7 +1374,9 @@ impl Gateway {
                     email: None,
                     sub: None,
                     signed_in: false,
+                    granted_scopes: Vec::new(),
                     problem: None,
+                    auth_rev: 0,
                 });
                 Some(id)
             }
@@ -1199,6 +1446,16 @@ impl Gateway {
             extra: &extra,
         })?;
         let mut inner = self.lock();
+        let rev = {
+            let a = inner
+                .data
+                .accounts
+                .iter_mut()
+                .find(|a| a.id == account)
+                .context("The account was removed meanwhile.")?;
+            a.auth_rev = a.auth_rev.saturating_add(1);
+            a.auth_rev
+        };
         inner.flows.retain(|_, f| f.started.elapsed() < FLOW_TTL);
         while inner.flows.len() >= MAX_FLOWS {
             let Some(oldest) = inner
@@ -1219,6 +1476,8 @@ impl Gateway {
                 verifier: pkce.verifier,
                 redirect_uri: redirect_uri.to_string(),
                 started: Instant::now(),
+                rev,
+                requested_scope: acct.scope.clone(),
                 registered,
             },
         );
@@ -1252,6 +1511,11 @@ impl Gateway {
                 .find(|a| a.id == flow.account)
                 .cloned()
                 .context("The account was removed meanwhile.")?;
+            if acct.auth_rev != flow.rev {
+                bail!(
+                    "A newer sign-in or change happened for this account: finish the latest sign-in instead."
+                );
+            }
             acct.server.check_answer(iss)?;
             let secrets = Self::secrets(&inner, &acct.id)?;
             (flow, acct, secrets)
@@ -1294,28 +1558,33 @@ impl Gateway {
         }
         let names: Vec<String> = {
             let mut inner = self.lock();
+            let current_rev = inner
+                .data
+                .accounts
+                .iter()
+                .find(|a| a.id == acct.id)
+                .context("The account was removed meanwhile.")?
+                .auth_rev;
+            if current_rev != flow.rev {
+                bail!(
+                    "A newer sign-in or change happened for this account: finish the latest sign-in instead."
+                );
+            }
+            let granted_scopes: Vec<String> = tokens
+                .scope
+                .as_deref()
+                .or(flow.requested_scope.as_deref())
+                .unwrap_or("")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
             // Google lets the owner untick a scope on its consent page.
             let missing: Vec<&str> = match (&acct.kind, &tokens.scope) {
-                (AccountKind::Google, Some(granted)) => {
-                    let granted: Vec<&str> = granted.split_whitespace().collect();
-                    inner
-                        .data
-                        .connections
-                        .iter()
-                        .filter(|c| c.account.as_deref() == Some(&acct.id))
-                        .map(|c| match c.upstream {
-                            Upstream::GoogleDrive => ("Drive", DRIVE_SCOPE),
-                            Upstream::Remote { .. } => ("Gmail", GMAIL_SCOPE),
-                        })
-                        .filter(|(_, scope)| !granted.contains(scope))
-                        .map(|(what, _)| what)
-                        .collect()
+                (AccountKind::Google, Some(_)) => {
+                    missing_google_services(&inner.data.connections, &acct.id, &granted_scopes)
                 }
                 _ => Vec::new(),
             };
-            if !inner.data.accounts.iter().any(|a| a.id == acct.id) {
-                bail!("The account was removed meanwhile.");
-            }
             Self::put_secrets(
                 &mut inner,
                 &acct.id,
@@ -1338,6 +1607,7 @@ impl Gateway {
                     a.registered_for = Some(flow.redirect_uri.clone());
                 }
                 a.signed_in = true;
+                a.granted_scopes = granted_scopes;
                 a.problem = (!missing.is_empty()).then(|| {
                     format!(
                         "Google gave no access to {}: sign in again and tick every box on its page.",
@@ -1514,8 +1784,43 @@ impl Gateway {
                 }
                 None => None,
             };
+            let kept_account = inner.data.connections[at].account.clone();
             inner.data.connections.remove(at);
             inner.sessions.remove(name);
+            if unused.is_none()
+                && let Some(acct_id) = kept_account
+                && inner
+                    .data
+                    .accounts
+                    .iter()
+                    .any(|a| a.id == acct_id && a.kind == AccountKind::Google)
+            {
+                let scope = google_scope_for(
+                    inner
+                        .data
+                        .connections
+                        .iter()
+                        .filter(|c| c.account.as_deref() == Some(&acct_id))
+                        .map(|c| &c.upstream),
+                );
+                let granted = inner
+                    .data
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == acct_id)
+                    .map(|a| a.granted_scopes.clone())
+                    .unwrap_or_default();
+                let missing = missing_google_services(&inner.data.connections, &acct_id, &granted);
+                if let Some(a) = inner.data.accounts.iter_mut().find(|a| a.id == acct_id) {
+                    a.scope = Some(scope);
+                    a.auth_rev = a.auth_rev.saturating_add(1);
+                    if a.signed_in && is_scope_problem(a.problem.as_deref()) {
+                        a.problem = (!missing.is_empty()).then(|| {
+                            format!("Sign in again to grant access to {}.", missing.join(", "))
+                        });
+                    }
+                }
+            }
             self.saved(inner, true)?;
             revoke
         };
@@ -1765,16 +2070,74 @@ impl Gateway {
             class,
             error: e,
         };
-        // The class the owner answered for, and whether the call reaches other people.
+        // The class the owner answered for, whether the call reaches other people, and whether
+        // any dynamic (network) outbound check has already completed for this call.
         let mut answered: Option<Class> = None;
         let mut outbound = false;
+        let mut dynamic_checked = false;
         // An answer or an unlock can take minutes: the connection and its grants are looked up
         // again after every wait, so what the owner changed meanwhile holds for this call.
         loop {
             let (conn, own_class) = self
                 .target(caller, conn_name, tool)
                 .map_err(|e| refuse("failed", None, e))?;
+            if !outbound
+                && own_class != Class::Outbound
+                && self.args_reach_others(&conn, tool, &args)
+            {
+                outbound = true;
+            }
             let class = if outbound { Class::Outbound } else { own_class };
+            if conn.grant(class) == Grant::Denied {
+                return Err(refuse(
+                    "denied",
+                    Some(class),
+                    anyhow!(
+                        "The owner has not allowed {}: {} tools. Ask them to allow it in mobimux, Settings, Connections.",
+                        conn.name,
+                        class.name()
+                    ),
+                ));
+            }
+            // Resolve dynamic outbound classification (Drive/Calendar/Docs sharing or existing
+            // attendees) before issuing an Ask prompt so a shared write never prompts twice.
+            if !outbound
+                && !dynamic_checked
+                && class != Class::Outbound
+                && Self::has_dynamic_outbound(&conn.upstream, tool)
+            {
+                if conn.account.is_some() && self.lock().vault.status() != vault::Status::Open {
+                    if !self.wait_open(&caller.agent, &conn.name, progress).await {
+                        return Err(refuse(
+                            "timeout",
+                            Some(class),
+                            anyhow!(
+                                "mobimux's connections are locked: the owner unlocks them with their passkey in mobimux. Try again after."
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                let reaches = match &conn.upstream {
+                    Upstream::GoogleDrive => self.drive_reaches_others(&conn, tool, &args).await,
+                    Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
+                        self.calendar_reaches_others(&conn, tool, &args).await
+                    }
+                    Upstream::Remote { url } if same_url(url, DOCS_MCP) => {
+                        self.docs_reaches_others(&conn, tool, &args).await
+                    }
+                    Upstream::Remote { .. } => Ok(false),
+                };
+                dynamic_checked = true;
+                match reaches {
+                    Ok(true) => {
+                        outbound = true;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(refuse("failed", Some(class), e)),
+                }
+            }
             match conn.grant(class) {
                 Grant::Allowed => {}
                 Grant::Ask if answered == Some(class) => {}
@@ -1842,17 +2205,6 @@ impl Gateway {
                     ));
                 }
                 continue;
-            }
-            // Drive: putting something where others see it is outbound, whatever the tool.
-            if !outbound && class != Class::Outbound && conn.upstream == Upstream::GoogleDrive {
-                match self.drive_reaches_others(&conn, tool, &args).await {
-                    Ok(true) => {
-                        outbound = true;
-                        continue;
-                    }
-                    Ok(false) => {}
-                    Err(e) => return Err(refuse("failed", Some(class), e)),
-                }
             }
             let result = match &conn.upstream {
                 Upstream::Remote { url } => self.call_remote(&conn, url, tool, args).await,
@@ -2208,6 +2560,39 @@ impl Gateway {
         }
     }
 
+    fn has_dynamic_outbound(upstream: &Upstream, tool: &str) -> bool {
+        match upstream {
+            Upstream::GoogleDrive => matches!(tool, "create" | "copy" | "update"),
+            Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
+                matches!(tool, "create_event" | "update_event" | "delete_event")
+            }
+            Upstream::Remote { url } if same_url(url, DOCS_MCP) => tool == "update_doc",
+            Upstream::Remote { .. } => false,
+        }
+    }
+
+    /// Fast local check (no network, no vault) for Calendar/Docs calls whose arguments already
+    /// reach other people.
+    fn args_reach_others(&self, conn: &Target, tool: &str, args: &Value) -> bool {
+        match &conn.upstream {
+            Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
+                let owner_email = conn.account.as_deref().and_then(|id| {
+                    self.lock()
+                        .data
+                        .accounts
+                        .iter()
+                        .find(|a| a.id == id)
+                        .and_then(|a| a.email.clone())
+                });
+                google::calendar_args_reach_others(tool, args, owner_email.as_deref())
+            }
+            Upstream::Remote { url } if same_url(url, DOCS_MCP) && tool == "update_doc" => {
+                google::docs_args_reach_others(args)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a Drive call puts something where people other than the owner see it.
     async fn drive_reaches_others(&self, conn: &Target, tool: &str, args: &Value) -> Result<bool> {
         let account = conn
@@ -2220,6 +2605,109 @@ impl Gateway {
                 self.forget_token(account);
                 let token = self.access_token(account).await?;
                 drive::reaches_others(&self.http, &token, tool, args).await
+            }
+            other => other,
+        }
+    }
+
+    /// Whether a Google Calendar write invites/affects other attendees or targets a shared
+    /// calendar (primary included).
+    async fn calendar_reaches_others(
+        &self,
+        conn: &Target,
+        tool: &str,
+        args: &Value,
+    ) -> Result<bool> {
+        if !matches!(tool, "create_event" | "update_event" | "delete_event") {
+            return Ok(false);
+        }
+        let account = conn
+            .account
+            .as_deref()
+            .context("the connection has no account")?;
+        let owner_email = self
+            .lock()
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .and_then(|a| a.email.clone());
+        if google::calendar_args_reach_others(tool, args, owner_email.as_deref()) {
+            return Ok(true);
+        }
+        let token = self.access_token(account).await?;
+        match google::calendar_reaches_others(
+            &self.http,
+            &token,
+            owner_email.as_deref(),
+            tool,
+            args,
+        )
+        .await
+        {
+            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
+                self.forget_token(account);
+                let token = self.access_token(account).await?;
+                match google::calendar_reaches_others(
+                    &self.http,
+                    &token,
+                    owner_email.as_deref(),
+                    tool,
+                    args,
+                )
+                .await
+                {
+                    Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
+                        self.signed_out(account, None, "Google refused a fresh sign-in.");
+                        bail!(
+                            "Google refused the sign-in: the owner signs in again from mobimux, Settings, Connections."
+                        )
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Whether a Google Docs update mentions someone, posts/updates a comment, or edits a shared
+    /// document (checked via Drive metadata using the account's actually granted scopes; fails
+    /// closed as outbound if Drive metadata scope was not granted).
+    async fn docs_reaches_others(&self, conn: &Target, tool: &str, args: &Value) -> Result<bool> {
+        if tool != "update_doc" {
+            return Ok(false);
+        }
+        if google::docs_args_reach_others(args) {
+            return Ok(true);
+        }
+        let account = conn
+            .account
+            .as_deref()
+            .context("the connection has no account")?;
+        let can_check_drive = self
+            .lock()
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == account)
+            .is_some_and(|a| has_drive_meta_scope(&a.granted_scopes));
+        if !can_check_drive {
+            return Ok(true);
+        }
+        let token = self.access_token(account).await?;
+        match google::docs_reaches_others(&self.http, &token, true, tool, args).await {
+            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
+                self.forget_token(account);
+                let token = self.access_token(account).await?;
+                match google::docs_reaches_others(&self.http, &token, true, tool, args).await {
+                    Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
+                        self.signed_out(account, None, "Google refused a fresh sign-in.");
+                        bail!(
+                            "Google refused the sign-in: the owner signs in again from mobimux, Settings, Connections."
+                        )
+                    }
+                    other => other,
+                }
             }
             other => other,
         }
@@ -2293,6 +2781,17 @@ fn shown_args(args: &Value) -> Vec<Arg> {
     let Some(map) = args.as_object() else {
         return Vec::new();
     };
+    let mut out = Vec::new();
+    let recipients = google::extract_recipients(args);
+    if !recipients.is_empty() {
+        let full = recipients.join(", ");
+        let value: String = full.chars().take(ARG_CHARS).collect();
+        out.push(Arg {
+            name: "reaches".into(),
+            cut: value.len() < full.len(),
+            value,
+        });
+    }
     let rank = |k: &str| {
         RECIPIENTS
             .iter()
@@ -2301,21 +2800,23 @@ fn shown_args(args: &Value) -> Vec<Arg> {
     };
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_by_key(|k| rank(k));
-    keys.into_iter()
-        .take(ARGS_MAX)
-        .map(|k| {
-            let full = match &map[k] {
-                Value::String(s) => s.clone(),
-                v => v.to_string(),
-            };
-            let value: String = full.chars().take(ARG_CHARS).collect();
-            Arg {
-                name: k.clone(),
-                cut: value.len() < full.len(),
-                value,
-            }
-        })
-        .collect()
+    out.extend(
+        keys.into_iter()
+            .take(ARGS_MAX.saturating_sub(out.len()))
+            .map(|k| {
+                let full = match &map[k] {
+                    Value::String(s) => s.clone(),
+                    v => v.to_string(),
+                };
+                let value: String = full.chars().take(ARG_CHARS).collect();
+                Arg {
+                    name: k.clone(),
+                    cut: value.len() < full.len(),
+                    value,
+                }
+            }),
+    );
+    out
 }
 
 /// Why a call did not run, for the agent and the log.

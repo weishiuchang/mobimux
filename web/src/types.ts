@@ -851,6 +851,7 @@ export interface GatewayBrief {
 
 export interface GatewayAccount {
   id: string;
+  kind: "google" | "oauth";
   email: string | null;
   signed_in: boolean;
   problem: string | null;

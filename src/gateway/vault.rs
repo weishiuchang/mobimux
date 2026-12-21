@@ -191,7 +191,7 @@ impl Vault {
     }
 
     /// Takes one passkey's PRF output, given with a successful unlock by that passkey. `create`:
-    /// make the vault when there is none (the owner's Turn on), rather than leave it.
+    /// make the vault when there is none (when adding a first connection), rather than leave it.
     pub fn offer(&mut self, passkey: &str, prf: &[u8], create: bool) -> Result<Offered> {
         if let Some(why) = &self.unreadable {
             bail!("{why}");
@@ -304,7 +304,7 @@ mod tests {
         let mut v = Vault::open(&d);
         assert_eq!(v.status(), Status::Missing);
         assert!(v.put("x", b"secret").is_err());
-        // An unlock alone makes none; Turn on does.
+        // An unlock alone makes none; adding a connection (`create = true`) does.
         assert_eq!(v.offer("A", &a, false).unwrap(), Offered::NoVault);
         assert!(!d.join("vault.json").exists());
         assert_eq!(v.offer("A", &a, true).unwrap(), Offered::Created);

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use webauthn_rs::prelude::PublicKeyCredential;
 
-use super::{Answer, CALLBACK_PATH, Class, GoogleSetup, Grant, oauth, vault};
+use super::{Answer, CALLBACK_PATH, Class, GoogleChoices, GoogleSetup, Grant, oauth, vault};
 use crate::app::App;
 
 /// A connection to make, as the page names it.
@@ -44,8 +44,25 @@ pub enum Req {
     AddGoogle {
         client_id: String,
         client_secret: String,
+        #[serde(default)]
         gmail: Option<Named>,
+        #[serde(default)]
         drive: Option<Named>,
+        #[serde(default)]
+        calendar: Option<Named>,
+        #[serde(default)]
+        docs: Option<Named>,
+    },
+    AddGoogleServices {
+        account: String,
+        #[serde(default)]
+        gmail: Option<Named>,
+        #[serde(default)]
+        drive: Option<Named>,
+        #[serde(default)]
+        calendar: Option<Named>,
+        #[serde(default)]
+        docs: Option<Named>,
     },
     AddRemote {
         name: String,
@@ -187,13 +204,38 @@ async fn run(app: &Arc<App>, ctx: &Ctx, req: Req) -> Result<Value> {
             client_secret,
             gmail,
             drive,
+            calendar,
+            docs,
         } => {
             let account = gw.add_google(GoogleSetup {
                 client_id,
                 client_secret,
-                gmail: gmail.map(|n| (n.name, n.description)),
-                drive: drive.map(|n| (n.name, n.description)),
+                services: GoogleChoices {
+                    gmail: gmail.map(|n| (n.name, n.description)),
+                    drive: drive.map(|n| (n.name, n.description)),
+                    calendar: calendar.map(|n| (n.name, n.description)),
+                    docs: docs.map(|n| (n.name, n.description)),
+                },
             })?;
+            let url = gw.sign_in(&account, &redirect, &ctx.device).await?;
+            return Ok(json!({"t": "gateway_sign_in", "url": url}));
+        }
+        Req::AddGoogleServices {
+            account,
+            gmail,
+            drive,
+            calendar,
+            docs,
+        } => {
+            let account = gw.add_google_services(
+                &account,
+                GoogleChoices {
+                    gmail: gmail.map(|n| (n.name, n.description)),
+                    drive: drive.map(|n| (n.name, n.description)),
+                    calendar: calendar.map(|n| (n.name, n.description)),
+                    docs: docs.map(|n| (n.name, n.description)),
+                },
+            )?;
             let url = gw.sign_in(&account, &redirect, &ctx.device).await?;
             return Ok(json!({"t": "gateway_sign_in", "url": url}));
         }

@@ -1234,14 +1234,25 @@ second card; `/settings` is a panel and adds
   call waits (and says so in progress); removing the account's last connection is refused until
   unlocked; a class Denied meanwhile fails the waiting call once the vault opens; only the passkey
   that made the vault opens it (another passkey cannot, a wrong PRF cannot); a passkey used while
-  open is added, and the last one needed cannot go. An unlock without **Turn on** makes no vault;
-  an unreadable `vault.json` refuses unlocks and changes, saying so, and is never written. Bad
-  names, plain `http` to another host, a taken name, a locked vault, resource metadata for another
-  server, metadata from another issuer, and a sign-in answer naming another `iss` are refused, and metadata naming loopback for a server
-  elsewhere; a server without sign-in works at once and needs no unlock. Classes: Gmail's sending
-  tools and Drive's share are outbound, a sending verb elsewhere too, read-only hints read, the
-  rest (Drive's download included) write. An agent's own server for the same upstream (any case,
-  trailing slash) hides the connection; the owner's choice wins; what is kept of its servers holds
+  open is added, and the last one needed cannot go. An ordinary unlock without `create` makes no
+  vault; an unreadable `vault.json` refuses unlocks and changes, saying so, and is never written.
+  Bad names, plain `http` to another host, a taken name, a locked vault, resource metadata for
+  another server, metadata from another issuer, and a sign-in answer naming another `iss` are
+  refused, and metadata naming loopback for a server elsewhere; a server without sign-in works at
+  once and needs no unlock. Classes: Gmail's sending tools, Calendar's `respond_to_event`, and
+  Drive's `share` are outbound, a sending verb elsewhere too, read-only hints read, the rest
+  (Drive's download included) write. Google account setup scopes only chosen services (`gmail`,
+  `drive`, `calendar`, `docs`, plus `drive.metadata.readonly` for Docs without full Drive),
+  `add_google_services` adds missing services to an existing Google account without re-entering the
+  client and flags re-sign-in, removing an unconsented service clears its scope-gap problem while
+  leaving unrelated auth errors intact, stale overlapping OAuth flows cannot overwrite newer
+  consents, and Calendar/Docs outbound checks classify attendee invites/edits (ignoring caller
+  `self: true`), shared primary and secondary calendars (across paginated ACLs), multi-attendee
+  event edits/deletes, Docs person mentions/comments, and shared/unverified Google Docs as outbound
+  while rejecting path-traversal IDs, propagating 401 for refresh, surfacing nested recipients
+  first in `shown_args`, and issuing only one approval prompt when both Write and Outbound are Ask.
+  An agent's own server for the same upstream (any case, trailing slash) hides the connection
+  (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its servers holds
   no key from their command lines or addresses. Drive: hidden files and folders and mobimux's
   state folder are out of reach, through links too; a download makes a new `0600` file, never over
   one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the search
@@ -1256,19 +1267,23 @@ second card; `/settings` is a panel and adds
   with its own `HOME`, `XDG_STATE_HOME`, `TMUX_TMPDIR` and `PI_CODING_AGENT_DIR`, stand-in `claude`
   and `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and
   a stand-in MCP server with its own OAuth server on loopback: set up a passkey; Settings shows
-  Connections; **Turn on** opens the vault; the agents list shows the stand-in's own servers;
+  Connections; opening and cancelling **Google account** with no vault yet creates no vault, and
+  submitting **Another MCP server** (or **Google account**) automatically prompts the passkey once
+  to create and open the vault without a separate Turn on step; the agents list shows the stand-in's own servers;
   **Add mobimux** writes the command line to the stand-in's file; **Another MCP server** goes to
   the stand-in's authorization page and back to `/#/connections` with **Signed in**, its tools,
-  and no code left in the address; the Google sheet shows `<origin>/oauth/callback`; with **Send to
+  and no code left in the address; the Google sheet shows `<origin>/oauth/callback` and checkboxes
+  for Gmail, Google Drive, Google Calendar, and Google Docs; with **Send to
   others** on Ask me, a `mobimux mcp --agent claude` call waits, the approval sheet shows on the
   page, **Just this once** lets the call finish, and progress came while it waited; Recent calls
   lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
   and the call finishes once it is used; after another restart, Lock now and Unlock with the
   passkey open the vault too. No page errors.
 - With the real accounts (the owner, once): a Personal mode Google client; sign in from the
-  tailnet name; `gmail` and `drive` list their tools; Claude Code (`MCP_TOOL_TIMEOUT` raised) and
-  pi each search mail and read a Drive file through mobimux; an unticked box on Google's consent
-  page is reported; Remove revokes the grant in the Google account's third-party access list.
+  tailnet name; `gmail`, `drive`, `calendar`, and `docs` list their tools; Claude Code
+  (`MCP_TOOL_TIMEOUT` raised) and pi each search mail, read a Drive file, list Calendar events, and
+  read/update a Google Doc through mobimux; an unticked box on Google's consent page is reported;
+  Remove revokes the grant in the Google account's third-party access list.
 
 ## Speed and footprint
 

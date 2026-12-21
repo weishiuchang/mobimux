@@ -19,10 +19,11 @@ Agents never see a credential.
 - **One MCP server for the agents.** `mobimux mcp --agent <id>` is a stdio server, added once to
   each agent under the name `mobimux`. It relays to the running mobimux over a local socket.
 - **Connections.** A connection is one upstream and one account, named by the owner (`gmail`,
-  `drive`). Its tools appear as `<connection>_<tool>`, for example
+  `drive`, `calendar`, `docs`). Its tools appear as `<connection>_<tool>`, for example
   `mcp__mobimux__gmail_send_message` in Claude Code.
 - **Two kinds of upstream.**
-  - A *remote MCP server* is proxied as it is. Google's Gmail MCP server is the first.
+  - A *remote MCP server* is proxied as it is. Google's Gmail, Calendar, and Docs MCP servers use
+    this.
   - A *native* connection is tools mobimux implements itself against a plain API. It is used
     only where no remote MCP server gives the access needed; Google Drive is the first.
 - **Two consents, both at Connect.** The upstream's own (OAuth) and mobimux's. Adding a connection
@@ -42,8 +43,8 @@ Agents never see a credential.
 
 - A general gateway, not a Google-only feature. Google is the first upstream; others follow without
   redesign.
-- First connections: personal Gmail and personal Google Drive, full read and write. Google Chat is
-  out for now (its API needs a Google Workspace account anyway).
+- First connections: personal Gmail, Google Drive, Google Calendar, and Google Docs, full read and
+  write. Google Chat is out for now (its API needs a Google Workspace account anyway).
 - Google OAuth through a **Personal mode** project in the owner's personal Google account.
 - Must work over Tailscale.
 - Never touch the owner's work Google account, or the work agents and MCP servers on other
@@ -122,18 +123,30 @@ OAuth for any connection:
 ## The first connections: Google
 
 - **Setup in Google**, once, in the personal Google account:
-  1. Use the Personal mode onboarding page (https://console.cloud.google.com/auth/overview/personal).
-  2. Create a **Web application** client with "Use this client for an AI-powered agent" ticked and
-     the redirect URI `https://<tailnet name>/oauth/callback`.
-  3. Enable the Gmail API, the Gmail MCP API (`gmailmcp.googleapis.com`) and the Google Drive API.
-- **One client, two connections.** The owner pastes the client once (Connections → Google
-  account). The `gmail` and `drive` connections share that client and one consent.
-- **Scopes:**
+  1. Use the Personal mode onboarding page
+     (https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=web&isAgent=true),
+     which pre-fills a **Web application** client, "Use this client for an AI-powered agent", and
+     the Workspace and MCP APIs.
+  2. Add the redirect URI `https://<tailnet name>/oauth/callback` and finish the Personal mode flow.
+  3. Personal mode enables the core Workspace APIs and MCP services automatically; for manual
+     setup, enable the Gmail API, Gmail MCP API (`gmailmcp.googleapis.com`), Google Drive API,
+     Google Calendar API, Calendar MCP API (`calendarmcp.googleapis.com`), Google Docs API, and
+     Docs MCP API (`docsmcp.googleapis.com`).
+- **One client, up to four connections.** The owner pastes the client once (Connections → Google
+  account). The `gmail`, `drive`, `calendar`, and `docs` connections share that client and one
+  consent, requesting only the scopes for the services chosen. Missing Google services can be added
+  to an existing Google account later without re-entering the client ID and secret (re-running
+  Google consent to grant the added scopes).
+- **Scopes** (requested per chosen service):
   - `openid email`: binds the account.
   - `https://www.googleapis.com/auth/gmail.modify`: read, compose, send, labels, trash.
     Everything but permanent deletion that skips the trash. `https://mail.google.com/` adds only
     that deletion and IMAP/SMTP, so it is not requested.
   - `https://www.googleapis.com/auth/drive`: full Drive.
+  - `https://www.googleapis.com/auth/calendar`: full Calendar.
+  - `https://www.googleapis.com/auth/documents`: full Docs (plus
+    `https://www.googleapis.com/auth/drive.metadata.readonly` when full Drive is not on the
+    account, so shared-document detection still works).
 - **`gmail`**: remote, `https://gmailmcp.googleapis.com/mcp/v1`. Its sending tools
   (`send_message`, `send_draft`, `reply`, `forward`) are outbound.
 - **`drive`**: native, on the Drive API v3. Google's Drive MCP server
@@ -147,6 +160,19 @@ OAuth for any connection:
   most 100 MB.
   Its default description tells the model to use it for changes other Drive tools refuse, since
   Claude Code's own Drive connector stays beside it.
+- **`calendar`**: remote, `https://calendarmcp.googleapis.com/mcp/v1`. Full read and write
+  (`list_calendars`, `list_events`, `get_event`, `search_events`, `suggest_time`, `create_event`,
+  `update_event`, `delete_event`, `respond_to_event`). `respond_to_event` is always outbound;
+  `create_event`, `update_event`, and `delete_event` are outbound when they add or remove other
+  attendees, write to any shared calendar (primary included, paginating ACLs), or change/delete an
+  existing event with other attendees or another organizer.
+- **`docs`**: remote, `https://docsmcp.googleapis.com/mcp/v1`. Full structured read and write
+  (`read_doc` including optional comments, `update_doc` via `documents.batchUpdate` for edits,
+  styles, tables, tabs, headers/footers, comments, and suggestions; works on any document by ID,
+  same as Drive's `file_id`). `update_doc` is outbound when its `requests` mention someone
+  (`insertPerson`) or post/reply to comments (`insertComment`, `addCommentReply`,
+  `updateCommentPost`), when the document is shared (checked via Drive metadata using the
+  account's actually granted scopes), or conservatively whenever Drive metadata access is missing.
 - **How long Google keeps the grant**: a Personal mode app is exempt from the 7-day expiry of
   Testing apps. A refresh token still ends:
   - when the owner revokes it;
@@ -322,6 +348,8 @@ upstream. Duplicate tools would cost context and leave the model to guess which 
 - Google Workspace MCP servers: https://developers.google.com/workspace/guides/configure-mcp-servers
 - Gmail MCP server: https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server
 - Drive MCP server: https://developers.google.com/workspace/drive/api/guides/configure-mcp-server
+- Calendar MCP server: https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server
+- Docs MCP server: https://developers.google.com/workspace/docs/api/guides/configure-mcp-server
 - Personal mode, audience and 7-day expiry: https://support.google.com/cloud/answer/15544987 and
   https://support.google.com/cloud/answer/15549945
 - OAuth clients, redirect URI rules, inactive client deletion:

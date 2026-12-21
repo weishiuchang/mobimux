@@ -591,6 +591,55 @@ async fn create_new(path: &Path) -> Result<tokio::fs::File> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
+/// Whether `id` is a safe Google Drive / Docs file identifier (`[A-Za-z0-9_-]+`).
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+pub(crate) async fn file_seen_by_others_at(
+    http: &reqwest::Client,
+    token: &str,
+    api_base: &str,
+    id: &str,
+) -> Result<bool> {
+    if !valid_id(id) {
+        bail!("{id} is not a Drive id");
+    }
+    let resp = http
+        .get(format!("{api_base}/files/{id}"))
+        .query(&[("fields", "shared,driveId"), ("supportsAllDrives", "true")])
+        .bearer_auth(token)
+        .send()
+        .await
+        .context("reaching Google Drive")?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(super::remote::Unauthorized(None).into());
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if !status.is_success() {
+        let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
+        let why = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/error/message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| status.to_string());
+        bail!("Google Drive refused: {why}");
+    }
+    let body = read_limited(resp, 64 * 1024).await?;
+    let v: Value = serde_json::from_slice(&body).context("Google Drive's answer is not JSON")?;
+    Ok(v.get("shared").and_then(|s| s.as_bool()).unwrap_or(false)
+        || v.get("driveId").and_then(|d| d.as_str()).is_some())
+}
+
 /// Whether a call puts something where people other than the owner see it: into a folder they
 /// share, or as new content of a file they share. Such a call is outbound, whatever its tool's
 /// class. Moving files out, renaming and trashing are not.
@@ -615,10 +664,7 @@ pub async fn reaches_others(
         _ => {}
     }
     for id in ids {
-        if !id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !valid_id(id) {
             bail!("{id} is not a Drive id");
         }
         if d.seen_by_others(id).await? {

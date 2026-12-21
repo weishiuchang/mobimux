@@ -44,8 +44,9 @@ view of agents running outside of tmuxes.
 - **Labels with instructions**: a label's instructions go to every agent started with it.
 - **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
   which a suspect passkey can be revoked.
-- **Your accounts, without handing over the keys**: connect your Gmail and Google Drive (or any MCP
-  server) once in **Settings → Connections**, and your agents use them through mobimux. You choose
+- **Your accounts, without handing over the keys**: connect your Gmail, Google Drive, Calendar,
+  and Docs (or any MCP server) once in **Settings → Connections**, and your agents use them through
+  mobimux. You choose
   per kind of action whether they may, or must ask your phone first, and every call is logged. An
   agent that already has its own way in keeps it.
 - **Encrypted end to end**, phone to server, whatever carries it.

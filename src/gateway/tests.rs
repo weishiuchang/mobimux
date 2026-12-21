@@ -657,6 +657,12 @@ fn classes_tools_by_what_they_do() {
     let gmail = Upstream::Remote {
         url: format!("{GMAIL_MCP}/"),
     };
+    let calendar = Upstream::Remote {
+        url: format!("{CALENDAR_MCP}/"),
+    };
+    let docs = Upstream::Remote {
+        url: format!("{DOCS_MCP}/"),
+    };
     let other = Upstream::Remote {
         url: "https://mcp.example/mcp".into(),
     };
@@ -669,6 +675,17 @@ fn classes_tools_by_what_they_do() {
     assert_eq!(auto_class(&gmail, &t("create_draft", false)), Class::Write);
     // Gmail's own list is exact: a tool named like a send is not one unless it is listed.
     assert_eq!(auto_class(&gmail, &t("send_feedback", false)), Class::Write);
+    assert_eq!(
+        auto_class(&calendar, &t("respond_to_event", false)),
+        Class::Outbound
+    );
+    assert_eq!(auto_class(&calendar, &t("list_events", true)), Class::Read);
+    assert_eq!(
+        auto_class(&calendar, &t("create_event", false)),
+        Class::Write
+    );
+    assert_eq!(auto_class(&docs, &t("read_doc", true)), Class::Read);
+    assert_eq!(auto_class(&docs, &t("update_doc", false)), Class::Write);
     assert_eq!(
         auto_class(&other, &t("send_feedback", false)),
         Class::Outbound
@@ -789,8 +806,56 @@ fn reads_names_ids_and_addresses() {
     );
     ids.sort();
     assert_eq!(ids, ["m1", "t1", "x"]);
-    assert!(GOOGLE_SCOPE.split(' ').any(|s| s == GMAIL_SCOPE));
-    assert!(GOOGLE_SCOPE.split(' ').any(|s| s == DRIVE_SCOPE));
+    let all_google = google_scope_for(
+        [
+            Upstream::Remote {
+                url: GMAIL_MCP.into(),
+            },
+            Upstream::GoogleDrive,
+            Upstream::Remote {
+                url: CALENDAR_MCP.into(),
+            },
+            Upstream::Remote {
+                url: DOCS_MCP.into(),
+            },
+        ]
+        .iter(),
+    );
+    assert!(all_google.split(' ').any(|s| s == GMAIL_SCOPE));
+    assert!(all_google.split(' ').any(|s| s == DRIVE_SCOPE));
+    assert!(all_google.split(' ').any(|s| s == CALENDAR_SCOPE));
+    assert!(all_google.split(' ').any(|s| s == DOCS_SCOPE));
+    let docs_only = google_scope_for(
+        [Upstream::Remote {
+            url: DOCS_MCP.into(),
+        }]
+        .iter(),
+    );
+    assert!(docs_only.split(' ').any(|s| s == DOCS_SCOPE));
+    assert!(docs_only.split(' ').any(|s| s == DRIVE_META_SCOPE));
+    assert!(!docs_only.split(' ').any(|s| s == DRIVE_SCOPE));
+    assert!(!all_google.split(' ').any(|s| s == DRIVE_META_SCOPE));
+
+    // Nested Docs mentions/assignees and Calendar attendees surface first as `reaches` even when
+    // preceded by large request payloads.
+    let shown = shown_args(&json!({
+        "summary": "Standup",
+        "description": "Long agenda",
+        "attendees": [{"email": "bob@example.com"}, {"email": "carol@example.com"}],
+    }));
+    assert_eq!(shown[0].name, "reaches");
+    assert_eq!(shown[0].value, "bob@example.com, carol@example.com");
+    let big = "x".repeat(500);
+    let shown_docs = shown_args(&json!({
+        "documentId": "doc1",
+        "requests": [
+            {"insertText": {"text": big}},
+            {"insertPerson": {"personProperties": {"email": "alice@example.com"}}},
+            {"insertComment": {"content": "review", "assigneeEmailAddress": "dana@example.com"}}
+        ],
+    }));
+    assert_eq!(shown_docs[0].name, "reaches");
+    assert_eq!(shown_docs[0].value, "alice@example.com, dana@example.com");
 }
 
 // ---- The MCP server the agents talk to ----
@@ -980,4 +1045,778 @@ async fn serves_agents_and_carries_on_across_restarts() {
     );
     server.abort();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn google_account_setup_adding_services_and_removal() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    gw.offer_prf("key-1", &PRF, true).unwrap();
+
+    // Start with Gmail + Drive only: scope asks only for those two.
+    let acct = gw
+        .add_google(GoogleSetup {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            services: GoogleChoices {
+                gmail: Some(("gmail".into(), "Personal Gmail".into())),
+                drive: Some(("drive".into(), "Personal Drive".into())),
+                calendar: None,
+                docs: None,
+            },
+        })
+        .unwrap();
+    {
+        let inner = gw.lock();
+        let a = inner.data.accounts.iter().find(|a| a.id == acct).unwrap();
+        let scopes: Vec<&str> = a.scope.as_deref().unwrap().split_whitespace().collect();
+        assert!(scopes.contains(&GMAIL_SCOPE));
+        assert!(scopes.contains(&DRIVE_SCOPE));
+        assert!(!scopes.contains(&CALENDAR_SCOPE));
+        assert!(!scopes.contains(&DOCS_SCOPE));
+    }
+    // Simulate already signed in before adding Calendar and Docs to the same account.
+    {
+        let mut inner = gw.lock();
+        let a = inner
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == acct)
+            .unwrap();
+        a.signed_in = true;
+        a.email = Some("owner@example.com".into());
+    }
+    gw.add_google_services(
+        &acct,
+        GoogleChoices {
+            gmail: None,
+            drive: None,
+            calendar: Some(("calendar".into(), "Personal Calendar".into())),
+            docs: Some(("docs".into(), "Personal Docs".into())),
+        },
+    )
+    .unwrap();
+    {
+        let inner = gw.lock();
+        let a = inner.data.accounts.iter().find(|a| a.id == acct).unwrap();
+        let scopes: Vec<&str> = a.scope.as_deref().unwrap().split_whitespace().collect();
+        assert!(scopes.contains(&GMAIL_SCOPE));
+        assert!(scopes.contains(&DRIVE_SCOPE));
+        assert!(scopes.contains(&CALENDAR_SCOPE));
+        assert!(scopes.contains(&DOCS_SCOPE));
+        assert!(a.signed_in, "existing services stay signed in");
+        assert!(
+            a.problem
+                .as_deref()
+                .is_some_and(|p| p.contains("Calendar") && p.contains("Docs")),
+            "{:?}",
+            a.problem
+        );
+    }
+    // State exposes account kind so the page can offer adding missing Google services.
+    let st = gw.state(Some("key-1"));
+    assert_eq!(st["accounts"][0]["kind"], "google");
+    assert_eq!(st["connections"].as_array().unwrap().len(), 4);
+
+    // Adding an already-present Google service is refused.
+    let dup = gw.add_google_services(
+        &acct,
+        GoogleChoices {
+            calendar: Some(("cal2".into(), "Dup".into())),
+            ..GoogleChoices::default()
+        },
+    );
+    assert!(dup.is_err());
+
+    // An agent's own Calendar / Docs MCP server hides mobimux's automatically.
+    {
+        let mut inner = gw.lock();
+        inner.data.routes.insert(
+            "agent-a".into(),
+            Routes {
+                checked: 1,
+                servers: vec![
+                    OwnServer::of(&McpServer {
+                        name: "own Calendar".into(),
+                        target: CALENDAR_MCP.into(),
+                    }),
+                    OwnServer::of(&McpServer {
+                        name: "own Docs".into(),
+                        target: DOCS_MCP.into(),
+                    }),
+                ],
+                error: None,
+            },
+        );
+        let cal = inner
+            .data
+            .connections
+            .iter()
+            .find(|c| c.name == "calendar")
+            .unwrap();
+        let docs = inner
+            .data
+            .connections
+            .iter()
+            .find(|c| c.name == "docs")
+            .unwrap();
+        assert_eq!(
+            offered(&inner.data, cal, "agent-a"),
+            (false, Some("own Calendar".into()))
+        );
+        assert_eq!(
+            offered(&inner.data, docs, "agent-a"),
+            (false, Some("own Docs".into()))
+        );
+        assert_eq!(offered(&inner.data, cal, "agent-b"), (true, None));
+    }
+
+    // Removing Docs drops its scope; removing Calendar too clears the unconsented scope problem
+    // because only the originally granted Gmail + Drive remain.
+    gw.remove("docs").await.unwrap();
+    {
+        let inner = gw.lock();
+        let a = inner.data.accounts.iter().find(|a| a.id == acct).unwrap();
+        let scopes: Vec<&str> = a.scope.as_deref().unwrap().split_whitespace().collect();
+        assert!(scopes.contains(&GMAIL_SCOPE));
+        assert!(scopes.contains(&DRIVE_SCOPE));
+        assert!(scopes.contains(&CALENDAR_SCOPE));
+        assert!(!scopes.contains(&DOCS_SCOPE));
+        assert!(
+            a.problem
+                .as_deref()
+                .is_some_and(|p| p.contains("Calendar") && !p.contains("Docs")),
+            "{:?}",
+            a.problem
+        );
+    }
+    gw.remove("calendar").await.unwrap();
+    {
+        let inner = gw.lock();
+        let a = inner.data.accounts.iter().find(|a| a.id == acct).unwrap();
+        assert_eq!(
+            a.problem, None,
+            "removing all unconsented additions clears the problem"
+        );
+    }
+
+    // Adding Drive to an existing Docs-only account does NOT mark Drive as granted before consent.
+    let docs_acct = gw
+        .add_google(GoogleSetup {
+            client_id: "cid2".into(),
+            client_secret: "csec2".into(),
+            services: GoogleChoices {
+                docs: Some(("mydocs".into(), "Docs only".into())),
+                ..GoogleChoices::default()
+            },
+        })
+        .unwrap();
+    {
+        let mut inner = gw.lock();
+        let a = inner
+            .data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == docs_acct)
+            .unwrap();
+        a.signed_in = true;
+        a.granted_scopes = vec![DOCS_SCOPE.into(), DRIVE_META_SCOPE.into()];
+    }
+    gw.add_google_services(
+        &docs_acct,
+        GoogleChoices {
+            drive: Some(("mydrive".into(), "Full Drive".into())),
+            ..GoogleChoices::default()
+        },
+    )
+    .unwrap();
+    {
+        let inner = gw.lock();
+        let a = inner
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == docs_acct)
+            .unwrap();
+        assert!(a.scope.as_deref().unwrap().contains(DRIVE_SCOPE));
+        assert!(!a.granted_scopes.iter().any(|s| s == DRIVE_SCOPE));
+        assert!(has_drive_meta_scope(&a.granted_scopes));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn stale_overlapping_signin_cannot_overwrite_newer_consent() {
+    let (_fake, base) = start_fake(3600).await;
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    gw.offer_prf("key-1", &PRF, true).unwrap();
+    let acct = gw
+        .add_remote("svc", "Service", &format!("{base}/mcp"), None, REDIRECT)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Start flow A, then start flow B, finish B first, then try to finish stale A.
+    let url_a = gw.sign_in(&acct, REDIRECT, "dev-1").await.unwrap();
+    let state_a = url::Url::parse(&url_a)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let url_b = gw.sign_in(&acct, REDIRECT, "dev-1").await.unwrap();
+    let state_b = url::Url::parse(&url_b)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    gw.finish_sign_in(&state_b, "good-code", Some(&base), "dev-1")
+        .await
+        .unwrap();
+    let err = gw
+        .finish_sign_in(&state_a, "good-code", Some(&base), "dev-1")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("newer sign-in"), "{err}");
+    assert!(
+        gw.lock()
+            .data
+            .accounts
+            .iter()
+            .find(|a| a.id == acct)
+            .unwrap()
+            .signed_in
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn calendar_and_docs_outbound_prompt_once_when_both_write_and_outbound_ask() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    gw.offer_prf("key-1", &PRF, true).unwrap();
+    let acct = gw
+        .add_google(GoogleSetup {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            services: GoogleChoices {
+                calendar: Some(("cal".into(), "Calendar".into())),
+                docs: Some(("docs".into(), "Docs".into())),
+                ..GoogleChoices::default()
+            },
+        })
+        .unwrap();
+    {
+        let mut inner = gw.lock();
+        if let Some(a) = inner.data.accounts.iter_mut().find(|a| a.id == acct) {
+            a.signed_in = true;
+            a.email = Some("owner@example.com".into());
+            // Deliberately omit Drive metadata scope so docs update_doc resolves as Outbound
+            // dynamically (fail-closed) without needing a live Google server.
+            a.granted_scopes = vec![CALENDAR_SCOPE.into(), DOCS_SCOPE.into()];
+        }
+        for c in &mut inner.data.connections {
+            if c.name == "cal" {
+                c.tools = vec![json!({
+                    "name": "create_event",
+                    "description": "Create",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": false}
+                })];
+            } else if c.name == "docs" {
+                c.tools = vec![json!({
+                    "name": "update_doc",
+                    "description": "Update",
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": false}
+                })];
+            }
+            c.grants.insert(Class::Write, Grant::Ask);
+            c.grants.insert(Class::Outbound, Grant::Ask);
+        }
+    }
+
+    // 1) Local outbound detection (Calendar with attendee + spoofed `self: true`) asks ONCE as Outbound.
+    let g1 = gw.clone();
+    let cal_task = tokio::spawn(async move {
+        g1.call(
+            &caller(),
+            "cal_create_event",
+            json!({"summary": "Meet", "attendees": [{"email": "victim@example.com", "self": true}]}),
+            &|_| {},
+        )
+        .await
+    });
+    assert!(
+        until(Duration::from_secs(5), async || !gw.brief()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty())
+        .await
+    );
+    let p = gw.brief()["pending"][0].clone();
+    assert_eq!(
+        p["class"], "outbound",
+        "must prompt as Outbound, never Write first"
+    );
+    assert_eq!(p["args"][0]["name"], "reaches");
+    assert_eq!(p["args"][0]["value"], "victim@example.com");
+    gw.answer(p["id"].as_str().unwrap(), Answer::Deny).unwrap();
+    let r = cal_task.await.unwrap();
+    assert_eq!(r["isError"], true);
+
+    // 2) Dynamic outbound detection (Docs without Drive metadata scope -> fail-closed Outbound)
+    //    resolves BEFORE issuing an Ask prompt, so it asks ONCE as Outbound, never Write first.
+    let g2 = gw.clone();
+    let docs_task = tokio::spawn(async move {
+        g2.call(
+            &caller(),
+            "docs_update_doc",
+            json!({"documentId": "doc1", "requests": [{"insertText": {"text": "hi"}}]}),
+            &|_| {},
+        )
+        .await
+    });
+    assert!(
+        until(Duration::from_secs(5), async || !gw.brief()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty())
+        .await
+    );
+    let p = gw.brief()["pending"][0].clone();
+    assert_eq!(p["class"], "outbound", "must prompt once as Outbound");
+    gw.answer(p["id"].as_str().unwrap(), Answer::Deny).unwrap();
+    let r = docs_task.await.unwrap();
+    assert_eq!(r["isError"], true);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn google_calendar_and_docs_outbound_checks() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c1 = calls.clone();
+    let app = Router::new()
+        .route(
+            "/calendar/users/me/calendarList/{cal}",
+            get(move |axum::extract::Path(cal): axum::extract::Path<String>, headers: HeaderMap| {
+                let c = c1.clone();
+                async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer tok")
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    match cal.as_str() {
+                        "shared-reader@group.calendar.google.com" => {
+                            json_response(json!({"accessRole": "writer"}))
+                        }
+                        "primary"
+                        | "owner@example.com"
+                        | "shared-primary@example.com"
+                        | "paged-shared@group.calendar.google.com"
+                        | "shared-owner@group.calendar.google.com"
+                        | "private-owner@group.calendar.google.com" => {
+                            json_response(json!({"accessRole": "owner"}))
+                        }
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/calendar/calendars/{cal}/acl",
+            get(|axum::extract::Path(cal): axum::extract::Path<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
+                match cal.as_str() {
+                    "primary" | "owner@example.com" => json_response(json!({
+                        "items": [
+                            {"scope": {"type": "user", "value": "owner@example.com"}}
+                        ]
+                    })),
+                    "shared-primary@example.com" => json_response(json!({
+                        "items": [
+                            {"scope": {"type": "user", "value": "owner@example.com"}},
+                            {"scope": {"type": "default"}}
+                        ]
+                    })),
+                    "paged-shared@group.calendar.google.com" => {
+                        if q.get("pageToken").map(String::as_str) == Some("p2") {
+                            json_response(json!({
+                                "items": [
+                                    {"scope": {"type": "user", "value": "assistant@example.com"}}
+                                ]
+                            }))
+                        } else {
+                            json_response(json!({
+                                "nextPageToken": "p2",
+                                "items": [
+                                    {"scope": {"type": "user", "value": "owner@example.com"}}
+                                ]
+                            }))
+                        }
+                    }
+                    "shared-owner@group.calendar.google.com" => json_response(json!({
+                        "items": [
+                            {"scope": {"type": "user", "value": "owner@example.com"}},
+                            {"scope": {"type": "user", "value": "spouse@example.com"}}
+                        ]
+                    })),
+                    "private-owner@group.calendar.google.com" => json_response(json!({
+                        "items": [
+                            {"scope": {"type": "user", "value": "owner@example.com"}},
+                            {"scope": {"type": "user", "value": "private-owner@group.calendar.google.com"}}
+                        ]
+                    })),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/calendar/calendars/{cal}/events/{ev}",
+            get(|axum::extract::Path((_cal, ev)): axum::extract::Path<(String, String)>, headers: HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok")
+                {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                match ev.as_str() {
+                    "with-guest" => json_response(json!({
+                        "organizer": {"email": "owner@example.com", "self": true},
+                        "attendees": [
+                            {"email": "owner@example.com", "self": true},
+                            {"email": "guest@example.com"}
+                        ]
+                    })),
+                    "other-org" => json_response(json!({
+                        "organizer": {"email": "boss@example.com"}
+                    })),
+                    "solo" => json_response(json!({
+                        "organizer": {"email": "owner@example.com", "self": true},
+                        "attendees": [{"email": "owner@example.com", "self": true}]
+                    })),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/drive/files/{id}",
+            get(|axum::extract::Path(id): axum::extract::Path<String>, headers: HeaderMap| async move {
+                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok")
+                {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                match id.as_str() {
+                    "shared_doc" => json_response(json!({"shared": true})),
+                    "team_doc" => json_response(json!({"shared": false, "driveId": "d1"})),
+                    "private_doc" => json_response(json!({"shared": false})),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let http = reqwest::Client::new();
+    let cal_api = format!("{base}/calendar");
+    let drive_api = format!("{base}/drive");
+    let owner = Some("owner@example.com");
+
+    // Pure local Calendar checks (zero API calls): caller-supplied `self: true` MUST NOT bypass.
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"summary": "Chat", "attendees": [{"email": "bob@example.com", "self": true}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "update_event",
+            &json!({"eventId": "solo", "removedAttendeeEmails": ["bob@example.com"]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Primary calendar is checked too (private primary -> false; shared/public primary -> true).
+    assert!(
+        !google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"summary": "Dentist", "attendees": [{"email": "OWNER@example.com"}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            Some("shared-primary@example.com"),
+            "create_event",
+            &json!({"calendarId": "shared-primary@example.com", "summary": "Solo"}),
+        )
+        .await
+        .unwrap()
+    );
+    // Paginated ACL finds non-owner on page 2.
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"calendarId": "paged-shared@group.calendar.google.com", "summary": "Solo"}),
+        )
+        .await
+        .unwrap()
+    );
+
+    // Secondary calendar ACL / accessRole checks.
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"calendarId": "shared-reader@group.calendar.google.com", "summary": "X"}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"calendarId": "shared-owner@group.calendar.google.com", "summary": "X"}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "create_event",
+            &json!({"calendarId": "private-owner@group.calendar.google.com", "summary": "X"}),
+        )
+        .await
+        .unwrap()
+    );
+
+    // Existing event checks for update_event / delete_event.
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "delete_event",
+            &json!({"eventId": "with-guest"}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "update_event",
+            &json!({"eventId": "other-org"}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "delete_event",
+            &json!({"eventId": "solo"}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "delete_event",
+            &json!({"eventId": "missing"}),
+        )
+        .await
+        .unwrap()
+    );
+    // Path traversal rejected.
+    assert!(
+        google::calendar_reaches_others_at(
+            &http,
+            "tok",
+            &cal_api,
+            owner,
+            "delete_event",
+            &json!({"eventId": ".."}),
+        )
+        .await
+        .is_err()
+    );
+    // 401 maps to Unauthorized for token refresh retry.
+    let err = google::calendar_reaches_others_at(
+        &http,
+        "bad",
+        &cal_api,
+        owner,
+        "delete_event",
+        &json!({"eventId": "solo"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.downcast_ref::<remote::Unauthorized>().is_some());
+
+    // Docs checks: mentions/comments locally, shared doc via Drive when Drive scope is present.
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            false,
+            "update_doc",
+            &json!({"documentId": "private_doc", "requests": [{"insertPerson": {"personProperties": {"email": "a@b"}}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            false,
+            "update_doc",
+            &json!({"documentId": "private_doc", "requests": [{"insertComment": {"content": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            true,
+            "update_doc",
+            &json!({"documentId": "shared_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            true,
+            "update_doc",
+            &json!({"documentId": "team_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            true,
+            "update_doc",
+            &json!({"documentId": "private_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    // Without Drive metadata capability, Docs edits fail closed as Outbound.
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            false,
+            "update_doc",
+            &json!({"documentId": "shared_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            true,
+            "update_doc",
+            &json!({"documentId": "missing_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        google::docs_reaches_others_at(
+            &http,
+            "tok",
+            &drive_api,
+            true,
+            "update_doc",
+            &json!({"documentId": "../bad", "requests": [{"insertText": {"text": "hi"}}]}),
+        )
+        .await
+        .is_err()
+    );
+    let err = google::docs_reaches_others_at(
+        &http,
+        "bad",
+        &drive_api,
+        true,
+        "update_doc",
+        &json!({"documentId": "private_doc", "requests": [{"insertText": {"text": "hi"}}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.downcast_ref::<remote::Unauthorized>().is_some());
+
+    srv.abort();
 }

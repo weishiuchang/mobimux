@@ -13,7 +13,7 @@ import type { GatewayAnswer, GatewayBrief, GatewayPending, GatewayState, ServerM
 export const CLASSES: { id: ToolClass; name: string; hint: string }[] = [
   { id: "read", name: "Read", hint: "Search, read and list." },
   { id: "write", name: "Write", hint: "Change, file, label, draft, trash." },
-  { id: "outbound", name: "Send to others", hint: "Mail sent and files shared under your name." },
+  { id: "outbound", name: "Send to others", hint: "Mail, invites and shared files or docs." },
 ];
 export const className = (c: ToolClass) => CLASSES.find((x) => x.id === c)?.name ?? c;
 
@@ -51,14 +51,15 @@ export async function askState(req: object, ms?: number): Promise<GatewayState> 
   return r;
 }
 
-/** Opens (or makes) the connections' vault with this device's passkey. */
-export async function unlockConnections(): Promise<void> {
+/** Opens (or makes) the connections' vault with this device's passkey, returning the new state. */
+export async function unlockConnections(): Promise<GatewayState> {
   const r = await ask({ op: "vault_start" });
   if (r.t !== "gateway_vault_options") throw new Error("mobimux answered out of turn.");
   const { credential, prf } = await getPasskey(r.options, r.prf);
   if (!prf) throw new Error("This passkey cannot lock connections: it gives no WebAuthn PRF secret. Use a device whose passkey can, or set this device up again for a new passkey.");
-  await ask({ op: "vault_finish", step: r.step, credential, prf });
+  const next = await askState({ op: "vault_finish", step: r.step, credential, prf });
   toast("Connections unlocked");
+  return next;
 }
 
 /** Goes to an authorization server's sign-in page; it sends the browser back to the callback. */
