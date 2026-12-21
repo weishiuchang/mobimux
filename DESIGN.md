@@ -1484,11 +1484,13 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
 In order: how soon the phone shows something, then CPU, memory and disk on the server.
 
 - **What the phone downloads**: the terminal emulator (xterm.js, most of the code) is its own
-  chunk, imported when a terminal view first opens, and so is the Connections page (about 4 KB
-  compressed); scripts and styles go compressed. Opening a
-  chat fetches about 85 KB (the scripts are 565 KB uncompressed); the terminal adds about 72 KB
-  once. The service
-  worker keeps them, so later opens fetch nothing but the page.
+  chunk, imported when a terminal view first opens, and so are the Connections page (about 4 KB
+  compressed) and the LaTeX math renderer (`temml` plus `math.css`, about 51 KB Brotli together,
+  imported on the first message containing math); scripts and styles go compressed. Opening a chat
+  without math fetches about 176 KB Brotli (index script and stylesheet; 540 KB and 90 KB
+  uncompressed); the terminal adds about 72 KB once. The service worker keeps them (matching both
+  `assets/…` and relative `./<chunk>.js`/`.css` dynamic imports during cache pruning), so later
+  opens fetch nothing but the page.
 - **Opening a chat**: the transcript is parsed whole before the first page of 150 events goes out.
   A 54 MB Claude Code transcript (3,769 events) parses in about 0.2 s in a release build; the
   page gets about 130 KB.
@@ -1777,8 +1779,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   The explanations are a `<details>`.
 - **Jumps** (`chat.ts`): `showJumps`, on every scroll and page change, shows ⇈ unless the first page
   is loaded and the view is at its top, ↑ while earlier pages exist or the first prompt bubble on
-  the page is above the view (one element checked, not every prompt), and ↓ unless at the bottom,
-  and • while `bubbleAtTop` finds a bubble's wrapper (its timestamp included) or printout: the
+  the page is above the view (one element checked, not every prompt), ↓ unless at the bottom, and
+  • while scrolled up and `bubbleAtTop` finds a bubble's wrapper (its timestamp included) or
+  printout: the
   message the top is in, the one at the landing line (`LAND_GAP + 4`, so it stays after a jump),
   or, when the view is above a message, the one below the top (probed at mid-height, then the
   first message). It probes at the left, for replies, and right of centre, clear of the up jumps,
@@ -1819,7 +1822,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   the bottom. A touch or wheel on the scroller, or any scroll to the bottom, lets it go. Each scroll
   outside a glide records `pinned` (`atBottom()`); a `ResizeObserver` on the scroller and its
   children (`sizes`) then puts a `pinned` view back at the bottom, or a `parked` reply back at the
-  top, whenever something changes size, unless a glide or a `seek` is under way. With no prompt
+  top, and refreshes `showJumps` whenever something changes size, unless a glide or a `seek` is
+  under way. With no prompt
   above, it sets `seek` and asks for the page before, and `prepend` carries on the jump once it
   arrives; ⇈ asks for pages until the first, then scrolls to 0. A new `reset` drops the jump.
 - **Reopening a chat** (`chat.ts`): a module-level `chatSpots` map, keyed by pane and subagent,
@@ -2046,12 +2050,30 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   accepts HTML keeps the formatting.
 - **Install**: `beforeinstallprompt` is caught at start and kept for the drawer's entry, which is
   left out under `display-mode: standalone`.
-- **Markdown**: `markdown-it` with HTML off and `linkify`, output sanitized by `DOMPurify`; inline
+- **Markdown**: `markdown-it` with HTML off, `linkify`, and a built-in linear-time LaTeX math
+  plugin (`math.ts`), output sanitized by `DOMPurify`; inline
   code that is exactly one http(s) address (checked with `URL`) is wrapped in a link, since linkify
-  skips code; links open in a new tab with `noopener`. Agent output is untrusted. Tables and code
-  blocks go into zoom boxes. Sharing a reply renders it again without those zoom boxes and with
-  images as their alt text, since a shared copy cannot reach mobimux's files or load what the
-  page's policy blocks.
+  skips code; links open in a new tab with `noopener`. Agent output is untrusted. Inline (`$…$`,
+  `\(...\)`) and display (`$$…$$`, `\[...\]`) math lazy-loads `temml` (MIT, native MathML with no
+  bundled font files; third-party notices preserved in `temml-*.js` and `THIRD-PARTY-LICENSES.txt`)
+  and `math.css` (Temml's local-font runtime rules without font downloads, injected once and reused
+  in standalone exported HTML). Rendering sets `trust: false`, `throwOnError: true`, `annotate:
+  false`, `maxExpand: 200`, `maxSize: [20, 20]`, a 4,000-character per-formula cap, and an AST
+  weight guard over Temml's parse tree that rejects exponential repeated-body builders (`\cancelto`,
+  `\llap`/`\mathllap`) before MathML construction; strict single-`$` boundaries skip currency, shell
+  variables, identifiers, code spans, and multi-line spans, and invalid or untrusted formulas fall
+  back to literal text. Pending math hydrates in place once `temml` loads (every hydrated fragment
+  is sanitized by `DOMPurify`, failed parse-error blocks dispose their `Zoomer` before unwrapping,
+  connected roots survive transient load failures and hydrate on a later retry, hands-free narration
+  captures the exact reply elements and reset generation while waiting, and sharing awaits math
+  loading only when a shared reply still has pending placeholders). File linking (`files.ts`) skips
+  `<math>` and `.math-pending` so expressions like `$a/b$` are never queried or linked as files.
+  Tables, code blocks and standalone display equations (`.math-block`) go into zoom boxes, while
+  inline display equations (`.math-display`) scroll sideways; `speakable()` names both display
+  equation forms rather than reading them as code blocks. Sharing a reply renders it again without
+  those zoom boxes and with images as their alt text, since a shared copy cannot reach mobimux's
+  files or load what the page's policy blocks, and standalone exported HTML includes the loaded
+  MathML CSS when math is present.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
 - **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
   xterm's helper textarea also gets `autocomplete=off`, `writingsuggestions=false` and Grammarly's
@@ -2304,7 +2326,8 @@ web/                 frontend (Vite)
                      config per session, shared by every editor), sessionpanes.ts (primary and
                      nested panes of one session, with sessionpanes.test.ts), projectfolder.ts (the
                      project-folder input and shared explanation), textsearch.ts
-                     (shared client-side term matching), markdown.ts, diff.ts, dom.ts, types.ts,
+                     (shared client-side term matching), markdown.ts, math.ts (LaTeX math parsing and
+                     lazy Temml MathML rendering, with math.test.ts and math.css), diff.ts, dom.ts, types.ts,
                      style.css, theme-lcars.css, theme-8bit.css
 ```
 

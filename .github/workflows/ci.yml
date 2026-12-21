@@ -204,7 +204,7 @@ jobs:
       run: |
         name=mobimux-linux-${{ matrix.arch }}
         mkdir -p "dist/$name"
-        cp -R "target/$TARGET/release/mobimux" LICENSE README.md "dist/$name/"
+        cp -R "target/$TARGET/release/mobimux" LICENSE THIRD-PARTY-LICENSES.txt README.md "dist/$name/"
         cp -R src/agents/pi/extension "dist/$name/pi-extension"
         tar -C dist -czf "dist/$name.tar.gz" "$name"
 
@@ -279,7 +279,7 @@ jobs:
       run: |
         name=mobimux-macos-${{ matrix.arch }}
         mkdir -p "dist/$name"
-        cp -R "target/$TARGET/release/mobimux" LICENSE README.md "dist/$name/"
+        cp -R "target/$TARGET/release/mobimux" LICENSE THIRD-PARTY-LICENSES.txt README.md "dist/$name/"
         cp -R src/agents/pi/extension "dist/$name/pi-extension"
         tar -C dist -czf "dist/$name.tar.gz" "$name"
 

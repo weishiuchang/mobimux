@@ -77,7 +77,11 @@ async function takeShare(req: Request): Promise<Response> {
 // update. After a page loads from the server, keep only what it and its scripts name.
 async function prune(page: Response) {
   if (!page.ok) return;
-  const named = (text: string) => (text.match(/assets\/[\w.-]+/g) || []).map((p) => `/${p}`);
+  const named = (text: string) => [
+    ...(text.match(/assets\/[\w.-]+/g) || []).map((p) => `/${p}`),
+    // Vite emits dynamic chunk imports inside `/assets/*.js` as relative `./name-hash.js`.
+    ...(text.match(/\.\/[\w-]+\.(?:js|css)/g) || []).map((p) => `/assets/${p.slice(2)}`),
+  ];
   const keep = new Set(named(await page.text()));
   for (const path of [...keep].filter((p) => p.endsWith(".js"))) {
     const script = (await caches.match(path)) || (await fetch(path));

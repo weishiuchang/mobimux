@@ -26,7 +26,7 @@ import { pathCompletion } from "./pathcomplete";
 import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen } from "./speech";
 import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
-import { renderMarkdown, renderSharedMarkdown } from "./markdown";
+import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown, whenMathReady } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
 import { ThinkingState } from "./thinking";
@@ -340,13 +340,23 @@ function sharedPart(label: string, body: HTMLElement): HTMLElement {
 /** The text of a rendered element as the page lays it out: what a text-only share target gets.
  * The element is laid out off screen, then left detached for the caller to use. */
 function laidOutText(el: HTMLElement): string {
+  // Chromium inserts line breaks around MathML layout boxes in `innerText`; flatten inline `<math>`
+  // on a scratch copy so plain-text shares stay on one line while the real HTML keeps `<math>`.
+  const target = el.querySelector("math") ? (el.cloneNode(true) as HTMLElement) : el;
+  if (target !== el) {
+    for (const m of target.querySelectorAll("math")) {
+      const flat = (m.textContent ?? "").replace(/\s+/g, " ").trim();
+      const block = m.getAttribute("display") === "block" || m.classList.contains("tml-display");
+      m.replaceWith(block ? `\n${flat}\n` : flat);
+    }
+  }
   const host = h(
     "div",
     { style: "position:fixed;left:-10000px;top:0;width:800px;opacity:0;pointer-events:none;", "aria-hidden": "true" },
-    el,
+    target,
   );
   document.body.append(host);
-  const text = el.innerText;
+  const text = target.innerText;
   host.remove();
   return text.trim();
 }
@@ -368,7 +378,8 @@ function sharedReply(agent: string, prompt: string, replies: Reply[]): RenderedS
     html.push(sharedPart(agent, body).outerHTML);
     text.push(`${agent}:\n${words}`);
   }
-  return { html: html.join("\n"), text: text.join("\n\n") };
+  const outHtml = html.join("\n");
+  return { html: outHtml, text: text.join("\n\n"), css: outHtml.includes("<math") ? mathExportCss() : undefined };
 }
 
 /** The user's answers as Markdown: each question quoted, then its answer and note (as the
@@ -806,6 +817,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (glide || seek || fontPinch) return;
     if (parked?.isConnected) scroller.scrollTop += below(parked) - LAND_GAP;
     else if (pinned) scroller.scrollTop = scroller.scrollHeight;
+    showJumps();
   });
   for (const el of [scroller, ...scroller.children]) sizes.observe(el);
 
@@ -857,10 +869,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   let seek: "prompt" | "start" | null = null;
   /** The top of `el` below the top of the conversation's view, in pixels. */
   const below = (el: Element) => el.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-  /** Shows the jumps that lead somewhere: up while there is more above, and to a prompt while one
-   * is above the screen (the first prompt on the page tells) or earlier pages may hold one.
-   * While scrolling, the visibility stays as it was so buttons don't blink at the thresholds;
-   * the scroll listener applies it once scrolling settles. */
+  /** Shows the jumps that lead somewhere: up while there is more above, to a prompt while one
+   * is above the screen (the first prompt on the page tells) or earlier pages may hold one, and
+   * the bottom-right jumps (• and ↓) only while scrolled up. While scrolling, the visibility stays
+   * as it was so buttons don't blink at the thresholds; the scroll listener applies it once
+   * scrolling settles. */
   function showJumps() {
     const at = atBottom();
     if (at) hasNew = false;
@@ -871,7 +884,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     toStart.hidden = top;
     toPrompt.hidden = !(first > 0 || (firstPrompt && below(firstPrompt) < -4));
     toBottom.hidden = at;
-    toBubble.hidden = !bubbleAtTop();
+    toBubble.hidden = at || !bubbleAtTop();
   }
 
   /** The message to go to the start of: the one the top of the screen is in, the one at the top
@@ -1333,7 +1346,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const t = turnOf.get(r.el.closest(".turn") ?? r.el);
     const agent = agentName();
     const prompt = t?.prompt ?? "";
-    const one = () => void shareRendered("A reply from mobimux", sharedReply(agent, prompt, [r]), "reply.html");
+    const sendShare = (title: string, items: Reply[], fileName: string) => {
+      // Keep the common path synchronous so mobile browsers preserve user activation for Web Share;
+      // only await when Temml or its MathML stylesheet is not yet loaded for a shared reply.
+      const needsMath = items.some((x) => x.el.querySelector(".math-pending, math"));
+      if (needsMath && (!hasLoadedMath() || !mathExportCss())) {
+        void ensureMathLoaded().then(() => shareRendered(title, sharedReply(agent, prompt, items), fileName));
+        return;
+      }
+      void shareRendered(title, sharedReply(agent, prompt, items), fileName);
+    };
+    const one = () => sendShare("A reply from mobimux", [r], "reply.html");
     const turnEl = r.el.closest(".turn");
     const before = [...replies.values()].filter((x) => x.index <= r.index && x.el.closest(".turn") === turnEl).sort((x, y) => x.index - y.index);
     if (before.length < 2) {
@@ -1342,7 +1365,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     menuSheet("Share", [
       { label: "This reply and its prompt", run: one },
-      { label: `The turn up to here (${before.length} replies)`, run: () => void shareRendered("A turn from mobimux", sharedReply(agent, prompt, before), "turn.html") },
+      { label: `The turn up to here (${before.length} replies)`, run: () => sendShare("A turn from mobimux", before, "turn.html") },
     ]);
   }
 
@@ -1682,6 +1705,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   const tail = new Renderer(list);
 
+  /** Serializes hands-free reply narration if a first math chunk is still hydrating. */
+  let pendingHands: Promise<void> | null = null;
+  let resetGen = 0;
   /** The index the next appended event will have. */
   let next = 0;
   /** What the user said in the conversation by index, to tell a delivered prompt when it is there:
@@ -1705,6 +1731,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const wasOpen = openMode !== null;
     const keep = wasOpen && !following() ? capturePosition() : null;
     pendingRestore = null;
+    resetGen++;
     thinking.onReset(events);
     list.replaceChildren();
     cards.clear();
@@ -1799,12 +1826,35 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         else if (ev.k === "result") hands.onToolResult(ev.id);
       }
       if (hands.on) {
+        const gen = resetGen;
+        const captured: Array<{ index: number; md: HTMLElement }> = [];
+        const waits: Promise<void>[] = [];
         events.forEach((ev, i) => {
           if (ev.k !== "assistant") return;
           const r = replies.get(base + i);
           const md = r?.el.querySelector<HTMLElement>(".md");
-          if (r && md) hands.onReply(r.index, speakable(md));
+          if (!r || !md) return;
+          captured.push({ index: r.index, md });
+          const wait = whenMathReady(md);
+          if (wait) waits.push(wait);
         });
+        const speakReplies = () => {
+          if (!hands.on || gen !== resetGen) return;
+          for (const item of captured) {
+            if (item.md.isConnected) hands.onReply(item.index, speakable(item.md));
+          }
+        };
+        if (waits.length || pendingHands) {
+          const prev = pendingHands;
+          const run = Promise.all([prev, ...waits])
+            .then(speakReplies)
+            .finally(() => {
+              if (pendingHands === run) pendingHands = null;
+            });
+          pendingHands = run;
+        } else {
+          speakReplies();
+        }
       }
     }
   }

@@ -30,8 +30,14 @@ export function setVoiceRate(rate: number) {
 /** What of a rendered reply is worth hearing: its text, with code blocks and pictures named. */
 export function speakable(rendered: HTMLElement): string {
   const copy = rendered.cloneNode(true) as HTMLElement;
-  for (const el of copy.querySelectorAll(".zwrap, pre")) {
-    el.replaceWith(el.querySelector("table") ? " (look at the table on screen) " : " (look at the code block on screen) ");
+  for (const el of copy.querySelectorAll(".zwrap, pre, .math-display")) {
+    el.replaceWith(
+      el.querySelector("table")
+        ? " (look at the table on screen) "
+        : el.classList.contains("math-display") || el.querySelector(".math-block")
+          ? " (look at the formula on screen) "
+          : " (look at the code block on screen) ",
+    );
   }
   for (const el of copy.querySelectorAll("img")) el.replaceWith(" (a picture) ");
   for (const el of copy.querySelectorAll("p, li, h1, h2, h3, h4, tr, blockquote")) el.append(". ");

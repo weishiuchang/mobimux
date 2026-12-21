@@ -854,7 +854,11 @@ and ⌨ to the terminal (for agents in tmux).
 ### What it shows
 
 - **Bubbles**: the user's prompts on one side, the agent's answers on the other, formatted as
-  Markdown (headings, lists, links, quotes, inline code, code blocks, tables). Each bubble has its
+  Markdown (headings, lists, links, quotes, inline code, code blocks, tables, and LaTeX math).
+  Inline math (`$…$` and `\(...\)`) and display equations (`$$…$$` and `\[...\]`) render as formatted
+  math—including inside tables, blockquotes, lists, and Markdown file previews—while code spans,
+  code blocks, web addresses, currency amounts, shell variables, and unclosed, oversized, overly
+  complex, or invalid formulas stay literal text. Each bubble has its
   date and time above it (top left for replies, top right for user prompts, with short user bubbles
   fitted to their text), like `2026 Dec 11, 23:55` in the reader's local time:
   the transcript's time for a recorded prompt, answer or reply, the time it was queued or sent for
@@ -932,11 +936,12 @@ and ⌨ to the terminal (for agents in tmux).
     pulses meanwhile).
   - **↑** (top right, under ⇈): the user's nearest prompt (or command whose printout shows) above
     the screen; each further press goes to the one before, loading earlier parts as needed.
-  - **•** (bottom right, above ↓): the start of the message (a prompt, a reply or a printout) at
-    or below the top of the screen. When the view is above a message, it goes to that message's
-    start. It puts the message's date and time, when it has one, at the top of the screen, for
-    reading a long one from the beginning, and stays available there. Every press brings it back
-    to 60% before it fades again.
+  - **•** (bottom right, above ↓, while scrolled up): the start of the message (a prompt, a reply
+    or a printout) at or below the top of the screen. When the view is above a message, it goes to
+    that message's start. It puts the message's date and time, when it has one, at the top of the
+    screen, for reading a long one from the beginning, and stays available there while still
+    scrolled up; at the bottom it hides with ↓. Every press brings it back to 60% before it fades
+    again.
   - **↓** (bottom right, while scrolled up): the latest message. While new content has arrived
     below, it is filled with the accent colour and pulses once a second between half and a tenth
     opacity (0.6 to 0.8 in the dark, contrast and LCARS themes) until the view is at the bottom
@@ -1024,8 +1029,8 @@ and ⌨ to the terminal (for agents in tmux).
 Content wider than the screen never squeezes or breaks the layout, and is never shrunk to
 unreadable size by default.
 
-- Tables, code blocks, tool input and output, diffs, and screens sit in their own box at full text
-  size. A thin coloured bar at the box's edge shows there is more to the side; it covers no text.
+- Tables, code blocks, standalone display equations, tool input and output, diffs, and screens sit in their own box at full text
+  size (inline display equations inside a paragraph scroll sideways when wide). A thin coloured bar at the box's edge shows there is more to the side; it covers no text.
 - **One finger dragged sideways pans the box**; dragged up or down it keeps scrolling the
   conversation.
 - **Two fingers inside a box pinch to zoom it and pan around it**, keeping the content between the
@@ -1049,7 +1054,7 @@ unreadable size by default.
 - Under every reply, a footer shows the asides about it (each with its question and whether it is
   thinking, has a reply the user has not seen, or was read) and its **actions** as icons:
   **Aside** (two speech bubbles), **Read aloud** (a speaker), and **Share** (the usual share mark).
-- **Read aloud** reads the reply aloud, naming code blocks, tables and pictures rather than reading
+- **Read aloud** reads the reply aloud, naming code blocks, tables, display equations and pictures rather than reading
   them out; tapping it again (a stop square while reading) stops. When the optional local voice
   service (`--voice-url`) is ready and the phone is connected, Read aloud streams speech through
   the selected local voice (falling back automatically to the phone's own browser voice if the

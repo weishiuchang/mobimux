@@ -3,13 +3,60 @@
 
 import DOMPurify from "dompurify";
 import MarkdownIt from "markdown-it";
-import { zoomBox } from "./zoom";
+import { hasLoadedMath, hydrateMath, loadMath, mathPlugin } from "./math";
+import { disposeZoomBox, zoomBox } from "./zoom";
 
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
+md.use(mathPlugin);
+
+const pendingMath = new WeakMap<HTMLElement, Promise<void>>();
+const sanitize = (html: string) => DOMPurify.sanitize(html);
+
+let mathStyleText = "";
+let mathStylePromise: Promise<void> | null = null;
+
+/** Loads Temml's local-font MathML CSS lazily once and injects a single `<style>` sheet. */
+function loadMathStyle(): Promise<void> {
+  if (mathStyleText) return Promise.resolve();
+  if (mathStylePromise) return mathStylePromise;
+  mathStylePromise = import("./math.css?raw")
+    .then((mod) => {
+      mathStyleText = mod.default;
+      if (typeof document !== "undefined" && !document.getElementById("mobimux-math-css")) {
+        const style = document.createElement("style");
+        style.id = "mobimux-math-css";
+        style.textContent = mathStyleText;
+        document.head.append(style);
+      }
+    })
+    .catch(() => {
+      mathStylePromise = null;
+    });
+  return mathStylePromise;
+}
+
+/** Ensures both Temml and its MathML styles are loaded (used before sharing a reply that still has
+ * pending math placeholders). */
+export async function ensureMathLoaded(): Promise<boolean> {
+  const [engine] = await Promise.all([loadMath(), loadMathStyle()]);
+  return engine !== null;
+}
+
+/** Loaded MathML runtime CSS for standalone exported HTML, empty when no math was rendered. */
+export function mathExportCss(): string {
+  return mathStyleText;
+}
+
+export { hasLoadedMath };
+
+/** Resolves once lazy-loaded math inside `el` has hydrated, or null when already ready. */
+export function whenMathReady(el: HTMLElement): Promise<void> | null {
+  return pendingMath.get(el) ?? null;
+}
 
 /** The sanitized rendered Markdown, with the chat's links and images, in `div`. */
 function renderBody(div: HTMLElement, text: string) {
-  div.innerHTML = DOMPurify.sanitize(md.render(text));
+  div.innerHTML = sanitize(md.render(text));
   // A web address written as code (`https://…`) is still a link: agents often write them so.
   for (const code of div.querySelectorAll("code")) {
     if (code.closest("pre, a")) continue;
@@ -36,18 +83,35 @@ function renderBody(div: HTMLElement, text: string) {
       img.replaceWith(img.alt);
     }
   }
+  if (!hasLoadedMath() && div.querySelector(".math-pending")) {
+    const done = Promise.all([hydrateMath(div, sanitize, disposeZoomBox), loadMathStyle()])
+      .then(() => {})
+      .finally(() => {
+        if (pendingMath.get(div) === done) pendingMath.delete(div);
+      });
+    pendingMath.set(div, done);
+  } else if (hasLoadedMath() && !mathStyleText && div.querySelector("math")) {
+    void loadMathStyle();
+  }
 }
 
 export function renderMarkdown(text: string, scroller: () => HTMLElement | null): HTMLElement {
   const div = document.createElement("div");
   div.className = "md";
   renderBody(div, text);
-  for (const el of div.querySelectorAll<HTMLElement>("table, pre")) {
+  for (const el of div.querySelectorAll<HTMLElement>("table, pre, .math-block")) {
     const parent = el.parentNode;
     if (!parent) continue;
     const marker = document.createComment("");
     parent.replaceChild(marker, el);
-    parent.replaceChild(zoomBox(el, scroller), marker);
+    parent.replaceChild(
+      zoomBox(el, scroller, (copy) => {
+        if (copy.classList.contains("math-pending") || copy.querySelector(".math-pending")) {
+          void Promise.all([hydrateMath(copy, sanitize), loadMathStyle()]);
+        }
+      }),
+      marker,
+    );
   }
   return div;
 }

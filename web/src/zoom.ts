@@ -368,8 +368,20 @@ export class Zoomer {
   }
 }
 
+const zoomDisposers = new WeakMap<HTMLElement, () => void>();
+
+/** Disconnects the `Zoomer` attached to a `zoomBox` before removing it from the DOM. */
+export function disposeZoomBox(wrap: HTMLElement) {
+  zoomDisposers.get(wrap)?.();
+  zoomDisposers.delete(wrap);
+}
+
 /** Puts wide content in a zoomable box with an expand button, for the chat. */
-export function zoomBox(content: HTMLElement, scroller: () => HTMLElement | null): HTMLElement {
+export function zoomBox(
+  content: HTMLElement,
+  scroller: () => HTMLElement | null,
+  onFullscreen?: (copy: HTMLElement) => void,
+): HTMLElement {
   const box = document.createElement("div");
   box.className = "zbox";
   const expand = document.createElement("button");
@@ -378,13 +390,13 @@ export function zoomBox(content: HTMLElement, scroller: () => HTMLElement | null
   expand.textContent = "⤢";
   expand.addEventListener("click", (e) => {
     e.stopPropagation();
-    openFullscreen(content);
+    openFullscreen(content, onFullscreen);
   });
   box.append(content);
   const wrap = document.createElement("div");
   wrap.className = "zwrap";
   wrap.append(box, expand);
-  new Zoomer(box, content, {
+  const z = new Zoomer(box, content, {
     autoHeight: true,
     oneFingerPan: false,
     readableScale: 1,
@@ -393,14 +405,16 @@ export function zoomBox(content: HTMLElement, scroller: () => HTMLElement | null
       if (s) s.scrollTop += dy;
     },
   });
+  zoomDisposers.set(wrap, () => z.dispose());
   return wrap;
 }
 
 /** Shows a copy of `content` full screen, where one finger pans and two fingers zoom. */
-function openFullscreen(content: HTMLElement) {
+function openFullscreen(content: HTMLElement, onOpen?: (copy: HTMLElement) => void) {
   const copy = content.cloneNode(true) as HTMLElement;
   copy.style.transform = "";
   showFullscreen(copy, { zoom: true, readableScale: 1 });
+  onOpen?.(copy);
 }
 
 interface FullscreenOptions {

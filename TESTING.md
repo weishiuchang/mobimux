@@ -475,11 +475,13 @@ the old one.
 ## Chat
 
 - Jumps, with four prompts in a stand-in's chat: at the bottom, ⇈ and ↑ show at the top right, ⇈
-  first; 70 ms after ↑ the view is part way, and there 600 ms later; each ↑ (taking the tap over a
+  first, while ↓ and • stay hidden (including when the whole chat fits on screen); 70 ms after ↑
+  the view is part way, and there 600 ms later; each ↑ (taking the tap over a
   table's ⤢ under it) puts the next earlier prompt 8 px under the view's top; ⇈ reaches scroll position 0 and
-  hides. With the top of the screen inside a reply, and then inside a prompt, • shows above ↓ and
-  puts that message's wrapper (its timestamp, when it has one) 8 px under the view's top, and
-  stays visible there; scrolling down keeps it, and scrolling above the message keeps it and
+  hides. While scrolled up, with the top of the screen inside a reply, and then inside a prompt, •
+  shows above ↓ and puts that message's wrapper (its timestamp, when it has one) 8 px under the
+  view's top, and stays visible there while still scrolled up; scrolling down keeps it until the
+  view reaches the bottom (where both ↓ and • hide), and scrolling above the message keeps it and
   goes to that message's start. Tapping • again at the same start brings it back to .6 before
   the fade. The jumps show at opacity .6 at a
   scroll and hold there through continuous scrolling, without blinking as scroll events repeat;
@@ -567,9 +569,19 @@ the old one.
   file; picking an agent opens its chat with the text in the composer and the file attached.
 
 - Chat mode for each supported agent, from transcript and from screen: long conversations, wide
-  tables (Markdown and box-drawn), long code, diffs, images, thinking, tool calls that fail, a
+  tables (Markdown and box-drawn), long code, LaTeX math (inline `$…$` and `\(...\)`, standalone
+  `$$…$$` and `\[...\]` in zoom boxes, inline display equations, cancellation/accents/overline/
+  equation numbering, tables/lists/blockquotes, Markdown file previews, sharing as rendered
+  text/HTML including during initial chunk load, and read-aloud), diffs, images, thinking, tool
+  calls that fail, a
   subagent, a question, a permission prompt, a prompt sent while the agent is working, and a prompt
-  sent while offline.
+  sent while offline. Unit tests (`web/src/math.test.ts`): inline and display delimiters, tables,
+  blockquotes and lists, code/URL/escape exclusions, currency/shell-variable/identifier/unclosed
+  non-math rejection, linear-time scanning on large repeated invalid inline/block delimiters, lazy
+  placeholder emission, retry hydration of earlier connected roots after transient load failures,
+  error fallback, and Temml security/DoS caps (`trust: false`, `maxExpand`, `maxSize`, exponential
+  `\cancelto`/`\mathllap` AST weight guard including macro aliases, `\gdef` isolation, length cap,
+  HTML escaping).
 - Gestures: tables and code open at full text size with an edge fade; one-finger sideways pan inside
   them; one-finger scroll past them; pinch and pan inside them; an asymmetric pinch with one finger
   still keeps the content between the fingers under them, near the bottom of the conversation too;

@@ -355,13 +355,24 @@ export function whenSeen(el: HTMLElement, fn: () => void) {
   seer.observe(el);
 }
 
-/** Text nodes of `root` that may hold links: not in code blocks (they zoom and pan) or links. */
+/** Text nodes of `root` that may hold links: not in code blocks (they zoom and pan), links, or math. */
 function linkableTexts(root: HTMLElement): Text[] {
   const out: Text[] = [];
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) => (n.parentElement?.closest("pre, a, .zoom-box") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+    acceptNode: (n) => (n.parentElement?.closest("pre, a, .zoom-box, math, .math-pending") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
   });
   for (let n = walk.nextNode(); n; n = walk.nextNode()) out.push(n as Text);
+  return out;
+}
+
+/** Text of `root` outside math so expressions like `a/b` are not queried as file paths. */
+function nonMathText(root: HTMLElement): string {
+  if (!root.querySelector("math, .math-pending")) return root.textContent ?? "";
+  let out = "";
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode: (n) => (n.parentElement?.closest("math, .math-pending") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
+  });
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) out += ` ${(n as Text).data}`;
   return out;
 }
 
@@ -391,7 +402,7 @@ function linkText(node: Text, pane: string, files: Map<string, FileInfo>): Set<s
  * block. Images in the message's Markdown (`![](path)`) load from the server. */
 export async function linkFiles(root: HTMLElement, after: HTMLElement, pane: string) {
   const images = [...root.querySelectorAll<HTMLImageElement>("img[data-path]")];
-  const paths = new Set(pathsIn(root.textContent ?? ""));
+  const paths = new Set(pathsIn(nonMathText(root)));
   for (const img of images) paths.add(img.dataset.path!);
   if (!paths.size) return;
   const answers = await Promise.all([...paths].map(async (p) => [p, await look(pane, p)] as const));

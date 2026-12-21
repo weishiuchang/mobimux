@@ -736,6 +736,10 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .md pre code { background: none; padding: 0; font-size: inherit; }
 .md blockquote { margin: .5em 0; padding-left: .8em; border-left: 3px solid var(--line); color: var(--dim); }
 
+/* math layout (Temml runtime rules load lazily from math.css on first math) */
+.math-display { display: block; overflow-x: auto; overflow-y: hidden; padding: 2px 0; margin: .4em 0; text-align: center; }
+.math-block { padding: 10px 14px; text-align: center; }
+
 /* zoomable boxes */
 .zwrap { position: relative; margin: .5em 0; }
 .zbox { position: relative; overflow: hidden; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); touch-action: pan-y; }
@@ -749,6 +753,10 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .zbox.zoomed { border-color: var(--accent); }
 .zoom-content { transform-origin: 0 0; width: max-content; display: block; }
 .zbox pre, .zbox table, pre.zoom-content, table.zoom-content { margin: 0; }
+.math-block.zoom-content {
+  box-sizing: border-box; min-width: 100%; min-height: 38px; padding: 10px 38px;
+  display: flex; align-items: center; justify-content: center;
+}
 .zbox-expand {
   position: absolute; top: 4px; right: 4px; width: 30px; height: 30px; border-radius: 8px; border: 0;
   background: var(--panel2); opacity: .75; font-size: 15px; z-index: 2;
