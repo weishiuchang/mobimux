@@ -46,7 +46,7 @@ impl Server {
     }
 }
 
-/// Google's endpoints (https://accounts.google.com/.well-known/openid-configuration).
+/// Google's endpoints (<https://accounts.google.com/.well-known/openid-configuration>).
 pub fn google() -> Server {
     Server {
         issuer: Some("https://accounts.google.com".into()),
