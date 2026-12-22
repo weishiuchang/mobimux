@@ -1372,9 +1372,12 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   cols, rows}`, `keys {pane, data}`, `interrupt {pane}`, `task_stop {pane, task}`, `prompt {pane,
   client, seq, text}`, `withdraw {client, seq}`, `answer {pane, n, sig, text?}` (with `text`, the
   option that takes typed text), `dialog_move {pane, sig, back}` (a form's next or previous
-  question),   `dialog_close {pane, sig}` (Esc for the dialog), `create {agent, dir, name, labels, prompt, model, in_pane?}` (empty name, prompt and model for
+  question),   `dialog_close {pane, sig}` (Esc for the dialog), `create {agent, dir, name, labels, prompt, model, in_pane?, make_dir?}` (empty name, prompt and model for
   none; with `in_pane` and `agent == "shell"`, `actions::create_shell_window` adds a detached tmux
-  window in that pane's non-auxiliary session via `Server::new_window`), `models {agent, req, pane?, dir?}` (coalesced per connection via a watch worker, cancelling
+  window in that pane's non-auxiliary session via `Server::new_window`; a folder with nothing
+  there is `actions::NoFolder`, answered by `no_folder {dir, create}` with the request, which the
+  page sends again with `make_dir` once the owner agrees, and `actions::make_start_dir` then
+  creates it with the folders above it; follow-ups' own starts only report it), `models {agent, req, pane?, dir?}` (coalesced per connection via a watch worker, cancelling
   superseded listings, and answered by `models {agent, req, models}`; resolves the folder from
   valid destination `dir`, then matching `pane` folder, then `$HOME` or `/`), `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
@@ -1409,7 +1412,7 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   `chat.meta` (including the session's follow-up config, so its session sheet has the project
   folder), `chat.reset`,
   `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
-  `chat.suggest {items}`, `aside_progress {pane, stage}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `error`,
+  `chat.suggest {items}`, `aside_progress {pane, stage}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `no_folder`, `error`,
   `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,
   `locked`, `auth_state {keys, rule}`, `auth_code {code}`, `completions {pane, text, items}`, `found
   {pane, files: {path: {mime, size} | null}}`, `devices {this, live, past, keys}` (connections:
@@ -1661,7 +1664,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   press. A press past 10 px sideways (1.2 × more than down, not within 24 px of the screen's side)
   is a swipe, otherwise past 10 px a scroll left to the browser (rows are `touch-action: pan-y`);
   450 ms still is a hold. Once swiped, held or dragged, a non-passive `touchmove` cancels the
-  page's scrolling. Released: a swipe left past half the actions' width stays open (its key kept
+  page's scrolling. The row is a link, which the browser would otherwise drag itself (Chrome does
+  after a hold on large Android screens, to drop links into other apps, and with a mouse), firing
+  `pointercancel` and ending the row's drag: the row is `draggable = false` with `dragstart`
+  cancelled, and `.row *` has `-webkit-user-drag: none`. Released: a swipe left past half the actions' width stays open (its key kept
   across redraws), right past 96 px replies; a hold selects; a drag drops on the element under
   the finger with either `data-drop-label` or, for a movable screen, `data-drop-pane`
   (`elementFromPoint`, the ghost being `pointer-events: none`). `movableScreen` marks shell-only

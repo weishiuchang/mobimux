@@ -37,7 +37,7 @@ import {
 } from "./sessionpanes";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import { matchesQuery } from "./textsearch";
-import type { Agent, AgentAlert, AsideRef, Dialog, OutsideAgent, Pane, PastSession, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
+import type { Agent, AgentAlert, AsideRef, CreateReq, Dialog, OutsideAgent, Pane, PastSession, ProcessInfo, ServerMsg, Session, Subprocess, Task, Template, Tree } from "./types";
 
 /** Monotonic request IDs for `past_sessions` across `treeView` mounts so navigating away and
  * back cannot collide with an earlier in-flight reply. */
@@ -228,8 +228,7 @@ function start(s: StartReq, inPane?: string) {
     const recent = [{ agent: s.agent, dir: s.dir }, ...recentStarts().filter((r) => r.agent !== s.agent || r.dir !== s.dir)].slice(0, 3);
     localStorage.setItem(RECENT_KEY, JSON.stringify(recent));
   }
-  conn.send({
-    t: "create",
+  const create: CreateReq = {
     agent: s.agent,
     dir: s.dir,
     name: s.session,
@@ -237,7 +236,21 @@ function start(s: StartReq, inPane?: string) {
     prompt: s.prompt,
     model: s.model ?? "",
     ...(inPane ? { in_pane: inPane } : {}),
-  });
+  };
+  conn.send({ t: "create", ...create });
+}
+
+/** A start refused because its folder `dir` does not exist: asks whether to create it, and if so
+ * sends the same start again with the server told to create the folder first. */
+export function offerFolder(dir: string, create: CreateReq) {
+  const what = create.agent === "shell" ? "a shell" : create.agent;
+  confirmSheet(
+    "Create the folder?",
+    `${shortPath(dir, latest?.home ?? "", 60)} does not exist. Create it and start ${what} there?`,
+    "Create folder",
+    () => conn.send({ t: "create", ...create, make_dir: true }),
+    false,
+  );
 }
 
 /** Starts an agent in a folder, with nothing else. */

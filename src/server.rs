@@ -766,6 +766,8 @@ enum In {
     /// Starts an agent or a shell: in `dir`, named `name` (or a made-up name when empty), with
     /// these labels, asked `prompt` first; `model` empty lets the agent use its own. When `in_pane`
     /// is set with `agent == "shell"`, adds a new shell window inside that pane's tmux session.
+    /// A `dir` that does not exist is answered with `no_folder`, carrying the request back, unless
+    /// `make_dir` (the owner agreed to it) creates it first.
     Create {
         agent: String,
         dir: String,
@@ -779,6 +781,8 @@ enum In {
         model: String,
         #[serde(default)]
         in_pane: Option<String>,
+        #[serde(default)]
+        make_dir: bool,
     },
     /// Lists non-live stored conversations on demand; all home filtering stays client-side.
     PastSessions {
@@ -1709,6 +1713,16 @@ fn auth_state(app: &App, device: &str) -> serde_json::Value {
     json!({"t": "auth_state", "keys": app.auth.keys(device), "rule": app.auth.rule()})
 }
 
+/// What a refused start answers: `no_folder` with the `create` request when its folder is not
+/// there, so the page can offer to create it and send the request again with `make_dir`; else the
+/// error.
+fn start_refused(e: anyhow::Error, create: serde_json::Value) -> serde_json::Value {
+    match e.downcast_ref::<actions::NoFolder>() {
+        Some(actions::NoFolder(path)) => json!({"t": "no_folder", "dir": path, "create": create}),
+        None => json!({"t": "error", "text": e.to_string()}),
+    }
+}
+
 async fn handle(
     app: &Arc<App>,
     peer: &Peer,
@@ -2167,8 +2181,27 @@ async fn handle(
             prompt,
             model,
             in_pane,
+            make_dir,
         } => {
-            if let Some(in_pane) = in_pane.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let refused = |e: anyhow::Error| {
+                start_refused(
+                    e,
+                    json!({
+                        "agent": agent,
+                        "dir": dir,
+                        "name": name,
+                        "labels": labels,
+                        "prompt": prompt,
+                        "model": model,
+                        "in_pane": in_pane,
+                    }),
+                )
+            };
+            if make_dir && let Err(e) = actions::make_start_dir(&dir).await {
+                reply(failed(e)).await;
+            } else if let Some(in_pane) =
+                in_pane.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
                 if agent != "shell" {
                     reply(failed(anyhow::anyhow!(
                         "Only a shell can start inside an existing session"
@@ -2180,7 +2213,7 @@ async fn handle(
                             json!({"t": "created", "pane": pane, "agent": "shell", "model": ""}),
                         )
                         .await,
-                        Err(e) => reply(failed(e)).await,
+                        Err(e) => reply(refused(e)).await,
                     }
                 }
             } else {
@@ -2197,7 +2230,7 @@ async fn handle(
                         reply(json!({"t": "created", "pane": pane, "agent": agent, "model": model}))
                             .await
                     }
-                    Err(e) => reply(failed(e)).await,
+                    Err(e) => reply(refused(e)).await,
                 }
             }
         }
@@ -3066,6 +3099,23 @@ mod tests {
         assert!(lock_rx.try_recv().is_err());
         locked_tasks.abort_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_in_a_missing_folder_carries_its_request_back() {
+        use crate::actions;
+        use serde_json::json;
+        let request = json!({"agent": "pi", "dir": "~/new", "name": "", "labels": ["x"]});
+        let missing = actions::NoFolder("/home/u/new".into());
+        assert_eq!(
+            super::start_refused(missing.into(), request.clone()),
+            json!({"t": "no_folder", "dir": "/home/u/new", "create": request})
+        );
+        // Any other failure is only said.
+        assert_eq!(
+            super::start_refused(anyhow::anyhow!("Not a folder: /etc/passwd"), request),
+            json!({"t": "error", "text": "Not a folder: /etc/passwd"})
+        );
     }
 
     #[tokio::test]

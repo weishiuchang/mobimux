@@ -554,6 +554,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   every device; a template's labels follow renamed labels and lose deleted ones.
 - The new agent opens in chat mode, and a new shell in terminal mode. A session name already in
   use is refused, saying so.
+- **A start in a folder that does not exist** (such as **New** on a chat whose project folder has
+  gone, a template's or a typed folder) asks first: **Create the folder?** names the folder, and
+  **Create folder** makes it, with any folders above it, and starts there; Cancel starts nothing.
+  A file in the folder's place is refused, saying so.
 - The user can end any session from mobimux, after a confirmation. Ending a session ends its whole
   tree as the home page shows it: its subprocesses, any asides forked from its conversation, and
   its follow-up reviewer and remediation sessions. Ending an aside ends that aside's own tree.

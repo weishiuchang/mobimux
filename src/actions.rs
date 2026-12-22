@@ -701,17 +701,50 @@ pub(crate) async fn start_tmux(app: &Arc<App>, request: StartRequest<'_>) -> Res
     Ok(create_on(app, &server, &s, &[]).await?.pane)
 }
 
-/// Resolves a start folder against `$HOME` (matching the start sheet's folder completion) and
-/// verifies it names an existing directory.
-fn resolve_start_dir(raw: &str) -> Result<PathBuf> {
+/// A start folder that does not exist (nothing at all is there): the page offers to create it.
+#[derive(Debug)]
+pub struct NoFolder(pub PathBuf);
+
+impl std::fmt::Display for NoFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No such folder: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for NoFolder {}
+
+/// Where a start folder points: resolved against `$HOME`, matching the start sheet's folder
+/// completion.
+fn start_dir_path(raw: &str) -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let base = home.clone().unwrap_or_else(|| PathBuf::from("/"));
     let dir = crate::files::resolve(&base, home.as_deref(), raw.trim())
         .with_context(|| format!("No such folder: {}", raw.trim()))?;
-    if !dir.is_absolute() || !dir.is_dir() {
+    if !dir.is_absolute() {
         bail!("No such folder: {}", dir.display());
     }
     Ok(dir)
+}
+
+/// Resolves a start folder ([`start_dir_path`]) and verifies it names an existing directory;
+/// [`NoFolder`] when nothing is there.
+fn resolve_start_dir(raw: &str) -> Result<PathBuf> {
+    let dir = start_dir_path(raw)?;
+    match std::fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Ok(dir),
+        Ok(_) => bail!("Not a folder: {}", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(NoFolder(dir).into()),
+        Err(e) => Err(e).with_context(|| format!("Cannot open the folder {}", dir.display())),
+    }
+}
+
+/// Creates the start folder `raw` names, with the folders above it, once the owner has agreed to
+/// it; an existing folder is left as it is.
+pub async fn make_start_dir(raw: &str) -> Result<()> {
+    let dir = start_dir_path(raw)?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("Could not create the folder {}", dir.display()))
 }
 
 /// Starts a new shell window nested inside the tmux session holding `in_pane`.
@@ -2194,6 +2227,53 @@ mod tests {
         assert!(check_subprocess(&table, 10, Some(11), 10).is_err());
         assert!(check_subprocess(&table, 10, Some(11), 20).is_err());
         assert!(check_subprocess(&table, 10, Some(11), 99).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_missing_start_folder_is_named_and_made_only_when_asked() {
+        let base = PathBuf::from(format!("/tmp/mobimux-test-startdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let missing = base.join("new").join("deeper");
+        let raw = missing.to_string_lossy().into_owned();
+        // A start there is refused as a missing folder, through the connector, before tmux.
+        let app = test_app(&base);
+        let start = Start {
+            agent: "shell",
+            dir: &raw,
+            name: "",
+            labels: &[],
+            prompt: "",
+            model: "",
+        };
+        let e = create(&app, &start).await.unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<NoFolder>().map(|n| n.0.clone()),
+            Some(missing.clone())
+        );
+        assert_eq!(
+            e.to_string(),
+            format!("No such folder: {}", missing.display())
+        );
+        assert!(!missing.exists());
+        // A file in the way is not a missing folder: nothing can be made there.
+        let file = base.join("file");
+        std::fs::write(&file, "").unwrap();
+        let e = resolve_start_dir(&file.to_string_lossy()).unwrap_err();
+        assert!(e.downcast_ref::<NoFolder>().is_none());
+        assert_eq!(e.to_string(), format!("Not a folder: {}", file.display()));
+        assert!(
+            make_start_dir(&file.join("x").to_string_lossy())
+                .await
+                .is_err()
+        );
+        // Made on request, with the folders above it; an existing folder is left as it is.
+        make_start_dir(&raw).await.unwrap();
+        assert_eq!(resolve_start_dir(&raw).unwrap(), missing);
+        std::fs::write(missing.join("kept"), "").unwrap();
+        make_start_dir(&raw).await.unwrap();
+        assert!(missing.join("kept").exists());
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[tokio::test]

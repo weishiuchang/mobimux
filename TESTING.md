@@ -249,6 +249,10 @@ the old one.
   failed recovery, usage resume validation, and `new_owned_session` creating a missing `0700` tmux
   socket folder (refusing a symlink) so recovery and new sessions succeed after a reboot before any
   tmux server exists.
+- Hold-drag of a row survives the browser's own link drag: with a mouse (which drags links
+  natively, as Chrome does after a hold on a Galaxy Tab S9), a row held 700 ms then moved shows
+  the drag ghost, and no `dragstart` or `pointercancel` reaches the page; with touch the same.
+  Before the fix the mouse case saw `dragstart, pointercancel` and no ghost.
 - Picked labels show in every theme: in the start sheet, a ticked label's background differs
   from an unticked one's in 8-bit (accent blue, white text, pressed in), light, dark and high
   contrast; in 8-bit the chosen chip on the home page's label bar stands out the same way.
@@ -308,6 +312,12 @@ the old one.
   started last. Its folder field, focused empty, lists the running agents' folders; `~/pro` adds
   `~/projects/` (folders only, a file there is left out); a tap on it lists its folders; a folder
   picked as `~/…` starts the session there; an absolute path completes too.
+- A start in a folder that does not exist (a chat's project folder removed, then New → Start)
+  shows Create the folder? with the folder; Cancel starts nothing and makes nothing; Create folder
+  makes it (nested folders too) and the agent opens in it. Unit tests cover the missing folder
+  surviving the connector as `NoFolder` before tmux is touched, a file in the way refused, an
+  existing folder left as it is (`a_missing_start_folder_is_named_and_made_only_when_asked`), and
+  the `no_folder` reply carrying the request (`a_start_in_a_missing_folder_carries_its_request_back`).
 - Start templates: Save as template keeps agent, folder, labels and prompt; the start sheet lists
   it; a tap starts it with its prompt; a hold deletes it after a confirmation. The store's tests
   cover replacing by name, the limit, and labels following renames and deletions.

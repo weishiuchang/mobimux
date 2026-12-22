@@ -446,6 +446,17 @@ export interface RecoveryOutcome {
 }
 
 /** A start the user saved. `session`, `prompt` and `model` are empty for none. */
+/** A `create` request: an agent or a shell to start, as the server takes it. */
+export interface CreateReq {
+  agent: string;
+  dir: string;
+  name: string;
+  labels: string[];
+  prompt: string;
+  model: string;
+  in_pane?: string | null;
+}
+
 export interface Template {
   name: string;
   /** An agent's id, or `shell`. */
@@ -727,6 +738,9 @@ export type ServerMsg =
   /** A prompt taken back; `typed` when it had reached the agent already. */
   | { t: "withdrawn"; client: string; seq: number; typed: boolean }
   | { t: "created"; pane: string; agent: string; model: string }
+  /** A start refused because its folder `dir` (resolved) does not exist; `create` is the request,
+   * to send again with `make_dir` once the owner agrees to create the folder. */
+  | { t: "no_folder"; dir: string; create: CreateReq }
   | { t: "past_sessions"; req: number; sessions: PastSession[] }
   | { t: "resumed"; pane: string; read_only: boolean }
   | { t: "session_deleted"; transcript: string; requested: string }

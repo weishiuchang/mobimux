@@ -456,7 +456,7 @@ body.moving-screen .swipe[data-drop-pane] { outline: 2px dashed var(--accent); o
 .subtitle .agent-icon { width: 15px; height: 15px; margin-right: 5px; vertical-align: -3px; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .chip { font-size: 0.75rem; padding: 1px 8px; border-radius: 99px; background: var(--panel2); color: var(--dim); border: 1px solid var(--line); }
-.row, .row * { -webkit-touch-callout: none; user-select: none; }
+.row, .row * { -webkit-touch-callout: none; user-select: none; -webkit-user-drag: none; }
 .kind { font-size: 0.6875rem; font-family: var(--mono); padding: 1px 6px; border-radius: 6px; background: var(--panel2); color: var(--dim); flex: none; }
 .row.sub {
   display: flex; align-items: center; gap: 8px; margin: 4px 0 0 22px; padding: 6px 10px; font-size: 0.875rem;

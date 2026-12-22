@@ -396,6 +396,11 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     },
     { passive: false },
   );
+  // The row is a link, which the browser would drag itself after a hold (Chrome does on large
+  // Android screens, to drop it into another app; and with a mouse): its drag would take the
+  // pointer away (`pointercancel`) and end ours.
+  row.draggable = false;
+  row.addEventListener("dragstart", (e) => e.preventDefault());
   // The browser's own long-press menu (for links) would cover ours; a right click opens ours.
   row.addEventListener("contextmenu", (e) => {
     e.preventDefault();

@@ -35,7 +35,7 @@ import "./theme-lcars.css";
 import "./theme-8bit.css";
 import { textSizeGestures } from "./textsize";
 import "./theme";
-import { rememberModel, treeView, watchTree } from "./tree";
+import { offerFolder, rememberModel, treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
 import type { ServerMsg } from "./types";
 
@@ -134,6 +134,7 @@ conn.on((m: ServerMsg) => {
   if (m.t === "resumed") {
     location.hash = `#/chat/${m.pane}`;
   }
+  if (m.t === "no_folder") offerFolder(m.dir, m.create);
   if (m.t === "created") {
     if (m.agent !== "aside") rememberModel(m.agent, m.model ?? "");
     const to = m.agent === "shell" ? `#/term/${m.pane}` : `#/chat/${m.pane}`;
