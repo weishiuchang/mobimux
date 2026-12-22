@@ -1307,11 +1307,14 @@ An aside asks about one reply without steering the main conversation.
   their own, as **Send a prompt…** does.
 - **Speaking a prompt**: a microphone button beside the composer (where the browser has speech to
   text) turns what the user says into text in the composer, after anything already typed, live while
-  they talk. Tapping it again stops it; tapping Send while listening cancels dictation at once and
-  clears the composer so trailing dictated words never stay behind. It is red and pulses while
-  listening. If the microphone is blocked, it says where to allow it: in Chrome's settings for the
-  site, on a phone or a computer, and on a Mac in macOS's own microphone settings as well. Chrome's
-  speech to text may send the audio to Google to transcribe.
+  they talk. Inline edits made while dictating (fixing typos, typing before or after dictated words,
+  or clearing the box) are kept and woven with continuing speech instead of being overwritten when
+  speech updates or stops, and the cursor stays where the user is editing. Tapping it again stops
+  it; tapping Send while listening cancels dictation at once and clears the composer so trailing
+  dictated words never stay behind. It is red and pulses while listening. If the microphone is
+  blocked, it says where to allow it: in Chrome's settings for the site, on a phone or a computer,
+  and on a Mac in macOS's own microphone settings as well. Chrome's speech to text may send the
+  audio to Google to transcribe.
 - **Hands-free**, started from the microphone button on the session page (with a confirmation sheet
   that returns straight to the chat once confirmed, and confirmation before turning off from there),
   keeps the conversation usable without another tap after it starts: the user speaks, a short pause

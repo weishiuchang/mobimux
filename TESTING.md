@@ -512,7 +512,10 @@ the old one.
   visible tab speaks, and returning speaks only the current question or latest reply. A connection
   loss longer than four seconds and its restoration are announced at most every 30 seconds.
   Settings → Voice changes speed and Test voice uses it. The ordinary composer mic still
-  dictates without sending until Send. On the asking stand-in, "yes", "always", "deny", "no",
+  dictates without sending until Send, and inline edits made while dictating (fixing typos in
+  finalized or interim words, typing before or after, or clearing the box) stay intact and weave
+  with continuing speech when speech updates, stops, or submits. On the asking stand-in, "yes",
+  "always", "deny", "no",
   "option two", ordinals and option labels answer the matching choice; multiple-question forms
   advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
   permission speech, prompt prefix round-tripping, exact stop phrases, barge-in stop/exit matching
@@ -525,7 +528,10 @@ the old one.
   endpointing (finalized vs interim windows, duplicate interim suppression, and cancel cleanup),
   that `cancel()` (used when tapping Send while dictating) ignores late final recognition results
   instead of repopulating the cleared composer, and that `latest` tracks only the active
-  `resultIndex` segment in continuous mode;   `fswatch.rs` unit tests verify immediate wakeups on
+  `resultIndex` segment in continuous mode; `dictation.test.ts` covers weaving inline composer
+  edits with finalized and interim speech, capitalization/punctuation finalization, merged/revised
+  interim words, re-tokenization, CJK spacing, clear while dictating, and caret preservation
+  (including right before a live interim span); `fswatch.rs` unit tests verify immediate wakeups on
   transcript appends and atomic status-receipt renames while ignoring read-only opens and sibling
   writes.
 - Optional local voice concierge:   `voice.rs` unit tests verify loopback URL validation (rejecting

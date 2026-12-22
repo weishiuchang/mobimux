@@ -1840,9 +1840,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   the last page can be told from the ones before it.
 - **Hands-free** (`handsfree.ts`): per-session state in `mobimux.handsfree.<pane>` restores the
   panel without starting speech until the first tap after reload. The panel hides the ordinary
-  composer (whose tap-to-dictate mic is unchanged, and `grow()` skips measuring while hidden and
-  refits when shown again) and shows status, heard/spoken text, Say again, Stop/Cancel, Off and
-  Talk. The controller listens in continuous mode with a short end-of-speech silence timer
+  composer (whose tap-to-dictate mic weaves live `SpeechRecognition` segments with inline composer
+  edits via `dictation.ts`—committing finalized segments once, shifting the live interim span on
+  edits outside it, freezing edited interim speech so only newly spoken words append, preserving
+  the user's caret, and deferring DOM writes while an IME composition is active—and `grow()` skips
+  measuring while hidden and refits when shown again) and shows status, heard/spoken text, Say
+  again, Stop/Cancel, Off and Talk. The controller listens in continuous mode with a short end-of-speech silence timer
   (`silenceMs: 900` after finalized speech, `1250` after interim-only changes, ignoring duplicate
   unchanged interim echoes), rearms automatically after silence (`no-speech`) timeouts via
   `ListenRearm` (stopping only on explicit pause/stop, errors, or three consecutive rapid empty
@@ -2308,7 +2311,9 @@ web/                 frontend (Vite)
                      notifydefaults.ts (default push prefs and auto-enable policy, with
                      notifydefaults.test.ts), passkey.ts, attach.ts (attachment upload), imagemeta.ts (image/GIF
                      recognition and canvas stripping, with imagemeta.test.ts), files.ts, pathcomplete.ts,
-                     speech.ts (speech to text, with speech.test.ts), speak.ts (reading aloud), voiceinput.ts (voice
+                     speech.ts (speech to text, with speech.test.ts), dictation.ts (weaving live
+                     speech recognition with inline composer edits, with dictation.test.ts),
+                     speak.ts (reading aloud), voiceinput.ts (voice
                      matching and voiceinput.test.ts), voiceaudio.ts (Web Audio AEC mic capture and streaming PCM16
                      playback, with voiceaudio.test.ts), voicestatus.ts (Voice settings health status and
                      summary helpers, with voicestatus.test.ts), handsfree.ts, handsfreechanges.ts (delayed

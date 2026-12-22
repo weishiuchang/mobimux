@@ -24,7 +24,8 @@ import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
-import { canListen, listen } from "./speech";
+import { canListen, listen, type SpeechSegment } from "./speech";
+import { DictationSession, shiftCaret } from "./dictation";
 import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
 import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown, whenMathReady } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
@@ -714,6 +715,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const completion = readOnly
     ? null
     : pathCompletion(input, { pane }, () => {
+        dictation?.syncUserEdit(input.value);
         grow();
         setDraft(pane, input.value);
       });
@@ -2192,6 +2194,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   function fillInstructions(text: string) {
     const typed = input.value.trim();
     input.value = typed ? `${text}\n\n${typed}` : text;
+    dictation?.syncUserEdit(input.value);
     setDraft(pane, input.value);
     grow();
     input.focus();
@@ -2353,6 +2356,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       const { text: body, replaces } = splitEdit(whole);
       const { text } = splitHandsFreePrompt(body);
       input.value = text;
+      dictation?.syncUserEdit(text);
       setDraft(pane, text);
       setEditing(replaces ?? (reached ? quoteOf(text) : null));
       setFiles(named.map(fromPath));
@@ -2591,32 +2595,90 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     setFiles([...picks.filter((f) => !have.has(key(f))), ...files]);
   }
 
-  // ---- speaking a prompt: what is said goes into the composer, after what was typed ----
+  // ---- speaking a prompt: what is said weaves with manual edits in the composer ----
   let listening: { stop(): void; cancel(): void } | null = null;
+  let dictation: DictationSession | null = null;
+  let composing = false;
+  let pendingSpeech: SpeechSegment[] | null = null;
+  let draftTimer: number | undefined;
+  let beforeEdit: { start: number; end: number; prevLen: number; type: string; data: string | null } | null = null;
+
+  function flushDraft() {
+    if (draftTimer !== undefined) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
+    if (!readOnly) setDraft(pane, input.value);
+  }
+
+  function scheduleDraft() {
+    if (readOnly || draftTimer !== undefined) return;
+    draftTimer = window.setTimeout(() => {
+      draftTimer = undefined;
+      setDraft(pane, input.value);
+    }, 300);
+  }
+
+  function applyDictation(segments: readonly SpeechSegment[]) {
+    if (!dictation) return;
+    if (composing) {
+      pendingSpeech = segments.slice();
+      return;
+    }
+    const patch = dictation.applySpeech(input.value, segments);
+    if (!patch) return;
+    const focused = document.activeElement === input;
+    const selStart = input.selectionStart;
+    const selEnd = input.selectionEnd;
+    input.setRangeText(patch.insert, patch.start, patch.oldEnd, focused ? "preserve" : "end");
+    if (focused) {
+      input.setSelectionRange(
+        shiftCaret(selStart, patch.start, patch.oldEnd, patch.newEnd),
+        shiftCaret(selEnd, patch.start, patch.oldEnd, patch.newEnd),
+      );
+    }
+    if (patch.committed) flushDraft();
+    else scheduleDraft();
+    grow();
+  }
+
+  function cancelDictation() {
+    if (draftTimer !== undefined) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
+    beforeEdit = null;
+    pendingSpeech = null;
+    dictation = null;
+    listening?.cancel();
+  }
+
   function toggleMic() {
     if (listening) {
       listening.stop();
       return;
     }
-    const before = input.value.trimEnd();
-    const lead = before ? `${before} ` : "";
+    dictation = new DictationSession(input.value);
+    pendingSpeech = null;
+    beforeEdit = null;
     micBtn.classList.add("on");
     micBtn.setAttribute("aria-pressed", "true");
     micBtn.title = "Stop listening";
     listening = listen(
-      (said) => {
-        input.value = lead + said.trimStart();
-        input.setSelectionRange(input.value.length, input.value.length);
-        setDraft(pane, input.value);
-        grow();
-      },
+      (_said, _latest, segments) => applyDictation(segments),
       (problem) => {
         listening = null;
+        if (!composing) {
+          pendingSpeech = null;
+          dictation = null;
+        }
+        flushDraft();
         micBtn.classList.remove("on");
         micBtn.setAttribute("aria-pressed", "false");
         micBtn.title = "Speak";
         if (problem) toast(problem, "error");
       },
+      { segmentsOnly: true },
     );
   }
 
@@ -2675,6 +2737,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     /** Puts `p` in the message box, to change or send. */
     const fill = (p: string) => () => {
       input.value = p;
+      dictation?.syncUserEdit(p);
       setDraft(pane, p);
       grow();
       renderQuick();
@@ -2704,9 +2767,67 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       ),
     );
   }
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+    beforeEdit = null;
+  });
+  input.addEventListener("compositionend", () => {
+    composing = false;
+    beforeEdit = null;
+    dictation?.syncUserEdit(input.value);
+    const pending = pendingSpeech;
+    pendingSpeech = null;
+    if (pending) applyDictation(pending);
+    if (!listening) {
+      dictation = null;
+      flushDraft();
+    }
+  });
+  input.addEventListener("beforeinput", (e) => {
+    if (!dictation || composing) {
+      beforeEdit = null;
+      return;
+    }
+    beforeEdit = {
+      start: input.selectionStart,
+      end: input.selectionEnd,
+      prevLen: input.value.length,
+      type: e.inputType,
+      data: e.data,
+    };
+  });
   input.addEventListener("input", () => {
+    const hint = beforeEdit;
+    beforeEdit = null;
+    if (dictation && !composing) {
+      const val = input.value;
+      if (hint && (hint.type === "insertText" || hint.type === "insertLineBreak")) {
+        const ins = hint.type === "insertLineBreak" ? "\n" : (hint.data ?? "");
+        if (hint.prevLen - (hint.end - hint.start) + ins.length === val.length && val.slice(hint.start, hint.start + ins.length) === ins) {
+          dictation.syncUserRange(val, hint.start, hint.end, hint.start + ins.length);
+        } else {
+          dictation.syncUserEdit(val);
+        }
+      } else if (hint && hint.type === "deleteContentBackward" && val.length <= hint.prevLen) {
+        const delStart = hint.start === hint.end ? Math.max(0, hint.start - (hint.prevLen - val.length)) : hint.start;
+        if (hint.prevLen - (hint.end - delStart) === val.length) {
+          dictation.syncUserRange(val, delStart, hint.end, delStart);
+        } else {
+          dictation.syncUserEdit(val);
+        }
+      } else if (hint && hint.type === "deleteContentForward" && val.length <= hint.prevLen) {
+        const delEnd = hint.start === hint.end ? Math.min(hint.prevLen, hint.start + (hint.prevLen - val.length)) : hint.end;
+        if (hint.prevLen - (delEnd - hint.start) === val.length) {
+          dictation.syncUserRange(val, hint.start, delEnd, hint.start);
+        } else {
+          dictation.syncUserEdit(val);
+        }
+      } else {
+        dictation.syncUserEdit(val);
+      }
+    }
     grow();
-    if (!readOnly) setDraft(pane, input.value);
+    if (!readOnly) flushDraft();
   });
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -2722,7 +2843,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     sending = true;
     sendBtn.disabled = true;
     try {
-      listening?.cancel();
+      cancelDictation();
       completion?.hide();
       if (later && !conn.online) {
         toast("Not connected: nothing was queued", "error");
@@ -3254,7 +3375,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     offSub();
     olderObserver.disconnect();
     sizes.disconnect();
-    listening?.cancel();
+    flushDraft();
+    cancelDictation();
     completion?.stop();
     hands.close();
     page.remove();
