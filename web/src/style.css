@@ -655,7 +655,7 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .switch:checked::after { transform: translateX(22px); background: var(--on-accent); }
 .switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .choice-list { display: flex; flex-direction: column; gap: 6px; }
-.page .choice { justify-content: flex-start; gap: 12px; text-align: left; }
+.page .choice { justify-content: flex-start; gap: 12px; text-align: left; -webkit-touch-callout: none; user-select: none; }
 .page .choice.on { border-color: var(--accent); }
 .choice-mark { color: var(--accent); font-size: 18px; }
 .fontbar.inline { background: none; border: 0; padding: 0; justify-content: flex-start; flex-wrap: wrap; }

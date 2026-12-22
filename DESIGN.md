@@ -1537,7 +1537,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   reading. 8 bit also reshapes things (square
   corners, outlines, shadows, bevels, the periwinkle header and pastel rainbow, blinking blocks) in
   its own `theme-8bit.css`, every rule scoped to its `data-theme`. A local-calendar check adds
-  `data-holiday` from 1 through 25 December and throughout October (1–31 October), which swaps the 8 bit variables
+  `data-holiday` from 1 through 25 December and throughout October (1–31 October), or a per-device
+  override in `mobimux.holiday` (`christmas`, `halloween`, or `none`) cycled by `onLongPress` on the
+  **8 bit** option in `settings.ts` via `cycleHoliday()` (clearing the override when cycling back to
+  the calendar's own look), which swaps the 8 bit variables
   and shows the CSS snow (two background depths behind `#app`, plus a sparser, slightly faster
   `pointer-events: none` foreground `.snow-front` layer over the page below the lock screen) with
   the local transparent-PNG reindeer, pixel-art Santa sleigh, crescent moon and snowflake button,

@@ -1563,7 +1563,9 @@ has a current one-line summary and **›**.
   box and suggestions in a chat. The supplied pixel-art picture of a witch riding a broom, its tip
   pointing at the moon, sits a quarter of the chat's width from the left and a third of its height
   from the top. The chat's prompt submit button is an 8-bit jack-o'-lantern with a stem and leaf. The
-  setting keeps the name 8 bit, and the decorations never take a touch. Chosen for this device
+  setting keeps the name 8 bit, and the decorations never take a touch. Long-pressing the **8 bit**
+  option cycles through plain 8 bit, Christmas and Halloween on this device (clearing the override
+  when cycling back to the local calendar's current look). Chosen for this device
   only: each phone or computer keeps its own. Text and icons on accent, warning and danger fills,
   and switch knobs, stay readable in every theme.
 - **Text size** for this device, with Reset and sample lines for other pages and chat. A− / A+,

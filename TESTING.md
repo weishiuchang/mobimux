@@ -1086,7 +1086,11 @@ second card; `/settings` is a panel and adds
 - LCARS: at phone width, black panels carry the orange, lilac, blue and peach rails and accents;
   headings and controls are condensed uppercase, panels and controls are rounded, and chat and
   reading text stays in the system face. No external font or image is fetched.
-- Seasonal 8 bit: `holiday.test.ts` covers the exact local-date boundaries. In a phone-sized
+- Seasonal 8 bit: `holiday.test.ts` covers the exact local-date boundaries and manual override
+  cycling (`plain → christmas → halloween → plain`) from ordinary, Christmas and Halloween dates.
+  Long-pressing the **8 bit** option in Settings cycles through those looks immediately (and
+  switches to 8 bit if another theme was active), persists the override across reloads on that
+  device, and clears it when cycling back to the calendar default. In a phone-sized
   browser with the date set in each window, 8 bit keeps its name and shows the Christmas palette
   and drifting snow at two background depths plus a sparser, slightly faster foreground snow layer
   over the page (never taking touches) with the supplied reindeer picture, its colours and detail

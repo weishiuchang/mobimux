@@ -148,6 +148,40 @@ if (typeof document !== "undefined") {
   );
 }
 
+let clearTrailingClick: (() => void) | null = null;
+
+/** Swallows the single synthetic click a browser may dispatch when a long-pressed finger lifts,
+ * even if the long-press action shifted layout or moved another control under the finger. */
+function suppressTrailingClick() {
+  clearTrailingClick?.();
+  let timer = 0;
+  const done = () => {
+    clearTimeout(timer);
+    if (clearTrailingClick === done) clearTrailingClick = null;
+    document.removeEventListener("click", stop, true);
+    document.removeEventListener("pointerdown", onDown, true);
+    window.removeEventListener("pointerup", arm, true);
+    window.removeEventListener("pointercancel", arm, true);
+  };
+  const stop = (e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    done();
+  };
+  const onDown = (e: PointerEvent) => {
+    if (e.isPrimary) done();
+  };
+  const arm = () => {
+    clearTimeout(timer);
+    timer = window.setTimeout(done, 400);
+  };
+  clearTrailingClick = done;
+  document.addEventListener("click", stop, true);
+  document.addEventListener("pointerdown", onDown, true);
+  window.addEventListener("pointerup", arm, true);
+  window.addEventListener("pointercancel", arm, true);
+}
+
 /** Calls `fn` after the user holds a finger or the mouse on `el` for half a second without
  * moving it, and not when the hold is part of a two-finger gesture. */
 export function onLongPress(el: HTMLElement, fn: () => void) {
@@ -169,6 +203,7 @@ export function onLongPress(el: HTMLElement, fn: () => void) {
     timer = window.setTimeout(() => {
       fired = true;
       if (multiTouch || gesture !== touchGesture) return;
+      suppressTrailingClick();
       navigator.vibrate?.(15);
       fn();
     }, 500);

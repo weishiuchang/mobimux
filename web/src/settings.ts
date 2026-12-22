@@ -3,7 +3,7 @@
 
 import { conn } from "./conn";
 import { shortKey } from "./devices";
-import { clearable, copyField, h, switchRow, toast } from "./dom";
+import { clearable, copyField, h, onLongPress, switchRow, toast } from "./dom";
 import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, onSubscriptionChange, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
 import { lockNow } from "./passkey";
@@ -14,7 +14,7 @@ import { renderFollowupSettings } from "./followups";
 import { idleDefaultsSearchText, idleDefaultsSummary, openIdleDefaults } from "./idle";
 import { openRecovery } from "./recovery";
 import { gatewayBrief, onGatewayBrief } from "./connections";
-import { currentTheme, setTheme } from "./theme";
+import { currentTheme, cycleHoliday, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { lockIcon, searchIcon, unlockIcon } from "./icons";
 import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
@@ -451,25 +451,37 @@ export function settingsView(root: HTMLElement): () => void {
     suggestPopup.update();
   }
 
+  const themeButtons = THEMES.map((t) => {
+    const mark = h("span", { class: "choice-mark" });
+    const btn = h(
+      "button",
+      {
+        class: "choice",
+        onclick: () => {
+          setTheme(t.id);
+          renderThemes();
+        },
+      },
+      mark,
+      h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
+    );
+    if (t.id === "8bit") {
+      onLongPress(btn, () => {
+        cycleHoliday();
+        renderThemes();
+      });
+    }
+    themeBox.append(searchItem(btn, `Theme ${t.name} ${t.note}`));
+    return { id: t.id, btn, mark };
+  });
+
   function renderThemes() {
     const now = currentTheme();
-    themeBox.replaceChildren(
-      ...THEMES.map((t) =>
-        searchItem(
-          h(
-            "button",
-            { class: `choice${t.id === now ? " on" : ""}`, onclick: () => {
-              setTheme(t.id);
-              renderThemes();
-            } },
-            h("span", { class: "choice-mark" }, t.id === now ? "●" : "○"),
-            h("span", null, h("div", null, t.name), t.note ? h("div", { class: "hint" }, t.note) : null),
-          ),
-          `Theme ${t.name} ${t.note}`,
-        ),
-      ),
-    );
-    applySearch();
+    for (const { id, btn, mark } of themeButtons) {
+      const on = id === now;
+      btn.classList.toggle("on", on);
+      mark.textContent = on ? "●" : "○";
+    }
   }
 
   // ---- notifications ----

@@ -1,9 +1,10 @@
 // The colour theme, chosen on the settings page for this device and kept in its local storage.
 
-import { holidayFor, type Holiday } from "./holiday";
+import { effectiveHoliday, nextHolidayOverride, parseHolidayOverride, type Holiday, type HolidayOverride } from "./holiday";
 import type { Theme } from "./types";
 
 const KEY = "mobimux.theme";
+const HOLIDAY_KEY = "mobimux.holiday";
 const BARS: Record<Exclude<Theme, "system">, string> = {
   dark: "#14171f",
   light: "#f6f7f9",
@@ -14,11 +15,12 @@ const BARS: Record<Exclude<Theme, "system">, string> = {
 const HOLIDAY_BARS: Record<Holiday, string> = { christmas: "#a9cfe8", halloween: "#5b527d" };
 const systemLight = matchMedia("(prefers-color-scheme: light)");
 let chosen: Theme = (localStorage.getItem(KEY) as Theme | null) ?? "system";
+let holidayOverride: HolidayOverride = parseHolidayOverride(localStorage.getItem(HOLIDAY_KEY));
 let holidayTimer: number | undefined;
 
 function apply() {
   const resolved = chosen === "system" ? (systemLight.matches ? "light" : "dark") : chosen;
-  const holiday = resolved === "8bit" ? holidayFor(new Date()) : null;
+  const holiday = resolved === "8bit" ? effectiveHoliday(new Date(), holidayOverride) : null;
   document.documentElement.dataset.theme = resolved;
   if (holiday) document.documentElement.dataset.holiday = holiday;
   else delete document.documentElement.dataset.holiday;
@@ -48,6 +50,18 @@ export function setTheme(theme: Theme) {
   chosen = theme;
   localStorage.setItem(KEY, theme);
   apply();
+}
+
+/** Switches to 8 bit if needed and cycles its seasonal look (plain 8 bit, Christmas, Halloween). */
+export function cycleHoliday(): Holiday | null {
+  const now = new Date();
+  chosen = "8bit";
+  localStorage.setItem(KEY, "8bit");
+  holidayOverride = nextHolidayOverride(now, holidayOverride);
+  if (holidayOverride) localStorage.setItem(HOLIDAY_KEY, holidayOverride);
+  else localStorage.removeItem(HOLIDAY_KEY);
+  apply();
+  return effectiveHoliday(now, holidayOverride);
 }
 
 export function currentTheme(): Theme {
