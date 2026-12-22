@@ -439,8 +439,9 @@ body.moving-screen .swipe[data-drop-pane] { outline: 2px dashed var(--accent); o
 }
 .row-label { flex: none; max-width: 50%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row-meta { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; font-size: 0.8125rem; color: var(--dim); min-width: 0; }
-.row-model { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row-model span { font-family: var(--mono); color: var(--dim); }
+/* Leading ellipsis keeps the model name's trailing end visible; the inner span isolates LTR order. */
+.row-model { flex: 1 1 auto; min-width: 0; font-family: var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.row-model span { direction: ltr; unicode-bidi: isolate; }
 /* The status marks at the end of a session row's folder line: git, then follow-ups. */
 .status-marks { flex: none; display: inline-flex; align-items: center; gap: 9px; }
 /* What a session's follow-ups do when its agent stops. */

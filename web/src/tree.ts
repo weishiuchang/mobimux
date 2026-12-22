@@ -1761,7 +1761,7 @@ export function treeView(root: HTMLElement): () => void {
         ? h(
             "div",
             { class: "row-meta" },
-            model ? h("div", { class: "row-model", title: `Model: ${model}` }, "Model ", h("span", null, model)) : null,
+            model ? h("div", { class: "row-model", title: `Model: ${model}` }, h("span", { dir: "ltr" }, model)) : null,
             created,
           )
         : null,

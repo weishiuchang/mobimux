@@ -252,10 +252,12 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   - **Context**: how full the model's context is, as a bar with its percentage: amber from half,
   red and "nearly full" from 80%, as in a chat's meter. Shown when the transcript says.
   - **Model and created time**: on the line directly under the session name and status, the model
-    in use on the left when the agent has named one (following the agent's model changes before its
-    next reply; a new agent shows the model its own screen names until its conversation names one),
-    and when the session was created and how long ago ("14:05 (3h ago)" today, "Dec 4 (2d ago)"
-    earlier, with the year when not this one) right-aligned beneath the status.
+    in use on the left with no "Model" prefix when the agent has named one (following the agent's
+    model changes before its next reply; a new agent shows the model its own screen names until its
+    conversation names one; long model names shorten from the start with a leading ellipsis so the
+    trailing characters stay visible), and when the session was created and how long ago ("14:05
+    (3h ago)" today, "Dec 4 (2d ago)" earlier, with the year when not this one) right-aligned
+    beneath the status.
   - **Git status**: at the end of the folder line, an amber git icon in a 1px ring when the
     session's project folder (see Follow-ups) is set and is a git work tree with uncommitted
     changes: staged, unstaged or untracked. A session with no project folder, a clean repository,

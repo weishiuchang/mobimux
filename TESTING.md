@@ -415,7 +415,9 @@ the old one.
   top-level shell session). Covered by `creating_nested_shell_adds_window_in_same_session`,
   `creating_nested_shell_rejects_auxiliary_missing_and_bad_dir`, and `sessionpanes.test.ts`.
 - Running model and session sheet, on a test server with a real pi in a private tmux socket (no
-  prompt sent): the home card shows pi's `provider/model` from its footer before any transcript.
+  prompt sent): the home card shows pi's bare `provider/model` (no "Model" prefix, truncating long
+  names from the start with a leading ellipsis so the trailing characters stay visible) from its
+  footer before any transcript.
   Tapping the chat title opens a session sheet with only Session name and Project folder (no Model
   row): Save renames the session and tree, and Project folder is the same value as the Follow-ups
   pane and the session settings card (set it in one and see it in the others; clearing it switches

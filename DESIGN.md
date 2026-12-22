@@ -1588,8 +1588,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
 - **Home page** (`tree.ts`, `sessionpanes.ts`): each session's panes are flattened in the tree's
   tmux window/pane order. The first with an agent is the primary, using the bare session name at
   the top level; every other pane nests beneath it, agents and other programs alike, with its
-  qualified name. `agentRow` renders the same hierarchy in ordinary, archived and reviewer rows;
-  a shell-only session has no primary and stays in other panes. Ending the primary promotes the
+  qualified name.   `agentRow` renders the same hierarchy in ordinary, archived and reviewer rows, placing the bare
+  model name (`.row-model`, using `direction: rtl; text-align: left; text-overflow: ellipsis` over
+  an LTR-isolated `span` so long names clip from the start without reordering punctuation) beside
+  the creation time; a shell-only session has no primary and stays in other panes. Ending the primary promotes the
   next agent on the next tree. The nesting wrapper contains the pane's whole `agent-group`, so
   its subagents, tasks, asides and `subprocessSection(pane)` remain below that pane rather than
   escaping to the primary or a sibling. The backend keys subprocess rows by the same pane key.
