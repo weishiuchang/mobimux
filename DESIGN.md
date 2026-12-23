@@ -252,9 +252,17 @@ follow-up actions stay tmux-only and check the session's capabilities.
   `chat.meta.created`, for Context and tokens' Up, and the tree session's `created`, for the home
   page's Created sort). Option values are written with control characters replaced by spaces, so
   they read back on one line.
-- **New sessions** (`new-session -d … -- <argv>`): the program and its arguments as separate argv
-  entries, which tmux runs without a shell when there is more than one; session options are set
-  right after. An agent's arguments come from its plugin's `start_args(model, instructions_file)`:
+- **New sessions** (`new-session -d … [-e K=V]… -- <argv>`): the program and its arguments as
+  separate argv entries, which tmux runs without a shell when there is more than one; session
+  options are set right after.   Every tmux session, window and split mobimux creates (`new-session`,
+  `new-window`, `split-window`, and the placeholder session in `free_pane`) receives `App::pane_env`
+  —the environment variables declared by registered agent plugins' `pane_env()` (currently pi's
+  `PI_HYPERLINKS=1`, because pi probes `client_termfeatures` once on startup and detached panes
+  have no client yet). `new-session -e` sets them on the new session's environment too, so later
+  windows created there inherit them (including in a freed session, while the already-running pane
+  moved into it keeps its existing environment), while `new-window -e` and `split-window -e` apply
+  only to the new pane and leave an existing attached session's environment untouched. An agent's arguments
+  come from its plugin's `start_args(model, instructions_file)`:
   both plugins put a chosen `--model <model>` first, then the labels' instructions as a file
   (`--append-system-prompt <file>` for pi, `--append-system-prompt-file <file>` for Claude Code).
   The model must be one the plugin's `start_models` lists, so no other argument can ride along.
@@ -387,6 +395,8 @@ trait AgentPlugin: Send + Sync {
                                                   // pi's `pi --list-models` table; default: none
     fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String>;
                                                   // model, file of labels' instructions
+    fn pane_env(&self) -> &'static [(&'static str, &'static str)];
+                                                  // extra tmux -e env vars for panes mobimux creates; default: none
     fn locate(&self, ctx: &LocateCtx) -> Located;  // transcript (only if certain), title, state, subagents, tasks
     fn transcript(&self) -> Box<dyn Transcript>;   // a parser fed one line at a time
     fn icon(&self) -> &'static str;                // an SVG, served at /agent-icon/<id>.svg
@@ -988,7 +998,7 @@ choices}` uses the chosen
 snapshot and named session selections/new names, never browser-supplied paths or commands. Asides
 are refused server-side, live transcripts return their current pane, and other selected panes
 rebuild through `new-session`, `new-window`, `split-window`, `rename-window` and `select-layout`
-with separate argv.
+with separate argv and `App::pane_env` (`-e`).
 Follow-up/reviewer defaults are only a frontend default; any explicitly selected reviewer can be
 recreated. Saved non-agent panes receive only `$SHELL` in their saved cwd. `recover` reports each
 session's pane or error, including whether the first pane opens a chat or terminal, and reapplies

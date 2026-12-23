@@ -273,6 +273,18 @@ impl Sockets {
     }
 }
 
+/// Formats `(key, value)` environment pairs for tmux's `-e KEY=VALUE` option.
+fn format_env_args(env: &[(&str, &str)]) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(env.len());
+    for &(key, value) in env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') || value.contains('\0') {
+            bail!("invalid environment variable name or value");
+        }
+        out.push(format!("{key}={value}"));
+    }
+    Ok(out)
+}
+
 impl Server {
     /// The socket file's name, used as the server's name in the UI and in pane keys.
     pub fn name(&self) -> String {
@@ -454,17 +466,20 @@ impl Server {
         self.run(&args).await.map(drop)
     }
 
-    /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with the
-    /// session `options` given. Its window is sized by tmux until a page fits it to its screen
-    /// (`fit_window`). Returns the new session's id and pane id.
+    /// Creates a detached session running `argv` in `dir`, marked as owned by mobimux, with
+    /// `env` set on the session and initial pane (`-e KEY=VALUE`) and the session `options` given.
+    /// Its window is sized by tmux until a page fits it to its screen (`fit_window`). Returns the
+    /// new session's id and pane id.
     pub async fn new_owned_session(
         &self,
         name: &str,
         dir: &Path,
         argv: &[String],
+        env: &[(&str, &str)],
         options: &[(&str, &str)],
     ) -> Result<NewSession> {
         ensure_socket_dir(&self.socket)?;
+        let env_args = format_env_args(env)?;
         let dir = dir.to_string_lossy();
         let mut args = vec![
             "new-session",
@@ -476,8 +491,11 @@ impl Server {
             name,
             "-c",
             &dir,
-            "--",
         ];
+        for pair in &env_args {
+            args.extend(["-e", pair.as_str()]);
+        }
+        args.push("--");
         args.extend(argv.iter().map(String::as_str));
         let out = self.run(&args).await?;
         let (session, pane) = out
@@ -537,29 +555,44 @@ impl Server {
             .map(drop)
     }
 
-    /// Adds a detached window running `argv`, returning its pane id. When `name` is empty, tmux
-    /// names the window automatically from what runs in it.
+    /// Adds a detached window running `argv` with `env` set on its pane (`-e KEY=VALUE`),
+    /// returning its pane id. When `name` is empty, tmux names the window automatically from what
+    /// runs in it.
     pub async fn new_window(
         &self,
         session: &str,
         name: &str,
         dir: &Path,
         argv: &[String],
+        env: &[(&str, &str)],
     ) -> Result<String> {
+        let env_args = format_env_args(env)?;
         let target = format!("{session}:");
         let dir = dir.to_string_lossy();
         let mut args = vec!["new-window", "-d", "-P", "-F", "#{pane_id}", "-t", &target];
         if !name.is_empty() {
             args.extend(["-n", name]);
         }
-        args.extend(["-c", &dir, "--"]);
+        args.extend(["-c", &dir]);
+        for pair in &env_args {
+            args.extend(["-e", pair.as_str()]);
+        }
+        args.push("--");
         args.extend(argv.iter().map(String::as_str));
         let out = self.run(&args).await?;
         Ok(out.trim().to_string())
     }
 
-    /// Splits the window holding `pane`, running only `argv` in the new pane.
-    pub async fn split_window(&self, pane: &str, dir: &Path, argv: &[String]) -> Result<String> {
+    /// Splits the window holding `pane`, running only `argv` in the new pane with `env` set
+    /// (`-e KEY=VALUE`).
+    pub async fn split_window(
+        &self,
+        pane: &str,
+        dir: &Path,
+        argv: &[String],
+        env: &[(&str, &str)],
+    ) -> Result<String> {
+        let env_args = format_env_args(env)?;
         let dir = dir.to_string_lossy();
         let mut args = vec![
             "split-window",
@@ -571,8 +604,11 @@ impl Server {
             pane,
             "-c",
             &dir,
-            "--",
         ];
+        for pair in &env_args {
+            args.extend(["-e", pair.as_str()]);
+        }
+        args.push("--");
         args.extend(argv.iter().map(String::as_str));
         let out = self.run(&args).await?;
         Ok(out.trim().to_string())
@@ -594,17 +630,18 @@ impl Server {
     }
 
     /// Breaks `pane` out of its window into a new session named `name`, leaving every other
-    /// pane where it was. A short-lived placeholder makes the session; it is removed once the
-    /// freed pane is in. The shell is never killed.
+    /// pane where it was. A short-lived placeholder makes the session (with `env` in its session
+    /// environment); it is removed once the freed pane is in. The shell is never killed.
     pub async fn free_pane(
         &self,
         source_session: &str,
         pane: &str,
         name: &str,
         dir: &Path,
+        env: &[(&str, &str)],
     ) -> Result<FreedPane> {
         let placeholder = self
-            .new_owned_session(name, dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session(name, dir, &["sleep".into(), "300".into()], env, &[])
             .await?;
         let target = format!("{}:", placeholder.session);
         let broken = self
@@ -1006,7 +1043,7 @@ mod tests {
 
     impl ScratchDir {
         fn new(name: &str) -> Self {
-            let dir = PathBuf::from(format!("/tmp/mmx-{name}-{}", std::process::id()));
+            let dir = PathBuf::from(format!("/tmp/mobimux-test-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             ScratchDir(dir)
@@ -1148,7 +1185,7 @@ mod tests {
         let _guard = KillServer(socket.clone());
         let server = Server { socket };
         let created = server
-            .new_owned_session("boot", &base.0, &["sleep".into(), "60".into()], &[])
+            .new_owned_session("boot", &base.0, &["sleep".into(), "60".into()], &[], &[])
             .await
             .unwrap();
         assert!(!created.session.is_empty());
@@ -1180,5 +1217,122 @@ mod tests {
         let link = base.0.join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(ensure_socket_dir(&link.join("default")).is_err());
+    }
+
+    #[test]
+    fn format_env_args_rejects_invalid_entries() {
+        assert_eq!(
+            format_env_args(&[("MOBIMUX_TEST_ENV", "1"), ("EMPTY", "")]).unwrap(),
+            ["MOBIMUX_TEST_ENV=1", "EMPTY="]
+        );
+        assert!(format_env_args(&[("", "1")]).is_err());
+        assert!(format_env_args(&[("A=B", "1")]).is_err());
+        assert!(format_env_args(&[("A\0B", "1")]).is_err());
+        assert!(format_env_args(&[("A", "a\0b")]).is_err());
+    }
+
+    #[tokio::test]
+    async fn pane_creation_applies_env_without_mutating_existing_session_env() {
+        let base = ScratchDir::new("pane-env");
+        let socket = base.0.join("s");
+        struct KillServer(PathBuf);
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _guard = KillServer(socket.clone());
+        let server = Server { socket };
+        let env = [("MOBIMUX_TEST_ENV", "1")];
+        let dump = |name: &str| {
+            let out = base.0.join(name);
+            let argv = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "printf '%s' \"$MOBIMUX_TEST_ENV\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec sleep 60"
+                    .to_string(),
+                "sh".to_string(),
+                out.to_string_lossy().into_owned(),
+            ];
+            (out, argv)
+        };
+
+        // A mobimux-created session sets env on both the initial pane and the session environment
+        // so later windows inherit it too.
+        let (owned_out, owned_argv) = dump("owned.txt");
+        let owned = server
+            .new_owned_session("owned", &base.0, &owned_argv, &env, &[])
+            .await
+            .unwrap();
+        let (inherited_out, inherited_argv) = dump("inherited.txt");
+        let _inherited_pane = server
+            .new_window(&owned.session, "", &base.0, &inherited_argv, &[])
+            .await
+            .unwrap();
+
+        // A user-created session (started without -e) keeps its own session environment clean when
+        // mobimux adds a window or split with -e, while those new panes still receive the env.
+        server
+            .run(&[
+                "new-session",
+                "-d",
+                "-s",
+                "attached",
+                "-c",
+                &base.0.to_string_lossy(),
+                "--",
+                "sleep",
+                "60",
+            ])
+            .await
+            .unwrap();
+        let attached_pane = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.session_name == "attached")
+            .unwrap()
+            .pane_id;
+        let (win_out, win_argv) = dump("win.txt");
+        let _win_pane = server
+            .new_window("attached", "sh", &base.0, &win_argv, &env)
+            .await
+            .unwrap();
+        let (split_out, split_argv) = dump("split.txt");
+        let _split_pane = server
+            .split_window(&attached_pane, &base.0, &split_argv, &env)
+            .await
+            .unwrap();
+
+        let wait_file = |path: PathBuf| async move {
+            for _ in 0..100 {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    return Some(text);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            None
+        };
+
+        assert_eq!(wait_file(owned_out).await.as_deref(), Some("1"));
+        assert_eq!(wait_file(inherited_out).await.as_deref(), Some("1"));
+        assert_eq!(wait_file(win_out).await.as_deref(), Some("1"));
+        assert_eq!(wait_file(split_out).await.as_deref(), Some("1"));
+
+        let attached_env = server
+            .run(&["show-environment", "-t", "attached"])
+            .await
+            .unwrap();
+        assert!(
+            !attached_env
+                .lines()
+                .any(|l| l.starts_with("MOBIMUX_TEST_ENV=")),
+            "new-window/split-window -e must not alter an existing session's environment"
+        );
     }
 }

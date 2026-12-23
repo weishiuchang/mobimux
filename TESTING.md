@@ -246,7 +246,8 @@ the old one.
   to terminal.   Unit tests cover hourly gating, unchanged-layout skipping, manual **Backup now** (bypassing the
   hourly interval and settle window while still skipping unchanged topologies and rejecting empty
   scans), the 20-snapshot cap, empty scan preservation, release of registered resumes on every
-  failed recovery, usage resume validation, and `new_owned_session` creating a missing `0700` tmux
+  failed recovery, usage resume validation, `recover_applies_plugin_pane_env_to_every_restored_pane`,
+  and `new_owned_session` creating a missing `0700` tmux
   socket folder (refusing a symlink) so recovery and new sessions succeed after a reboot before any
   tmux server exists.
 - Hold-drag of a row survives the browser's own link drag: with a mouse (which drags links
@@ -423,7 +424,11 @@ the old one.
   (hiding Session name, Labels, and Save as template while shell is chosen; switching to an agent
   restores those fields and starts a top-level session; standalone shell sessions start a new
   top-level shell session). Covered by `creating_nested_shell_adds_window_in_same_session`,
-  `creating_nested_shell_rejects_auxiliary_missing_and_bad_dir`, and `sessionpanes.test.ts`.
+  `creating_nested_shell_rejects_auxiliary_missing_and_bad_dir`,
+  `create_on_applies_plugin_pane_env_to_new_sessions`,
+  `pane_creation_applies_env_without_mutating_existing_session_env`, and `sessionpanes.test.ts`
+  (checking that every pane mobimux creates carries plugin `pane_env`, including `PI_HYPERLINKS=1`,
+  without mutating an existing attached session's environment).
 - Running model and session sheet, on a test server with a real pi in a private tmux socket (no
   prompt sent): the home card shows pi's bare `provider/model` (no "Model" prefix, truncating long
   names from the start with a leading ellipsis so the trailing characters stay visible) from its

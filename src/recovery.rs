@@ -597,7 +597,27 @@ async fn recover_one_inner(
     let server = crate::tmux::Server {
         socket: crate::tmux::socket_dir(app.uid).join(&choice.server),
     };
+    recover_one_on(
+        app,
+        &server,
+        saved,
+        &choice.server,
+        &name,
+        resumes,
+        used_names,
+    )
+    .await
+}
 
+async fn recover_one_on(
+    app: &Arc<App>,
+    server: &crate::tmux::Server,
+    saved: &SnapshotSession,
+    server_name: &str,
+    name: &str,
+    resumes: &mut RecoveryResumes<'_>,
+    used_names: &mut HashSet<(String, String)>,
+) -> Result<Option<RecoveredPane>> {
     let mut windows = Vec::new();
     let mut first_pane = None;
     for window in &saved.windows {
@@ -653,6 +673,7 @@ async fn recover_one_inner(
         return Ok(first_pane);
     }
 
+    let env = app.pane_env();
     let mut target = None;
     let mut layouts = Vec::new();
     for (window, panes) in windows {
@@ -662,28 +683,28 @@ async fn recover_one_inner(
                 None => match target {
                     None => {
                         let new = server
-                            .new_owned_session(&name, &saved_pane.cwd, &argv, &[])
+                            .new_owned_session(name, &saved_pane.cwd, &argv, &env, &[])
                             .await?;
-                        used_names.insert((choice.server.clone(), name.clone()));
+                        used_names.insert((server_name.to_string(), name.to_string()));
                         target = Some(new.session.clone());
-                        apply_metadata(app, &server, &new.session, &name, saved).await?;
+                        apply_metadata(app, server, &new.session, name, saved).await?;
                         new.pane
                     }
                     Some(ref session) => {
                         server
-                            .new_window(session, &window.name, &saved_pane.cwd, &argv)
+                            .new_window(session, &window.name, &saved_pane.cwd, &argv, &env)
                             .await?
                     }
                 },
                 Some(previous) => {
                     server
-                        .split_window(&previous, &saved_pane.cwd, &argv)
+                        .split_window(&previous, &saved_pane.cwd, &argv, &env)
                         .await?
                 }
             };
             if first_pane.is_none() {
                 first_pane = Some(RecoveredPane {
-                    pane: crate::monitor::pane_key(&server, &pane_id),
+                    pane: crate::monitor::pane_key(server, &pane_id),
                     terminal: saved_pane.agent.is_none(),
                 });
             }
@@ -983,5 +1004,137 @@ mod tests {
         let resolved = resolve_recovery_name(&long, |n| live.contains(n)).unwrap();
         assert_eq!(resolved.chars().count(), 64);
         assert!(resolved.ends_with("-restored"));
+    }
+
+    #[tokio::test]
+    async fn recover_applies_plugin_pane_env_to_every_restored_pane() {
+        let dir = PathBuf::from(format!("/tmp/mobimux-test-rec-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = crate::tmux::Server {
+            socket: dir.join("s"),
+        };
+        struct Cleanup {
+            dir: PathBuf,
+            socket: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["-S", &self.socket.to_string_lossy(), "kill-server"])
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: dir.clone(),
+            socket: server.socket.clone(),
+        };
+
+        let app = App::new(
+            crate::app::Net {
+                allowed_hosts: Vec::new(),
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: crate::secure::Identity::open(&dir).unwrap(),
+            },
+            Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&dir)),
+            crate::devices::Devices::open(&dir),
+        );
+        let expected_env = app.pane_env();
+        assert!(!expected_env.is_empty());
+
+        let saved = SnapshotSession {
+            name: "work".into(),
+            owned: false,
+            archived: false,
+            labels: Vec::new(),
+            pinned: false,
+            followups: SessionFollowups::default(),
+            reviewer: false,
+            aside: false,
+            windows: vec![
+                SnapshotWindow {
+                    index: 0,
+                    name: "main".into(),
+                    layout: "even-horizontal".into(),
+                    panes: vec![
+                        SnapshotPane {
+                            index: 0,
+                            cwd: dir.clone(),
+                            agent: None,
+                        },
+                        SnapshotPane {
+                            index: 1,
+                            cwd: dir.clone(),
+                            agent: None,
+                        },
+                    ],
+                },
+                SnapshotWindow {
+                    index: 1,
+                    name: "extra".into(),
+                    layout: "even-horizontal".into(),
+                    panes: vec![SnapshotPane {
+                        index: 0,
+                        cwd: dir.clone(),
+                        agent: None,
+                    }],
+                },
+            ],
+        };
+
+        let mut resumes = RecoveryResumes::new(&app);
+        let mut used_names = HashSet::new();
+        let recovered = recover_one_on(
+            &app,
+            &server,
+            &saved,
+            "s",
+            "work",
+            &mut resumes,
+            &mut used_names,
+        )
+        .await
+        .unwrap();
+        assert!(recovered.is_some());
+
+        let panes = server.panes().await.unwrap();
+        assert_eq!(panes.len(), 3);
+        // Read env from inside each recovered shell rather than sysctl/proc so macOS SIP-protected
+        // system shells work on CI too.
+        for (p_idx, pane) in panes.iter().enumerate() {
+            for (k_idx, (key, value)) in expected_env.iter().enumerate() {
+                let name = format!("rec-env-{p_idx}-{k_idx}.txt");
+                let out = dir.join(&name);
+                server
+                    .send_literal(
+                        &pane.pane_id,
+                        &format!("printenv {key} > {name}.tmp && mv {name}.tmp {name}"),
+                    )
+                    .await
+                    .unwrap();
+                server.send_keys(&pane.pane_id, &["Enter"]).await.unwrap();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let got = loop {
+                    if let Ok(text) = std::fs::read_to_string(&out) {
+                        break Some(text.trim_end_matches(['\r', '\n']).to_string());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                };
+                assert_eq!(
+                    got.as_deref(),
+                    Some(*value),
+                    "recovered pane {} missing {key}={value}",
+                    pane.pane_id
+                );
+            }
+        }
     }
 }

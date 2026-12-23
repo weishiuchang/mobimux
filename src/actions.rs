@@ -760,9 +760,10 @@ pub async fn create_shell_window(app: &Arc<App>, in_pane: &str, dir: &str) -> Re
     let tmux = rec.tmux().context("That session is not in tmux")?;
     let dir = resolve_start_dir(dir)?;
     let argv = vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into())];
+    let env = app.pane_env();
     let pane_id = tmux
         .server
-        .new_window(&tmux.pane.session_id, "", &dir, &argv)
+        .new_window(&tmux.pane.session_id, "", &dir, &argv, &env)
         .await?;
     app.refresh.notify_one();
     Ok(pane_key(&tmux.server, &pane_id))
@@ -810,8 +811,9 @@ pub async fn create_on(
         argv.extend(plugin.start_args(model, instructions.as_deref()));
         argv
     };
+    let env = app.pane_env();
     let new = server
-        .new_owned_session(&name, &dir, &argv, options)
+        .new_owned_session(&name, &dir, &argv, &env, options)
         .await?;
     // Creation sets the project folder: the chosen directory, then any project folders of the
     // labels it starts with (the last non-empty one wins). Empty stays empty.
@@ -936,7 +938,10 @@ async fn create_resumed_on(app: &Arc<App>, resumed: ResumedSession<'_>) -> Resul
     let mut argv = vec![program.to_string_lossy().into_owned()];
     argv.extend(args);
     let name = session_name(name, agent, cwd);
-    let new = server.new_owned_session(&name, cwd, &argv, &[]).await?;
+    let env = app.pane_env();
+    let new = server
+        .new_owned_session(&name, cwd, &argv, &env, &[])
+        .await?;
     server
         .set_session_option(
             &new.session,
@@ -1941,6 +1946,7 @@ pub async fn free_screen(app: &Arc<App>, key: &str) -> Result<()> {
         name = format!("{prefix}{suffix}");
         n += 1;
     }
+    let env = app.pane_env();
     let freed = tmux
         .server
         .free_pane(
@@ -1948,6 +1954,7 @@ pub async fn free_screen(app: &Arc<App>, key: &str) -> Result<()> {
             &tmux.pane.pane_id,
             &name,
             Path::new(&tmux.pane.path),
+            &env,
         )
         .await?;
     app.move_pane_viewers(&rec, &freed.session, freed.window);
@@ -2296,6 +2303,7 @@ mod tests {
                 &dir,
                 &["bash".into(), "-c".into(), "sleep 300 & exec bash".into()],
                 &[],
+                &[],
             )
             .await
             .unwrap();
@@ -2314,6 +2322,7 @@ mod tests {
                 "reviewer",
                 &dir,
                 &["sleep".into(), "300".into()],
+                &[],
                 &[(tmux::FOLLOWUP_OPTION, &reviewer_info)],
             )
             .await
@@ -2581,7 +2590,7 @@ mod tests {
             let _ = server.run(&["kill-server"]).await;
         }
         let target = server
-            .new_owned_session("agent", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session("agent", &dir, &["sleep".into(), "300".into()], &[], &[])
             .await
             .unwrap();
         let nested_target = server
@@ -2617,11 +2626,17 @@ mod tests {
             .await
             .unwrap();
         let shell = server
-            .new_owned_session("shell", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session("shell", &dir, &["sleep".into(), "300".into()], &[], &[])
             .await
             .unwrap();
         let source_agent = server
-            .new_owned_session("source-agent", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session(
+                "source-agent",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[],
+                &[],
+            )
             .await
             .unwrap();
         let source_nested = server
@@ -2647,11 +2662,17 @@ mod tests {
             .unwrap()
             .pane_pid;
         let agent = server
-            .new_owned_session("agentless", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session("agentless", &dir, &["sleep".into(), "300".into()], &[], &[])
             .await
             .unwrap();
         let cross = other
-            .new_owned_session("cross-agent", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session(
+                "cross-agent",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[],
+                &[],
+            )
             .await
             .unwrap();
         let app = test_app(&dir);
@@ -2878,7 +2899,7 @@ mod tests {
             server: server.clone(),
         };
         let source = server
-            .new_owned_session("source", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session("source", &dir, &["sleep".into(), "300".into()], &[], &[])
             .await
             .unwrap();
         let shell_pane = server
@@ -2899,7 +2920,13 @@ mod tests {
             .trim()
             .to_string();
         let standalone = server
-            .new_owned_session("standalone", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session(
+                "standalone",
+                &dir,
+                &["sleep".into(), "300".into()],
+                &[],
+                &[],
+            )
             .await
             .unwrap();
         let app = test_app(&dir);
@@ -2965,6 +2992,17 @@ mod tests {
         );
         assert!(!moved.session_name.contains(':'));
         assert!(!moved.session_name.contains('.'));
+        let freed_env = server
+            .run(&["show-environment", "-t", &moved.session_id])
+            .await
+            .unwrap();
+        for (key, value) in app.pane_env() {
+            let line = format!("{key}={value}");
+            assert!(
+                freed_env.lines().any(|l| l == line),
+                "freed session environment missing {key}"
+            );
+        }
         assert!(moved.owned);
         assert!(
             server
@@ -3038,6 +3076,7 @@ mod tests {
                     "python3 -c 'import time; time.sleep(300)' 'argument with spaces' '' 'third argument' & exec bash"
                         .into(),
                 ],
+                &[],
                 &[],
             )
             .await
@@ -3136,6 +3175,7 @@ mod tests {
                 "long-prompt",
                 &dir,
                 &["bash".into(), "-c".into(), script],
+                &[],
                 &[],
             )
             .await
@@ -3267,6 +3307,7 @@ mod tests {
                 &dir,
                 &["bash".into(), "-c".into(), "sleep 300 & exec bash".into()],
                 &[],
+                &[],
             )
             .await
             .unwrap();
@@ -3329,6 +3370,7 @@ mod tests {
                 "reviewer",
                 &dir,
                 &["sleep".into(), "300".into()],
+                &[],
                 &[(tmux::FOLLOWUP_OPTION, &reviewer_info)],
             )
             .await
@@ -3656,7 +3698,7 @@ mod tests {
         let _ = server.run(&["kill-server"]).await;
 
         let first = server
-            .new_owned_session("shells", &dir, &["sleep".into(), "300".into()], &[])
+            .new_owned_session("shells", &dir, &["sleep".into(), "300".into()], &[], &[])
             .await
             .unwrap();
         let second_pane = server
@@ -3836,11 +3878,17 @@ mod tests {
         let plugin = app.plugins[0].clone();
 
         let created = server
-            .new_owned_session("work", &tmp, &["sleep".into(), "60".into()], &[])
+            .new_owned_session("work", &tmp, &["sleep".into(), "60".into()], &[], &[])
             .await
             .unwrap();
         let nested_id = server
-            .new_window(&created.session, "", &tmp, &["sleep".into(), "60".into()])
+            .new_window(
+                &created.session,
+                "",
+                &tmp,
+                &["sleep".into(), "60".into()],
+                &[],
+            )
             .await
             .unwrap();
         let panes = server.panes().await.unwrap();
@@ -3923,6 +3971,129 @@ mod tests {
         // Existing panes stayed intact in distinct windows.
         assert!(after.iter().any(|p| p.pane_id == created.pane));
         assert!(after.iter().any(|p| p.pane_id == nested_id));
+        // Every newly added shell window carries every registered plugin's pane_env. Read it from
+        // inside the shell (not sysctl/proc) so macOS SIP-protected system shells work on CI too.
+        let expected_env = app.pane_env();
+        assert!(!expected_env.is_empty());
+        for (idx, (new_key, dir_for_file)) in [(&from_agent, &tmp), (&from_shell, &sub_canon)]
+            .into_iter()
+            .enumerate()
+        {
+            let pane = after
+                .iter()
+                .find(|p| pane_key(&server, &p.pane_id) == *new_key)
+                .unwrap();
+            for (k_idx, (key, value)) in expected_env.iter().enumerate() {
+                let name = format!("env-{idx}-{k_idx}.txt");
+                let out = dir_for_file.join(&name);
+                server
+                    .send_literal(
+                        &pane.pane_id,
+                        &format!("printenv {key} > {name}.tmp && mv {name}.tmp {name}"),
+                    )
+                    .await
+                    .unwrap();
+                server.send_keys(&pane.pane_id, &["Enter"]).await.unwrap();
+                let env_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let got = loop {
+                    if let Ok(text) = std::fs::read_to_string(&out) {
+                        break Some(text.trim_end_matches(['\r', '\n']).to_string());
+                    }
+                    if tokio::time::Instant::now() >= env_deadline {
+                        break None;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                };
+                assert_eq!(
+                    got.as_deref(),
+                    Some(*value),
+                    "nested shell window {new_key} missing {key}={value}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_on_applies_plugin_pane_env_to_new_sessions() {
+        let tmp = PathBuf::from(format!(
+            "/tmp/mobimux-test-create-env-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let server = Server {
+            socket: tmp.join("s"),
+        };
+        struct Cleanup {
+            dir: PathBuf,
+            socket: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["-S", &self.socket.to_string_lossy(), "kill-server"])
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: tmp.clone(),
+            socket: server.socket.clone(),
+        };
+        let app = test_app(&tmp);
+        let expected_env = app.pane_env();
+        assert!(!expected_env.is_empty());
+
+        let created = create_on(
+            &app,
+            &server,
+            &Start {
+                agent: "shell",
+                dir: tmp.to_str().unwrap(),
+                name: "envcheck",
+                labels: &[],
+                prompt: "",
+                model: "",
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let pane = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| pane_key(&server, &p.pane_id) == created.pane)
+            .expect("created pane exists");
+        for (idx, (key, value)) in expected_env.iter().enumerate() {
+            let name = format!("env-{idx}.txt");
+            let out = tmp.join(&name);
+            server
+                .send_literal(
+                    &pane.pane_id,
+                    &format!("printenv {key} > {name}.tmp && mv {name}.tmp {name}"),
+                )
+                .await
+                .unwrap();
+            server.send_keys(&pane.pane_id, &["Enter"]).await.unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let got = loop {
+                if let Ok(text) = std::fs::read_to_string(&out) {
+                    break Some(text.trim_end_matches(['\r', '\n']).to_string());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break None;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            };
+            assert_eq!(
+                got.as_deref(),
+                Some(*value),
+                "new session pane missing {key}={value}"
+            );
+        }
     }
 
     #[tokio::test]

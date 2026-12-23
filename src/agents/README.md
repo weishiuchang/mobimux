@@ -67,7 +67,9 @@ a shared helper to behave differently writes its own instead of changing the sha
      mobimux starts only one of them. `start_args` adds the chosen model and a file holding its
      labels' instructions, as its command line allows. mobimux never puts the first prompt in
      argv: it pastes it into the new session once the agent is ready, so a long prompt cannot
-     make the command line too long to start.
+     make the command line too long to start. `pane_env` returns static `(key, value)` environment
+     variables that tmux panes created by mobimux (agents and plain shells alike) should receive
+     via `-e KEY=VALUE` (default: none).
    - `clear_command` and `reload_command` name the agent's own commands for starting the
      conversation over and for reloading its program (settings, extensions, skills), or None.
    - `list_sessions` discovers this agent's transcript files from its own directory and records

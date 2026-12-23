@@ -96,6 +96,12 @@ screen; the plugin contract is in [../README.md](../README.md).
   mobimux does not signal, since SIGUSR2 would terminate the process.
 - **Commands**: `/new` starts over; `/reload` reloads pi's settings, extensions and skills, keeping
   the conversation (Reload harness).
+- **Pane environment**: `pane_env` supplies `PI_HYPERLINKS=1`, passed via tmux `-e` to every new
+  session, window and split mobimux creates (new, resumed, recovered and nested shells, plus the
+  session environment of freed sessions for panes opened there later; moved panes keep their
+  existing environment). pi checks tmux `client_termfeatures` once on startup and caches it; without
+  `PI_HYPERLINKS=1`, panes started detached before any terminal client attaches disable OSC 8
+  hyperlinks for the session's lifetime.
 - **MCP servers** (Connections, built into pi since 0.99.0): `pi mcp add <name> -- <command…>`
   and `pi mcp remove <name>` change `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`),
   `{"mcpServers": {<name>: {command, args} | {url}, enabled?}}`, which mobimux reads directly:

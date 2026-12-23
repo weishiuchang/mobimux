@@ -205,6 +205,13 @@ pub trait AgentPlugin: Send + Sync {
     /// never an argument: mobimux pastes it into the new session, so a long one cannot make the
     /// agent's command line too long for the host to start.
     fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String>;
+    /// Environment variables a tmux pane created by mobimux needs for this agent (for example,
+    /// terminal capability overrides that the agent otherwise probes once on a detached start
+    /// before any client attaches). Applied to every pane mobimux creates, including plain shells
+    /// where the user may start this agent later.
+    fn pane_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
     /// Finds the conversation of an agent process. Never guesses: no transcript unless certain.
     fn locate(&self, ctx: &LocateCtx) -> Located;
     /// Optional status-receipt file written by this agent process, so open views can watch it

@@ -1859,6 +1859,11 @@ serves, so the agents never hold the sign-ins. From Settings, **Connections**.
 - Branches shown as the active branch.
 - Whatever pi and its extensions write into its input box's border (its working status, "↑ 3
   more", pi-vim-editor's mode), the terminal's footer, pickers and the stop button keep working.
+- Every new tmux session, window or pane mobimux starts—including new, resumed and recovered pi
+  sessions, plain shells and new windows or splits opened later in a session mobimux created or
+  freed—enables clickable terminal hyperlinks for pi, so links work in attached terminals even when
+  the pane starts before any client attaches. Already-running panes moved into a freed session keep
+  their existing environment.
 
 ## Access and security
 

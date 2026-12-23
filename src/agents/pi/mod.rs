@@ -224,6 +224,12 @@ impl AgentPlugin for Pi {
         args
     }
 
+    // pi checks tmux `client_termfeatures` once on start; detached panes created before a client
+    // attaches would otherwise disable OSC 8 hyperlinks for the session's lifetime.
+    fn pane_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[("PI_HYPERLINKS", "1")]
+    }
+
     fn locate(&self, ctx: &LocateCtx) -> Located {
         let receipt = from_receipt(ctx.proc.pid, ctx.proc.start);
         let can_rename = receipt.as_ref().is_some_and(|r| r.rename);
@@ -430,6 +436,7 @@ mod tests {
                 "/tmp/instructions.txt"
             ]
         );
+        assert_eq!(pi.pane_env(), [("PI_HYPERLINKS", "1")]);
     }
 
     #[test]

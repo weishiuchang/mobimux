@@ -361,6 +361,14 @@ impl App {
         self.plugins.iter().find(|p| p.id() == id).cloned()
     }
 
+    /// Environment variables registered agent plugins need on tmux panes mobimux creates.
+    pub fn pane_env(&self) -> Vec<(&'static str, &'static str)> {
+        self.plugins
+            .iter()
+            .flat_map(|plugin| plugin.pane_env().iter().copied())
+            .collect()
+    }
+
     fn printed_mut(&self) -> MutexGuard<'_, HashMap<String, Vec<Printed>>> {
         self.printed.lock().unwrap_or_else(|e| e.into_inner())
     }
