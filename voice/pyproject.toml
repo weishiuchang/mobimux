@@ -1,17 +1,21 @@
 [project]
 name = "mobimux-voice"
 version = "0.1.0"
-description = "Self-contained local Apple Silicon (MLX) voice concierge daemon for mobimux"
+description = "Optional local voice concierge daemon for mobimux: MLX on Apple Silicon Macs, CUDA on Linux"
 requires-python = ">=3.12,<3.14"
 license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.115.0",
-    "mlx>=0.32.4",
-    "mlx-audio[stt,tts]>=0.6.12",
-    "mlx-lm>=0.32.0",
     "numpy>=1.26.4",
     "uvicorn[standard]>=0.34.0",
     "websockets>=14.0",
+    "mlx>=0.32.4; sys_platform == 'darwin'",
+    "mlx-audio[stt,tts]>=0.6.12; sys_platform == 'darwin'",
+    "mlx-lm>=0.32.0; sys_platform == 'darwin'",
+    "httpx>=0.28.0; sys_platform == 'linux'",
+    "kokoro-onnx>=0.6.1; sys_platform == 'linux'",
+    "onnxruntime-gpu[cuda,cudnn]>=1.32.0; sys_platform == 'linux'",
+    "sherpa-onnx>=2.0.4; sys_platform == 'linux'",
 ]
 
 [project.optional-dependencies]
@@ -29,3 +33,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["mobimux_voice"]
+
+[tool.uv]
+# kokoro-onnx requires the CPU onnxruntime, which installs into the same folder as onnxruntime-gpu
+# and can replace its CUDA build; on Linux onnxruntime-gpu provides both.
+override-dependencies = ["onnxruntime; sys_platform == 'never'"]

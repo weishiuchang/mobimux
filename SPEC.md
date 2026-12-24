@@ -1373,7 +1373,14 @@ An aside asks about one reply without steering the main conversation.
     (`--voice-url`), hands-free automatically switches from browser speech to a low-latency
     duplex local voice pipeline (local voice detection, streaming transcription, a small
     conversational concierge model, and streaming speech synthesis) while leaving mobimux without
-    `--voice-url` completely unaffected.
+    `--voice-url` completely unaffected. The service runs on the same machine as mobimux, on an
+    Apple silicon Mac or on Linux with an NVIDIA GPU, and hears and speaks English only.
+    - The concierge works from the first 3,000 characters or so of a long agent update and
+      remembers its last eight exchanges. When even that is more than its model can hold, it
+      forgets the oldest exchanges first, then the middle of what it was given, so it always
+      answers rather than falling silent.
+    - When the GPU cannot finish speaking a passage, the service speaks it on the processor
+      instead (slower, still faster than real time), so speech never stops partway.
     - While connected to the local voice service, outgoing prompts are sent to the coding agent
       without the hands-free brevity prefix so the agent keeps full detail in chat while the
       concierge summarizes answers and open questions concisely for your ears.
@@ -1397,7 +1404,8 @@ An aside asks about one reply without steering the main conversation.
       full-duplex voice barge-in.
     - Settings → **Voice** shows a green/red health indicator on the row and inside the popup
       identifying whether the configured local voice models or hosted voice service is healthy or
-      offline, adds a global **Voice** selector (defaulting to **Eponine**) shared across every
+      offline, adds a global **Voice** selector (defaulting to the service's own default voice,
+      such as **Eponine**; a saved voice the service no longer offers falls back to it) shared across every
       session (used by both hands-free and per-reply **Read aloud**), and provides a **Test voice**
       button that previews the selected voice; the browser **Speed** slider remains available for
       browser speech fallback. When neither local nor hosted voice is configured, no health
@@ -1580,7 +1588,8 @@ has a current one-line summary and **›**.
   settings). When a local or hosted voice service is configured, both the **Voice** row and the
   popup show a green (healthy) or red (offline) status indicator labeled for the configured
   service (**Local voice models** or **Hosted voice**); while healthy, the popup also shows a
-  global **Voice** selector shared across every session (defaulting to **Eponine**) and **Test
+  global **Voice** selector shared across every session (defaulting to the service's own default
+  voice) and **Test
   voice** previews that voice.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
   sheet.

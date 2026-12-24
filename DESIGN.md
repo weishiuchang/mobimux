@@ -1899,7 +1899,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   a live green/red status indicator on the **Voice** row and inside the **Voice** popup when a
   local or hosted voice service is configured (omitting it entirely when neither is configured),
   along with the global voice selector (stored in
-  `Settings.voice`, defaulting to `eponine`) and daemon-backed preview (`voice_test`); per-reply
+  `Settings.voice`, defaulting to `eponine`, and resolved against the daemon's `voices`, falling back
+  to its `default_voice`) and daemon-backed preview (`voice_test`); per-reply
   **Read aloud** in `chat.ts` streams the same local voice over `voice_read` / `voice_read_stop` →
   `POST /speak` (raw 24 kHz int16 PCM chunks framed into bounded base64 `voice.read_audio` messages
   with TCP backpressure and instant cancellation on stop/lock/disconnect, played through the
@@ -1909,7 +1910,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   `handsfree.ts` and `voiceaudio.ts` stream 16 kHz mic PCM16 over mobimux's existing encrypted
   WebSocket (`voice_start` / `voice_audio` / `voice_stop` / `voice_replay`,
   with WebSocket buffer high-water shedding and dedicated reliable control messages), play 24 kHz
-  streaming PCM16 chunks (gain-boosted and C1 soft-limited in `models.py`) gaplessly within a
+  streaming PCM16 chunks (gain-boosted and C1 soft-limited by the daemon's engines) gaplessly within a
   bounded playback-ahead window with instant `voice.interrupt_audio` cutoff, and fall back
   automatically to browser speech if the daemon is offline or disconnects.   On Android Chrome, the hands-free panel adds a per-device **Speaker** / **Earpiece** toggle
   (`mobimux.voice.route`, defaulting to `"speaker"`): `"speaker"` opens `getUserMedia` without
@@ -1919,19 +1920,61 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   Switching routes closes the previous mic track and `AudioContext` before reopening the transport
   so Android releases the audio mode cleanly without dropping the daemon WebSocket session; desktop
   browsers omit the toggle and keep hardware AEC. While active/listening, the hands-free microphone
-  control switches to a stop icon. The companion daemon lives under `voice/` (`voice/mobimux_voice/` +
-  `voice/install-macos.sh`, self-contained under `~/.local/share/mobimux-voice/` with Silero VAD,
-  Nemotron 0.6B streaming STT, Qwen3-4B-Instruct concierge, and Kyutai Pocket-TTS on Apple
-  Silicon MLX; it enforces loopback `Host`, rejects browser `Origin` headers, validates bearer auth,
-  separates untrusted agent context from system instructions, sends structured dialog option
-  metadata (`n`, `label`, `description`, `picked`, `check`, `free`) over the voice WebSocket,
+  control switches to a stop icon. The companion daemon lives under `voice/` (`voice/mobimux_voice/`,
+  self-contained under `~/.local/share/mobimux-voice/`): one server and concierge over two engine
+  backends picked by platform (the `VoiceEngines` protocol and `load_engines` in `engines.py`).
+  On Apple silicon (`mlx_engines.py`, `voice/install-macos.sh`, a LaunchAgent) it runs Silero VAD,
+  Nemotron 0.6B streaming STT, Qwen3-4B-Instruct and Kyutai Pocket-TTS on MLX, serializing all MLX
+  operations one frame/token/chunk at a time on one dedicated GPU worker thread so Metal streams
+  never cross threads while VAD interleaves mid-generation. On Linux with an NVIDIA GPU
+  (`cuda_engines.py`, `voice/install-linux.sh`, Docker compose project `mobimux-voice`, images
+  pinned by digest, venv built from `uv.lock` with precompiled bytecode by uv copied out of its
+  pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
+  Runtime and sherpa-onnx's streaming NeMo FastConformer 80 ms transducer on the CPU,
+  Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
+  on ONNX Runtime CUDA, each container with its own CUDA kernel cache. llama.cpp has a 2,048-token
+  context and reuses cached prompt chunks of 256 tokens or more (`--cache-reuse`), so dropping the
+  oldest turn does not make it re-read the rest of the conversation (measured: 79 new tokens and
+  0.6 s instead of 692 and 4.5 s). It runs flash attention with a `q8_0` KV cache: without flash
+  attention its CUDA pool grows by ~50 MiB on a near-full prompt, and with ~400 MiB left beside
+  Kokoro one such growth failed and aborted the server; with it, its memory is fixed at load
+  (2,660 MiB against 2,830 at idle plus 50, prompt 144 t/s against 132, replies 35 t/s against
+  28 on the GTX 1650). It publishes no port, but the
+  host and other containers can reach its bridge address, so it answers only requests carrying
+  the API key the installer gives the daemon, with its chat page and slot list off. The daemon
+  waits for it without a deadline (its first start compiles GPU kernels for about a minute) and
+  reports the model it serves (`/props`' `model_path`) in `/health`'s `engine`. Kokoro's working
+  memory grows with run length, so the daemon synthesizes runs of at most 150 phonemes (split at
+  sentence, clause and word boundaries; Kokoro's v1.1 model pauses after each mark itself, run
+  ends included) in a 720 MiB CUDA arena, figures measured on a 4 GiB GTX 1650 shared with the
+  LLM. GPU runs take turns under one lock, which the startup check of the longest run also holds;
+  a run the GPU fails is spoken on a CPU copy of the model outside the lock (`tts_device` and
+  `tts_gpu_failures` in `engine`). Text is phonemized on one long-lived thread, because
+  phonemizer builds an espeak backend per thread (about 13 ms each). ONNX Runtime's default
+  logger is set to errors only, since it otherwise logs every convolution of every run.
+  llama.cpp rejects a prompt longer than its context with HTTP 400, so before each request the
+  daemon counts the prompt with the server's own template and tokenizer (`/apply-template`,
+  `/tokenize`) and drops the oldest history, then leaves out the middle of the newest message's
+  agent context and then of its user speech, inside their tags so the boundary survives, until
+  the reply fits the context the server reports (`/props`); if even that is not enough it asks
+  for a shorter reply, and it sends the prompt unchanged if the server cannot be asked. Each reply
+  streams over its own connection, whose socket (taken from httpx's `trace` extension) is shut
+  down the moment the reply is cancelled: llama.cpp sends nothing while it reads a prompt, and
+  stops a request only when its connection closes, so a stop or barge-in takes effect within
+  50 ms instead of after the prompt. `/health` reports `ready` only while the engines can serve
+  (on Linux, while llama.cpp answers its own `/health`). The daemon enforces loopback `Host` (it binds
+  `0.0.0.0` only inside a container, with a token and `MOBIMUX_VOICE_ALLOW_CONTAINER_BIND=1`, and
+  Docker publishes it on host loopback only), rejects browser `Origin` headers, validates bearer
+  auth, separates untrusted agent context from system instructions (defusing any section tag in
+  agent text, so it can neither close its section nor fake the user's speech), sends structured
+  dialog option metadata (`n`, `label`, `description`, `picked`, `check`, `free`) over the voice
+  WebSocket,
   fast-paths deterministic dialog answers/navigation/multi-select checkbox toggles without LLM
   round-trips or false confirmations (preserving exact dialog-signature verification and avoiding
   extra `Next` keypresses on single-choice form steps), deterministically grounds every
-  concierge action against the user's spoken words, serializes all MLX operations one frame/token/
-  chunk at a time on one dedicated GPU worker thread so Metal streams never cross threads while VAD
-  interleaves mid-generation, and disables HTTP access logs so idle health polls write nothing to
-  disk).
+  concierge action against the user's spoken words, narrates a finished reply from one copy of it
+  (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
+  polls write nothing to disk.
   A wake lock is held only while active and every timer/listener is removed when the chat closes.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
@@ -2308,8 +2351,9 @@ src/                 backend (see Modules)
   connectors/        connector contract (mod.rs), tmux.rs, and aside.rs (ephemeral JSONL asides)
 relay/               the relay: src/index.ts (Worker and Durable Object), wrangler.jsonc with no
                      account or domain in it, see RELAY.md
-voice/               optional local Apple Silicon MLX voice concierge companion daemon
-                     (`mobimux_voice/`, `tests/`, `install-macos.sh`, `README.md`)
+voice/               optional local voice concierge companion daemon, MLX on Apple silicon and
+                     CUDA on Linux (`mobimux_voice/`, `tests/`, `install-macos.sh`,
+                     `install-linux.sh`, `pyproject.toml`, `uv.lock`, `README.md`)
 web/                 frontend (Vite)
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html

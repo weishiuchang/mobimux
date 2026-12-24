@@ -575,10 +575,39 @@ the old one.
   `SentenceBuffer` chunking, quiet-worker tool
   silence, proactive dialog narration, audio barge-in with silent `"stop"` and audible farewell on
   `"stop hands free"`, audio-worker failure reporting, Nemotron `list[str]` token accumulation,
-  GPU-thread VAD materialization, and TTS speech gain/soft-limiting against mocked engines.
+  GPU-thread VAD materialization, TTS speech gain/soft-limiting against mocked engines, and
+  `/health` readiness following the engines'; `voice/tests/test_cuda_engines.py` (Linux engine
+  libraries only, skipped elsewhere) verifies, against stand-in Kokoro sessions (which pause after
+  a run's last mark as Kokoro's v1.1 model does), stand-in VAD and speech recognition sessions and
+  a stand-in llama.cpp server (`httpx.MockTransport`): that Kokoro speaks long text in runs within
+  the phoneme limit joined with only its own pauses, streams the first run before synthesizing
+  the next and stops on cancel, phonemizes on one long-lived thread, speaks a run the GPU fails on
+  the CPU and counts it, runs CPU speech without waiting for the GPU lock, keeps or drops the GPU
+  by the startup check (cutting a run without spaces at the limit); that VAD carries partial
+  frames and the previous frame's tail, and speech recognition flushes on close and ignores audio
+  after it; that prompts that fit go unchanged, oldest history goes first, an oversized update
+  keeps its start, end and tags, a minute of user speech survives whole with both section tags
+  while the agent context shrinks, speech too long even alone is shortened inside its tags, a
+  prompt that cannot shrink enough gets a shorter reply limit, and a server that cannot report
+  its context leaves the prompt unchanged; that a cancelled reply hangs up within half a second
+  while a real socket server is still silent on the prompt; and that readiness follows llama.cpp's
+  `/health`, the served model is read from `/props`, and the LLM client sends its key only when
+  set; `voice/tests/test_config.py`
+  verifies the platform's engine settings, Linux settings from the environment, out-of-range
+  numbers and empty secret files refused, secrets kept out of `repr`, and that `0.0.0.0` binds
+  only inside a container with a token and the opt-in; `test_concierge.py` also verifies that
+  agent text cannot forge the prompt's section tags (any case or spacing, in the context, an
+  update or history), and that a finished reply is narrated from one copy of it. Run them on macOS with
+  `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
+  container, which runs this checkout's `voice/` as `/src`:
+  `docker exec -w /tmp mobimux-voice /app/venv/bin/python -m pytest -p no:cacheprovider /src/tests`.
+  On a Linux install, the live check is `/health`'s `engine` (`tts_device` `"cuda"`,
+  `tts_gpu_failures` 0) after a long reply is read aloud, and `docker logs mobimux-voice` free of
+  `Kokoro failed` and HTTP 400 lines.
   Manual Playwright phone check (ad-hoc against a private tmux socket and local server): verify
   Settings → Voice green/red health status (local healthy, local offline, hosted healthy/offline,
-  and omitted when neither is configured), global selector (default `Eponine`) and preview, per-reply Read aloud
+  and omitted when neither is configured), global selector (defaulting to the daemon's default
+  voice) and preview, per-reply Read aloud
   local TTS streaming and Stop, local hands-free audio streaming under strict CSP via
   `/voice-worklet.js`, the active Stop icon on the hands-free panel and Session sheet triggers,
   live Android Speaker ↔ Earpiece switching without dropping the voice session (and hiding the

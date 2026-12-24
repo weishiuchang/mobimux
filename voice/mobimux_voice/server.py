@@ -38,7 +38,7 @@ from .concierge import (
     validate_user_action,
 )
 from .config import VoiceConfig, is_loopback_host_header
-from .models import MlxVoiceEngines, SttStream, VoiceEngines
+from .engines import SttStream, VoiceEngines, load_engines
 
 log = logging.getLogger("mobimux_voice")
 
@@ -185,7 +185,7 @@ async def _iter_thread_gen(
     factory: Callable[[], Iterator[Any]],
     cancel: threading.Event,
 ) -> AsyncIterator[Any]:
-    """Bridges a blocking MLX token/audio generator into asyncio with immediate cancellation."""
+    """Bridges a blocking engine token/audio generator into asyncio with immediate cancellation."""
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=32)
     stop_worker = threading.Event()
@@ -230,8 +230,8 @@ async def _iter_thread_gen(
             else:
                 break
     finally:
-        # Signal only this generator's worker thread; wait briefly for its current atomic GPU step
-        # to finish so semaphore permits are never released while MLX work is still running.
+        # Signal only this generator's worker thread; wait briefly for its current atomic engine
+        # step to finish so semaphore permits are never released while that work is still running.
         stop_worker.set()
         while not queue.empty():
             try:
@@ -374,7 +374,7 @@ class _SessionRuntime:
             if self._in_speech:
                 return
             await self.cancel_speech(notify_client=True)
-            self._start_generation(self._narrate_event(f"Agent finished replying:\n{text}"))
+            self._start_generation(self._narrate_event(f"Agent finished replying:\n{text}", is_reply=True))
 
     def enqueue_audio_b64(self, pcm16_b64: str) -> None:
         if not pcm16_b64 or len(pcm16_b64) > MAX_PCM_B64_CHARS or self._closed:
@@ -631,9 +631,9 @@ class _SessionRuntime:
             if spoken:
                 self.snapshot.append_history("assistant", spoken)
 
-    async def _narrate_event(self, event_desc: str) -> None:
+    async def _narrate_event(self, event_desc: str, *, is_reply: bool = False) -> None:
         cancel = self._cancel_gen
-        messages = build_event_messages(self.snapshot, event_desc)
+        messages = build_event_messages(self.snapshot, event_desc, is_reply=is_reply)
         sbuf = SentenceBuffer()
 
         async def _sentences() -> AsyncIterator[str]:
@@ -673,7 +673,7 @@ def create_app(
     engines_factory: Callable[[VoiceConfig], VoiceEngines] | None = None,
 ) -> FastAPI:
     config = cfg or VoiceConfig.from_env()
-    factory = engines_factory or MlxVoiceEngines
+    factory = engines_factory or load_engines
     state: dict[str, Any] = {"engines": None, "error": None}
     speak_test_sem = asyncio.Semaphore(1)
     speak_sem = asyncio.Semaphore(1)
@@ -706,20 +706,17 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, Any]:
         eng: VoiceEngines | None = state["engines"]
+        ready = eng is not None and await asyncio.to_thread(eng.is_ready)
         return {
-            "ok": eng is not None,
-            "ready": eng is not None,
+            "ok": ready,
+            "ready": ready,
             "error": state["error"],
             "voices": eng.voices if eng else [],
-            "default_voice": eng.default_voice if eng else config.default_voice,
+            "default_voice": eng.default_voice if eng else config.engine.default_voice,
             "sample_rate_in": eng.sample_rate_in if eng else 16000,
             "sample_rate_out": eng.sample_rate_out if eng else 24000,
-            "models": {
-                "vad": config.vad_model,
-                "stt": config.stt_model,
-                "llm": config.llm_model,
-                "tts": config.tts_model,
-            },
+            "models": config.engine.models(),
+            "engine": eng.status() if eng else {},
         }
 
     @app.post("/speak_test")
@@ -894,6 +891,9 @@ def _configure_logging(log_file: str | None) -> None:
         handlers=handlers,
         force=True,
     )
+    # httpx logs every request to the llama.cpp server at INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 
 def main() -> None:

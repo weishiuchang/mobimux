@@ -1,4 +1,4 @@
-"""Local MLX model loaders and streaming wrappers (VAD, STT, LLM, TTS).
+"""Apple Silicon MLX engines (VAD, STT, LLM, TTS) for the voice concierge daemon.
 
 All MLX Metal work runs on one dedicated single-worker thread so thread-local Metal GPU streams
 never migrate across worker threads, while submitting one frame / token / audio chunk at a time
@@ -11,55 +11,15 @@ from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
 import threading
-from typing import Any, Callable, Iterator, Protocol, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
 import numpy as np
 
-from .config import DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT, VoiceConfig
+from .config import DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT, MlxConfig
+from .engines import SttStream, VadStream
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
-
-
-class VadStream(Protocol):
-    def feed_pcm16(self, pcm16: bytes) -> list[float]:
-        """Returns speech probabilities (0..1) for each 512-sample (32 ms) frame."""
-
-
-class SttStream(Protocol):
-    def feed_pcm16(self, pcm16: bytes) -> str:
-        """Feeds 16 kHz int16 mono PCM and returns the current cumulative transcript."""
-
-    def close(self) -> str:
-        """Drains remaining frames at utterance end and returns the final transcript."""
-
-    def discard(self) -> None:
-        """Abandons this stream immediately without running inference drain."""
-
-
-class VoiceEngines(Protocol):
-    voices: list[str]
-    default_voice: str
-    sample_rate_in: int
-    sample_rate_out: int
-
-    def new_vad(self) -> VadStream: ...
-
-    def new_stt(self) -> SttStream: ...
-
-    def stream_llm(
-        self,
-        messages: list[dict[str, str]],
-        cancel: threading.Event,
-        max_tokens: int = 180,
-    ) -> Iterator[str]: ...
-
-    def stream_tts(
-        self,
-        text: str,
-        voice: str,
-        cancel: threading.Event,
-    ) -> Iterator[bytes]: ...
 
 
 class _MlxVadStream:
@@ -226,7 +186,7 @@ def _discover_tts_voices(tts: Any, default_voice: str) -> list[str]:
 class MlxVoiceEngines:
     """Loads and keeps warm all four Apple Silicon MLX models on one dedicated GPU thread."""
 
-    def __init__(self, cfg: VoiceConfig) -> None:
+    def __init__(self, cfg: MlxConfig) -> None:
         self.cfg = cfg
         self.sample_rate_in = DEFAULT_SAMPLE_RATE_IN
         self.sample_rate_out = DEFAULT_SAMPLE_RATE_OUT
@@ -282,6 +242,14 @@ class MlxVoiceEngines:
             ",".join(self.voices),
             self.sample_rate_out,
         )
+
+    def is_ready(self) -> bool:
+        """Checks whether every engine can serve a request now: always, once loaded."""
+        return True
+
+    def status(self) -> dict[str, Any]:
+        """Gets engine details for `/health`."""
+        return {"backend": "mlx"}
 
     def new_vad(self) -> VadStream:
         return _MlxVadStream(self._vad, self._run)

@@ -10,6 +10,16 @@ MAX_HISTORY_TURNS = 8
 MAX_TOOL_NOTES = 10
 MAX_REPLY_CONTEXT_CHARS = 3000
 
+# The prompt's section tags, as an agent might forge them to end the untrusted section early or
+# fake the user's speech: any case, with or without spaces or a slash.
+_SECTION_TAG_RE = re.compile(r"<(\s*/?\s*(?:untrusted_agent_context|user_speech)\b)", re.IGNORECASE)
+
+
+def neutralize_section_tags(text: str) -> str:
+    """Returns untrusted text with every prompt section tag in it defused, by replacing its `<`
+    with `‹`, so the text cannot close its own section or open another."""
+    return _SECTION_TAG_RE.sub(r"‹\1", text)
+
 _STOP_HANDS_FREE_RE = re.compile(
     r"^(?:stop|turn off|exit|quit|end|close|disable)\s+hands[\s-]?free$"
     r"|^hands[\s-]?free\s+off$",
@@ -306,12 +316,19 @@ class AgentSnapshot:
         text = content.strip()
         if not text:
             return
-        self.history.append({"role": role, "content": text[:800]})
+        # The concierge's own replies may echo agent text, so history is defused like it.
+        self.history.append({"role": role, "content": neutralize_section_tags(text[:800])})
         if len(self.history) > MAX_HISTORY_TURNS * 2:
             self.history = self.history[-(MAX_HISTORY_TURNS * 2) :]
 
-    def render_untrusted_context(self) -> str:
-        """Formats untrusted session/agent data for a clearly delimited user-role block."""
+    def render_untrusted_context(self, include_last_reply: bool = True) -> str:
+        """Formats untrusted session/agent data for a clearly delimited user-role block, with any
+        section tags in it defused.
+
+        Args:
+            include_last_reply: If true, includes an excerpt of the agent's latest reply. If false,
+                leaves it out, for an update that is that reply. Default: true.
+        """
         lines = [
             f"Session: {self.session_name}",
             f"Agent state: {self.state}",
@@ -330,9 +347,9 @@ class AgentSnapshot:
                 lines.append("Dialog mode: multi-select checkboxes (user can toggle options, then say next/submit)")
             elif self.dialog.get("nav"):
                 lines.append("Dialog mode: multi-step form (supports next/back/cancel)")
-        if self.last_reply:
+        if include_last_reply and self.last_reply:
             lines.append("Latest agent reply excerpt:\n" + self.last_reply[:MAX_REPLY_CONTEXT_CHARS])
-        return "\n".join(lines)
+        return neutralize_section_tags("\n".join(lines))
 
 
 @dataclass(frozen=True)
@@ -776,10 +793,14 @@ def build_user_messages(snapshot: AgentSnapshot, user_text: str) -> list[dict[st
     return msgs
 
 
-def build_event_messages(snapshot: AgentSnapshot, event_desc: str) -> list[dict[str, str]]:
+def build_event_messages(
+    snapshot: AgentSnapshot, event_desc: str, *, is_reply: bool = False
+) -> list[dict[str, str]]:
+    """Builds the prompt that narrates one agent update. With `is_reply`, the update is the
+    agent's latest reply, so the context leaves out its excerpt rather than send it twice."""
     user_payload = (
-        f"<untrusted_agent_context>\n{snapshot.render_untrusted_context()}\n\n"
-        f"New update:\n{event_desc[:MAX_REPLY_CONTEXT_CHARS]}\n</untrusted_agent_context>\n\n"
+        f"<untrusted_agent_context>\n{snapshot.render_untrusted_context(not is_reply)}\n\n"
+        f"New update:\n{neutralize_section_tags(event_desc[:MAX_REPLY_CONTEXT_CHARS])}\n</untrusted_agent_context>\n\n"
         "Summarize this update briefly for voice."
     )
     return [
