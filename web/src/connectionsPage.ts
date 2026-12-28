@@ -12,8 +12,6 @@ const GRANTS: { id: Grant; name: string }[] = [
   { id: "ask", name: "Ask me" },
   { id: "denied", name: "Denied" },
 ];
-/** The longest group name Alarm Sync keeps, in characters (not UTF-16 units, as `maxlength` counts). */
-const ALARM_GROUP_MAX = 32;
 /** Calls the log shows at first, and how many more each Show older adds (the log keeps 1000). */
 const LOG_FIRST = 50;
 const LOG_MORE = 100;
@@ -94,22 +92,23 @@ const GOOGLE_SERVICES: GoogleServiceDef[] = [
   },
 ];
 
-/** What each class covers on connection `c`, in its service's terms; null for a class none of its
- * tools can reach, whose row is left out. */
-function classHints(c: GatewayConnection): Record<ToolClass, string | null> {
-  if (c.upstream.kind === "alarm_sync") {
-    // None of its calls reaches other people, unless the owner moves a tool there.
-    const moved = c.tools.some((t) => t.class === "outbound");
-    return {
-      read: "See the devices, alarms and timers.",
-      write: "Set, arm, disarm and delete alarms, run timers, and stop rings.",
-      outbound: moved ? "The tools you moved here." : null,
-    };
-  }
+/** What each class covers on connection `c`, in its service's terms. */
+function classHints(c: GatewayConnection): Record<ToolClass, string> {
   const known = GOOGLE_SERVICES.find((svc) => svc.matches(c.upstream));
   if (known) return known.hints;
   const [read, write, outbound] = CLASSES.map((cl) => cl.hint);
   return { read, write, outbound };
+}
+
+/** Checks whether `address` is plain HTTP to another machine, which mobimux takes only on the
+ * local network: what passes there isn't encrypted. */
+function unencrypted(address: string): boolean {
+  try {
+    const u = new URL(address.trim());
+    return u.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function missingGoogleServices(s: GatewayState, accountId: string): GoogleServiceDef[] {
@@ -182,13 +181,6 @@ export function connectionsView(root: HTMLElement): () => void {
   let logCalls = -1;
   let logReading = false;
   let logShown: HTMLElement = h("section");
-  // The Alarm Sync group this machine's peer is in: read from the peer when the page first shows
-  // its card or the add sheet, after a move (or one that failed), and when asked again. Only the
-  // card's group row is redrawn as it changes.
-  let alarmGroup: { group: string } | { error: string } | null = null;
-  let alarmGroupReading: Promise<void> | null = null;
-  let alarmGroupMoving = false;
-  let alarmGroupShown: HTMLElement = h("div");
   let stopped = false;
   let busy = false;
 
@@ -213,7 +205,6 @@ export function connectionsView(root: HTMLElement): () => void {
     logShown = logCard();
     const lock = vaultCard(s);
     body.replaceChildren(...(lock ? [lock] : []), agentsCard(s), ...s.connections.map((c) => connectionCard(s, c)), addCard(s), logShown);
-    if (s.connections.some((c) => c.upstream.kind === "alarm_sync")) void readAlarmGroup();
   }
 
   function vaultCard(s: GatewayState): HTMLElement | null {
@@ -233,135 +224,6 @@ export function connectionsView(root: HTMLElement): () => void {
       }
     }
     return card;
-  }
-
-  /** Reads the Alarm Sync group from this machine's peer: once, unless `again`. Resolves when it
-   * is read or failed, never with an error. */
-  function readAlarmGroup(again = false): Promise<void> {
-    if (alarmGroupReading) return alarmGroupReading;
-    if (alarmGroup && !again) return Promise.resolve();
-    alarmGroup = null;
-    redrawAlarmGroup();
-    alarmGroupReading = ask({ op: "alarm_sync_group" }, 45_000)
-      .then((r) => {
-        alarmGroup = r.t === "gateway_alarm_sync_group" ? { group: r.group } : { error: "mobimux answered out of turn." };
-      })
-      .catch((e: Error) => {
-        alarmGroup = { error: e.message };
-      })
-      .finally(() => {
-        alarmGroupReading = null;
-        redrawAlarmGroup();
-      });
-    return alarmGroupReading;
-  }
-
-  /** Redraws the group row of Alarm Sync's card, if it is on the page. */
-  function redrawAlarmGroup() {
-    if (stopped) return;
-    const row = alarmGroupRow();
-    alarmGroupShown.replaceWith(row);
-    alarmGroupShown = row;
-  }
-
-  /** What moving this machine's Alarm Sync away from group `from` does, for the owner to read
-   * before they move it. */
-  function moveWarning(from: string): string {
-    return `This machine leaves ${from}, and your agents then reach the group you name instead. The alarms and timers set from here for the whole group go with it: the devices in ${from} take their copies out of Clock. At home those devices go on syncing with each other; one away from home hears nothing new until it is back. To move a device too, tap its group name in Alarm Sync on it.`;
-  }
-
-  /** Gets the group name in `input`, as Alarm Sync keeps it: trimmed. */
-  const groupIn = (input: HTMLInputElement) => input.value.trim();
-  /** Checks whether `group` is short enough for Alarm Sync, counted in characters. */
-  const groupFits = (group: string) => [...group].length <= ALARM_GROUP_MAX;
-
-  /** Moves this machine's Alarm Sync to `group`, and returns the group it is in after, as Alarm
-   * Sync says. After a move that failed, the group is read again, since the move may have gone
-   * through. */
-  async function moveAlarmGroup(group: string): Promise<string> {
-    alarmGroupMoving = true;
-    redrawAlarmGroup();
-    try {
-      const r = await ask({ op: "move_alarm_sync", group }, 45_000);
-      if (r.t !== "gateway_alarm_sync_group") throw new Error("mobimux answered out of turn.");
-      alarmGroup = { group: r.group };
-      toast(`Moved to ${r.group}`);
-      return r.group;
-    } catch (e) {
-      void readAlarmGroup(true);
-      throw e;
-    } finally {
-      alarmGroupMoving = false;
-      redrawAlarmGroup();
-    }
-  }
-
-  /** Offers to move this machine's Alarm Sync from group `from` to another. */
-  function groupSheet(from: string) {
-    const input = h("input", { type: "text", value: from, autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
-    const tooLong = h("p", { class: "hint gateway-problem", hidden: true, "aria-live": "polite" }, `At most ${ALARM_GROUP_MAX} characters.`);
-    const move = h("button", { type: "submit", class: "danger-btn", disabled: true }, "Move");
-    const cancel = h("button", { type: "button", onclick: () => close() }, "Cancel");
-    const ready = () => {
-      const group = groupIn(input);
-      return group !== "" && group !== from && groupFits(group);
-    };
-    input.oninput = () => {
-      move.disabled = !ready();
-      tooLong.hidden = groupFits(groupIn(input));
-    };
-    const moving = (on: boolean) => {
-      input.disabled = cancel.disabled = on;
-      move.disabled = on || !ready();
-      move.textContent = on ? "Moving…" : "Move";
-    };
-    const close = openSheet(
-      h(
-        "form",
-        {
-          class: "sheet-form",
-          onsubmit: (e: Event) => {
-            e.preventDefault();
-            if (!ready() || alarmGroupMoving) return;
-            if (!alarmGroup || !("group" in alarmGroup) || alarmGroup.group !== from) {
-              toast("Its group changed meanwhile: open Change group again.", "error");
-              void close();
-              return;
-            }
-            const group = groupIn(input);
-            moving(true);
-            void moveAlarmGroup(group)
-              .then(() => close())
-              .catch((err: Error) => {
-                toast(err.message, "error");
-                moving(false);
-              });
-          },
-        },
-        h("h2", null, "Move to another group"),
-        h("p", { class: "sheet-text" }, moveWarning(from)),
-        h("label", null, "Group", clearable(input)),
-        tooLong,
-        h("div", { class: "sheet-actions" }, cancel, move),
-      ),
-    );
-    input.select();
-  }
-
-  /** Gets the group row of Alarm Sync's card: the group, while it is read or moved, or why it
-   * couldn't be read. */
-  function alarmGroupRow(): HTMLElement {
-    const row = (...children: HTMLElement[]) => h("div", { class: "alarm-group" }, ...children);
-    if (alarmGroupMoving) return row(h("div", { class: "device-line hint" }, "Group: moving…"));
-    if (alarmGroup === null) return row(h("div", { class: "device-line hint" }, "Group: asking this machine's Alarm Sync…"));
-    if ("error" in alarmGroup) {
-      return row(
-        h("div", { class: "device-line hint gateway-problem" }, `Group: could not read it. ${alarmGroup.error}`),
-        h("button", { onclick: () => void readAlarmGroup(true) }, "Ask again"),
-      );
-    }
-    const from = alarmGroup.group;
-    return row(h("div", { class: "device-line" }, `Group: ${from}`), h("button", { onclick: () => groupSheet(from) }, "Change group"));
   }
 
   /** Creates or unlocks the passkey vault if it is not already open. */
@@ -414,12 +276,7 @@ export function connectionsView(root: HTMLElement): () => void {
   function connectionCard(s: GatewayState, c: GatewayConnection): HTMLElement {
     const account = s.accounts.find((a) => a.id === c.account) ?? null;
     const hints = classHints(c);
-    const where =
-      c.upstream.kind === "google_drive"
-        ? "Google Drive"
-        : c.upstream.kind === "alarm_sync"
-          ? "Alarm Sync, on this machine"
-          : new URL(c.upstream.url).host;
+    const where = c.upstream.kind === "google_drive" ? "Google Drive" : new URL(c.upstream.url).host;
     const signIn = () =>
       void run(async () => {
         await ensureVaultOpen();
@@ -452,7 +309,6 @@ export function connectionsView(root: HTMLElement): () => void {
       { class: "card" },
       h("h3", null, c.name, h("span", { class: "chip" }, where)),
       h("p", { class: "hint" }, c.description || "No description: agents see this, so say what it holds."),
-      c.upstream.kind === "alarm_sync" ? (alarmGroupShown = alarmGroupRow()) : null,
       account
         ? h(
             "div",
@@ -463,7 +319,7 @@ export function connectionsView(root: HTMLElement): () => void {
       account?.problem ? h("p", { class: "hint gateway-problem" }, account.problem) : null,
       account && (!account.signed_in || account.problem) ? h("button", { class: "primary", onclick: signIn }, "Sign in") : null,
       h("h4", null, "What agents may do"),
-      ...CLASSES.filter((cl) => hints[cl.id] !== null).map((cl) =>
+      ...CLASSES.map((cl) =>
         select(`${cl.name} · ${hints[cl.id]}`, c.grants[cl.id], GRANTS, (g) => change({ op: "grant", connection: c.name, class: cl.id, grant: g })),
       ),
       h("h4", null, "Offered to"),
@@ -602,12 +458,21 @@ export function connectionsView(root: HTMLElement): () => void {
     const url = h("input", { type: "url", autocapitalize: "off", spellcheck: "false", placeholder: "https://example.com/mcp" });
     const clientId = h("input", { type: "text", autocapitalize: "off", spellcheck: "false" });
     const secret = h("input", { type: "password", autocomplete: "off" });
+    const plain = h(
+      "p",
+      { class: "hint", hidden: true, "aria-live": "polite" },
+      "This address isn't encrypted: anyone on that network could read or change what passes. mobimux takes it only for a server that needs no sign-in.",
+    );
+    url.addEventListener("input", () => (plain.hidden = !unencrypted(url.value)));
+    // The passkey is asked for once the server asks for a sign-in, and from then on.
+    let signsIn = false;
     const close = openSheet(
       h("h2", null, "Add an MCP server"),
       h("p", { class: "hint" }, "A remote MCP server (streamable HTTP). When it needs a sign-in, mobimux registers itself with it and you sign in next."),
       h("label", null, "Its name, for the agents (lowercase letters and digits)", clearable(name)),
       h("label", null, "Description", clearable(description)),
       h("label", null, "Address", clearable(url)),
+      plain,
       h(
         "details",
         null,
@@ -626,18 +491,23 @@ export function connectionsView(root: HTMLElement): () => void {
             class: "primary",
             onclick: () =>
               void run(async () => {
-                await ensureVaultOpen();
-                const r = await ask(
-                  {
-                    op: "add_remote",
-                    name: name.value.trim(),
-                    description: description.value,
-                    url: url.value.trim(),
-                    client_id: clientId.value || null,
-                    client_secret: secret.value || null,
-                  },
-                  60_000,
-                );
+                const req = {
+                  op: "add_remote",
+                  name: name.value.trim(),
+                  description: description.value,
+                  url: url.value.trim(),
+                  client_id: clientId.value || null,
+                  client_secret: secret.value || null,
+                };
+                if (signsIn) await ensureVaultOpen();
+                let r = await ask(req, 60_000);
+                if (r.t === "gateway_unlock_first") {
+                  signsIn = true;
+                  // mobimux has just said the lock is closed, whatever this page heard last.
+                  show(await unlockConnections());
+                  r = await ask(req, 60_000);
+                  if (r.t === "gateway_unlock_first") throw new Error("Unlock your connections with your passkey first.");
+                }
                 await close();
                 if (r.t === "gateway_sign_in") signInAt(r);
                 return r;
@@ -649,89 +519,7 @@ export function connectionsView(root: HTMLElement): () => void {
     );
   }
 
-  /** Offers to add Alarm Sync, which takes `name`: there is one at most, so nothing to choose.
-   * It opens at once, then shows the group this machine's Alarm Sync is in, to keep or change as
-   * it is added. */
-  function alarmSyncSheet(name: string) {
-    let known: string | null = null;
-    let input: HTMLInputElement | null = null;
-    const groupPart = h("div", { class: "alarm-group" }, h("p", { class: "hint" }, "Asking this machine's Alarm Sync for its group…"));
-    const warning = h("p", { class: "hint", hidden: true, "aria-live": "polite" });
-    const tooLong = h("p", { class: "hint gateway-problem", hidden: true, "aria-live": "polite" }, `At most ${ALARM_GROUP_MAX} characters.`);
-    const add = h("button", { type: "submit", class: "primary", disabled: true }, "Add");
-    let asking = true;
-    const update = () => {
-      const group = input ? groupIn(input) : "";
-      const moving = known !== null && group !== "" && group !== known;
-      warning.textContent = known ? moveWarning(known) : "";
-      warning.hidden = !moving;
-      tooLong.hidden = groupFits(group);
-      add.textContent = moving ? "Move and add" : "Add";
-      add.disabled = asking || (input !== null && (group === "" || !groupFits(group)));
-    };
-    const close = openSheet(
-      h(
-        "form",
-        {
-          class: "sheet-form",
-          onsubmit: (e: Event) => {
-            e.preventDefault();
-            if (add.disabled) return;
-            void run(async () => {
-              asking = true;
-              update();
-              try {
-                const group = input ? groupIn(input) : null;
-                if (known !== null && group !== null && group !== known) {
-                  try {
-                    known = await moveAlarmGroup(group);
-                  } catch (err) {
-                    // It may have moved anyway: the sheet goes on from the group read after.
-                    await readAlarmGroup();
-                    if (alarmGroup && "group" in alarmGroup) known = alarmGroup.group;
-                    throw err;
-                  }
-                }
-                const r = await ask({ op: "add_alarm_sync" }, 60_000);
-                // A group the sheet couldn't read is read again for the card.
-                if (alarmGroup && "error" in alarmGroup) alarmGroup = null;
-                await close();
-                return r;
-              } finally {
-                asking = false;
-                update();
-              }
-            });
-          },
-        },
-        h("h2", null, "Add Alarm Sync"),
-        h("p", { class: "hint" }, "Your alarms and timers in Google Clock, through the alarm-sync command on this machine. It needs no sign-in."),
-        h("p", { class: "hint" }, `Your agents will see its tools as ${name}_status, ${name}_set_alarm and so on.`),
-        groupPart,
-        warning,
-        tooLong,
-        h("div", { class: "sheet-actions" }, h("button", { type: "button", onclick: () => close() }, "Cancel"), add),
-      ),
-    );
-    let gone = false;
-    void close.done.then(() => (gone = true));
-    void readAlarmGroup(alarmGroup !== null && "error" in alarmGroup).then(() => {
-      if (gone || stopped) return;
-      asking = false;
-      if (alarmGroup && "group" in alarmGroup) {
-        known = alarmGroup.group;
-        input = h("input", { type: "text", value: known, autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
-        input.oninput = update;
-        groupPart.replaceChildren(h("label", null, "Group, as on your devices", clearable(input)));
-      } else {
-        groupPart.replaceChildren(h("p", { class: "hint gateway-problem" }, `Could not read its group. ${alarmGroup && "error" in alarmGroup ? alarmGroup.error : ""}`));
-      }
-      update();
-    });
-  }
-
   function addCard(s: GatewayState): HTMLElement {
-    const alarmSyncName = s.alarm_sync;
     const existingGoogle = s.accounts
       .filter((a) => a.kind === "google")
       .map((a) => ({ account: a, missing: missingGoogleServices(s, a.id) }))
@@ -754,9 +542,6 @@ export function connectionsView(root: HTMLElement): () => void {
         ),
       ),
       h("button", { class: "wide", onclick: () => googleSheet(s) }, "Google account (Gmail, Drive, Calendar, Docs)"),
-      alarmSyncName !== null
-        ? h("button", { class: "wide", onclick: () => alarmSyncSheet(alarmSyncName) }, "Alarm Sync (alarms and timers in Google Clock)")
-        : null,
       h("button", { class: "wide", onclick: () => remoteSheet() }, "Another MCP server"),
     );
   }

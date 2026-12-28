@@ -24,9 +24,8 @@ Agents never see a credential.
 - **Two kinds of upstream.**
   - A *remote MCP server* is proxied as it is. Google's Gmail, Calendar, and Docs MCP servers use
     this.
-  - A *native* connection is tools mobimux implements itself against a plain API or a local
-    command. It is used only where no remote MCP server gives the access needed: Google Drive,
-    and Alarm Sync through its `alarm-sync` command.
+  - A *native* connection is tools mobimux implements itself against a plain API. It is used
+    only where no remote MCP server gives the access needed: Google Drive.
 - **Two consents, both at Connect.** The upstream's own (OAuth), where it has one, and mobimux's. Adding a connection
   grants every class of tool (read, write, outbound) until revoked, so the owner is asked nothing
   after that unless they choose Ask.
@@ -53,10 +52,11 @@ Agents never see a credential.
 - Credentials passkey-locked.
 - Least friction: standing grants for every class of tool, outbound (sending mail, sharing files)
   included, lasting until revoked.
-- Alarm Sync (the owner, 2026-12-28): a connection that runs the `alarm-sync` command, rather
-  than mobimux including Alarm Sync's core, which would tie mobimux's build to that project. It
-  holds no secret, so it sits outside the passkey's lock: anything running as the owner on the
-  machine can run the command anyway.
+- Alarm Sync (the owner, 2026-12-28) is a remote MCP server like any other, served by Alarm
+  Sync's own peer on the home network: mobimux holds no Alarm Sync code. A server that needs no
+  sign-in holds no secret, so adding it needs no passkey, and it may be on plain HTTP on the local
+  network, since nothing secret crosses it; a sign-in only ever goes over https, or to this
+  machine itself.
 - Do not block or replace the agents' own access to an upstream (for example Claude Code's
   claude.ai Gmail and Drive connectors). Where an agent reaches a resource itself, that is
   preferred for now; this may change later.
@@ -98,9 +98,8 @@ its own duplicate of one from Claude Code (see The agents' own access comes firs
 
 ### Native connections
 
-Tools mobimux implements against a plain HTTP API (Drive), or a command on this machine (Alarm
-Sync). They share the grants and log with remote ones, and an HTTP one shares the account, vault
-and OAuth too; only listing and calling tools differ.
+Tools mobimux implements against a plain HTTP API (Drive). They share the grants, log, account,
+vault and OAuth with remote ones; only listing and calling tools differ.
 
 ### Auth kinds
 

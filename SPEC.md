@@ -1743,9 +1743,9 @@ From the drawer: the devices connected to mobimux, now and lately.
 ## Connections
 
 The owner's accounts elsewhere (first: their personal Gmail, Google Drive, Google Calendar, and
-Google Docs) and their alarms and timers in Google Clock, reached by the agents on mobimux's
-machine through one MCP server that mobimux serves, so the agents never hold the sign-ins. From
-Settings, **Connections**.
+Google Docs) and other MCP servers, reached by the agents on mobimux's machine through one MCP
+server that mobimux serves, so the agents never hold the sign-ins. From Settings,
+**Connections**.
 
 - **Per machine.** Each mobimux has its own connections, for its own machine's agents, and only
   programs of the same user on that machine reach them. One on another machine (a work laptop
@@ -1788,37 +1788,19 @@ Settings, **Connections**.
     - When a Google account is already connected and missing any of those four services, the **Add**
       card offers a button to add the missing services to that existing account without re-entering
       its client ID and secret, opening Google's sign-in page to grant the added access.
-  - **Alarm Sync**, offered while the `alarm-sync` command is on this machine and not yet
-    added: the owner's alarms and timers in Google Clock on their phones and tablets, which Alarm
-    Sync keeps in step, through that command. The sheet asks nothing: there is one Alarm Sync at
-    most, so it is named `alarms` (or `alarms2` and so on, if taken), and the sheet says which
-    tool names the agents will see (`alarms_set_alarm`); its description is the usual one until
-    the owner changes it with **Describe**. Adding checks that the command reaches its group, and
-    says why when it doesn't. It needs no sign-in and holds no secret, so neither adding it nor
-    using it needs the passkey's lock. Its tools: show the group (each device, together or apart,
-    what rings, and the armed alarms and running or paused timers, each with its id, its device,
-    and which devices' Clock holds it), ask every device to answer, set an alarm (a time, the days
-    it repeats on, a label, the device it belongs to), arm, disarm or delete one, start, pause,
-    resume or cancel a timer, and stop what rings (on the devices at home, or one device's).
-    Setting, arming, starting, pausing and resuming answer with which devices' Clock holds it;
-    stopping, with what still rings. Showing the group and asking every device to answer are
-    Read; the rest are Write.
-    - **The group** is this machine's Alarm Sync group, as each device has its own: 1 to 32
-      characters, as on the devices. It is read from Alarm Sync when the page first shows it in a
-      visit. The sheet opens at once and shows it as soon as it is read, to keep or change as
-      Alarm Sync is added (**Move and add**); the connection's card shows it with **Change
-      group**, and while it is being read or moved, says so. Before a change takes effect the
-      page says what it does: this machine leaves the group, and the agents then reach the new
-      one; the alarms and timers set from this machine for the whole group go with it, and the
-      devices still in the old group take their copies out of Clock; at home those devices go on
-      syncing with each other, and one away from home hears nothing new until it is back; each
-      device moves on its own screen. After a move the card shows the group Alarm Sync says it is
-      in; after a move that failed, the group is read again, since it may have moved anyway. When
-      it can't be read, the card says why and offers **Ask again**. No mobimux tool moves it, and
-      Alarm Sync takes the move only from a program on this machine.
   - **Another MCP server** (streamable HTTP): its name, a description for the agents, and its
     address. One that needs a sign-in gets mobimux registered as its client (or, for one that
-    takes no new clients, a client ID and secret from its owner), then the sign-in.
+    takes no new clients, a client ID and secret from its owner), then the sign-in. One that
+    needs none is added without the passkey's lock: the passkey is asked for only once the server
+    asks for a sign-in. A client ID and secret given for such a server are not kept.
+    - **Its address** is https, or plain HTTP to this machine or to the local network (a `.local`
+      name, or a private or link-local address), with no user name or password in it, for a
+      server on the home network such as
+      `http://box.local:8080/mcp`. While the address is plain HTTP to another machine, the sheet
+      says it isn't encrypted: anyone on that network could read or change what passes. Such a
+      server is taken only while it needs no sign-in: one that asks for a sign-in over plain HTTP
+      to another machine is refused, when added and on any call after, so no sign-in or token
+      crosses a network unencrypted.
   - A connection's name is 1 to 24 lowercase letters and digits, starting with a letter.
 - **Signing in** opens the account's own sign-in page in the same window, which comes back to
   Connections with **Signed in** and the account's address. Only the device that started a sign-in
@@ -1847,8 +1829,7 @@ Settings, **Connections**.
   the owner's name). Each class is **Allowed**, **Ask me** or **Denied**; all are Allowed when a
   connection is added, and nothing expires. Each class says what it covers in the connection's
   own terms (for Gmail, "Send, reply and forward mail"; for a server mobimux doesn't know, in
-  general words). A class none of a connection's calls can fall in is left out: Alarm Sync's Send
-  to others, until the owner moves one of its tools there. A tool's class is mobimux's own guess (a read-only tool
+  general words). A tool's class is mobimux's own guess (a read-only tool
   is Read; sending, replying, forwarding, sharing, posting, publishing, inviting, and responding to
   calendar invites are Send to others; the rest Write), which the owner can change per tool in its
   connection's **Tools**. A Drive call that puts something where others see it (a   file made, copied or moved into a shared folder or shared drive, new content for a shared file),

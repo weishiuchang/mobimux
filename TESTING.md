@@ -1341,27 +1341,14 @@ second card; `/settings` is a panel and adds
   no key from their command lines or addresses. Drive: hidden files and folders and mobimux's
   state folder are out of reach, through links too; a download makes a new `0600` file, never over
   one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the search
-  stopped. Alarm Sync, with a stand-in `alarm-sync` script in a scratch folder (never the real
-  command, which would ring the owner's devices): every tool has its command line, options with
-  their values first and the argument after `--` (a label `--device` stays the label), empty
-  options left out, an option that isn't text and a missing time or id refused before anything
-  runs; what the stand-in prints
-  is the result, its failure an `isError` result with what it said; one that hangs is killed at
-  the timeout, one that floods either output fails within seconds; a relative path, or a command
-  that can't reach its group, is not added,
-  a second Alarm Sync is refused; it is named `alarms` unasked, `alarms3` when `alarms` and
-  `alarms2` are taken; it is added and called with no vault, and after a restart with
-  the vault locked, calls run at once; status and ping are Read, the rest Write; the log has
-  `ok` and `failed`. Its group is read through the command given, then the added one whatever is
-  given (a stand-in keeping it in a file), from its output only (a warning on its error output
-  is left out; one printing nothing gave no group), and moved with the name after `--` (a name
-  with ` -- ` in it stays whole); 32 characters pass, counted as characters (`é`), and an empty
-  or longer name runs nothing; a refused move says why. With none added and none given, it says
-  there is no command, without looking on `PATH`. At the connection limit Alarm Sync is still
-  offered, and adding it refuses before the command runs. A stand-in is written by a child
-  process: one written by the test itself could be held open by a command another test forks,
-  and fail with "text file busy". The real command is never run: the gateway is given only
-  stand-ins (its state looks for the command on `PATH`, but runs nothing).
+  stopped. Adding a server that needs no sign-in works with no vault, and makes none; one that
+  asks for a sign-in while there is no vault answers `Locked` and adds nothing. A server's address
+  is https, or plain HTTP to this machine or the local network (`localhost`, a `.local` name, a
+  loopback, private, link-local or unique local address), never to a public name or address, a
+  name merely ending in `.local.` something, or CGNAT's 100.64.0.0/10; a sign-in goes only over
+  https or to this machine by `localhost`, `127.0.0.1` or `[::1]`. On Linux, a stand-in on
+  127.0.0.2 is added and called while it needs no sign-in, and refused when it asks for one, with
+  no account kept.
   `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
   socket is up the agent's next request reaches it, after `tools/list_changed`; calls run, with a
   progress token; unknown methods get -32601; a change to a connection announces
@@ -1373,8 +1360,11 @@ second card; `/settings` is a panel and adds
   and `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and
   a stand-in MCP server with its own OAuth server on loopback: set up a passkey; Settings shows
   Connections; opening and cancelling **Google account** with no vault yet creates no vault, and
-  submitting **Another MCP server** (or **Google account**) automatically prompts the passkey once
-  to create and open the vault without a separate Turn on step; the agents list shows the stand-in's own servers;
+  submitting **Google account**, or **Another MCP server** for the stand-in that asks for a
+  sign-in, automatically prompts the passkey once to create and open the vault without a separate
+  Turn on step; **Another MCP server** for the stand-in's open address adds it without the
+  passkey and makes no vault; typing a plain HTTP address to another machine (`http://box.local/`)
+  says it isn't encrypted, and one to `127.0.0.1` doesn't; the agents list shows the stand-in's own servers;
   **Add mobimux** writes the command line to the stand-in's file; **Another MCP server** goes to
   the stand-in's authorization page and back to `/#/connections` with **Signed in**, its tools,
   and no code left in the address; the Google sheet shows `<origin>/oauth/callback` and checkboxes
@@ -1383,23 +1373,12 @@ second card; `/settings` is a panel and adds
   page, **Just this once** lets the call finish, and progress came while it waited; Recent calls
   lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
   and the call finishes once it is used; after another restart, Lock now and Unlock with the
-  passkey open the vault too. On a server whose `PATH` and `HOME` hold only a stand-in
-  `alarm-sync`: the Add card offers **Alarm Sync**, whose sheet names the tools agents will see
-  (`alarms_status`); while the stand-in can't reach its group, the sheet says it could not read
-  the group, Add says why and the sheet stays; once it can, the sheet shows the stand-in's
-  group, and changing it shows the warning and **Move and add**; that moves the group, then adds
-  it without using the passkey or making a vault; its card shows the new group, 11 tools and
-  only the Read and Write grants, in alarm terms, and the Add card no longer offers it; **Change
-  group** keeps Move disabled until the name differs (and while it is blank or over 32
-  characters, saying so), warns, and moves it, and the card shows the group the stand-in
-  reports; an open tool list stays open while the group is read; an agent's `alarms_set_alarm` gets
-  the stand-in's answer, the stand-in ran with a `--device` label kept as the label, and a call
-  without its id ran nothing; Recent calls lists them without their arguments. No page errors.
-- With the real Alarm Sync group (the owner, once, asked before anything rings): add Alarm Sync
-  from the tailnet name; its card shows the devices' group; an agent's `alarms_status` lists the
-  devices, and a `set_alarm` for a
-  minute ahead with a probe label shows on the phone and tablet, rings, and `stop_ringing` quiets
-  both; `delete_alarm` removes it.
+  passkey open the vault too. No page errors.
+- With Alarm Sync's MCP server on the home network (the owner, once, asked before anything
+  rings): added as **Another MCP server** by its plain HTTP address, with no passkey asked; an
+  agent's `alarms_status` lists the devices, and a `set_alarm` for a minute ahead with a probe
+  label shows on the phone and tablet, rings, and `stop_ringing` quiets both; `delete_alarm`
+  removes it.
 - With the real accounts (the owner, once): a Personal mode Google client; sign in from the
   tailnet name; `gmail`, `drive`, `calendar`, and `docs` list their tools; Claude Code
   (`MCP_TOOL_TIMEOUT` raised) and pi each search mail, read a Drive file, list Calendar events, and

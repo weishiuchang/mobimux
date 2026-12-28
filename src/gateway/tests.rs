@@ -29,6 +29,8 @@ struct Fake {
     other_issuer: bool,
     rejected: usize,
     revoked: Vec<String>,
+    /// The `initialize` requests the MCP server answered.
+    sessions: usize,
     calls: Vec<Value>,
     verifiers: Vec<String>,
 }
@@ -141,6 +143,7 @@ async fn mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes, open: boo
     };
     let result = match msg["method"].as_str().unwrap() {
         "initialize" => {
+            f.lock().unwrap().sessions += 1;
             json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}})
         }
         "tools/list" => json!({"tools": mcp_tools()}),
@@ -157,6 +160,11 @@ async fn mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes, open: boo
 }
 
 async fn start_fake(expires_in: u64) -> (Shared, String) {
+    start_fake_at("127.0.0.1", expires_in).await
+}
+
+/// Starts the stand-in servers as [`start_fake`] does, on another of this machine's addresses.
+async fn start_fake_at(ip: &str, expires_in: u64) -> (Shared, String) {
     let f: Shared = Arc::new(Mutex::new(Fake {
         expires_in,
         ..Fake::default()
@@ -173,7 +181,7 @@ async fn start_fake(expires_in: u64) -> (Shared, String) {
         .route("/mcp", post(|s, h, b| mcp(s, h, b, false)))
         .route("/open", post(|s, h, b| mcp(s, h, b, true)))
         .with_state(f.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     f.lock().unwrap().base = base.clone();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -555,12 +563,23 @@ async fn refuses_what_it_should_not_make() {
     let dir = scratch();
     let gw = Gateway::open(&dir, Vec::new(), None);
     let url = format!("{base}/open");
-    // Locked (here: never made), nothing is added.
-    assert!(
-        gw.add_remote("docs", "", &url, None, REDIRECT)
+    // With no vault (here: never made), a server that asks for a sign-in is not added: the page
+    // opens the vault and asks again. One that needs none is added, and makes no vault.
+    let mcp = format!("{base}/mcp");
+    let e = gw
+        .add_remote("mail", "", &mcp, None, REDIRECT)
+        .await
+        .unwrap_err();
+    assert!(e.downcast_ref::<Locked>().is_some(), "{e:#}");
+    assert!(gw.lock().data.connections.is_empty() && gw.lock().data.accounts.is_empty());
+    assert_eq!(
+        gw.add_remote("open", "", &url, None, REDIRECT)
             .await
-            .is_err()
+            .unwrap(),
+        None
     );
+    assert_eq!(gw.lock().vault.status(), vault::Status::Missing);
+    gw.remove("open").await.unwrap();
     gw.offer_prf("key-1", &PRF, true).unwrap();
     for name in [
         "",
@@ -583,7 +602,6 @@ async fn refuses_what_it_should_not_make() {
         "plain http"
     );
     // Metadata for another server, or from another issuer, is not trusted.
-    let mcp = format!("{base}/mcp");
     fake.lock().unwrap().other_resource = true;
     let e = gw
         .add_remote("mail", "", &mcp, None, REDIRECT)
@@ -1821,189 +1839,34 @@ async fn google_calendar_and_docs_outbound_checks() {
     srv.abort();
 }
 
+/// A server on plain HTTP elsewhere than this machine's own name for itself (here 127.0.0.2,
+/// which Linux answers on) is taken while it needs no sign-in, and refused once it asks for one.
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn alarm_syncs_group_is_read_from_and_moved_by_the_added_command() {
-    use super::alarms::tests::stand_in;
+async fn a_server_on_plain_http_is_taken_only_while_it_needs_no_sign_in() {
+    let (fake, base) = start_fake_at("127.0.0.2", 3600).await;
     let dir = scratch();
     let gw = Gateway::open(&dir, Vec::new(), None);
-    // Given no command, with none added, it says so, and looks for none on PATH itself.
-    let e = gw.alarm_sync_group(None).await.unwrap_err();
-    assert!(e.to_string().contains("no alarm-sync command"), "{e}");
-    // A stand-in that keeps its group in a file of its own, and warns on its error output as
-    // the real one does when it can't read the time zone.
-    let (_a, command) = stand_in(
-        "f=\"$0.group\"; \
-         echo '/etc/localtime: no such file: using UTC' >&2; \
-         if [ \"$1\" = group ] && [ $# = 1 ]; then cat \"$f\" 2>/dev/null || echo 'Home Alarms'; \
-         elif [ \"$1\" = group ] && [ \"$2\" = -- ]; then printf '%s\\n' \"$3\" > \"$f\"; \
-         else echo \"$@\"; fi",
-    );
-    // Before it is added, the command found is used; after, the added one, whatever is found.
-    assert_eq!(
-        gw.alarm_sync_group(Some(command.clone())).await.unwrap(),
-        "Home Alarms"
-    );
-    gw.add_alarm_sync(command).await.unwrap();
-    let elsewhere = Some(PathBuf::from("/nonexistent/alarm-sync"));
-    assert_eq!(
-        gw.alarm_sync_group(elsewhere.clone()).await.unwrap(),
-        "Home Alarms"
-    );
-    assert_eq!(
-        gw.move_alarm_sync(None, " Up -- stairs ").await.unwrap(),
-        "Up -- stairs"
-    );
-    assert_eq!(gw.alarm_sync_group(None).await.unwrap(), "Up -- stairs");
-    let e = gw.move_alarm_sync(None, "  ").await.unwrap_err();
-    assert!(e.to_string().contains("1 to 32 characters"), "{e}");
-    assert_eq!(gw.alarm_sync_group(None).await.unwrap(), "Up -- stairs");
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[tokio::test]
-async fn alarm_sync_is_offered_at_the_limit_and_refused_as_any_connection_is() {
-    use super::alarms::tests::stand_in;
-    let dir = scratch();
-    let gw = Gateway::open(&dir, Vec::new(), None);
-    {
-        let mut inner = gw.lock();
-        for n in 0..MAX_CONNECTIONS {
-            inner.data.connections.push(Connection {
-                name: format!("remote{n}"),
-                description: String::new(),
-                account: None,
-                upstream: Upstream::Remote {
-                    url: "https://example.com/mcp".into(),
-                },
-                tools: Vec::new(),
-                tools_error: None,
-                classes: BTreeMap::new(),
-                grants: all_allowed(),
-                offered: BTreeMap::new(),
-            });
-        }
-        assert_eq!(Gateway::alarm_sync_name(&inner.data).unwrap(), "alarms");
-    }
-    // The limit is checked before the command runs: this one would fail the check.
-    let (_a, command) = stand_in("echo ran >> \"$0.ran\"; exit 1");
-    let e = gw.add_alarm_sync(command.clone()).await.unwrap_err();
+    gw.offer_prf("key-1", &PRF, true).unwrap();
+    let e = gw
+        .add_remote("mail", "", &format!("{base}/mcp"), None, REDIRECT)
+        .await
+        .unwrap_err();
     assert!(
-        e.to_string()
-            .contains("as many connections as mobimux keeps"),
-        "{e}"
+        format!("{e:#}").contains("signs in only over https"),
+        "{e:#}"
     );
-    assert!(!command.with_extension("ran").exists());
+    assert!(gw.lock().data.accounts.is_empty());
+    assert_eq!(
+        gw.add_remote("open", "", &format!("{base}/open"), None, REDIRECT)
+            .await
+            .unwrap(),
+        None
+    );
+    let r = gw.call(&caller(), "open_search", json!({}), &nothing).await;
+    assert_eq!(r["content"][0]["text"], "did search", "{r}");
+    assert_eq!(fake.lock().unwrap().calls.len(), 1);
+    // The add's probe opened the one session, which listed the tools and took the call.
+    assert_eq!(fake.lock().unwrap().sessions, 1);
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[tokio::test]
-async fn alarm_sync_runs_its_command_and_needs_no_unlock() {
-    use super::alarms::tests::stand_in;
-    let dir = scratch();
-    let gw = Gateway::open(&dir, Vec::new(), None);
-    // A command named by a relative path isn't added: it would depend on mobimux's folder.
-    let e = gw.add_alarm_sync("alarm-sync".into()).await.unwrap_err();
-    assert!(e.to_string().contains("not a full path in UTF-8"), "{e}");
-    // A command that can't reach its group isn't added.
-    let (_a, unreachable) = stand_in("echo 'no answer from the peer' >&2; exit 1");
-    let e = gw.add_alarm_sync(unreachable).await.unwrap_err();
-    assert!(e.to_string().contains("no answer from the peer"), "{e}");
-    assert!(gw.tools_for("agent-a").is_empty());
-
-    // One that does is added with no vault, named for the agents without asking, and offers its
-    // tools, none of them outbound.
-    let (_b, command) = stand_in("echo \"$@\"");
-    assert_eq!(gw.add_alarm_sync(command.clone()).await.unwrap(), "alarms");
-    assert_eq!(gw.lock().vault.status(), vault::Status::Missing);
-    let tools = names(&gw.tools_for("agent-a"));
-    for t in ["alarms_status", "alarms_set_alarm", "alarms_stop_ringing"] {
-        assert!(tools.contains(&t.to_string()), "{tools:?}");
-    }
-    assert!(gw.instructions_for("agent-a").contains(
-        "- alarms (tools named alarms_…): The owner's alarms and timers in Google Clock"
-    ));
-    let state = gw.state(None);
-    let classes: HashMap<&str, &str> = state["connections"][0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| (t["name"].as_str().unwrap(), t["class"].as_str().unwrap()))
-        .collect();
-    assert_eq!(classes["status"], "read");
-    assert_eq!(classes["ping"], "read");
-    assert_eq!(classes["set_alarm"], "write");
-    assert_eq!(classes["delete_alarm"], "write");
-    assert!(!classes.values().any(|c| *c == "outbound"), "{classes:?}");
-    let e = gw.add_alarm_sync(command.clone()).await.unwrap_err();
-    assert!(
-        e.to_string().contains("connected already, as alarms"),
-        "{e}"
-    );
-
-    // A call runs the command; a label that looks like an option stays the label.
-    let r = gw
-        .call(
-            &caller(),
-            "alarms_set_alarm",
-            json!({"time": "06:45", "label": "--device"}),
-            &nothing,
-        )
-        .await;
-    assert_eq!(
-        r["content"][0]["text"], "alarm --label --device -- 06:45",
-        "{r}"
-    );
-    // One without its time fails, and the log says so.
-    let r = gw
-        .call(&caller(), "alarms_set_alarm", json!({}), &nothing)
-        .await;
-    assert_eq!(r["isError"], true, "{r}");
-    let outcomes: Vec<String> = gw.log(2)["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["outcome"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(outcomes, ["failed", "ok"]);
-
-    // After a restart, with the passkey's lock made and closed, calls still run at once.
-    assert_eq!(
-        gw.offer_prf("key-1", &PRF, true).unwrap(),
-        vault::Offered::Created
-    );
-    drop(gw);
-    let gw = Gateway::open(&dir, Vec::new(), None);
-    assert_eq!(gw.lock().vault.status(), vault::Status::Locked);
-    let r = gw
-        .call(
-            &caller(),
-            "alarms_arm_alarm",
-            json!({"id": "k7q"}),
-            &nothing,
-        )
-        .await;
-    assert_eq!(r["content"][0]["text"], "on -- k7q", "{r}");
-    gw.remove("alarms").await.unwrap();
-    assert!(gw.tools_for("agent-a").is_empty());
-    // With `alarms` taken by another connection, it takes the next free name.
-    {
-        let mut inner = gw.lock();
-        for name in ["alarms", "alarms2"] {
-            inner.data.connections.push(Connection {
-                name: name.into(),
-                description: String::new(),
-                account: None,
-                upstream: Upstream::Remote {
-                    url: "https://example.com/mcp".into(),
-                },
-                tools: Vec::new(),
-                tools_error: None,
-                classes: BTreeMap::new(),
-                grants: all_allowed(),
-                offered: BTreeMap::new(),
-            });
-        }
-        assert_eq!(Gateway::alarm_sync_name(&inner.data).unwrap(), "alarms3");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

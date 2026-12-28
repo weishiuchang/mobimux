@@ -1134,13 +1134,12 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   {issuer?, names_itself, authorization_endpoint, token_endpoint, revocation_endpoint?,
   registration_endpoint?}, scope,
   resource, client_id, registered_for, email, sub, signed_in, problem}`), connections (`{name,
-  description, account, upstream: {kind: remote, url} | {kind: google_drive} | {kind: alarm_sync,
-  command}, tools, tools_error,
+  description, account, upstream: {kind: remote, url} | {kind: google_drive}, tools, tools_error,
   classes {tool: class}, grants {read|write|outbound: allowed|ask|denied}, offered {agent: bool}}`),
   and each agent's own MCP servers (`routes {agent: {checked, servers [{name, reaches?}],
   error}}`: `reaches`, the server's address as scheme, host, port and path, nothing else of its
   command line or query, which can hold a key). A remote connection's tools are the server's last
-  `tools/list`; Drive's are `drive::tools()`, Alarm Sync's `alarms::tools()`. `saved` serializes under the gateway's lock and
+  `tools/list`; Drive's are `drive::tools()`. `saved` serializes under the gateway's lock and
   writes after letting it go, in order (a save never lands over a newer one), so calls and pages
   go on while it syncs.
 - **Vault** (`vault.json`, 0600): a random 256-bit data key, sealed once per passkey (`wraps
@@ -1191,6 +1190,21 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   per connection, kept only while the connection is there with the same address. A `tools/call`
   dropped before its answer (the agent cancelled) sends `notifications/cancelled` for it, since
   a closed request is no cancel in streamable HTTP. Errors leave the server's address out.
+  A server's address (`remote::open_url`) is https, or plain HTTP to this machine or the local
+  network: `localhost`, a `.local` name, or a loopback, private (RFC 1918), link-local or unique
+  local address, judged by the address's own host, not what it resolves to. It never holds a user
+  name or password, which reqwest would send as Basic auth on every request, and which would sit
+  outside the vault. A request with a token goes only where `oauth::secure_url` allows (https, or
+  http to `localhost`, `127.0.0.1` or `[::1]`), so a server on plain HTTP elsewhere is only ever
+  reached without one. `add_remote` probes the server first, with no vault: a server that answers
+  `initialize` is saved at once, with no account, and the probe's session lists its tools and is
+  kept for the first call; one that answers 401 must pass `remote::may_sign_in` (the same rule as
+  `secure_url`), then needs the vault open (else `Locked`), and only then is discovered and
+  registered with. A plain-HTTP server that later answers 401 fails the call, since its
+  connection has no account to sign in with. The static Linux build resolves names through musl,
+  which skips nsswitch's mDNS: there a `.local` name resolves only if the system's DNS resolver
+  answers mDNS, or it is the machine's own name, which systemd-resolved answers; an address always
+  works.
 - **Drive** (`drive.rs`): 13 tools on the Drive API v3 with `supportsAllDrives`; `file_id` must be
   `[A-Za-z0-9_-]`. Paths on this machine are absolute and, after following links, outside any
   hidden file or folder and mobimux's state folder (`keep_out`). `download` (a write) streams into
@@ -1201,39 +1215,6 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   4 bytes a character (a `Range` request for a stored file). `reaches_others` asks, for `create`
   and `copy` into a folder, `update` adding folders or changing content, whether the folder or
   file is `shared` or in a shared drive.
-- **Alarm Sync** (`alarms.rs`): 11 tools, each one run of the `alarm-sync` command, at the path
-  `procs::find_program` found when the connection was added (the page sends nothing), with no
-  shell: `alarm-sync <verb> [--option value]… [-- argument]`. The options
-  come first and the verb's argument after `--`; the command reads each option's next word as its
-  value, so no label, device or id an agent gives is read as an option. Empty options are left
-  out; a missing argument fails the call before anything runs. A run gets 30 s (`TIMEOUT`) and is
-  killed after, or when the call is dropped; at most 256 KiB of each output is read. Exit 0 gives
-  what it printed as the result; anything else, the same as a failed call (`isError`). Adding
-  runs `alarm-sync status` and keeps the connection only if it succeeds; one Alarm Sync
-  connection at most; the path must be absolute (`find_program` skips relative folders on `PATH`).
-  It has no account, so the vault is never asked for. Its name comes from
-  `Gateway::alarm_sync_name` (`alarms`, else the first free `alarms2`, `alarms3`…), its
-  description from `alarms::DESCRIPTION`. The page's state gives that name as `alarm_sync` when
-  the command is on `PATH` (or `~/.local/bin`, `~/bin`) and none is added, else null, for the
-  **Add** card; at the connection limit it is still given, and adding refuses as for any
-  connection (`alarm_sync_free`), before the command runs.
-- **Alarm Sync's group** is never kept. `alarm_sync_group` runs `alarm-sync group` and takes the
-  first line it prints (a warning on its error output, such as a time zone it couldn't read, is
-  no part of it); `move_alarm_sync {group}` runs `alarm-sync group -- NAME`, which exits 0 only
-  once a fresh link to the peer shows it in that group, so the trimmed name is the answer with no
-  second read (`alarms::group`, `alarms::move_group`). Both answer `gateway_alarm_sync_group
-  {group}`. They run the added connection's command, else the one `page.rs` found
-  (`find_program`): the gateway never looks on `PATH` itself, so a test that gives it no command
-  can't reach the real one. A name is 1 to 32 characters (`alarms::GROUP_MAX`, Alarm Sync's own
-  limit, counted in characters) after trimming; the page counts characters too, not with
-  `maxlength`, which counts UTF-16 units. The page reads the group when it first shows the
-  connection's card or the add sheet in a visit, after a move (or a failed one, which may have
-  moved it), and on **Ask again**; the add sheet opens at once and fills the group in. Only the
-  card's group row is redrawn as it changes (`alarmGroupShown`, as the log's card), so an open
-  tool list or grant stays open. A Change group sheet opened before a move landed refuses to move
-  from the group it showed. Alarm Sync's peer obeys a move only from a link from 127.0.0.1,
-  which mobimux's run of the command is. No mobimux tool moves it: an agent with a shell on this
-  machine could still run the command itself.
 - **Calls** (`Gateway::call`): `<connection>_<tool>` is split at the first `_`; the connection must
   be offered to the caller's agent (`offered`: the owner's choice, else off when the agent's own
   servers include one that reaches the same upstream). The tool's class is the owner's, else
@@ -1268,10 +1249,11 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   a background reply. Ops: `open`, `state`, `log {limit}` → `gateway_log {entries, total}`,
   `vault_start` → `gateway_vault_options {step, options, prf}`, `vault_finish {step, credential,
   prf}`, `add_google {client_id, client_secret, gmail?, drive?, calendar?, docs?}`,
-  `add_google_services {account, gmail?, drive?, calendar?, docs?}`, `add_alarm_sync`, `alarm_sync_group` and `move_alarm_sync {group}` →
-  `gateway_alarm_sync_group {group}`, `add_remote {name,
-  description, url, client_id?, client_secret?}` and `sign_in {account}` → `gateway_sign_in
-  {url}`, `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
+  `add_google_services {account, gmail?, drive?, calendar?, docs?}`, `add_remote {name,
+  description, url, client_id?, client_secret?}` → `gateway_sign_in {url}` when the server asks
+  for a sign-in, or `gateway_unlock_first` when it does while the vault is not open (the page
+  opens it with the passkey and sends the same request again), `sign_in {account}` →
+  `gateway_sign_in {url}`, `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
   grant}`, `class {connection, tool, class | null}`, `offer {connection, agent, on | null}`,
   `describe`, `reload`, `remove {connection}` (refused while the vault is locked when it would
   leave a sign-in unrevoked), `answer {id, answer: allow | once | deny}`, `register {agent}`,

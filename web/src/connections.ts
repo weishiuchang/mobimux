@@ -21,7 +21,7 @@ export const className = (c: ToolClass) => CLASSES.find((x) => x.id === c)?.name
 // ---- Requests ----
 
 let nextId = 1;
-const ANSWERS = new Set(["gateway", "gateway_error", "gateway_sign_in", "gateway_vault_options", "gateway_log", "gateway_alarm_sync_group"]);
+const ANSWERS = new Set(["gateway", "gateway_error", "gateway_sign_in", "gateway_vault_options", "gateway_log", "gateway_unlock_first"]);
 const isAnswer = (m: ServerMsg): m is GatewayAnswer => ANSWERS.has(m.t);
 
 /** Sends one request of the Connections page and waits for its answer. `ms` for slow ones:

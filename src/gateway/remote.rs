@@ -3,8 +3,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
+use url::{Host, Url};
 
 use zeroize::Zeroizing;
 
@@ -24,6 +25,52 @@ pub struct Session {
     /// The server's `Mcp-Session-Id`, when it keeps sessions.
     pub id: Option<String>,
     pub version: String,
+}
+
+/// Gets a server's address if mobimux may reach it with nothing secret: https, or plain HTTP to
+/// this machine or the local network (a `.local` name, or a loopback, private or link-local
+/// address), as a server on the home network gives. A sign-in or a token goes only where
+/// [`secure_url`] allows.
+///
+/// Thrown also when the address holds a user name or password, which would be sent with every
+/// request and kept outside the passkey's lock; the error leaves such an address out.
+pub fn open_url(url: &str) -> Result<Url> {
+    let u = Url::parse(url).map_err(|e| anyhow!("not an address: {e}"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        bail!(
+            "give the server's address without a user name or password: mobimux keeps none in an address"
+        );
+    }
+    match u.scheme() {
+        "https" => Ok(u),
+        "http" if on_local_network(&u) => Ok(u),
+        _ => bail!(
+            "{url} is not an https address, nor plain HTTP to this machine or the local network"
+        ),
+    }
+}
+
+/// Checks whether an address names this machine or the local network.
+fn on_local_network(u: &Url) -> bool {
+    match u.host() {
+        Some(Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".local")
+        }
+        Some(Host::Ipv4(a)) => a.is_loopback() || a.is_private() || a.is_link_local(),
+        Some(Host::Ipv6(a)) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+        None => false,
+    }
+}
+
+/// Checks that a server asking for a sign-in may be signed in to: only where [`secure_url`]
+/// allows, so that no sign-in or token crosses a network unencrypted.
+pub fn may_sign_in(url: &str) -> Result<()> {
+    secure_url(url).map(drop).map_err(|_| {
+        anyhow!(
+            "{url} asks for a sign-in, and mobimux signs in only over https: give its https address."
+        )
+    })
 }
 
 /// The server wants a (fresh) access token. Carries its `WWW-Authenticate` challenge.
@@ -59,7 +106,10 @@ pub struct Remote<'a> {
 
 impl Remote<'_> {
     fn post(&self, session: Option<&Session>, body: &Value) -> Result<reqwest::RequestBuilder> {
-        let url = secure_url(self.url)?;
+        let url = match self.token {
+            Some(_) => secure_url(self.url)?,
+            None => open_url(self.url)?,
+        };
         let mut req = self
             .http
             .post(url)
@@ -360,5 +410,54 @@ mod tests {
         assert_eq!(event_end(b"data: 1\n", 0), None);
         assert_eq!(event_end(b"data: 1\n\n", 5), Some((7, 2)));
         assert_eq!(event_end(b"data: 1\n", 9), None);
+    }
+
+    #[test]
+    fn plain_http_reaches_only_this_machine_and_the_local_network() {
+        for url in [
+            "https://example.com/mcp",
+            "http://localhost:8080/mcp",
+            "http://127.0.0.1:8080/mcp",
+            "http://[::1]:8080/mcp",
+            "http://box.local:8080/mcp/Home%20Alarms",
+            "http://BOX.LOCAL./mcp",
+            "http://192.168.1.20:8080/mcp",
+            "http://10.1.2.3/mcp",
+            "http://172.20.0.1/mcp",
+            "http://169.254.1.1/mcp",
+            "http://[fd12:3456::1]/mcp",
+            "http://[fe80::1]/mcp",
+        ] {
+            assert!(open_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://example.com/mcp",
+            "http://box.local.example.com/mcp",
+            "http://local/mcp",
+            "http://8.8.8.8/mcp",
+            "http://172.32.0.1/mcp",
+            "http://100.64.0.1/mcp",
+            "http://[2001:db8::1]/mcp",
+            "ftp://box.local/mcp",
+            "file:///etc/passwd",
+            "box.local:8080/mcp",
+        ] {
+            assert!(open_url(url).is_err(), "{url}");
+        }
+        for url in [
+            "https://someone:hunter2@example.com/mcp",
+            "http://someone:hunter2@box.local/mcp",
+            "http://:hunter2@127.0.0.1/mcp",
+            "http://someone@box.local/mcp",
+            "http://someone:hunter2@box.local:99999/mcp",
+        ] {
+            let e = format!("{:#}", open_url(url).unwrap_err());
+            assert!(!e.contains("hunter2") && !e.contains("someone"), "{e}");
+        }
+        // A sign-in goes over https, or to this machine by its own name for itself.
+        assert!(may_sign_in("https://example.com/mcp").is_ok());
+        assert!(may_sign_in("http://127.0.0.1:9/mcp").is_ok());
+        let e = may_sign_in("http://box.local:8080/mcp").unwrap_err();
+        assert!(e.to_string().contains("signs in only over https"), "{e}");
     }
 }
