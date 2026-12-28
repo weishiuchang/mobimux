@@ -183,7 +183,7 @@ function modelPicker(agent: string, current: string, changed: (model: string) =>
     const mine = ++req;
     models.setModels([], "", { defaultLabel: "Default (loading…)", resetSearch: true });
     models.setDisabled(true);
-    conn.send({ t: "models", agent: a, req: mine });
+    conn.send({ t: "models", agent: a, req: mine, ...(wanted ? { model: wanted } : {}) });
   };
   const off = conn.on((m: ServerMsg) => {
     if (m.t !== "models" || m.req !== req) return;

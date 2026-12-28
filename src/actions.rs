@@ -789,24 +789,21 @@ pub async fn create_on(
         let plugin = app.plugin(s.agent).context("Unknown agent")?;
         let program = crate::procs::find_program(plugin.command())
             .with_context(|| format!("`{}` is not installed", plugin.command()))?;
+        let model = Some(s.model.trim()).filter(|m| !m.is_empty());
+        // Validate the model before writing any instruction file, so a refused start leaves no
+        // orphan file on disk and no untrusted argument can ride along.
+        if let Some(m) = model {
+            let offered = plugin.start_models(&dir).await;
+            if !plugin.accepts_start_model(m, &offered) {
+                bail!("{} has no model {m}", plugin.id());
+            }
+        }
         let instructions = app
             .store
             .instructions_for(s.labels)
             .as_deref()
             .map(|text| instruction_file(app, server, &name, text))
             .transpose()?;
-        let model = Some(s.model.trim()).filter(|m| !m.is_empty());
-        // Only a model the harness itself offers in the destination folder: no other argument can
-        // ride along, and project-scoped models match the picker.
-        if let Some(m) = model
-            && !plugin
-                .start_models(&dir)
-                .await
-                .iter()
-                .any(|known| known == m)
-        {
-            bail!("{} has no model {m}", plugin.id());
-        }
         let mut argv = vec![program.to_string_lossy().into_owned()];
         argv.extend(plugin.start_args(model, instructions.as_deref()));
         argv
@@ -4175,5 +4172,206 @@ mod tests {
             .is_err()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn create_on_uses_accepts_start_model_and_writes_no_orphan_on_rejection() {
+        use crate::agents::{AgentPlugin, LocateCtx, Located, SessionSummary, Transcript, Usage};
+        use crate::procs::Proc;
+        use std::time::SystemTime;
+
+        struct FullModelPlugin;
+        impl AgentPlugin for FullModelPlugin {
+            fn id(&self) -> &'static str {
+                "full-model-test"
+            }
+            fn matches(&self, _p: &Proc) -> bool {
+                false
+            }
+            fn command(&self) -> &'static str {
+                "sh"
+            }
+            fn start_models<'a>(
+                &'a self,
+                _dir: &'a Path,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>>
+            {
+                Box::pin(async { vec!["alias-a".into()] })
+            }
+            fn accepts_start_model(&self, model: &str, offered: &[String]) -> bool {
+                offered.iter().any(|k| k == model) || model == "full-model-5-5"
+            }
+            fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String> {
+                vec![
+                    "-c".into(),
+                    "printf '%s|%s\n' \"$1\" \"$2\" > started.tmp && mv started.tmp started.txt; sleep 60"
+                        .into(),
+                    "--".into(),
+                    model.unwrap_or("").into(),
+                    instructions
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ]
+            }
+            fn locate(&self, _ctx: &LocateCtx) -> Located {
+                Located::default()
+            }
+            fn transcript(&self) -> Box<dyn Transcript> {
+                unreachable!()
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            fn list_sessions(&self, _since: Option<SystemTime>) -> Vec<SessionSummary> {
+                Vec::new()
+            }
+            fn resume_args(&self, _transcript: &Path) -> Option<Vec<String>> {
+                None
+            }
+            fn suggest_models(
+                &self,
+                _usage: &Usage,
+                _process: (u32, u64),
+            ) -> (Option<String>, Option<String>) {
+                (None, None)
+            }
+            fn clear_command(&self) -> Option<&'static str> {
+                None
+            }
+            fn reload_command(&self) -> Option<&'static str> {
+                None
+            }
+        }
+
+        let tmp = PathBuf::from(format!(
+            "/tmp/mobimux-test-full-model-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let socket = tmp.join("sock");
+        struct Cleanup(PathBuf, PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .env_remove("TMUX")
+                    .arg("-S")
+                    .arg(&self.0)
+                    .arg("kill-server")
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(socket.clone(), tmp.clone());
+
+        let store = crate::store::Store::open(&tmp.join("state.json"));
+        store
+            .save_label(&crate::store::LabelEdit {
+                from: None,
+                name: "work",
+                instructions: "Be thorough.",
+                project_dir: "",
+                add: &[],
+                remove: &[],
+            })
+            .unwrap();
+        let auth = Arc::new(crate::auth::Auth::open(&tmp));
+        let devices = crate::devices::Devices::open(&tmp);
+        let identity = crate::secure::Identity::open(&tmp).unwrap();
+        let app = App::new_with_plugins(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: vec![],
+                relay: None,
+                identity,
+            },
+            store,
+            None,
+            auth,
+            devices,
+            vec![Arc::new(FullModelPlugin)],
+        );
+        let server = Server { socket };
+        let labels = vec!["work".to_string()];
+
+        // 1. A rejected model fails before creating any orphan instruction file.
+        let err = create_on(
+            &app,
+            &server,
+            &Start {
+                agent: "full-model-test",
+                dir: tmp.to_str().unwrap(),
+                name: "work",
+                labels: &labels,
+                prompt: "",
+                model: "unknown-model",
+            },
+            &[],
+        )
+        .await
+        .err()
+        .expect("unknown model should be rejected");
+        assert!(
+            err.to_string().contains("has no model unknown-model"),
+            "{err:#}"
+        );
+        assert!(
+            !instruction_dir(&app).exists(),
+            "rejected model must not write an orphan instruction file"
+        );
+
+        // 2. Rename an existing session ("work" -> "alarm"), then start a new "work" session with
+        // an accepted full model name not in start_models and with label instructions.
+        let existing = server
+            .new_owned_session("work", &tmp, &["sleep".into(), "60".into()], &[], &[])
+            .await
+            .unwrap();
+        server
+            .rename_session(&existing.session, "alarm")
+            .await
+            .unwrap();
+
+        let created = create_on(
+            &app,
+            &server,
+            &Start {
+                agent: "full-model-test",
+                dir: tmp.to_str().unwrap(),
+                name: "work",
+                labels: &labels,
+                prompt: "",
+                model: "full-model-5-5",
+            },
+            &[],
+        )
+        .await
+        .expect("accepted full model should start cleanly after rename");
+        assert!(!created.pane.is_empty());
+
+        let out = tmp.join("started.txt");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let started = loop {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                break Some(text.trim().to_string());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
+        let started = started.expect("started session should record its model and instructions");
+        let (got_model, got_instr) = started.split_once('|').expect("model|instr");
+        assert_eq!(got_model, "full-model-5-5");
+        assert_eq!(std::fs::read_to_string(got_instr).unwrap(), "Be thorough.");
+        let names: Vec<String> = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| p.session_name)
+            .collect();
+        assert!(names.iter().any(|n| n == "alarm"), "{names:?}");
+        assert!(names.iter().any(|n| n == "work"), "{names:?}");
     }
 }

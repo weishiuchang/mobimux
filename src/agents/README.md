@@ -63,8 +63,9 @@ a shared helper to behave differently writes its own instead of changing the sha
      show it too. `screen_model` reads the model from the screen for a new session whose
      transcript has none yet; leave it out when the screen names no model.
    - `start_models` lists the models a new session may use, as its command line names them (pi:
-     its `pi --list-models` table, Claude Code: its aliases); the start sheet offers them, and
-     mobimux starts only one of them. `start_args` adds the chosen model and a file holding its
+     its `pi --list-models` table, Claude Code: its aliases); `accepts_start_model` validates a
+     requested model against `start_models` (by default an exact match; plugins whose CLI also
+     accepts model ids it cannot enumerate override it). `start_args` adds the chosen model and a file holding its
      labels' instructions, as its command line allows. mobimux never puts the first prompt in
      argv: it pastes it into the new session once the agent is ready, so a long prompt cannot
      make the command line too long to start. `pane_env` returns static `(key, value)` environment

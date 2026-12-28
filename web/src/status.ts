@@ -21,11 +21,11 @@ function meter(n: number | null): HTMLElement {
   return h("div", { class: "meter" }, h("div", { class: `meter-fill ${level}`, style: `width: ${v}%` }));
 }
 
-export function statusView(root: HTMLElement): () => void {
+export function statusView(root: HTMLElement, back = "#/"): () => void {
   const header = h(
     "header",
     null,
-    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = "#/") }, "‹"),
+    h("button", { class: "icon back", title: "Back", onclick: () => (location.hash = back) }, "‹"),
     h("div", { class: "titles" }, h("div", { class: "title" }, "Connection status")),
   );
   const conCard = h("section", { class: "card" });

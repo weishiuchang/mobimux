@@ -98,3 +98,12 @@ export class ThinkingState {
     return this.live ?? this.latest ?? fallback;
   }
 }
+
+export type TypingBubbleMode = "offline" | "dots" | "thinking";
+
+/** What the chat's working bubble displays and does when tapped: while disconnected from the
+ * mobimux backend, it becomes a button to Connection status instead of pulsing dots or thinking. */
+export function typingBubbleMode(online: boolean, open: boolean): TypingBubbleMode {
+  if (!online) return "offline";
+  return open ? "thinking" : "dots";
+}

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ThinkingState } from "./thinking.ts";
+import { ThinkingState, typingBubbleMode } from "./thinking.ts";
 import type { Ev } from "./types.ts";
 
 const user = (text: string): Ev => ({ k: "user", text });
@@ -92,5 +92,17 @@ describe("ThinkingState", () => {
     // Parent idle -> working must never wipe a running subagent's thinking.
     t.onMeta("working", "parent thought");
     assert.equal(t.current(), "subagent thought");
+  });
+});
+
+describe("typingBubbleMode", () => {
+  it("switches to offline whenever the backend connection is down, regardless of expanded state", () => {
+    assert.equal(typingBubbleMode(false, false), "offline");
+    assert.equal(typingBubbleMode(false, true), "offline");
+  });
+
+  it("shows dots or thinking according to expanded state once online", () => {
+    assert.equal(typingBubbleMode(true, false), "dots");
+    assert.equal(typingBubbleMode(true, true), "thinking");
   });
 });

@@ -68,8 +68,10 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   (`agentType`, `description`, `finished`, `toolUseId`, which links the subagent to the tool call
   that started it). The newest 30 are listed; metadata is cached by modification time.
 - **Models**: Claude Code has no model list to read; the start sheet offers the aliases
-  `claude --help` names (`opus`, `sonnet`, `haiku`, `fable`), and `--model <alias>` starts on one.
-  A running session's model picker sends `/model <alias>` the same way.
+  `claude --help` names (`opus`, `sonnet`, `haiku`, `fable`), and `accepts_start_model` accepts
+  both those aliases and full `claude-…` model names (such as a running session's model filled in by
+  **New**), each optionally with `[1m]`. `--model <model>` starts on one, and a running session's
+  model picker sends `/model <model>` the same way.
 - **Usage**: `message.usage` of `assistant` records (`input_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`). A reply's blocks are
   separate records repeating its usage, so each `message.id` counts once (its latest record wins).

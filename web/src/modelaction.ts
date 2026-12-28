@@ -51,5 +51,5 @@ export function changeAgentModel(
     off();
     clearTimeout(timer);
   };
-  conn.send({ t: "models", agent: agent.kind, req, pane });
+  conn.send({ t: "models", agent: agent.kind, req, pane, ...(current ? { model: current } : {}) });
 }

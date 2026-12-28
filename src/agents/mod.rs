@@ -200,6 +200,13 @@ pub trait AgentPlugin: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>> {
         Box::pin(async { Vec::new() })
     }
+    /// Whether this harness accepts `model` when starting a new session, given the `offered`
+    /// list from `start_models`. By default only models in `offered` are accepted; a harness
+    /// whose CLI also accepts model names it cannot enumerate (such as a running session's full
+    /// model id) overrides this.
+    fn accepts_start_model(&self, model: &str, offered: &[String]) -> bool {
+        offered.iter().any(|known| known == model)
+    }
     /// The arguments that start this agent with `model` (None for the harness's own), with
     /// `instructions` (a file holding them) added to its own, when given. The first prompt is
     /// never an argument: mobimux pastes it into the new session, so a long one cannot make the

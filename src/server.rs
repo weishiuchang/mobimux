@@ -821,12 +821,16 @@ enum In {
     },
     /// The models `agent` offers, for the start sheet or a running session. `dir` (when set) or
     /// `pane` resolves them in that folder, where the agent's own extensions may add models.
+    /// `model`, when set and accepted by the plugin, is included so a valid current selection is
+    /// not marked unavailable.
     Models {
         agent: String,
         req: u64,
         pane: Option<String>,
         #[serde(default)]
         dir: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
     },
     /// Pins the session holding the pane to the top of the home page, or unpins it.
     Pin {
@@ -1351,6 +1355,7 @@ struct ModelsReq {
     req: u64,
     pane: Option<String>,
     dir: Option<String>,
+    model: Option<String>,
 }
 
 /// Owns background request tasks for one unlocked phase so leaving that phase (lock, timeout,
@@ -1477,18 +1482,7 @@ impl UnlockedTasks {
                 if !guard.is_open() {
                     break;
                 }
-                let target_dir = resolve_models_dir(
-                    &app,
-                    &current.agent,
-                    current.pane.as_deref(),
-                    current.dir.as_deref(),
-                );
-                let fetch = async {
-                    match app.plugin(&current.agent) {
-                        Some(plugin) => plugin.start_models(&target_dir).await,
-                        None => Vec::new(),
-                    }
-                };
+                let fetch = models_for_request(&app, &current);
                 let models = tokio::select! {
                     biased;
                     changed = rx.changed() => {
@@ -2390,12 +2384,14 @@ async fn handle(
             req,
             pane,
             dir,
+            model,
         } => {
             tasks.request_models(ModelsReq {
                 agent,
                 req,
                 pane,
                 dir,
+                model,
             });
         }
         In::Pin { pane, on } => {
@@ -2673,6 +2669,55 @@ async fn stored(app: &App, out: &views::Out, r: anyhow::Result<()>) {
                 .await;
         }
     }
+}
+
+/// Resolves the model list for a `models` request: the plugin's `start_models` in the target
+/// folder plus any requested `model` or matching live `pane` model accepted by the plugin, so a
+/// valid pre-populated full model name is never marked unavailable in the picker.
+async fn models_for_request(app: &App, req: &ModelsReq) -> Vec<String> {
+    let target_dir = resolve_models_dir(app, &req.agent, req.pane.as_deref(), req.dir.as_deref());
+    let Some(plugin) = app.plugin(&req.agent) else {
+        return Vec::new();
+    };
+    let mut models = plugin.start_models(&target_dir).await;
+    let pane_model = req.pane.as_deref().and_then(|key| {
+        let sessions = app.sessions();
+        let a = sessions.get(key)?.agent.as_ref()?;
+        if a.harness != req.agent {
+            return None;
+        }
+        let model = a.model.as_deref()?.trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(
+            match a
+                .provider
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                Some(p) if !model.starts_with(&format!("{p}/")) => format!("{p}/{model}"),
+                _ => model.to_string(),
+            },
+        )
+    });
+    let mut extra = Vec::new();
+    for candidate in [req.model.as_deref(), pane_model.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if !models.iter().any(|m| m == candidate)
+            && !extra.iter().any(|m| m == candidate)
+            && plugin.accepts_start_model(candidate, &models)
+        {
+            extra.push(candidate.to_string());
+        }
+    }
+    models.extend(extra);
+    models
 }
 
 /// Resolves which folder `models` queries: the explicit destination `dir` when it names an
@@ -3312,5 +3357,134 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[tokio::test]
+    async fn models_for_request_includes_accepted_full_model_and_drops_invalid() {
+        use crate::agents::{AgentPlugin, LocateCtx, Located, Transcript};
+        use std::path::Path;
+        use std::time::SystemTime;
+
+        struct AliasAndFullPlugin;
+        impl AgentPlugin for AliasAndFullPlugin {
+            fn id(&self) -> &'static str {
+                "alias-full-test"
+            }
+            fn matches(&self, _p: &crate::procs::Proc) -> bool {
+                false
+            }
+            fn command(&self) -> &'static str {
+                "sh"
+            }
+            fn start_models<'a>(
+                &'a self,
+                _dir: &'a Path,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>>
+            {
+                Box::pin(async { vec!["alias-a".into()] })
+            }
+            fn accepts_start_model(&self, model: &str, offered: &[String]) -> bool {
+                offered.iter().any(|k| k == model) || model.starts_with("full-")
+            }
+            fn start_args(&self, _m: Option<&str>, _i: Option<&Path>) -> Vec<String> {
+                Vec::new()
+            }
+            fn locate(&self, _ctx: &LocateCtx<'_>) -> Located {
+                Located::default()
+            }
+            fn transcript(&self) -> Box<dyn Transcript> {
+                unreachable!()
+            }
+            fn icon(&self) -> &'static str {
+                ""
+            }
+            fn list_sessions(
+                &self,
+                _since: Option<SystemTime>,
+            ) -> Vec<crate::agents::SessionSummary> {
+                Vec::new()
+            }
+            fn resume_args(&self, _transcript: &Path) -> Option<Vec<String>> {
+                None
+            }
+            fn suggest_models(
+                &self,
+                _usage: &crate::agents::Usage,
+                _process: (u32, u64),
+            ) -> (Option<String>, Option<String>) {
+                (None, None)
+            }
+            fn clear_command(&self) -> Option<&'static str> {
+                None
+            }
+            fn reload_command(&self) -> Option<&'static str> {
+                None
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("mobimux-test-models-req-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = app_with_plugins(&dir, vec![std::sync::Arc::new(AliasAndFullPlugin)]);
+        let req = super::ModelsReq {
+            agent: "alias-full-test".into(),
+            req: 1,
+            pane: None,
+            dir: Some(dir.to_string_lossy().into_owned()),
+            model: Some("full-5-5".into()),
+        };
+        let models = super::models_for_request(&app, &req).await;
+        assert!(models.iter().any(|m| m == "alias-a"), "{models:?}");
+        assert!(models.iter().any(|m| m == "full-5-5"), "{models:?}");
+
+        let bad = super::ModelsReq {
+            model: Some("--bad-flag".into()),
+            ..req
+        };
+        let models = super::models_for_request(&app, &bad).await;
+        assert!(!models.iter().any(|m| m == "--bad-flag"), "{models:?}");
+
+        // A matching live pane's accepted full model is also included when `model` is omitted.
+        let connector = app.connector("tmux").unwrap();
+        let mut agent = Agent::local(
+            app.plugin("alias-full-test").unwrap().clone(),
+            (1, 0),
+            crate::agents::Located::default(),
+            crate::connector::State::Idle,
+        );
+        agent.model = Some("full-pane-1".into());
+        let pane_session = Session {
+            key: "default:%1".into(),
+            connector,
+            info: crate::connector::SessionInfo {
+                id: "$1".into(),
+                name: "alarm".into(),
+                created: 1,
+                owned: true,
+                archived: false,
+                cwd: Some(dir.clone()),
+                caps: Capabilities::tmux(),
+                labels_key: "default/alarm".into(),
+                followups: Default::default(),
+                idle: Default::default(),
+                followup: None,
+                aside: None,
+            },
+            location: Location::Managed,
+            agent: Some(agent),
+        };
+        app.set_sessions(HashMap::from([("default:%1".into(), pane_session)]));
+        let from_pane = super::ModelsReq {
+            agent: "alias-full-test".into(),
+            req: 2,
+            pane: Some("default:%1".into()),
+            dir: None,
+            model: None,
+        };
+        let models = super::models_for_request(&app, &from_pane).await;
+        assert!(models.iter().any(|m| m == "full-pane-1"), "{models:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -317,39 +317,41 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 - Tapping an agent opens it in chat mode; tapping a subagent opens that subagent's conversation;
   tapping any other pane opens terminal mode. An agent's terminal is reached from inside its chat.
 - **Gestures on a session's row** (agents and other panes):
-  - **Swipe left**: non-auxiliary rows show **New** and **End subs** when the row's scope has
-    nested agents or child processes, otherwise **New** and **End**; reviewer and remediation
-    sessions show only **End subs** or **End**. **New** opens the start sheet pre-populated with
+  - **Swipe left**: agent sessions (except reviewer and remediation sessions) show **Follow-up**
+    and **End subs** when the row's scope has nested agents or child processes, otherwise
+    **Follow-up** and **End**; shells, reviewer, and remediation sessions show only **End subs**
+    or **End**. **Follow-up** opens the session's Follow-ups sheet (also in the row menu).
+    **End subs** ends the row's reviewer/remediation sessions and their subprocesses and stops
+    child processes, leaving the pane and its agent running; **End** closes it. For a primary
+    agent row or a single-pane session, **End** and **End subs** apply to the whole session tree;
+    for a nested pane (such as a shell window or split pane under an agent session, or a nested
+    agent) or one pane of a multi-pane shell session, **End** closes only that pane and its own
+    subprocesses (and for a nested agent, its own asides and reviewers), leaving the parent
+    session and sibling panes running, and **End subs** likewise checks and ends only that pane's
+    own subprocesses and reviewers. Each End button becomes **Confirm** on the first tap, with a
+    glow that fades over two seconds, and acts on the second, without opening a dialog. A tap on
+    a button uses it; a tap anywhere else closes it, and it stays open when the page updates.
+    Pinning and unpinning are not swipe actions; they stay in the row's menu and the selection
+    bar.
+  - **Swipe right**: non-auxiliary rows show **Rename** and **New**; a shell nested in an agent
+    session shows **Free** and **New** instead. **New** opens the start sheet pre-populated with
     that row's settings—its agent (or shell), current model, project folder (falling back to the
     pane's working directory, and using the pane's working directory for shells), and labels, with
     session name and first prompt blank. Starting a **shell** from an agent session or any pane
     nested under it adds a new shell window nested inside that same session (showing a note and
     hiding session name, labels and Save as template while shell is chosen; switching back to an
-    agent starts a new top-level session instead). **End subs** ends the row's reviewer/remediation sessions
-    and their subprocesses and stops child processes, leaving the pane and its agent running;
-    **End** closes it. For a primary agent row or a single-pane session, **End** and **End subs**
-    apply to the whole session tree; for a nested pane (such as a shell window or split pane under
-    an agent session, or a nested agent) or one pane of a multi-pane shell session, **End** closes
-    only that pane and its own subprocesses (and for a nested agent, its own asides and reviewers),
-    leaving the parent session and sibling panes running, and **End subs** likewise checks and ends
-    only that pane's own subprocesses and reviewers. Each End button
-    becomes **Confirm** on the first tap, with a glow that fades over two seconds, and acts on the
-    second, without opening a dialog. A tap on a button uses it; a tap anywhere else closes it, and
-    it stays open when the page updates. Pinning and unpinning are not swipe actions; they stay in
-    the row's menu and the selection bar.
-  - **Swipe right**: agent sessions show **Follow-up** and **Rename**; free-standing shells show
-    **Rename**. A shell nested in an agent session shows **Free** instead: after a confirmation,
-    the shell becomes a top-level tmux session of its own, keeping its processes and the labels
-    shown on its old row. The source session and every other pane stay as they were. The new
-    session has its own name, derived from the source and screen, and can be renamed like any
-    free-standing shell. Free works even when the shell shares its window with the primary agent;
-    it never moves that agent. Reviewer and remediation sessions have no swipe-right action. A tap
-    on a revealed action uses it; a tap anywhere else closes the tray. Follow-ups is also in the
-    row menu. Free is refused while that session has a follow-up run in progress.
+    agent starts a new top-level session instead). After a confirmation, **Free** makes a nested
+    shell a top-level tmux session of its own, keeping its processes and the labels shown on its
+    old row. The source session and every other pane stay as they were. The new session has its
+    own name, derived from the source and screen, and can be renamed like any free-standing shell.
+    Free works even when the shell shares its window with the primary agent; it never moves that
+    agent. Free is refused while that session has a follow-up run in progress. Reviewer and
+    remediation sessions have no swipe-right action. A tap on a revealed action uses it; a tap
+    anywhere else closes the tray.
   - **Gear (mouse)**: on a hover-capable screen with a fine pointer, a small gear at the bottom
-    right of each row that has swipe actions opens the same actions in a menu: **Follow-up** and
-    **Rename** (or **Free**) where the row has them, then **New** where offered, then **End subs**
-    or **End**; a
+    right of each row that has swipe actions opens the same actions in a menu: **Rename** (or
+    **Free**) and **New** where the row has them, then **Follow-up** where offered, then
+    **End subs** or **End**; a
     subprocess row's gear has **End**. Each End item arms the same way, with the same glow. It is
     hidden on touch-only screens and in selection mode.
   - **Hold** (half a second, then let go): selects the row, in selection mode (below).
@@ -522,8 +524,11 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   (falling back to the source session's folder or the home folder, and refreshing when the folder
   changes while keeping the current selection). **Default** starts it with
   its own setting, as before; Claude Code offers its latest-model aliases (`opus`, `sonnet`,
-  `haiku`, `fable`), and pi the models its own `/model` picker lists for the user's logins and
-  extensions in that folder. Starting rejects any model not offered in the destination folder. A
+  `haiku`, `fable`) and also accepts full `claude-…` model names (such as a running session's
+  model pre-populated by **New**, or a `[1m]` suffix), and pi offers the models its own `/model`
+  picker lists for the user's logins and
+  extensions in that folder. Starting rejects any model the harness does not accept in the
+  destination folder. A
   shell has no model. The model of the last session this device created with an
   agent is remembered for it and filled in first on that device; a template or a row's **New**
   fills in its own, as for its agent and folder.
@@ -1019,7 +1024,10 @@ and ⌨ to the terminal (for agents in tmux).
   expands the same bubble to the latest thinking in the current turn, updating as newer thinking
   arrives; another tap collapses it back to the dots.
   It shows only thinking from the current turn (never stale thinking from an earlier turn, tool
-  calls, or replies), and says so when the current turn has none yet. Beside the
+  calls, or replies), and says so when the current turn has none yet. When the page has no
+  connection to the mobimux backend, the bubble stops animating, hides the stop button, and turns
+  into a **Not connected** button that opens **Connection status** (returning to the chat on Back);
+  once reconnected, it returns to the typing dots or expanded thinking. Beside the
   dots, a stop button interrupts the agent's turn, as Esc does in the agent; chats that are view
   only show the dots alone. It interrupts once however often it is tapped (the button rests,
   dimmed, until the agent stops), never presses anything while the agent is not working, and works
@@ -1591,7 +1599,7 @@ has a current one-line summary and **›**.
   global **Voice** selector shared across every session (defaulting to the service's own default
   voice) and **Test
   voice** previews that voice.
-- **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-right
+- **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,
   consecutive limit and no-tools circuit-breaker used by sessions that follow the defaults.
@@ -1698,6 +1706,7 @@ has a current one-line summary and **›**.
   offers **Open Tailscale** and **Try again now**. Open Tailscale opens the installed Tailscale
   app on Android at its main screen, or its Play Store page when it is not installed, where the
   user turns the VPN on; a web page cannot turn it on itself. While connected, neither shows.
+- Back returns to the page that opened Connection status (such as a chat), or to the home page.
 
 ## Connected devices
 

@@ -179,7 +179,11 @@ the old one.
   a model and Set closes the popup and shows it on the button; Default can be chosen explicitly;
   Cancel changes nothing. Typing makes no additional model-list request. The same popup works in
   a reviewer's ⚙ in Settings → Follow-ups. Unit tests: pi's `--list-models` table read as
-  `provider/model`, and each plugin's model list and start arguments; `modelsearch.test.ts` covers
+  `provider/model`, each plugin's model list, `accepts_start_model` (including Claude Code's full
+  `claude-…` model names and `[1m]` suffix, rejecting flags and malformed names), `actions::create_on`
+  starting with an accepted full model after renaming an existing session away and writing no orphan
+  instruction file on model rejection, `server::models_for_request` keeping accepted current/pane
+  models in the list while dropping invalid ones, and start arguments; `modelsearch.test.ts` covers
   empty, case-insensitive, multi-term and no-match filtering.
 - Text boxes, at 412 px wide by touch, in the light and 8-bit themes: the setup code, the message
   box, find, the start sheet, the label editor and a saved prompt's box show no ✕ while empty
@@ -265,9 +269,9 @@ the old one.
   the button background.
 - Starting (the claude stand-in, which stays up): + opens the sheet; started from the sheet with a
   label, the next + opens the sheet filled in with the same agent and folder, and starts nothing
-  until Start; the first prompt completes self-named paths; a row's swipe left shows New and
-  End subs when its scope has nested agents or child processes, else New and End, with no Model,
-  Rename, Pin or Unpin. Each End or End subs becomes Confirm on the first tap, with a glow that fades over
+  until Start; the first prompt completes self-named paths; a row's swipe left shows Follow-up and
+  End subs when its scope has nested agents or child processes, else Follow-up and End, with no
+  Model, Rename, Pin or Unpin, and swipe right shows Rename and New. Each End or End subs becomes Confirm on the first tap, with a glow that fades over
   two seconds, and acts on the second, without a dialog; a tap elsewhere closes it unarmed.
 - With no agent running: the welcome, its start buttons (the stand-ins first on `PATH`, since they
   start agents), and no rows tip.
@@ -326,7 +330,7 @@ the old one.
 - Follow-ups, on a test server with stand-in agents: Settings → Follow-ups lists the default
   reviewers (Code, Performance, Document) and actions with a ⚙ each and no on/off switches; AI
   remediation has a ⚙ with the same name/agent/model/prompt fields as a reviewer, saved as the
-  default. A session's swipe-right sheet lists a **Project folder** (required; empty blocks the
+  default. A session's swipe-left sheet lists a **Project folder** (required; empty blocks the
   reviewer/action switches and **Run enabled reviewers & actions now**; `~/…` and absolute paths
   work, a missing folder is refused when enabling/running), completing folders from the home
   folder, with the shared explanation "This folder controls where reviewers and remediation
@@ -377,24 +381,25 @@ the old one.
   non-repository folder, and reviewer sessions show none. Committing or reverting the change
   removes it within a scan or two; while an agent works in the folder the mark follows changes
   within a few seconds.
-- Gestures, with touches sent through CDP: a swipe left shows **New** and **End subs** when the
-  row's scope has nested agents or child processes, **New** and **End** otherwise (reviewers show
-  only **End subs** or **End**), and stays open across a tree update; a tap elsewhere closes it.
-  **New** opens the start sheet pre-populated with that row's agent (or shell), current model,
-  project folder (or pane cwd), and labels, with session name and first prompt blank. Changing the
-  start sheet's folder reloads models for that destination folder while keeping the chosen model,
-  and starting rejects a model not offered in that folder (unit-tested with two distinct folders
-  and unset `HOME` in `models_list_and_create_validation_use_the_destination_folder`). **End subs**
-  becomes Confirm, then ends the scoped reviewer/remediation sessions and their subprocesses and stops
-  the child processes on the second tap, leaving the pane and its agent running. A swipe
-  right shows Follow-up and Rename for an agent session, Rename for a free-standing shell, Free
-  for a shell nested in an agent session, and nothing for a reviewer session; Follow-ups is also
-  in the row menu; a hold
-  and drag onto a chip lights it, does not scroll the page, and gives the label. On a touch screen,
-  a tap on the revealed right-side **Follow-up** opens the Follow-ups sheet (the tray is not
-  closed on pointerdown first). On a desktop (hover/fine-pointer) viewport, every row with swipe
-  actions has a gear at its bottom right: it opens the same actions (Follow-up, Rename/Free, New,
-  End/End subs), Escape closes it, and the swipe trays keep their icons; a subprocess row's gear has End,
+- Gestures, with touches sent through CDP: a swipe left shows **Follow-up** and **End subs**
+  when the row's scope has nested agents or child processes, **Follow-up** and **End** otherwise
+  (shells and reviewers show only **End subs** or **End**), and stays open across a tree update;
+  a tap elsewhere closes it. **End subs** becomes Confirm, then ends the scoped
+  reviewer/remediation sessions and their subprocesses and stops the child processes on the second
+  tap, leaving the pane and its agent running. A swipe right shows **Rename** and **New** for
+  agent sessions and free-standing shells, **Free** and **New** for a shell nested in an agent
+  session, and nothing for a reviewer session; **New** opens the start sheet pre-populated with
+  that row's agent (or shell), current model, project folder (or pane cwd), and labels, with
+  session name and first prompt blank. Changing the start sheet's folder reloads models for that
+  destination folder while keeping the chosen model, and starting rejects a model not offered in
+  that folder (unit-tested with two distinct folders and unset `HOME` in
+  `models_list_and_create_validation_use_the_destination_folder`). Follow-ups is also in the row
+  menu; a hold and drag onto a chip lights it, does not scroll the page, and gives the label. On a
+  touch screen, a tap on the revealed left-side **Follow-up** opens the Follow-ups sheet and a tap
+  on the revealed right-side **Rename** or **New** runs it (neither tray is closed on pointerdown
+  first). On a desktop (hover/fine-pointer) viewport, every row with swipe actions has a gear at
+  its bottom right: it opens the same actions (Rename/Free, New, Follow-up, End/End subs), Escape
+  closes it, and the swipe trays keep their icons; a subprocess row's gear has End,
   which becomes Confirm on the first tap and removes the process on the second while the session
   stays. The gear is hidden on touch-only
   screens and in selection mode. In selection mode the bar has Label, Pin, Follow-up, End and ⋯;
@@ -412,14 +417,14 @@ the old one.
   `ending_one_pane_of_a_multi_pane_shell_session_keeps_the_other_pane`,
   `stale_nested_pane_close_scope_never_targets_surviving_session`, and `sessionpanes.test.ts`.
 - Freeing a nested shell, on a private tmux server with an agent and a shell split into its
-  window: the shell's swipe right shows **Free**, not Rename; a free-standing shell's shows
-  Rename. Free confirms, then the shell and its processes become a top-level session while the
+  window: the shell's swipe right shows **Free** and **New**, not Rename; a free-standing shell's
+  shows **Rename** and **New**. Free confirms, then the shell and its processes become a top-level session while the
   primary agent and every other pane stay, and the new row has the source's labels. The pane key
   is unchanged, and terminal viewers split from any sibling viewers. The source session remains.
   `freeing_a_nested_shell_makes_a_top_level_session` covers the source/primary and labels, pane
   identity, and per-pane viewer counts; `sessionpanes.test.ts` covers which shells are freeable.
-- Spawning a nested shell from swipe-left **New**, on a private tmux server with an agent session
-  and a nested shell: swiping left → **New** on either the nested shell or the parent agent session
+- Spawning a nested shell from swipe-right **New**, on a private tmux server with an agent session
+  and a nested shell: swiping right → **New** on either the nested shell or the parent agent session
   and starting a **shell** opens a new tmux window inside that same session at the chosen folder
   (hiding Session name, Labels, and Save as template while shell is chosen; switching to an agent
   restores those fields and starts a top-level session; standalone shell sessions start a new
@@ -651,7 +656,11 @@ the old one.
   (including live streaming excerpts) updates the open bubble; starting a new turn or answering a
   dialog clears earlier thinking so stale thinking from previous turns is never shown, and with
   none in the current turn it says so (`thinking.test.ts` and `monitor.rs` tests). The stop button
-  beside it still interrupts rather than toggling the bubble.
+  beside it still interrupts rather than toggling the bubble. When the connection to the mobimux
+  backend drops while the bubble is shown, the border stops spinning, the stop button hides, and
+  the bubble turns into a **Not connected** button that opens `#/status` (where Back returns to the
+  chat), reverting to the typing dots/thinking once the backend connection returns (`thinking.test.ts`
+  and Playwright phone-profile checks across dark, light, 8-bit and LCARS themes).
 - Suggested prompts: long suggestions above the composer stay on one line with no width cap inside
   `.quick-prompt.suggested` chips without ellipsis truncation, scrolling sideways alongside saved
   prompts.

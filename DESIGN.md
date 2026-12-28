@@ -916,7 +916,7 @@ and pane; `build_tree` resolves the parent key and marks the session `parent`, `
 the page nests it under the parent agent's row (or at the top level, marked, when the parent is
 gone). `Tree.followups` carries the newest runs as `RunView`; `followups.ts` renders the run
 page (including `RunView.ai` for remediation's live state and result), the Settings defaults popup
-(reviewer names and action names with a ⚙ each, no on/off switches), and the swipe-right
+(reviewer names and action names with a ⚙ each, no on/off switches), and the swipe-left
 per-session sheet (every reviewer and action with a switch and a ⚙, plus the files-changed switch
 and Run enabled reviewers & actions now). `followupMarks` builds the home-page row's icons from
 the same `normalizeFollowups` and `effectiveReviewers` the sheet uses, so a reviewer counts only while it
@@ -1387,9 +1387,10 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   window in that pane's non-auxiliary session via `Server::new_window`; a folder with nothing
   there is `actions::NoFolder`, answered by `no_folder {dir, create}` with the request, which the
   page sends again with `make_dir` once the owner agrees, and `actions::make_start_dir` then
-  creates it with the folders above it; follow-ups' own starts only report it), `models {agent, req, pane?, dir?}` (coalesced per connection via a watch worker, cancelling
+  creates it with the folders above it; follow-ups' own starts only report it), `models {agent, req, pane?, dir?, model?}` (coalesced per connection via a watch worker, cancelling
   superseded listings, and answered by `models {agent, req, models}`; resolves the folder from
-  valid destination `dir`, then matching `pane` folder, then `$HOME` or `/`), `pin
+  valid destination `dir`, then matching `pane` folder, then `$HOME` or `/`, and appends any
+  requested `model` or matching live pane model that `AgentPlugin::accepts_start_model` accepts), `pin
   {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
   `label_save {from | null, name, instructions, project_dir, add, remove}` (one store change:
   creates the label, or renames `from` (merging onto an existing one), sets its instructions and
@@ -1594,9 +1595,13 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   `answer`, and `idle → working` transitions so a new turn never shows outdated thinking from an
   earlier turn, while letting genuinely newer streaming `chat.meta` `agent.thinking` updates show
   immediately without downgrading matching multi-line finalized text to its one-line summary;
-  subagents use only their own loaded events. `renderTyping` updates the text as new thinking
-  arrives and when the state changes; leaving working collapses it again. Tool calls and replies
-  are not shown.
+  subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
+  whenever `!conn.online` (driven by `conn.onStatus`), stopping the border animation, hiding the
+  stop button, showing a red dot with "Not connected · Connection status ›", and routing taps to
+  `#/status` (where `main.ts` passes the previous hash to `statusView` so Back returns to the
+  chat). `renderTyping` updates the text as new thinking
+  arrives and when the state or connection changes; leaving working collapses it again. Tool calls
+  and replies are not shown.
 - **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
@@ -1636,9 +1641,10 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   reply to a session this device started, so a failed start changes nothing. + opens the start sheet
   (`openNew()`). The start sheet asks `models` for the chosen agent's list in the destination
   folder (falling back to the source pane's folder or the home folder, and refreshing when the
-  folder changes; Claude Code's aliases, and pi's `pi --list-models` cached per folder for 10
+  folder changes; Claude Code's aliases plus full `claude-…` model names accepted via
+  `AgentPlugin::accepts_start_model`, and pi's `pi --list-models` cached per folder for 10
   minutes, up to 64 folders), sends `create` with the ticked labels, the
-  prompt and the model (validated against the destination folder's model list), shows
+  prompt and the model (validated via `accepts_start_model` before writing any instruction file), shows
   `instructionsOf` the labels
   (`labels.ts`, from the tree's `instructions`), and saves templates with `template_save`.
   `attachCommand` builds the `tmux attach` line from the tree (`-L` for a
@@ -1680,8 +1686,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   page's scrolling. The row is a link, which the browser would otherwise drag itself (Chrome does
   after a hold on large Android screens, to drop links into other apps, and with a mouse), firing
   `pointercancel` and ending the row's drag: the row is `draggable = false` with `dragstart`
-  cancelled, and `.row *` has `-webkit-user-drag: none`. Released: a swipe left past half the actions' width stays open (its key kept
-  across redraws), right past 96 px replies; a hold selects; a drag drops on the element under
+  cancelled, and `.row *` has `-webkit-user-drag: none`. Released: a swipe left or right past
+  half its tray's width stays open (its key and side kept across redraws); a hold selects; a drag
+  drops on the element under
   the finger with either `data-drop-label` or, for a movable screen, `data-drop-pane`
   (`elementFromPoint`, the ghost being `pointer-events: none`). `movableScreen` marks shell-only
   windows and secondary windows that do not hold the primary agent; only a target session's
@@ -1691,19 +1698,21 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   remains; a label target keeps the existing label path. Hover state is cleared at each drag start so a chip cannot stay a
   target while the finger is over an agent. The click after any of these is
   swallowed. A tap on either open tray counts as inside the row: the document's outside-tap test
-  uses `.swipe-actions`, so a right-hand Follow-up/Rename is not closed on pointerdown before its
-  click.   A swipe left shows **New** (for non-auxiliary rows, opening `openNew` pre-populated from
-  `startReqFromPane` with the row's agent/shell, model, project folder or cwd, and labels; when
-  `nestShellTarget` finds an agent session and **shell** is selected, it sends `in_pane` so the new
-  shell opens as a nested tmux window in that session, hiding session name, labels and Save as
-  template) and either **End subs** (when the row's close scope has nested agents or child processes) or **End**.
+  uses `.swipe-actions`, so a revealed action is not closed on pointerdown before its
+  click. A swipe left shows **Follow-up** (for non-auxiliary agent sessions) and either **End
+  subs** (when the row's close scope has nested agents or child processes) or **End**; shells and
+  reviewer sessions show only **End subs** or **End**.
   End subs ends only the scoped reviewer/remediation sessions and child processes, leaving the pane
   and its agent running; End closes the whole session for a primary/sole pane or only that pane for
   a nested/multi-pane shell pane. End
   and End subs in the swipe tray and the row/gear menus arm on the first tap, showing Confirm,
-  and act on the second. A swipe right reveals Follow-up and Rename for agent sessions, Rename
-  for free-standing shells, and Free for a shell nested in an agent session; reviewer sessions
-  have none. Free confirms, then `free_screen` makes the shell top-level and its labels follow. On a
+  and act on the second. A swipe right reveals **Rename** (or **Free** for a shell nested in an
+  agent session) and **New** (for non-auxiliary rows, opening `openNew` pre-populated from
+  `startReqFromPane` with the row's agent/shell, model, project folder or cwd, and labels; when
+  `nestShellTarget` finds an agent session and **shell** is selected, it sends `in_pane` so the new
+  shell opens as a nested tmux window in that session, hiding session name, labels and Save as
+  template); reviewer sessions have none. Free confirms, then `free_screen` makes the shell
+  top-level and its labels follow. On a
   hover/fine-pointer screen, a gear at the row's bottom right opens the same actions in a small
   fixed `actionPopover` (right actions, then left ones): it flips above the gear near the bottom,
   closes on an outside tap, Escape, scroll or hash change, and clones the icons so the swipe tray

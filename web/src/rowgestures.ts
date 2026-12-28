@@ -1,6 +1,5 @@
-// Gestures on a home page row: swipe it left to show its actions, swipe it right for its own
-// action (rename), hold it to select it (and then tap others), and hold it then drag it onto a
-// label chip to label it.
+// Gestures on a home page row: swipe it left or right to show its actions, hold it to select it
+// (and then tap others), and hold it then drag it onto a label chip to label it.
 
 import { h } from "./dom";
 import { gearIcon, tagIcon } from "./icons";
@@ -233,7 +232,6 @@ export function swipeRow(key: string, row: HTMLElement, o: Options): HTMLElement
     row.style.transform = v ? `translateX(${v}px)` : "";
     wrap.classList.toggle("left", v < 0);
     wrap.classList.toggle("right", v > 0);
-    wrap.classList.toggle("right-ready", rightWidth > 0 && v >= rightWidth / 2);
   };
   function close(animate: boolean) {
     place(0, animate);

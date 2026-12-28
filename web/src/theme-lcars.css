@@ -155,6 +155,9 @@
 :root[data-theme="lcars"] .msg.agent .bubble {
   border-left: 4px solid var(--lcars-orange);
 }
+:root[data-theme="lcars"] .msg.typing .typing-toggle.offline {
+  border-left-color: var(--bad);
+}
 :root[data-theme="lcars"] .tool { border-left: 4px solid var(--lcars-blue); }
 :root[data-theme="lcars"] .md code { background: #24202e; color: var(--lcars-peach); }
 :root[data-theme="lcars"] .md pre,

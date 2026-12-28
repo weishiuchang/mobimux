@@ -41,8 +41,11 @@ import type { ServerMsg } from "./types";
 
 const app = document.getElementById("app")!;
 let cleanup: (() => void) | null = null;
+let currentHash = "";
 
 function route() {
+  const prevHash = currentHash;
+  currentHash = location.hash || "#/";
   cleanup?.();
   app.replaceChildren();
   const [, mode, pane, sub] = location.hash.replace(/^#/, "").split("/");
@@ -68,7 +71,7 @@ function route() {
     cleanup = newAsideView(app, decodeURIComponent(pane), Number(sub));
   } else if (mode === "status") {
     app.className = "view-page";
-    cleanup = statusView(app);
+    cleanup = statusView(app, prevHash && prevHash !== "#/status" ? prevHash : "#/");
   } else if (mode === "devices") {
     app.className = "view-page";
     cleanup = devicesView(app);

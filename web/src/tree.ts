@@ -1268,7 +1268,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "welcome-tips" },
         h("div", { class: "group-name" }, "Good to know"),
         h("p", null, "When an agent asks you something, its question shows under it on this page, with the answers as buttons."),
-        h("p", null, "Swipe a session left for New or End, right for Follow-up or Rename. Hold one to select several."),
+        h("p", null, "Swipe a session right for Rename or New, left for Follow-up or End. Hold one to select several."),
         h("p", null, "Pinch any page with two fingers to make text bigger or smaller; A− / A+ in Settings does the same."),
       ),
     );
@@ -1282,7 +1282,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "span",
         null,
-        "Swipe a session left for New or End, right for Follow-up or Rename. Hold one to select several",
+        "Swipe a session right for Rename or New, left for Follow-up or End. Hold one to select several",
         labels ? "; hold one and drag it onto a label above to label it." : ".",
       ),
       h(
@@ -1472,9 +1472,9 @@ export function treeView(root: HTMLElement): () => void {
     );
   }
 
-  /** A session's row with its gestures: swipe left for New and end actions, right for
-   * follow-up/rename (or Free for a nested shell), hold to select it, drag onto a label or a
-   * movable screen onto an agent. Reviewers have no right-side actions. */
+  /** A session's row with its gestures: swipe right for Rename (or Free for a nested shell) and
+   * New, left for Follow-up and end actions, hold to select it, drag onto a label or a movable
+   * screen onto an agent. Reviewers have no right-side actions. */
   function gestures(row: HTMLElement, pane: Pane, session: Session): HTMLElement {
     const whole = endsWholeSession(session, pane);
     const agents = reviewersOf(session, pane).length;
@@ -1484,15 +1484,8 @@ export function treeView(root: HTMLElement): () => void {
       : (pane.subprocesses?.length ?? 0);
     const caps = pane.caps;
     const actions = [
-      ...(caps?.start !== false && !session.aside && !session.reviewer
-        ? [
-            {
-              label: "New",
-              icon: plusIcon(),
-              kind: "new",
-              run: () => startLike(pane, session),
-            },
-          ]
+      ...(pane.agent && !session.reviewer && !session.aside && caps?.followups !== false
+        ? [{ label: "Follow-up", icon: followupsIcon(), kind: "new", run: () => openFollowups(pane, session) }]
         : []),
       ...((agents || subprocesses) && caps?.tasks !== false
         ? [
@@ -1511,14 +1504,21 @@ export function treeView(root: HTMLElement): () => void {
     const rightActions = session.reviewer
       ? []
       : [
-          ...(pane.agent && caps?.followups !== false
-            ? [{ label: "Follow-up", icon: followupsIcon(), kind: "new", run: () => openFollowups(pane, session) }]
-            : []),
           ...(caps?.rename !== false
             ? [
                 nestedShell
                   ? { label: "Free", icon: freeIcon(), kind: "free", run: () => freeShell(pane, session) }
                   : { label: "Rename", icon: pencilIcon(), kind: "rename", run: () => renameSession(pane.key, session.name) },
+              ]
+            : []),
+          ...(caps?.start !== false && !session.aside
+            ? [
+                {
+                  label: "New",
+                  icon: plusIcon(),
+                  kind: "new",
+                  run: () => startLike(pane, session),
+                },
               ]
             : []),
         ];
@@ -2114,6 +2114,7 @@ export function treeView(root: HTMLElement): () => void {
         req,
         ...(folder ? { dir: folder } : {}),
         ...(mode === "first" && fillPane ? { pane: fillPane } : {}),
+        ...(modelWanted ? { model: modelWanted } : {}),
       });
     }
     function refreshFolderModels() {

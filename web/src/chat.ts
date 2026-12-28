@@ -30,7 +30,7 @@ import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
 import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown, whenMathReady } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
-import { ThinkingState } from "./thinking";
+import { ThinkingState, typingBubbleMode } from "./thinking";
 import { agentIcon, currentTree, renameSessionTo, sessionOf } from "./tree";
 import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { sessionPage } from "./sessionpage";
@@ -584,6 +584,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     h("span", { class: "tdot" }),
   );
   const typingText = h("span", { class: "typing-thinking", hidden: true });
+  const typingOffline = h(
+    "span",
+    { class: "typing-offline", hidden: true },
+    h("span", { class: "dot", "aria-hidden": "true" }),
+    h("span", { class: "typing-offline-text" }, "Not connected"),
+    h("span", { class: "typing-offline-go", "aria-hidden": "true" }, "Connection status ›"),
+  );
   const typingToggle = h(
     "button",
     {
@@ -593,12 +600,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       onclick: (e: Event) => {
         e.preventDefault();
         e.stopPropagation();
+        if (!conn.online) {
+          location.hash = "#/status";
+          return;
+        }
         typingOpen = !typingOpen;
         renderTyping();
       },
     },
     typingDots,
     typingText,
+    typingOffline,
   );
   const typing = h(
     "div",
@@ -607,13 +619,31 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     readOnly ? "" : stopBtn,
   );
   function renderTyping() {
-    typingToggle.setAttribute("aria-expanded", String(typingOpen));
-    const label = typingOpen ? "Hide latest thinking" : "Show latest thinking";
+    const mode = typingBubbleMode(conn.online, typingOpen);
+    const offline = mode === "offline";
+    typingToggle.classList.toggle("offline", offline);
+    if (offline) {
+      typingToggle.removeAttribute("aria-expanded");
+      typingToggle.title = "Connection status";
+      typingToggle.setAttribute("aria-label", "Not connected. Open connection status");
+      typing.setAttribute("aria-label", "Not connected to mobimux");
+      typingDots.hidden = true;
+      typingText.hidden = true;
+      typingOffline.hidden = false;
+      if (!readOnly) stopBtn.hidden = true;
+      return;
+    }
+    const expanded = mode === "thinking";
+    typingToggle.setAttribute("aria-expanded", String(expanded));
+    const label = expanded ? "Hide latest thinking" : "Show latest thinking";
     typingToggle.title = label;
     typingToggle.setAttribute("aria-label", label);
-    typingDots.hidden = typingOpen;
-    typingText.hidden = !typingOpen;
-    if (typingOpen) typingText.textContent = thinking.current() ?? "No thinking yet.";
+    typing.setAttribute("aria-label", "The agent is working");
+    typingOffline.hidden = true;
+    typingDots.hidden = expanded;
+    typingText.hidden = !expanded;
+    if (expanded) typingText.textContent = thinking.current() ?? "No thinking yet.";
+    if (!readOnly) stopBtn.hidden = false;
   }
   renderTyping();
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
@@ -3311,6 +3341,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const offOutbox = conn.onOutbox(renderPending);
   const offStatus = conn.onStatus((online) => {
     renderPending(conn.outbox());
+    renderTyping();
     if (!online && activeReadId) stopReading(false);
   });
   const offLocked = conn.onLocked(() => {

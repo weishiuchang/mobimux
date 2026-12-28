@@ -173,11 +173,11 @@ impl AgentPlugin for Claude {
         &'a self,
         _dir: &'a Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>> {
-        Box::pin(async {
-            ["opus", "sonnet", "haiku", "fable"]
-                .map(String::from)
-                .to_vec()
-        })
+        Box::pin(async { START_ALIASES.iter().map(|s| (*s).to_string()).collect() })
+    }
+
+    fn accepts_start_model(&self, model: &str, offered: &[String]) -> bool {
+        offered.iter().any(|known| known == model) || is_valid_start_model(model)
     }
 
     fn start_args(&self, model: Option<&str>, instructions: Option<&Path>) -> Vec<String> {
@@ -288,6 +288,29 @@ impl AgentPlugin for Claude {
     fn usage_note(&self) -> &'static str {
         "Counted from what Claude Code recorded for each reply. Claude Code records no cost, and on a subscription tokens are not billed one by one."
     }
+}
+
+/// Claude Code aliases (`claude --help`) offered by the start sheet.
+const START_ALIASES: &[&str] = &["opus", "sonnet", "haiku", "fable"];
+
+/// Whether `model` is a safe Claude Code `--model` value: a known alias or a full `claude-…`
+/// model name (as transcripts record and `claude --help` accepts), optionally with `[1m]`.
+fn is_valid_start_model(model: &str) -> bool {
+    let base = model.strip_suffix("[1m]").unwrap_or(model);
+    if START_ALIASES.contains(&base) {
+        return true;
+    }
+    let Some(rest) = base.strip_prefix("claude-") else {
+        return false;
+    };
+    base.len() <= 128
+        && rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
 }
 
 /// What a session file's `status` says. `shell` is idle with a background shell or task still
@@ -533,6 +556,45 @@ mod tests {
                 "/tmp/instructions.txt"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn accepts_aliases_and_full_claude_model_names() {
+        let c = Claude::default();
+        let offered = c.start_models(Path::new("/")).await;
+        for ok in [
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "opus[1m]",
+            "claude-opus-5-5",
+            "claude-opus-4-6",
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-4-5-20250929",
+            "claude-3-7-sonnet-20250219",
+            "claude-3.7-sonnet",
+        ] {
+            assert!(c.accepts_start_model(ok, &offered), "should accept {ok}");
+        }
+        let long = format!("claude-{}", "a".repeat(130));
+        for bad in [
+            "",
+            "claude-",
+            "claude--bad",
+            "claude-.bad",
+            "--dangerously-skip-permissions",
+            "-p",
+            "gpt-4",
+            "<synthetic>",
+            "claude-opus;id",
+            "claude-opus 4",
+            "claude-opus\n4",
+            "claude-opus-4-6[2m]",
+            long.as_str(),
+        ] {
+            assert!(!c.accepts_start_model(bad, &offered), "should reject {bad}");
+        }
     }
 
     #[test]
