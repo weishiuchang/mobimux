@@ -1626,22 +1626,21 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   signature back within `REDRAW_MS` (3 s) of leaving is a redraw (an agent clearing its screen
   between scans): not re-rendered, so not flashed and its tapped buttons stay disabled; later, it
   is a new question.
-- **Typing dots** (`chat.ts`, `thinking.ts`): the dots are a button in the working bubble. A tap
-  toggles `typingOpen` and swaps the dots for the current turn's latest thinking in the same bubble;
+- **Typing dots** (`chat.ts`, `activity.ts`): the dots are a button in the working bubble. A tap
+  toggles `typingOpen` and swaps the dots for the current turn's activity in the same bubble;
   another tap restores the dots. A registered `--typing-border-angle` custom property drives two
   opposing conic-gradient highlights around the bubble in both states; the animation is 8 s linear,
-  and `prefers-reduced-motion` stops it. `ThinkingState` tracks finalized thinking from
-  `reset`/`append` (and `prepend` only before a turn boundary has been seen), clearing on `user`,
-  `answer`, and `idle → working` transitions so a new turn never shows outdated thinking from an
-  earlier turn, while letting genuinely newer streaming `chat.meta` `agent.thinking` updates show
-  immediately without downgrading matching multi-line finalized text to its one-line summary;
-  subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
+  and `prefers-reduced-motion` stops it. `ActivityState` keeps the newest `thinking` (with text),
+  `assistant` or `tool` event from `reset`/`append` (and `prepend`, up to the turn's start),
+  clearing on `user`, `answer`, and `idle → working` (unless the new prompt came first), so a new
+  turn never shows an earlier one's. `chat.meta`'s `agent.thinking` shows at once when it is ahead
+  of its event (a streaming aside); an excerpt of thinking already received is ignored, so it
+  never covers a newer tool call. Subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
   whenever `!conn.online` (driven by `conn.onStatus`), stopping the border animation, hiding the
   stop button, showing a red dot with "Not connected · Connection status ›", and routing taps to
   `#/status` (where `main.ts` passes the previous hash to `statusView` so Back returns to the
-  chat). `renderTyping` updates the text as new thinking
-  arrives and when the state or connection changes; leaving working collapses it again. Tool calls
-  and replies are not shown.
+  chat). `renderTyping` updates the text as events arrive and when the
+  state or connection changes; leaving working collapses it again.
 - **Holding ➤** (`chat.ts`): a `menuSheet` of Send now, Send when it finishes (while the agent is
   not idle) and Add to saved prompts (with text). Adding sends the whole list with the text added
   as `prompts {prompts}`, as Settings does. Buttons are not selectable and show no callout, since
@@ -2417,7 +2416,7 @@ web/                 frontend (Vite)
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
-                     thinking.ts (current-turn thinking state for the typing bubble, with thinking.test.ts),
+                     activity.ts (what the agent is doing, for the typing bubble, with activity.test.ts),
                      chatview.ts (what chats show), install.ts, update.ts, drafts.ts, filestore.ts
                      (unsent attachments' bytes in IndexedDB), servers.ts, notifications.ts,
                      notifydefaults.ts (default push prefs and auto-enable policy, with

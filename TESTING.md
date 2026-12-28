@@ -649,17 +649,18 @@ the old one.
   8-bit themes, the agent's question card (its question and options) is at the chat's size.
 - Every reply has its footer; a turn's status line on a long turn whose prompt is above the loaded
   page; typing dots while working, with the stop button beside them (none in view-only chats).
-- Typing dots, by touch: the dots expand the same bubble to the current turn's latest thinking and
-  a second tap collapses them back to dots. Two opposing highlights rotate slowly around the
-  bubble's border in both states and are still under `prefers-reduced-motion`. A transcript that
-  gains a tool call then thinking shows only the thinking, not the tool call or reply; new thinking
-  (including live streaming excerpts) updates the open bubble; starting a new turn or answering a
-  dialog clears earlier thinking so stale thinking from previous turns is never shown, and with
-  none in the current turn it says so (`thinking.test.ts` and `monitor.rs` tests). The stop button
+- Typing dots, by touch: the dots expand the same bubble to what the agent is doing and a second
+  tap collapses them back to dots. Two opposing highlights rotate slowly around the bubble's border
+  in both states and are still under `prefers-reduced-motion`. The open bubble follows a transcript
+  as it grows, showing the newest of thinking with text, messages and tool calls: thinking without
+  text (Claude Code's) leaves the tool call before it, and results change nothing. Live streaming
+  excerpts show, but never over a newer tool call; starting a new turn or answering a dialog clears
+  it, and with nothing in the current turn it says so (`activity.test.ts`, and `monitor.rs` for the
+  excerpt). Checked with a stand-in Claude Code and a stand-in pi. The stop button
   beside it still interrupts rather than toggling the bubble. When the connection to the mobimux
   backend drops while the bubble is shown, the border stops spinning, the stop button hides, and
   the bubble turns into a **Not connected** button that opens `#/status` (where Back returns to the
-  chat), reverting to the typing dots/thinking once the backend connection returns (`thinking.test.ts`
+  chat), reverting to the dots or activity once the backend connection returns (`activity.test.ts`
   and Playwright phone-profile checks across dark, light, 8-bit and LCARS themes).
 - Suggested prompts: long suggestions above the composer stay on one line with no width cap inside
   `.quick-prompt.suggested` chips without ellipsis truncation, scrolling sideways alongside saved

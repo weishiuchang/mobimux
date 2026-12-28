@@ -1020,14 +1020,15 @@ and ⌨ to the terminal (for agents in tmux).
 - **Typing dots**: while the agent works, an answer bubble with three pulsing dots sits at the
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Two opposing highlights travel slowly around the bubble's border, whether it
-  shows the dots or the expanded thinking; less motion leaves the border still. A tap on the dots
-  expands the same bubble to the latest thinking in the current turn, updating as newer thinking
-  arrives; another tap collapses it back to the dots.
-  It shows only thinking from the current turn (never stale thinking from an earlier turn, tool
-  calls, or replies), and says so when the current turn has none yet. When the page has no
+  shows the dots or what the agent is doing; less motion leaves the border still. A tap on the dots
+  expands the same bubble to what the agent is doing: the newest of its thinking, its messages (the
+  first paragraph, shortened) and its tool calls (the tool and its one-line summary) in the current
+  turn, updating as newer ones arrive; another tap collapses it back to the dots. Agents often
+  share no text of their thinking, so the others stand in for it. Nothing of an earlier turn is
+  ever shown, and it says so when the current turn has nothing to show yet. When the page has no
   connection to the mobimux backend, the bubble stops animating, hides the stop button, and turns
   into a **Not connected** button that opens **Connection status** (returning to the chat on Back);
-  once reconnected, it returns to the typing dots or expanded thinking. Beside the
+  once reconnected, it returns to the dots or what the agent is doing. Beside the
   dots, a stop button interrupts the agent's turn, as Esc does in the agent; chats that are view
   only show the dots alone. It interrupts once however often it is tapped (the button rests,
   dimmed, until the agent stops), never presses anything while the agent is not working, and works

@@ -1103,7 +1103,7 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .typing-offline .dot { flex: none; margin: 0; }
 .typing-offline-text { font-weight: 600; }
 .typing-offline-go { color: var(--dim); font-size: 0.875rem; }
-.typing-thinking {
+.typing-activity {
   min-width: 0; max-height: 40dvh; overflow-y: auto; white-space: pre-wrap;
   font-family: var(--mono); font-size: 0.875rem;
 }

@@ -30,7 +30,7 @@ import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
 import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown, whenMathReady } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
-import { ThinkingState, typingBubbleMode } from "./thinking";
+import { ActivityState, typingBubbleMode } from "./activity";
 import { agentIcon, currentTree, renameSessionTo, sessionOf } from "./tree";
 import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { sessionPage } from "./sessionpage";
@@ -555,8 +555,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // The agent is working: its typing dots, with its interrupt beside them. mobimux presses the
   // agent's Esc once, so the button rests until the agent stops (or mobimux gives up waiting).
   let stopTimer = 0;
-  /** The latest thinking in the current turn, for the typing bubble's expansion. */
-  const thinking = new ThinkingState(Boolean(sub));
+  /** What the agent is doing in the current turn, for the typing bubble's expansion. */
+  const activity = new ActivityState(Boolean(sub));
   let typingOpen = false;
   const stopReady = () => {
     clearTimeout(stopTimer);
@@ -583,7 +583,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     h("span", { class: "tdot" }),
     h("span", { class: "tdot" }),
   );
-  const typingText = h("span", { class: "typing-thinking", hidden: true });
+  const typingText = h("span", { class: "typing-activity", hidden: true });
   const typingOffline = h(
     "span",
     { class: "typing-offline", hidden: true },
@@ -633,16 +633,16 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       if (!readOnly) stopBtn.hidden = true;
       return;
     }
-    const expanded = mode === "thinking";
+    const expanded = mode === "activity";
     typingToggle.setAttribute("aria-expanded", String(expanded));
-    const label = expanded ? "Hide latest thinking" : "Show latest thinking";
+    const label = expanded ? "Hide what the agent is doing" : "Show what the agent is doing";
     typingToggle.title = label;
     typingToggle.setAttribute("aria-label", label);
     typing.setAttribute("aria-label", "The agent is working");
     typingOffline.hidden = true;
     typingDots.hidden = expanded;
     typingText.hidden = !expanded;
-    if (expanded) typingText.textContent = thinking.current() ?? "No thinking yet.";
+    if (expanded) typingText.textContent = activity.current() ?? "Working, nothing to show yet.";
     if (!readOnly) stopBtn.hidden = false;
   }
   renderTyping();
@@ -1764,7 +1764,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const keep = wasOpen && !following() ? capturePosition() : null;
     pendingRestore = null;
     resetGen++;
-    thinking.onReset(events);
+    activity.onReset(events);
     list.replaceChildren();
     cards.clear();
     orphanResults.clear();
@@ -1832,7 +1832,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const stick = following();
     if (stick) hasNew = false;
     else if (events.length) hasNew = true;
-    thinking.onAppend(events);
+    activity.onAppend(events);
     const base = next;
     for (const ev of events) {
       hear(ev, next);
@@ -1892,7 +1892,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function prepend(start: number, events: Ev[]) {
-    thinking.onPrepend(events);
+    activity.onPrepend(events);
     const holder = h("div");
     const r = new Renderer(holder, true);
     events.forEach((ev, i) => {
@@ -2028,7 +2028,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       modelLabel(meta?.agent) !== modelLabel(m.agent) ||
       meta?.caps?.model !== m.caps?.model;
     meta = m;
-    thinking.onMeta(m.state, m.agent?.thinking ?? null);
+    activity.onMeta(m.state, m.agent?.thinking ?? null);
     terminalLink.hidden = !(m.caps?.terminal ?? !m.outside);
     if (usageMetaChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {
