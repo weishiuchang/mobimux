@@ -1451,19 +1451,26 @@ An aside asks about one reply without steering the main conversation.
 - **Questions and permission prompts** appear as a card with one button per choice. mobimux checks
   that the prompt is still on screen before sending the choice; if it is gone, it says so and sends
   nothing.
+  - Only what the agent itself asks is a question. A numbered list the user types or sends, in
+    mobimux or at the terminal, or one the agent writes in a reply, never shows as a card, a
+    **Needs you** or a notification, however much it looks like choices on the agent's screen.
   - The card shows everything the prompt says above its choices (a long question whole, a
     permission prompt's command), and each choice with its explanation, however tall the prompt is
     on the agent's screen.
   - A choice given earlier is ticked. Where several may be picked, choices are checkboxes, turned
     on and off with a tap.
-  - A choice that takes the user's own words (Claude Code's **Type something**) opens a text box in
-    its place, holding what it holds already; **Send** or Enter gives it.
+  - A choice that takes the user's own words (Claude Code's **Type something else**) opens a text box
+    in its place, holding what it holds already; **Send** or Enter gives it.
   - A form of several questions (Claude Code's AskUserQuestion) shows each question's title, ticked
     once answered, and **‹ Back** and **Next ›** to move between them. After
     the last comes the agent's review of the answers, sent with its **Submit answers**.
-  - **✕** at the card's top right closes it: mobimux checks the same prompt is still on screen, then
-    presses Esc for the agent, which cancels the question or permission prompt. The card goes when
-    the agent's prompt does.
+  - **✕** at the card's top right closes it at once: mobimux checks the same prompt is still on
+    screen, then presses Esc for the agent, which cancels the question or permission prompt. If the
+    prompt stays on the agent's screen all the same, its card stays closed, in the chat and on the
+    home page of every device; another question shows as usual, and so does the same one asked
+    again. A session whose agent still says it is waiting keeps saying **needs you**, to be answered
+    in its terminal. A card whose ✕ did not get through comes back after a few seconds. Without ✕,
+    the card goes when the agent's prompt does.
 - **Holding ➤** offers **Send now** and **Add to saved prompts** (the text, without files, as a
   new chip; the composer keeps it; a prompt there already, or a full list, is said so).
 - **Queue the next prompt**: while the agent works (or waits on a question), holding ➤ also offers
@@ -1735,15 +1742,16 @@ From the drawer: the devices connected to mobimux, now and lately.
 ## Connections
 
 The owner's accounts elsewhere (first: their personal Gmail, Google Drive, Google Calendar, and
-Google Docs), reached by the agents on mobimux's machine through one MCP server that mobimux
-serves, so the agents never hold the sign-ins. From Settings, **Connections**.
+Google Docs) and their alarms and timers in Google Clock, reached by the agents on mobimux's
+machine through one MCP server that mobimux serves, so the agents never hold the sign-ins. From
+Settings, **Connections**.
 
 - **Per machine.** Each mobimux has its own connections, for its own machine's agents, and only
   programs of the same user on that machine reach them. One on another machine (a work laptop
   whose agents reach a work account their own way) is untouched by them.
 - **The passkey's lock.** Sign-ins are sealed under a secret that only the owner's passkeys give
   (WebAuthn's PRF), so a copy of mobimux's files cannot use them. It turns on automatically when
-  the owner submits their first connection, by asking for the passkey once (opening and cancelling
+  the owner submits their first connection that signs in, by asking for the passkey once (opening and cancelling
   an add sheet on a machine with no connections never creates the lock). After that, unlocking
   mobimux with a passkey also opens the lock, and a passkey used while it is open can open it from
   then on. It locks again whenever mobimux restarts; the page's **Unlock** (or submitting an add or
@@ -1779,6 +1787,34 @@ serves, so the agents never hold the sign-ins. From Settings, **Connections**.
     - When a Google account is already connected and missing any of those four services, the **Add**
       card offers a button to add the missing services to that existing account without re-entering
       its client ID and secret, opening Google's sign-in page to grant the added access.
+  - **Alarm Sync**, offered while the `alarm-sync` command is on this machine and not yet
+    added: the owner's alarms and timers in Google Clock on their phones and tablets, which Alarm
+    Sync keeps in step, through that command. The sheet asks nothing: there is one Alarm Sync at
+    most, so it is named `alarms` (or `alarms2` and so on, if taken), and the sheet says which
+    tool names the agents will see (`alarms_set_alarm`); its description is the usual one until
+    the owner changes it with **Describe**. Adding checks that the command reaches its group, and
+    says why when it doesn't. It needs no sign-in and holds no secret, so neither adding it nor
+    using it needs the passkey's lock. Its tools: show the group (each device, together or apart,
+    what rings, and the armed alarms and running or paused timers, each with its id, its device,
+    and which devices' Clock holds it), ask every device to answer, set an alarm (a time, the days
+    it repeats on, a label, the device it belongs to), arm, disarm or delete one, start, pause,
+    resume or cancel a timer, and stop what rings (on the devices at home, or one device's).
+    Setting, arming, starting, pausing and resuming answer with which devices' Clock holds it;
+    stopping, with what still rings. Showing the group and asking every device to answer are
+    Read; the rest are Write.
+    - **The group** is this machine's Alarm Sync group, as each device has its own: 1 to 32
+      characters, as on the devices. It is read from Alarm Sync when the page first shows it in a
+      visit. The sheet opens at once and shows it as soon as it is read, to keep or change as
+      Alarm Sync is added (**Move and add**); the connection's card shows it with **Change
+      group**, and while it is being read or moved, says so. Before a change takes effect the
+      page says what it does: this machine leaves the group, and the agents then reach the new
+      one; the alarms and timers set from this machine for the whole group go with it, and the
+      devices still in the old group take their copies out of Clock; at home those devices go on
+      syncing with each other, and one away from home hears nothing new until it is back; each
+      device moves on its own screen. After a move the card shows the group Alarm Sync says it is
+      in; after a move that failed, the group is read again, since it may have moved anyway. When
+      it can't be read, the card says why and offers **Ask again**. No mobimux tool moves it, and
+      Alarm Sync takes the move only from a program on this machine.
   - **Another MCP server** (streamable HTTP): its name, a description for the agents, and its
     address. One that needs a sign-in gets mobimux registered as its client (or, for one that
     takes no new clients, a client ID and secret from its owner), then the sign-in.
@@ -1808,7 +1844,10 @@ serves, so the agents never hold the sign-ins. From Settings, **Connections**.
 - **Grants.** Each connection's tools fall in three classes: **Read**, **Write**, and **Send to
   others** (mail sent, calendar invites and responses, and files or docs shared with others under
   the owner's name). Each class is **Allowed**, **Ask me** or **Denied**; all are Allowed when a
-  connection is added, and nothing expires. A tool's class is mobimux's own guess (a read-only tool
+  connection is added, and nothing expires. Each class says what it covers in the connection's
+  own terms (for Gmail, "Send, reply and forward mail"; for a server mobimux doesn't know, in
+  general words). A class none of a connection's calls can fall in is left out: Alarm Sync's Send
+  to others, until the owner moves one of its tools there. A tool's class is mobimux's own guess (a read-only tool
   is Read; sending, replying, forwarding, sharing, posting, publishing, inviting, and responding to
   calendar invites are Send to others; the rest Write), which the owner can change per tool in its
   connection's **Tools**. A Drive call that puts something where others see it (a   file made, copied or moved into a shared folder or shared drive, new content for a shared file),

@@ -5,7 +5,7 @@
 // + button starts agents from a form or a saved template.
 
 import { conn } from "./conn";
-import { dialogView } from "./dialog";
+import { dialogView, openDialog } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
@@ -636,8 +636,8 @@ export function treeView(root: HTMLElement): () => void {
     const agents = listed(t, label, sort).filter((l) => matchesSession(l.session));
     const outside = t.outside.filter((o) => matchesCard(o.name, 0, o.agent.preview));
     const row = (l: Listed) =>
-      l.session.aside && l.pane.agent.dialog
-        ? asideAsking(l.pane, l.pane.agent.dialog, l.name)
+      l.session.aside && openDialog(l.pane.key, l.pane.agent.dialog)
+        ? asideAsking(l.pane, l.pane.agent.dialog!, l.name)
         : agentRow(l.pane, l.pane.agent, l.name, l.session, manyServers ? l.server : null);
     body.replaceChildren();
     for (const o of t.outside) keys.add(o.key);
@@ -1301,7 +1301,7 @@ export function treeView(root: HTMLElement): () => void {
   /** The question an agent waits on, answered from its row. */
   function dialogBox(pane: Pane, d: Dialog): HTMLElement {
     // Answered from here: kept off through repaints until the agent moves on.
-    return h("div", { class: "row-dialog" }, ...dialogView(pane.key, d, answered.has(d.sig), () => answered.add(d.sig)));
+    return h("div", { class: "row-dialog" }, ...dialogView(pane.key, d, render, answered.has(d.sig), () => answered.add(d.sig)));
   }
 
   /** An aside waiting on a question: answered here as well as under its conversation. */
@@ -1840,7 +1840,7 @@ export function treeView(root: HTMLElement): () => void {
       "div",
       { class: `agent-group ${agent.state}` },
       gestures(main, pane, session),
-      agent.state === "asking" && agent.dialog ? dialogBox(pane, agent.dialog) : null,
+      agent.state === "asking" && openDialog(pane.key, agent.dialog) ? dialogBox(pane, agent.dialog!) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
       automationBanner(pane.key, agent, session),
       ...children.map(({ window, pane: child }) =>

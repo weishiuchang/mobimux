@@ -4,6 +4,7 @@
 //! its folder, and its status. The transcript is `<config>/projects/<folder key>/<session>.jsonl`,
 //! and subagents sit next to it in `<session>/subagents/agent-<id>.jsonl` with a `.meta.json`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
@@ -257,14 +258,14 @@ impl AgentPlugin for Claude {
         if dialog::read(screen).is_some() || panel(screen).is_some() {
             return None;
         }
-        screen::ruled_input(screen)
+        screen::ruled_input(&plain(screen))
     }
 
     fn footer(&self, screen: &str) -> Vec<String> {
         if dialog::read(screen).is_some() || panel(screen).is_some() {
             return Vec::new();
         }
-        screen::below_ruled_input(screen)
+        screen::below_ruled_input(&plain(screen))
     }
 
     fn panel(&self, screen: &str) -> Option<Vec<String>> {
@@ -439,10 +440,35 @@ impl Claude {
     }
 }
 
+/// Whether `line` is the first of the input box: a prompt's `❯`, or the `!` of a shell command.
+fn is_input_line(line: &str) -> bool {
+    line.trim_start().starts_with(['❯', '!'])
+}
+
+/// The screen with the input box's top edge as a plain rule: in a named session it carries the
+/// name (`────── my-name ─`).
+fn plain(screen: &str) -> Cow<'_, str> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let titled = lines.windows(2).rposition(|w| {
+        w[0].starts_with("───")
+            && w[0].trim_end().ends_with(" ─")
+            && w[0].chars().any(|c| c != '─' && c != ' ')
+            && is_input_line(w[1])
+    });
+    let Some(at) = titled else {
+        return Cow::Borrowed(screen);
+    };
+    let rule = "─".repeat(lines[at].chars().count().max(20));
+    let mut lines = lines;
+    lines[at] = &rule;
+    Cow::Owned(lines.join("\n"))
+}
+
 /// What Claude Code shows in place of its input box (`/usage`, `/status`, `/model`, the detailed
 /// transcript): with no input box drawn between rules, the screen. It draws a panel under a line
 /// of `▔`, over the conversation, so only what is under the last such line counts.
 fn panel(screen: &str) -> Option<Vec<String>> {
+    let screen = plain(screen);
     let lines: Vec<&str> = screen.lines().collect();
     let start = lines
         .iter()
@@ -470,6 +496,13 @@ mod tests {
         );
         assert_eq!(c.panel(&idle), None);
         assert_eq!(c.input_text(&idle).as_deref(), Some(""));
+        // A named session's box carries the name.
+        let named = format!(
+            "● Done.\n\n──────────────────────────── my-name ─\n❯ run it\n{RULE}\n  ⏵⏵ accept edits on\n"
+        );
+        assert_eq!(c.panel(&named), None);
+        assert_eq!(c.input_text(&named).as_deref(), Some("run it"));
+        assert_eq!(c.footer(&named), ["⏵⏵ accept edits on"]);
         // /usage: a panel under a line of ▔, with no input box (rules above it do not count).
         let usage = format!(
             " earlier\n{RULE}\n output\n{RULE}\n{OVER}\n  Settings  Status   Config   Usage\n\n  Current session\n  ████████                 40% used\n\n  Esc to close\n\n"

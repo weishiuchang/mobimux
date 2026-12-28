@@ -692,6 +692,8 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
 .notify-box, .labels-box { display: flex; flex-direction: column; gap: 10px; }
 .sheet-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
 .sheet-actions button { padding: 10px 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2); }
+.sheet-actions button:disabled { opacity: .45; }
+.alarm-group { display: contents; }
 .sheet-actions .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 
 /* ---- chat ---- */

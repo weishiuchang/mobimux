@@ -274,21 +274,31 @@ pub(crate) async fn answer_tmux<'a>(
     if !offered || keys.is_empty() {
         bail!("That question does not take this answer; nothing was sent");
     }
+    // Closed for good, whatever the agent makes of the Esc.
+    let closing = input == DialogInput::Cancel;
+    if closing {
+        app.close_dialog(&rec.key, sig);
+    }
+    let sent = press(&tmux.server, &tmux.pane.pane_id, &keys).await;
+    if closing && sent.is_err() {
+        app.reopen_dialog(&rec.key);
+    }
+    app.refresh.notify_one();
+    sent
+}
+
+/// Presses an answer's keys in a pane.
+async fn press(server: &Server, pane: &str, keys: &[Key]) -> Result<()> {
     for (i, k) in keys.iter().enumerate() {
         // The agent redraws between keys (a picked option opens its text box).
         if i > 0 {
             tokio::time::sleep(KEY_GAP).await;
         }
         match k {
-            Key::Text(t) => tmux.server.send_literal(&tmux.pane.pane_id, t).await?,
-            Key::Named(name, times) => {
-                tmux.server
-                    .send_key_times(&tmux.pane.pane_id, name, *times)
-                    .await?
-            }
+            Key::Text(t) => server.send_literal(pane, t).await?,
+            Key::Named(name, times) => server.send_key_times(pane, name, *times).await?,
         }
     }
-    app.refresh.notify_one();
     Ok(())
 }
 

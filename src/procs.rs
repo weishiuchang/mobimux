@@ -187,7 +187,8 @@ impl ProcTable {
 }
 
 /// Finds a program on `PATH`, or in `~/.local/bin` and `~/bin`, which a service's minimal `PATH`
-/// often lacks.
+/// often lacks. Relative folders on `PATH` (an empty entry, `.`) are skipped: they would name
+/// a program by mobimux's working folder. The path returned is absolute.
 pub fn find_program(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -196,6 +197,7 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
         .chain(home.iter().map(|h| h.join(".local/bin")))
         .chain(home.iter().map(|h| h.join("bin")))
+        .filter(|d| d.is_absolute())
         .map(|d| d.join(name))
         .find(|p| {
             p.metadata()

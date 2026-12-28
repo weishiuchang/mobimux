@@ -76,7 +76,7 @@ _TRAILING_FILLER_RE = re.compile(
 )
 
 _FREE_TEXT_PREFIX_RE = re.compile(
-    r"^(?:(?:type\s+something|other|custom(?:\s+(?:answer|option))?|type|write|enter)\s*[:,-]?\s+)(.+)$",
+    r"^(?:(?:type\s+something(?:\s+else)?|other|custom(?:\s+(?:answer|option))?|type|write|enter)\s*[:,-]?\s+)(.+)$",
     re.IGNORECASE,
 )
 
@@ -502,7 +502,7 @@ def _match_single_option(
         opt, rest = num_hit
         if opt.free:
             # Strip repeated placeholder words like "type something" if user said "option 3 type something foo".
-            cleaned_rest = re.sub(r"^(?:type\s+something|other)\s*[:,-]?\s*", "", rest, flags=re.IGNORECASE).strip()
+            cleaned_rest = re.sub(r"^(?:type\s+something(?:\s+else)?|other)\s*[:,-]?\s*", "", rest, flags=re.IGNORECASE).strip()
             if cleaned_rest:
                 return opt, cleaned_rest
             if allow_free_empty:

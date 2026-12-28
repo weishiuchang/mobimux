@@ -246,7 +246,7 @@ pub async fn run(app: Arc<App>) {
         let git_states = git.update(&session_git_folders(&panes), Instant::now());
         let tree = build_tree(&app, &panes, &outside, &subprocesses, &git_states);
         app.release_unviewed(&panes);
-        app.forget_printed(&panes);
+        app.forget_gone(&panes);
         crate::followups::update(&app, &app.panes(), crate::connector::unix_secs()).await;
         crate::bell::sync_hooks(&app).await;
         app.tree.send_if_modified(|current| {

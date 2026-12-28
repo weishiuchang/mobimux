@@ -1,11 +1,19 @@
 //! Claude Code's dialogs as it draws them: permission prompts, and the question forms of its
-//! AskUserQuestion tool. A form has a tab per question (`←  ☐ Color  ☒ Size  ✔ Submit  →`), the
-//! question (long ones quoted with `│`), numbered options each with a description below it,
-//! checkboxes (`[ ]`, `[✔]`, with `Next` or `Submit` under them) when several may be picked, a
-//! last option that takes typed text (`Type something.`, then what was typed) set off by a rule
-//! from `Chat about this`, and a review of the answers before they are sent. A digit picks an
-//! option (and moves to the next question), or turns a checkbox on or off; the arrow keys move
-//! between questions. The text option takes typing while the cursor is on it.
+//! AskUserQuestion tool. A form has a heading with a tab per question, the question (long ones
+//! quoted with `│`), numbered options each with a description below it, checkboxes (`[ ]`, `[✔]`,
+//! with `Next` or `Submit` under them) when several may be picked, an option that takes typed
+//! text, and a review of the answers before they are sent. A digit picks an option (and moves to
+//! the next question), or turns a checkbox on or off; the arrow keys move between questions. The
+//! text option takes typing while the cursor is on it.
+//!
+//! Sessions of different Claude Code versions run side by side, and forms come in two drawings:
+//! - `Ask  Color ✔   Size   Submit` (one question: `Ask · Color`) under a rule, wrapped when
+//!   narrow; the text option is last (`Type something else`, then what was typed).
+//! - `←  ☒ Color  ☐ Size  ✔ Submit  →`; the text option (`Type something.`) is set off by a rule
+//!   from `Chat about this`.
+//!
+//! A dialog takes the input box's place. The user's own numbered list, being typed or sent, is
+//! drawn just like options (`❯ 1. …`), so with an input box on screen there is no dialog.
 
 use crate::screen::{Dialog, DialogInput, DialogOption, DialogStep, Key};
 
@@ -17,7 +25,13 @@ const WINDOW: usize = 80;
 const MARKER: char = '❯';
 
 /// The option that takes typed text, as Claude Code labels it while it holds none.
-const FREE: &str = "Type something";
+const FREE: [&str; 2] = ["Type something", "Type something else"];
+
+/// The first option of a form's review, which has no text option.
+const SUBMIT: &str = "Submit answers";
+
+/// What starts the line under the detailed transcript, which shows the conversation alone.
+const DETAILED: &str = "Showing detailed transcript";
 
 /// The line under a form's checkboxes that moves on: to the next question, or to sending the
 /// answers when the question is the only one.
@@ -30,8 +44,11 @@ pub fn read(screen: &str) -> Option<Dialog> {
 
 /// The dialog at the bottom of the screen, and the number of the option the cursor is on.
 fn read_at(screen: &str) -> Option<(Dialog, u32)> {
+    let screen = super::plain(screen);
     let lines: Vec<&str> = screen.trim_end().lines().collect();
-    let from = lines.len().saturating_sub(WINDOW);
+    // A panel is drawn over the conversation: nothing above its line is part of it.
+    let panel = lines.iter().rposition(|l| is_panel_top(l)).unwrap_or(0);
+    let from = lines.len().saturating_sub(WINDOW).max(panel);
 
     // The last run of options numbered 1..n, read upward; lines between options (descriptions,
     // rules, Next) are skipped.
@@ -52,25 +69,45 @@ fn read_at(screen: &str) -> Option<(Dialog, u32)> {
     if found.len() < 2 || found[0].1.n != 1 || !found.iter().any(|(_, o)| o.marked) {
         return None;
     }
+    if is_conversation(&lines, found[found.len() - 1].0) {
+        return None;
+    }
+
+    let first = found[0].0;
+    // The dialog's top: its heading or tab bar, else a rule.
+    let top = (from..first)
+        .rev()
+        .find(|&i| is_rule(lines[i]) || steps_of(lines[i]).is_some());
+    let heading = top.and_then(|i| heading_of(&lines[i..first]));
 
     let cursor = found.iter().find(|(_, o)| o.marked).map_or(1, |(_, o)| o.n);
     let mut options = Vec::new();
     for (i, (idx, o)) in found.iter().enumerate() {
         let end = found.get(i + 1).map_or(lines.len(), |(next, _)| *next);
         let below = &lines[idx + 1..end];
-        let description = below
+        let mut description = below
             .iter()
             .take_while(|l| !is_rule(l))
             .filter(|l| indent(l) > o.col && !MOVE_ON.contains(&l.trim()))
             .map(|l| l.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        let (label, check, picked) = read_label(&o.label);
-        // A rule between it and the next option marks the form's text option.
-        let ruled = i + 1 < found.len() && below.iter().any(|l| is_rule(l));
+        // The form's text option: a rule between it and the next, or the last under a heading.
+        let last = i + 1 == found.len();
+        let typed = if last {
+            heading.is_some() && found[0].1.label != SUBMIT
+        } else {
+            below.iter().any(|l| is_rule(l))
+        };
+        // It has no description: what is under it is the rest of a long text.
+        let mut raw = o.label.clone();
+        if typed && !description.is_empty() {
+            raw = format!("{raw} {}", std::mem::take(&mut description));
+        }
+        let (label, check, picked) = read_label(&raw);
         options.push(DialogOption {
             n: o.n,
-            free: ruled || is_placeholder(&label),
+            free: typed || is_placeholder(&label),
             label,
             description,
             picked,
@@ -78,16 +115,21 @@ fn read_at(screen: &str) -> Option<(Dialog, u32)> {
         });
     }
 
-    // The question: the text between the dialog's top (its tab bar or a rule) and option 1.
-    let first = found[0].0;
-    let top = (from..first)
-        .rev()
-        .find(|&i| is_rule(lines[i]) || steps_of(lines[i]).is_some());
-    let (steps, nav) = top
-        .and_then(|i| steps_of(lines[i]))
-        .unwrap_or((Vec::new(), false));
+    // The question: the text between the dialog's top and option 1.
+    let review = heading.is_some() && options[0].label == SUBMIT;
+    let (steps, nav, under) = match (heading, top) {
+        (Some((steps, len)), Some(top)) => {
+            let nav = steps.len() > 1;
+            (steps, nav, top + 1 + len)
+        }
+        (_, Some(top)) => {
+            let (steps, nav) = steps_of(lines[top]).unwrap_or_default();
+            (steps, nav, top + 1)
+        }
+        (_, None) => (Vec::new(), false, 0),
+    };
     let body = match top {
-        Some(top) => &lines[top + 1..first],
+        Some(_) => &lines[under..first],
         // No top in sight: only the paragraph just above the options, as other text may be above.
         None => {
             let end = (from..first)
@@ -101,7 +143,11 @@ fn read_at(screen: &str) -> Option<(Dialog, u32)> {
             &lines[start..end]
         }
     };
-    let question = unwrap(body);
+    let question = if review {
+        review_of(body)
+    } else {
+        unwrap(body)
+    };
 
     let sig = std::iter::once(question.as_str())
         .chain(steps.iter().map(|s| if s.done { "☒" } else { "☐" }))
@@ -157,13 +203,12 @@ pub fn keys(screen: &str, input: &DialogInput) -> Vec<Key> {
             };
             let checks = d.options.iter().any(|o| o.check);
             let mut keys = Vec::new();
-            // Among checkboxes a digit only ticks the option: the arrows take the cursor there.
-            // Elsewhere its digit does.
-            let to_it = match (checks, n.cmp(&cursor)) {
-                (_, std::cmp::Ordering::Equal) => None,
-                (false, _) => Some(Key::Text(n.to_string())),
-                (true, std::cmp::Ordering::Greater) => Some(Key::Named("Down", n - cursor)),
-                (true, std::cmp::Ordering::Less) => Some(Key::Named("Up", cursor - n)),
+            // The arrows take the cursor there: its digit would tick a checkbox, or send the text
+            // it holds already.
+            let to_it = match n.cmp(&cursor) {
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(Key::Named("Down", n - cursor)),
+                std::cmp::Ordering::Less => Some(Key::Named("Up", cursor - n)),
             };
             keys.extend(to_it);
             // What it holds already goes first (typing starts at its beginning).
@@ -186,7 +231,21 @@ pub fn keys(screen: &str, input: &DialogInput) -> Vec<Key> {
 
 /// Whether a text option holds nothing yet.
 fn is_placeholder(label: &str) -> bool {
-    label.trim_end_matches('.') == FREE
+    FREE.contains(&label.trim_end_matches('.'))
+}
+
+/// Whether options ending at line `last` are only a numbered list of the user's or the agent's:
+/// in or above the input box, or in the detailed transcript.
+fn is_conversation(lines: &[&str], last: usize) -> bool {
+    let rules = crate::screen::rules(lines);
+    let Some(&bottom) = rules.last().filter(|&&bottom| last < bottom) else {
+        return false;
+    };
+    let detailed = lines[bottom + 1..]
+        .iter()
+        .any(|l| l.trim_start().starts_with(DETAILED));
+    let boxed = matches!(rules[..], [.., top, _] if super::is_input_line(lines[top + 1]));
+    detailed || boxed
 }
 
 /// An option line as drawn.
@@ -244,11 +303,66 @@ fn indent(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).count()
 }
 
-/// A horizontal rule across the screen: `─────`.
-/// A dialog's top: a rule, or the line of `▔` a panel's dialog (such as `/model`) is drawn under.
-fn is_rule(line: &str) -> bool {
+/// Whether `line` is only `c`, across the screen.
+fn is_line_of(line: &str, c: char) -> bool {
     let t = line.trim();
-    t.chars().count() >= 10 && (t.chars().all(|c| c == '─') || t.chars().all(|c| c == '▔'))
+    t.chars().count() >= 10 && t.chars().all(|x| x == c)
+}
+
+/// The line of `▔` a panel (such as `/model`) is drawn under.
+fn is_panel_top(line: &str) -> bool {
+    is_line_of(line, '▔')
+}
+
+/// A dialog's top: a horizontal rule, or a panel's line.
+fn is_rule(line: &str) -> bool {
+    is_line_of(line, '─') || is_panel_top(line)
+}
+
+/// A form's heading under the rule that starts `lines`: each question's title and whether it is
+/// answered, and how many lines the heading takes.
+fn heading_of(lines: &[&str]) -> Option<(Vec<DialogStep>, usize)> {
+    let (rule, rest) = lines.split_first()?;
+    let first = rest.first()?.trim().strip_prefix("Ask")?;
+    if !is_rule(rule) || !(first.starts_with(" · ") || first.starts_with("  ")) {
+        return None;
+    }
+    let len = rest
+        .iter()
+        .position(|l| l.trim().is_empty())
+        .unwrap_or(rest.len());
+    let steps = std::iter::once(first.trim_start_matches(" · "))
+        .chain(rest[1..len].iter().copied())
+        .flat_map(|l| l.split("  "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| DialogStep {
+            title: t.trim_end_matches('✔').trim_end().to_string(),
+            done: t.ends_with('✔'),
+        })
+        .collect();
+    Some((steps, len))
+}
+
+/// The review under a form's heading: a line per question (`Color:  teal`), with the wrapped rest
+/// of an answer, which is indented further, joined to it.
+fn review_of(lines: &[&str]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut col = usize::MAX;
+    for l in lines.iter().filter(|l| !l.trim().is_empty()) {
+        let text = l.split_whitespace().collect::<Vec<_>>().join(" ");
+        match out.last_mut() {
+            Some(answer) if indent(l) > col => {
+                answer.push(' ');
+                answer.push_str(&text);
+            }
+            _ => {
+                col = indent(l);
+                out.push(text);
+            }
+        }
+    }
+    out.join("\n")
 }
 
 /// A form's tab bar: each question's title and whether it is answered, and whether the arrows move
@@ -279,14 +393,15 @@ fn steps_of(line: &str) -> Option<(Vec<DialogStep>, bool)> {
 
 /// The text of the lines above the options, as written rather than as wrapped to the screen: the
 /// `│` that marks a quoted question dropped, wrapped lines joined, and blank lines kept as
-/// paragraph breaks. A line starting with a bullet or an arrow starts a line of its own.
+/// paragraph breaks, as are the dashed lines around a permission prompt's command. A line starting
+/// with a bullet or an arrow starts a line of its own.
 fn unwrap(lines: &[&str]) -> String {
     let mut paras: Vec<String> = Vec::new();
     let mut cur = String::new();
     for l in lines {
         let t = l.trim();
         let t = t.strip_prefix('│').map_or(t, str::trim);
-        if t.is_empty() {
+        if t.is_empty() || is_line_of(t, '╌') {
             if !cur.is_empty() {
                 paras.push(std::mem::take(&mut cur));
             }
@@ -448,7 +563,7 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
         assert_eq!(
             keys(&form, &DialogInput::Text(3, "a parrot\nplease")),
             [
-                Key::Text("3".into()),
+                Key::Named("Down", 1),
                 Key::Text("a parrot please".into()),
                 Key::Named("Enter", 1)
             ]
@@ -458,7 +573,7 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
         assert_eq!(
             keys(&typed, &DialogInput::Text(3, "a dog")),
             [
-                Key::Text("3".into()),
+                Key::Named("Down", 1),
                 Key::Named("End", 1),
                 Key::Named("BSpace", 5),
                 Key::Text("a dog".into()),
@@ -499,6 +614,161 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
                 Key::Text("fig".into()),
                 Key::Named("Up", 1)
             ]
+        );
+    }
+
+    #[test]
+    fn a_numbered_list_in_the_conversation_is_not_a_dialog() {
+        let list = "❯ 1. use release builds\n  2. remove the old radio";
+        let below = "  ⏵⏵ auto mode on (shift+tab to cycle)";
+        let titled = "─────────────────────────────── my-name ─";
+        for top in [RULE, titled] {
+            // Sent, with the agent at work under it and an empty input box.
+            let sent = format!(
+                "● Shall I do both?\n\n{list}\n\n● Reading the build first\n\n{top}\n❯ \n{RULE}\n{below}\n"
+            );
+            assert_eq!(read(&sent), None);
+            assert!(keys(&sent, &DialogInput::Cancel).is_empty());
+            // Being typed.
+            assert_eq!(
+                read(&format!("● Shall I?\n\n{top}\n{list}\n{RULE}\n{below}\n")),
+                None
+            );
+            // Above a shell command being typed.
+            assert_eq!(
+                read(&format!(
+                    "{list}\n\n{top}\n! ls\n{RULE}\n  ! for shell mode\n"
+                )),
+                None
+            );
+        }
+        // Quoted by the agent in its reply.
+        assert_eq!(
+            read(&format!(
+                "● Your prompt was:\n\n  ❯ 1. use release builds\n    2. remove the old radio\n\n{RULE}\n❯ \n{RULE}\n{below}\n"
+            )),
+            None
+        );
+        // Where the conversation shows with no input box.
+        let detailed = format!(
+            "{list}\n\n● Done.\n\n{RULE}\n  Showing detailed transcript · ctrl+o to toggle\n"
+        );
+        assert_eq!(read(&detailed), None);
+        let over = "▔".repeat(42);
+        assert_eq!(
+            read(&format!(
+                "{list}\n\n{over}\n  Settings  Status\n\n  esc to close\n"
+            )),
+            None
+        );
+        // A question under it is read as ever.
+        let d = read(&format!("{list}\n\n{}", ask("  Ask · Colour"))).unwrap();
+        assert_eq!(d.question, "Which colour?");
+    }
+
+    /// A form's question as Claude Code 2.1.358 draws it, under `heading`.
+    fn ask(heading: &str) -> String {
+        format!(
+            "{RULE}
+{heading}
+
+  Which colour?
+
+  ❯ 1. Red
+       Warm.
+    2. Blue
+       Cool.
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel
+"
+        )
+    }
+
+    fn titles(d: &Dialog) -> Vec<(&str, bool)> {
+        d.steps.iter().map(|s| (s.title.as_str(), s.done)).collect()
+    }
+
+    #[test]
+    fn reads_a_form_under_a_heading() {
+        let one = read(&ask("  Ask · Colour")).unwrap();
+        assert_eq!(one.question, "Which colour?");
+        assert_eq!(titles(&one), [("Colour", false)]);
+        assert!(!one.nav);
+        assert_eq!(one.options[1].description, "Cool.");
+        assert!(one.options[2].free && !one.options[1].free);
+        assert_eq!(one.options[2].label, "Type something else");
+        // Several, wrapped on a narrow screen.
+        let several = read(&ask(
+            "  Ask  Shed colour ✔   Paint brand\n   Roof kind   Submit",
+        ))
+        .unwrap();
+        assert_eq!(several.question, "Which colour?");
+        assert_eq!(
+            titles(&several),
+            [
+                ("Shed colour", true),
+                ("Paint brand", false),
+                ("Roof kind", false),
+                ("Submit", false)
+            ]
+        );
+        assert!(several.nav);
+    }
+
+    #[test]
+    fn a_heading_forms_text_option_holds_a_long_answer() {
+        let held = ask("  Ask  Colour ✔   Size   Submit").replace(
+            "3. Type something else",
+            "3. a very long answer that\n       wraps around ✔",
+        );
+        let d = read(&held).unwrap();
+        let text = "a very long answer that wraps around";
+        assert_eq!(d.options[2].label, text);
+        assert!(d.options[2].free && d.options[2].picked);
+        assert!(d.options[2].description.is_empty());
+        // Its digit would send the text it holds.
+        assert_eq!(
+            keys(&held, &DialogInput::Text(3, "plum")),
+            [
+                Key::Named("Down", 2),
+                Key::Named("End", 1),
+                Key::Named("BSpace", text.len() as u32),
+                Key::Text("plum".into()),
+                Key::Named("Enter", 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_a_heading_forms_checkboxes_and_review() {
+        let checks = format!(
+            "{RULE}\n  Ask  Colour ✔   Paints ✔   Submit\n\n  Which paints?\n\n  ❯ 1. [✔] Red\n           Warm.\n    2. [ ] Blue\n           Cool.\n    3. [✔] ochre\n       Next\n\n  space to toggle · esc to cancel\n"
+        );
+        let d = read(&checks).unwrap();
+        assert!(d.options.iter().all(|o| o.check));
+        assert_eq!(d.options[2].label, "ochre");
+        assert!(d.options[2].free && d.options[2].picked);
+        let review = format!(
+            "{RULE}\n  Ask  Colour ✔   Paints   Submit\n\n  Colour:  a very long answer\n           that wraps\n  Paints:  Not answered\n\n  ❯ 1. Submit answers\n    2. Cancel\n\n  enter to select · esc to cancel\n"
+        );
+        let d = read(&review).unwrap();
+        assert_eq!(
+            d.question,
+            "Colour: a very long answer that wraps\nPaints: Not answered"
+        );
+        assert!(d.options.iter().all(|o| !o.free));
+    }
+
+    #[test]
+    fn a_permission_prompts_dashed_lines_part_its_text() {
+        let dashes = "╌".repeat(42);
+        let screen = format!(
+            "{RULE}\n Bash command\n Make a file\n\n{dashes}\n touch notes\n{dashes}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n tab to amend · esc to cancel\n"
+        );
+        assert_eq!(
+            read(&screen).unwrap().question,
+            "Bash command Make a file\n\ntouch notes\n\nDo you want to proceed?"
         );
     }
 }

@@ -85,17 +85,31 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   or 1M when `requestedModel` ends in `[1m]`.
 - **Screen**: dialogs (`dialog.rs`) are numbered options with `❯` on the selected one, read from
   the bottom 80 lines (a question form with long questions and descriptions is tall). The dialog's
-  text runs from its top rule or tab bar to option 1; long questions are quoted with `│`. An
-  AskUserQuestion form has a tab bar (`←  ☐ Color  ☒ Size  ✔ Submit  →`, arrows only with several
-  questions; `☒` answered), option descriptions indented under their labels, checkboxes `[ ]` /
-  `[✔]` when several may be picked (with a `Next` line under them), a tick after the answer given
-  earlier, a `Type something.` option, and `Chat about this` below a rule. Verified on Claude Code
-  2.1.337: a digit picks an option and moves to the next question (with one question, it sends
-  the answer), or turns a checkbox on or off; `Right` and `Left` move between questions; picking
-  `Type something.` opens a text box in its place that `Enter` sends; after the last question
-  comes `Review your answers` with `1. Submit answers` and `2. Cancel`. Otherwise the input box
-  sits between the last two horizontal rules (`screen::ruled_input`), and the mode and notices
-  below it are the footer; while a dialog shows, its rules are not an input box.
+  text runs from its top rule or heading to option 1; long questions are quoted with `│`, and a
+  permission prompt's command stands between dashed lines (`╌`). An AskUserQuestion form has
+  option descriptions indented under their labels, checkboxes `[ ]` / `[✔]` when several may be
+  picked (with a `Next` line under them), and a tick after the answer given earlier. It comes in
+  two drawings, both read, as sessions keep the version they started with:
+  - Seen on 2.1.358: a heading under the rule, `Ask  Color ✔   Size   Submit` (`✔` answered;
+    wrapped on a narrow screen), or `Ask · Color` for one question; `Type something else` is the
+    last option, and the text typed there replaces its label. The review has a line per question
+    (`Color:  teal`).
+  - Seen on 2.1.337: a tab bar, `←  ☐ Color  ☒ Size  ✔ Submit  →` (arrows only with several
+    questions; `☒` answered), a `Type something.` option, and `Chat about this` below a rule. The
+    review starts with `Review your answers`.
+
+  In both, a digit picks an option and moves to the next question (with one question, it sends the
+  answer), or turns a checkbox on or off; `Right` and `Left` move between questions; the text
+  option takes typing while the cursor is on it, and `Enter` sends it. The arrows take the cursor
+  there: once it holds text, its digit sends that text. After the last question comes the review,
+  with `1. Submit answers` and `2. Cancel`.
+- **Input box**: between the last two horizontal rules (`screen::ruled_input`), its first line
+  starting with `❯` (`!` for a shell command); the mode and notices below it are the footer. A
+  named session has its name in the box's top rule (`───── my-name ─`), which `plain` makes a
+  plain rule first. A dialog takes the box's place, so its rules are not an input box, and with a
+  box on screen there is no dialog: a numbered list the user types or sent is drawn just like
+  options (`❯ 1. …`). For the same reason options above a panel's `▔` line, or in the detailed
+  transcript, are not a dialog.
 - **Panels**: `/usage`, `/status`, `/config` and the detailed transcript (`ctrl+o`) are drawn in
   place of the input box, under a line of `▔` (none for the detailed transcript) and recorded
   nowhere. With no input box under the last `▔` line (or on the screen), what is under it is the

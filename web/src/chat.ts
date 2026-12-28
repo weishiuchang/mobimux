@@ -1,7 +1,7 @@
 // Chat mode: an agent's conversation as message bubbles, with a composer.
 
 import { conn, type Pending } from "./conn";
-import { dialogView } from "./dialog";
+import { dialogView, openDialog } from "./dialog";
 import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
@@ -2314,7 +2314,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function renderDialog(): boolean {
-    const d = readOnly ? null : meta?.dialog;
+    const d = readOnly ? null : openDialog(pane, meta?.dialog);
     const wasShown = !dialogBox.hidden;
     dialogBox.hidden = !d;
     if (!d) {
@@ -2326,7 +2326,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     // A new question: flashed unless it was there when the chat opened.
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
-    dialogBox.replaceChildren(...dialogView(pane, d));
+    dialogBox.replaceChildren(...dialogView(pane, d, renderDialog));
     hands.changed(meta?.state ?? "idle");
     return true;
   }

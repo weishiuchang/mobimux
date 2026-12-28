@@ -891,7 +891,7 @@ export interface GatewayConnection {
   name: string;
   description: string;
   account: string | null;
-  upstream: { kind: "remote"; url: string } | { kind: "google_drive" };
+  upstream: { kind: "remote"; url: string } | { kind: "google_drive" } | { kind: "alarm_sync"; command: string };
   tools: GatewayTool[];
   tools_error: string | null;
   grants: Record<ToolClass, Grant>;
@@ -921,6 +921,9 @@ export interface GatewayState {
   accounts: GatewayAccount[];
   connections: GatewayConnection[];
   agents: GatewayAgent[];
+  /** The name Alarm Sync takes when added; null when it can't be (no `alarm-sync` command on
+   * this machine, or added already). */
+  alarm_sync: string | null;
   /** The path the authorization servers send the browser back to. */
   callback: string;
 }
@@ -946,4 +949,6 @@ export type GatewayAnswer =
   | { t: "gateway_sign_in"; id: number; url: string }
   | { t: "gateway_vault_options"; id: number; step: string; options: { publicKey: unknown }; prf: string }
   /** The newest calls asked for, newest first, and how many the log holds. */
-  | { t: "gateway_log"; id: number; entries: GatewayEntry[]; total: number };
+  | { t: "gateway_log"; id: number; entries: GatewayEntry[]; total: number }
+  /** The Alarm Sync group this machine's peer is in, as the peer says. */
+  | { t: "gateway_alarm_sync_group"; id: number; group: string };

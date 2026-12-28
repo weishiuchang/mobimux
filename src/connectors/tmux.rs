@@ -578,7 +578,8 @@ pub(crate) async fn scan(
                     track.text_hash = hash;
                     track.changed = now;
                 }
-                let dialog = plugin.dialog(&text);
+                // With a closed one still on screen, the state is what the agent reports.
+                let dialog = app.open_dialog(&f.key, plugin.dialog(&text));
                 let footer = plugin.footer(&text);
                 let panel = plugin.panel(&text);
                 // A new session has no transcript yet: fall back to the model on its screen.

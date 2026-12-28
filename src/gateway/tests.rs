@@ -1820,3 +1820,190 @@ async fn google_calendar_and_docs_outbound_checks() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn alarm_syncs_group_is_read_from_and_moved_by_the_added_command() {
+    use super::alarms::tests::stand_in;
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    // Given no command, with none added, it says so, and looks for none on PATH itself.
+    let e = gw.alarm_sync_group(None).await.unwrap_err();
+    assert!(e.to_string().contains("no alarm-sync command"), "{e}");
+    // A stand-in that keeps its group in a file of its own, and warns on its error output as
+    // the real one does when it can't read the time zone.
+    let (_a, command) = stand_in(
+        "f=\"$0.group\"; \
+         echo '/etc/localtime: no such file: using UTC' >&2; \
+         if [ \"$1\" = group ] && [ $# = 1 ]; then cat \"$f\" 2>/dev/null || echo 'Home Alarms'; \
+         elif [ \"$1\" = group ] && [ \"$2\" = -- ]; then printf '%s\\n' \"$3\" > \"$f\"; \
+         else echo \"$@\"; fi",
+    );
+    // Before it is added, the command found is used; after, the added one, whatever is found.
+    assert_eq!(
+        gw.alarm_sync_group(Some(command.clone())).await.unwrap(),
+        "Home Alarms"
+    );
+    gw.add_alarm_sync(command).await.unwrap();
+    let elsewhere = Some(PathBuf::from("/nonexistent/alarm-sync"));
+    assert_eq!(
+        gw.alarm_sync_group(elsewhere.clone()).await.unwrap(),
+        "Home Alarms"
+    );
+    assert_eq!(
+        gw.move_alarm_sync(None, " Up -- stairs ").await.unwrap(),
+        "Up -- stairs"
+    );
+    assert_eq!(gw.alarm_sync_group(None).await.unwrap(), "Up -- stairs");
+    let e = gw.move_alarm_sync(None, "  ").await.unwrap_err();
+    assert!(e.to_string().contains("1 to 32 characters"), "{e}");
+    assert_eq!(gw.alarm_sync_group(None).await.unwrap(), "Up -- stairs");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn alarm_sync_is_offered_at_the_limit_and_refused_as_any_connection_is() {
+    use super::alarms::tests::stand_in;
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    {
+        let mut inner = gw.lock();
+        for n in 0..MAX_CONNECTIONS {
+            inner.data.connections.push(Connection {
+                name: format!("remote{n}"),
+                description: String::new(),
+                account: None,
+                upstream: Upstream::Remote {
+                    url: "https://example.com/mcp".into(),
+                },
+                tools: Vec::new(),
+                tools_error: None,
+                classes: BTreeMap::new(),
+                grants: all_allowed(),
+                offered: BTreeMap::new(),
+            });
+        }
+        assert_eq!(Gateway::alarm_sync_name(&inner.data).unwrap(), "alarms");
+    }
+    // The limit is checked before the command runs: this one would fail the check.
+    let (_a, command) = stand_in("echo ran >> \"$0.ran\"; exit 1");
+    let e = gw.add_alarm_sync(command.clone()).await.unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("as many connections as mobimux keeps"),
+        "{e}"
+    );
+    assert!(!command.with_extension("ran").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn alarm_sync_runs_its_command_and_needs_no_unlock() {
+    use super::alarms::tests::stand_in;
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    // A command named by a relative path isn't added: it would depend on mobimux's folder.
+    let e = gw.add_alarm_sync("alarm-sync".into()).await.unwrap_err();
+    assert!(e.to_string().contains("not a full path in UTF-8"), "{e}");
+    // A command that can't reach its group isn't added.
+    let (_a, unreachable) = stand_in("echo 'no answer from the peer' >&2; exit 1");
+    let e = gw.add_alarm_sync(unreachable).await.unwrap_err();
+    assert!(e.to_string().contains("no answer from the peer"), "{e}");
+    assert!(gw.tools_for("agent-a").is_empty());
+
+    // One that does is added with no vault, named for the agents without asking, and offers its
+    // tools, none of them outbound.
+    let (_b, command) = stand_in("echo \"$@\"");
+    assert_eq!(gw.add_alarm_sync(command.clone()).await.unwrap(), "alarms");
+    assert_eq!(gw.lock().vault.status(), vault::Status::Missing);
+    let tools = names(&gw.tools_for("agent-a"));
+    for t in ["alarms_status", "alarms_set_alarm", "alarms_stop_ringing"] {
+        assert!(tools.contains(&t.to_string()), "{tools:?}");
+    }
+    assert!(gw.instructions_for("agent-a").contains(
+        "- alarms (tools named alarms_…): The owner's alarms and timers in Google Clock"
+    ));
+    let state = gw.state(None);
+    let classes: HashMap<&str, &str> = state["connections"][0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t["class"].as_str().unwrap()))
+        .collect();
+    assert_eq!(classes["status"], "read");
+    assert_eq!(classes["ping"], "read");
+    assert_eq!(classes["set_alarm"], "write");
+    assert_eq!(classes["delete_alarm"], "write");
+    assert!(!classes.values().any(|c| *c == "outbound"), "{classes:?}");
+    let e = gw.add_alarm_sync(command.clone()).await.unwrap_err();
+    assert!(
+        e.to_string().contains("connected already, as alarms"),
+        "{e}"
+    );
+
+    // A call runs the command; a label that looks like an option stays the label.
+    let r = gw
+        .call(
+            &caller(),
+            "alarms_set_alarm",
+            json!({"time": "06:45", "label": "--device"}),
+            &nothing,
+        )
+        .await;
+    assert_eq!(
+        r["content"][0]["text"], "alarm --label --device -- 06:45",
+        "{r}"
+    );
+    // One without its time fails, and the log says so.
+    let r = gw
+        .call(&caller(), "alarms_set_alarm", json!({}), &nothing)
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let outcomes: Vec<String> = gw.log(2)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["outcome"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(outcomes, ["failed", "ok"]);
+
+    // After a restart, with the passkey's lock made and closed, calls still run at once.
+    assert_eq!(
+        gw.offer_prf("key-1", &PRF, true).unwrap(),
+        vault::Offered::Created
+    );
+    drop(gw);
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    assert_eq!(gw.lock().vault.status(), vault::Status::Locked);
+    let r = gw
+        .call(
+            &caller(),
+            "alarms_arm_alarm",
+            json!({"id": "k7q"}),
+            &nothing,
+        )
+        .await;
+    assert_eq!(r["content"][0]["text"], "on -- k7q", "{r}");
+    gw.remove("alarms").await.unwrap();
+    assert!(gw.tools_for("agent-a").is_empty());
+    // With `alarms` taken by another connection, it takes the next free name.
+    {
+        let mut inner = gw.lock();
+        for name in ["alarms", "alarms2"] {
+            inner.data.connections.push(Connection {
+                name: name.into(),
+                description: String::new(),
+                account: None,
+                upstream: Upstream::Remote {
+                    url: "https://example.com/mcp".into(),
+                },
+                tools: Vec::new(),
+                tools_error: None,
+                classes: BTreeMap::new(),
+                grants: all_allowed(),
+                offered: BTreeMap::new(),
+            });
+        }
+        assert_eq!(Gateway::alarm_sync_name(&inner.data).unwrap(), "alarms3");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

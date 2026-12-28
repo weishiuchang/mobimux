@@ -64,6 +64,14 @@ pub enum Req {
         #[serde(default)]
         docs: Option<Named>,
     },
+    /// Adds Alarm Sync, through the `alarm-sync` command mobimux finds on this machine.
+    AddAlarmSync,
+    /// The Alarm Sync group this machine's peer is in: answered with `gateway_alarm_sync_group`.
+    AlarmSyncGroup,
+    /// Moves this machine's Alarm Sync peer to another group: answered as `AlarmSyncGroup` is.
+    MoveAlarmSync {
+        group: String,
+    },
     AddRemote {
         name: String,
         #[serde(default)]
@@ -238,6 +246,28 @@ async fn run(app: &Arc<App>, ctx: &Ctx, req: Req) -> Result<Value> {
             )?;
             let url = gw.sign_in(&account, &redirect, &ctx.device).await?;
             return Ok(json!({"t": "gateway_sign_in", "url": url}));
+        }
+        Req::AlarmSyncGroup => {
+            let group = gw
+                .alarm_sync_group(crate::procs::find_program(super::alarms::COMMAND))
+                .await?;
+            return Ok(json!({"t": "gateway_alarm_sync_group", "group": group}));
+        }
+        Req::MoveAlarmSync { group } => {
+            let group = gw
+                .move_alarm_sync(crate::procs::find_program(super::alarms::COMMAND), &group)
+                .await?;
+            return Ok(json!({"t": "gateway_alarm_sync_group", "group": group}));
+        }
+        Req::AddAlarmSync => {
+            let command =
+                crate::procs::find_program(super::alarms::COMMAND).with_context(|| {
+                    format!(
+                        "There is no {} command on this machine.",
+                        super::alarms::COMMAND
+                    )
+                })?;
+            gw.add_alarm_sync(command).await?;
         }
         Req::AddRemote {
             name,

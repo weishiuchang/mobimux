@@ -9,11 +9,23 @@ import { crossIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import type { Dialog } from "./types";
 
+/** How long a card closed here stays away before the server says so itself. Back after that, its ✕
+ * did not get through. */
+const CLOSING_MS = 5000;
+/** The dialogs just closed on this page. */
+const closing = new Set<string>();
+const closingKey = (pane: string, d: Dialog) => `${pane}\n${d.sig}`;
+
+/** `d`, unless it was just closed on this page. */
+export function openDialog(pane: string, d: Dialog | null | undefined): Dialog | null {
+  return d && !closing.has(closingKey(pane, d)) ? d : null;
+}
+
 /** The dialog's parts, filled in for `pane`; with `done`, its buttons off (answered already).
  * Every answer names the dialog by its signature, so the server sends it only while that same
  * dialog is on screen; buttons stay off until the agent shows the next one. `sent` hears of each
- * answer. */
-export function dialogView(pane: string, d: Dialog, done = false, sent?: () => void): HTMLElement[] {
+ * answer, and `closed` when the dialog is closed (`openDialog` then gives none) or back. */
+export function dialogView(pane: string, d: Dialog, closed: () => void, done = false, sent?: () => void): HTMLElement[] {
   const send = (msg: Record<string, unknown>) => {
     for (const b of buttons) b.disabled = true;
     conn.send({ pane, sig: d.sig, ...msg });
@@ -27,13 +39,23 @@ export function dialogView(pane: string, d: Dialog, done = false, sent?: () => v
         ...d.steps.map((s) => h("span", { class: `dialog-step${s.done ? " done" : ""}` }, s.done ? `✓ ${s.title}` : s.title)),
       )
     : null;
-  // Esc closes the agent's prompt: the server checks the same dialog is still on screen first.
+  // The card goes at once. The server checks the same dialog is still on screen, presses Esc, and
+  // keeps the dialog closed even if it stays there.
+  const shut = () => {
+    const key = closingKey(pane, d);
+    closing.add(key);
+    conn.send({ t: "dialog_close", pane, sig: d.sig });
+    setTimeout(() => {
+      closing.delete(key);
+      closed();
+    }, CLOSING_MS);
+    closed();
+  };
   const close = h(
     "button",
-    { class: "icon dialog-close", title: "Close (Esc)", "aria-label": "Close question", disabled: done, onclick: () => send({ t: "dialog_close" }) },
+    { class: "icon dialog-close", title: "Close (Esc)", "aria-label": "Close question", onclick: shut },
     crossIcon(),
   );
-  buttons.push(close);
   const head = h("div", { class: "dialog-head" }, steps, close);
   const question = h("div", { class: "dialog-q" }, d.question || "The agent is asking");
   const options = d.options.map((o) => {

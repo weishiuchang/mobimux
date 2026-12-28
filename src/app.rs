@@ -16,6 +16,7 @@ use crate::monitor::{AgentRec, Outside, PaneRec, Tree};
 use crate::printed::Printed;
 use crate::push::Push;
 use crate::queue::Queues;
+use crate::screen::Dialog;
 use crate::store::Store;
 use crate::tmux::Server;
 
@@ -60,6 +61,8 @@ pub struct App {
     fitting: tokio::sync::Mutex<()>,
     /// What agents printed on their screens for commands from a chat and kept nowhere, by pane.
     printed: Mutex<HashMap<String, Vec<Printed>>>,
+    /// The dialog the user closed in each pane, by its signature, while it stays on screen.
+    closed_dialogs: Mutex<HashMap<String, String>>,
     next_printed: AtomicU64,
     /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
     /// process was ended), so mobimux says what happened. Forgotten on restart.
@@ -210,6 +213,7 @@ impl App {
             viewers: Mutex::default(),
             fitting: tokio::sync::Mutex::default(),
             printed: Mutex::default(),
+            closed_dialogs: Mutex::default(),
             next_printed: AtomicU64::new(1),
             stopped_tasks: Mutex::default(),
             allowed_hosts,
@@ -413,9 +417,42 @@ impl App {
         kept.drain(..over);
     }
 
-    /// Forgets what was printed in panes that are gone.
-    pub fn forget_printed(&self, panes: &HashMap<String, PaneRec>) {
+    /// Forgets what was printed, and the dialogs closed, in panes that are gone.
+    pub fn forget_gone(&self, panes: &HashMap<String, PaneRec>) {
         self.printed_mut().retain(|key, _| panes.contains_key(key));
+        self.closed_dialogs_mut()
+            .retain(|key, _| panes.contains_key(key));
+    }
+
+    fn closed_dialogs_mut(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.closed_dialogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps the dialog `sig` in pane `key` from showing again while it stays on screen.
+    pub fn close_dialog(&self, key: &str, sig: &str) {
+        self.closed_dialogs_mut()
+            .insert(key.to_string(), sig.to_string());
+    }
+
+    /// Takes back `close_dialog`.
+    pub fn reopen_dialog(&self, key: &str) {
+        self.closed_dialogs_mut().remove(key);
+    }
+
+    /// The dialog on the screen of pane `key`, unless the user closed it. Once another or none is
+    /// there, the closed one is forgotten: asked again, it shows again.
+    pub fn open_dialog(&self, key: &str, dialog: Option<Dialog>) -> Option<Dialog> {
+        let mut closed = self.closed_dialogs_mut();
+        let Some(sig) = closed.get(key) else {
+            return dialog;
+        };
+        if dialog.as_ref().is_some_and(|d| d.sig == *sig) {
+            return None;
+        }
+        closed.remove(key);
+        dialog
     }
 
     fn viewers(&self) -> MutexGuard<'_, HashMap<WindowKey, HashMap<String, usize>>> {
@@ -609,24 +646,28 @@ fn hostname() -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn printouts_show_only_with_their_conversation() {
-        let dir = std::env::temp_dir().join(format!("mobimux-app-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(
+    fn test_app(dir: &Path) -> Arc<App> {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        App::new(
             Net {
                 allowed_hosts: vec![],
                 allow_funnel: false,
                 listen: Vec::new(),
                 relay: None,
-                identity: crate::secure::Identity::open(&dir).unwrap(),
+                identity: crate::secure::Identity::open(dir).unwrap(),
             },
             Store::open(&dir.join("state.json")),
             None,
-            Arc::new(Auth::open(&dir)),
-            crate::devices::Devices::open(&dir),
-        );
+            Arc::new(Auth::open(dir)),
+            crate::devices::Devices::open(dir),
+        )
+    }
+
+    #[test]
+    fn printouts_show_only_with_their_conversation() {
+        let dir = std::env::temp_dir().join(format!("mobimux-app-{}", std::process::id()));
+        let app = test_app(&dir);
         let (old, new) = (Path::new("/p/old.jsonl"), Path::new("/p/new.jsonl"));
         app.add_printed(
             "s:1",
@@ -640,6 +681,37 @@ mod tests {
         // Once the pane has another conversation open, the card stays with the old one.
         assert!(app.printed("s:1", new).is_empty());
         assert!(app.printed("s:2", old).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_dialog_stays_away_until_it_leaves_the_screen() {
+        let dir = std::env::temp_dir().join(format!("mobimux-closed-{}", std::process::id()));
+        let app = test_app(&dir);
+        let ask = |sig: &str| {
+            Some(Dialog {
+                sig: sig.into(),
+                ..Dialog::default()
+            })
+        };
+        app.close_dialog("a", "q1");
+        // Still on screen, scan after scan; other panes are not touched.
+        assert_eq!(app.open_dialog("a", ask("q1")), None);
+        assert_eq!(app.open_dialog("a", ask("q1")), None);
+        assert_eq!(app.open_dialog("b", ask("q1")), ask("q1"));
+        // Another question shows, and so does the closed one when it is asked again.
+        assert_eq!(app.open_dialog("a", ask("q2")), ask("q2"));
+        assert_eq!(app.open_dialog("a", ask("q1")), ask("q1"));
+        app.close_dialog("a", "q1");
+        assert_eq!(app.open_dialog("a", None), None);
+        assert_eq!(app.open_dialog("a", ask("q1")), ask("q1"));
+        // Its Esc could not be sent, or its pane is gone.
+        app.close_dialog("a", "q1");
+        app.reopen_dialog("a");
+        assert_eq!(app.open_dialog("a", ask("q1")), ask("q1"));
+        app.close_dialog("a", "q1");
+        app.forget_gone(&HashMap::new());
+        assert_eq!(app.open_dialog("a", ask("q1")), ask("q1"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

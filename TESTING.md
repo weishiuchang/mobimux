@@ -867,8 +867,11 @@ the old one.
   another origin, or with none, is refused.
 - Prompts and quick actions, on a test server with a stand-in Claude Code that shows a permission
   prompt: the home page's Needs you group shows its question and three choices, and a tap answers it
-  (the stand-in sees 1) and disables the buttons; the card's ✕ closes it (the stand-in sees Escape)
-  and a stale card's ✕ sends nothing; `/answer` refuses a stale prompt (409) and a
+  (the stand-in sees 1) and disables the buttons; the card's ✕ closes it (the stand-in sees Escape),
+  at once and for good when the stand-in ignores Esc: in the chat, on the home page and on a second
+  page. The session then says needs you if its receipt says `waiting`, idle if it says `idle`, and
+  another question shows; the ✕ of a stopped server's page brings the card back after 5 s. A stale
+  card's ✕ sends nothing; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
   answers (the stand-in sees 3).
 - Answers, on a test server with a stand-in Claude Code (receipt and transcript written by hand)
@@ -918,7 +921,11 @@ second card; `/settings` is a panel and adds
   sends typed text (and replaces text given before), checkboxes turn on and off (also with the
   cursor left in the text box), **Next ›** moves on, and the review's **Submit answers** ends with
   the answers Claude Code records (`toolUseResult.answers`). No notification buttons for a form. The
-  plugin's tests hold the screens as drawn. Saved prompts show as chips, a tap fills the composer
+  plugin's tests hold the screens as drawn, in both drawings its README lists. A numbered list
+  (`1. …`, `2. …`) answered at the terminal, while typed and once sent, in a named session too,
+  leaves no card and no **Needs you**, and the footer still shows. The screens alone cost nothing
+  to see: point Claude Code (`ANTHROPIC_BASE_URL`, a scratch `CLAUDE_CONFIG_DIR`, a made-up key) at
+  a local stand-in for its API that streams an AskUserQuestion or Bash tool call. Saved prompts show as chips, a tap fills the composer
   without sending, and they hide while typing; removing and adding one in
   Settings changes the chips. Read aloud speaks a reply with its table named and stops on a second
   tap. With a stand-in speech engine (an init script): one that drops what is queued within 100 ms
@@ -1333,7 +1340,27 @@ second card; `/settings` is a panel and adds
   no key from their command lines or addresses. Drive: hidden files and folders and mobimux's
   state folder are out of reach, through links too; a download makes a new `0600` file, never over
   one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the search
-  stopped.
+  stopped. Alarm Sync, with a stand-in `alarm-sync` script in a scratch folder (never the real
+  command, which would ring the owner's devices): every tool has its command line, options with
+  their values first and the argument after `--` (a label `--device` stays the label), empty
+  options left out, an option that isn't text and a missing time or id refused before anything
+  runs; what the stand-in prints
+  is the result, its failure an `isError` result with what it said; one that hangs is killed at
+  the timeout, one that floods either output fails within seconds; a relative path, or a command
+  that can't reach its group, is not added,
+  a second Alarm Sync is refused; it is named `alarms` unasked, `alarms3` when `alarms` and
+  `alarms2` are taken; it is added and called with no vault, and after a restart with
+  the vault locked, calls run at once; status and ping are Read, the rest Write; the log has
+  `ok` and `failed`. Its group is read through the command given, then the added one whatever is
+  given (a stand-in keeping it in a file), from its output only (a warning on its error output
+  is left out; one printing nothing gave no group), and moved with the name after `--` (a name
+  with ` -- ` in it stays whole); 32 characters pass, counted as characters (`é`), and an empty
+  or longer name runs nothing; a refused move says why. With none added and none given, it says
+  there is no command, without looking on `PATH`. At the connection limit Alarm Sync is still
+  offered, and adding it refuses before the command runs. A stand-in is written by a child
+  process: one written by the test itself could be held open by a command another test forks,
+  and fail with "text file busy". The real command is never run: the gateway is given only
+  stand-ins (its state looks for the command on `PATH`, but runs nothing).
   `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
   socket is up the agent's next request reaches it, after `tools/list_changed`; calls run, with a
   progress token; unknown methods get -32601; a change to a connection announces
@@ -1355,7 +1382,23 @@ second card; `/settings` is a panel and adds
   page, **Just this once** lets the call finish, and progress came while it waited; Recent calls
   lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
   and the call finishes once it is used; after another restart, Lock now and Unlock with the
-  passkey open the vault too. No page errors.
+  passkey open the vault too. On a server whose `PATH` and `HOME` hold only a stand-in
+  `alarm-sync`: the Add card offers **Alarm Sync**, whose sheet names the tools agents will see
+  (`alarms_status`); while the stand-in can't reach its group, the sheet says it could not read
+  the group, Add says why and the sheet stays; once it can, the sheet shows the stand-in's
+  group, and changing it shows the warning and **Move and add**; that moves the group, then adds
+  it without using the passkey or making a vault; its card shows the new group, 11 tools and
+  only the Read and Write grants, in alarm terms, and the Add card no longer offers it; **Change
+  group** keeps Move disabled until the name differs (and while it is blank or over 32
+  characters, saying so), warns, and moves it, and the card shows the group the stand-in
+  reports; an open tool list stays open while the group is read; an agent's `alarms_set_alarm` gets
+  the stand-in's answer, the stand-in ran with a `--device` label kept as the label, and a call
+  without its id ran nothing; Recent calls lists them without their arguments. No page errors.
+- With the real Alarm Sync group (the owner, once, asked before anything rings): add Alarm Sync
+  from the tailnet name; its card shows the devices' group; an agent's `alarms_status` lists the
+  devices, and a `set_alarm` for a
+  minute ahead with a probe label shows on the phone and tablet, rings, and `stop_ringing` quiets
+  both; `delete_alarm` removes it.
 - With the real accounts (the owner, once): a Personal mode Google client; sign in from the
   tailnet name; `gmail`, `drive`, `calendar`, and `docs` list their tools; Claude Code
   (`MCP_TOOL_TIMEOUT` raised) and pi each search mail, read a Drive file, list Calendar events, and

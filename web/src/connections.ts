@@ -10,17 +10,18 @@ import { getPasskey } from "./passkey";
 import { openSheet } from "./sheet";
 import type { GatewayAnswer, GatewayBrief, GatewayPending, GatewayState, ServerMsg, ToolClass } from "./types";
 
+/** The classes of tools, each with what it covers on a connection mobimux knows no better. */
 export const CLASSES: { id: ToolClass; name: string; hint: string }[] = [
   { id: "read", name: "Read", hint: "Search, read and list." },
-  { id: "write", name: "Write", hint: "Change, file, label, draft, trash." },
-  { id: "outbound", name: "Send to others", hint: "Mail, invites and shared files or docs." },
+  { id: "write", name: "Write", hint: "Make, change or remove things." },
+  { id: "outbound", name: "Send to others", hint: "Reach other people: send, share or invite." },
 ];
 export const className = (c: ToolClass) => CLASSES.find((x) => x.id === c)?.name ?? c;
 
 // ---- Requests ----
 
 let nextId = 1;
-const ANSWERS = new Set(["gateway", "gateway_error", "gateway_sign_in", "gateway_vault_options", "gateway_log"]);
+const ANSWERS = new Set(["gateway", "gateway_error", "gateway_sign_in", "gateway_vault_options", "gateway_log", "gateway_alarm_sync_group"]);
 const isAnswer = (m: ServerMsg): m is GatewayAnswer => ANSWERS.has(m.t);
 
 /** Sends one request of the Connections page and waits for its answer. `ms` for slow ones:
