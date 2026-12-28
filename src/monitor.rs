@@ -203,6 +203,7 @@ pub async fn run(app: Arc<App>) {
             model: Option<&'a str>,
             provider: Option<&'a str>,
             title: Option<&'a str>,
+            usage_limit: Option<&'a crate::agents::UsageLimit>,
         }
         let changed_chats: Vec<String> = {
             let prev = app.sessions();
@@ -214,6 +215,7 @@ pub async fn run(app: Arc<App>) {
                     model: a.model.as_deref(),
                     provider: a.provider.as_deref(),
                     title: a.title.as_deref(),
+                    usage_limit: a.usage_limit.as_ref(),
                 })
             }
             sessions
@@ -750,7 +752,7 @@ fn shown_tasks(tasks: &[Task]) -> Vec<Task> {
 /// An agent's tree view, enriched with the pane's live automation state.
 pub fn agent_for_pane(app: &App, key: &str, a: &AgentRec) -> TreeAgent {
     let mut view = TreeAgent::of(a);
-    view.usage_limit = crate::usage::view(app, key);
+    view.usage_limit = crate::usage::view(app, key, a.usage_limit.as_ref());
     view.idle = app.pane(key).map(|rec| crate::idle::view(app, key, &rec));
     view
 }

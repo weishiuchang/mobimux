@@ -239,9 +239,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   (so a rename shows at once), its state and for how long, its model and when the session was
   created (see below), its folder, the agent's own name for the conversation when it has a
   different one, the tmux server's name when the user runs more than one, its session's labels,
-  and any active usage-limit countdown or armed idle re-prompt. Usage-limit waits also offer
-  **Cancel** and **Resume now**; idle re-prompts show their countdown/count and **Off**, with
-  settings on the row menu.
+  and any active usage-limit countdown or armed idle re-prompt. Usage-limit waits show the target
+  clock time and countdown and offer **Cancel**, **Retry at…** and **Resume now**; idle re-prompts
+  show their countdown/count and **Off**, with settings on the row menu.
   - **How long**: "working · 6 min", "finished 4 min ago", "idle · 2 h", counted from when mobimux
     saw the agent change state. A pause in working of a few seconds (between tool calls) does not
     restart it. An agent found idle (when mobimux starts) counts from its conversation's last
@@ -614,9 +614,21 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   first retry; a later user turn supersedes it. Pending continuations survive a mobimux restart.
   Queued prompts and follow-up runs wait while the agent is waiting on its usage limit.
 - Before continuing, mobimux verifies that the same agent is paused on the same turn and that no
-  user prompt or cancellation has superseded the wait. It dismisses a limit dialog when needed.
-  A user can also **Cancel** the automation or choose **Resume now** in the countdown on the home
-  row or chat banner.
+  user prompt or cancellation has superseded the wait. It dismisses a blocking limit dialog when
+  needed.
+- While a usage-limit wait is active, the home row and chat banner show the scheduled clock time
+  and countdown (and the agent's own built-in timer when the agent reports one), with **Cancel**,
+  **Retry at…** and **Resume now**:
+  - **Retry at…** opens a sheet with quick relative presets (`+5m`, `+15m`, `+30m`, `+1h`, `+3h`),
+    a one-tap option to restore the automatically detected time when one exists, and a date/time
+    picker accepting any future time within 30 days. Saving updates the persistent schedule under
+    the same safety guards.
+  - When the agent has its own built-in auto-continue timer running, mobimux leaves it untouched by
+    default (acting as a fallback two minutes after reset). In **Retry at…**, the user can choose
+    whether to keep the agent's own timer untouched or cancel it so only the chosen time runs
+    (defaulting to cancelling when the chosen time is later than the agent's timer). Tapping
+    **Cancel** while an agent timer is active asks whether to cancel mobimux's retry only or both.
+  - Once cancelled, the banner is dismissed until a later turn hits a limit.
 - Conversation text about limits does not schedule anything: the agent must show a recognized
   temporary-limit message or structured rate-limit error. Authentication and permanent billing
   failures do not trigger it.

@@ -354,9 +354,16 @@ pub(super) fn record_events(v: &Value) -> Vec<Ev> {
         }
         Some("system") => match str_field(v, "subtype") {
             Some("compact_boundary") => status(&mut out, "Conversation compacted"),
-            Some("local_command") | Some("informational") => {
+            Some("local_command") => {
                 if let Some(text) = str_field(v, "content") {
                     user_text(&mut out, text);
+                }
+            }
+            // Claude Code writes system notices (usage limits, idle compaction, unknown commands)
+            // as informational records; keep them as status notes rather than user prompts.
+            Some("informational") => {
+                if let Some(text) = str_field(v, "content") {
+                    status(&mut out, &strip_ansi(text));
                 }
             }
             _ => {}
@@ -983,6 +990,31 @@ mod tests {
     fn meta_text_stays_hidden() {
         let ev = feed(&[r#"{"type":"user","isMeta":true,"message":{"content":"skill text"}}"#]);
         assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn informational_system_records_become_status_notes_not_user_prompts() {
+        let ev = feed(&[
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"continue"}}"#,
+            r#"{"type":"system","subtype":"informational","uuid":"s1","parentUuid":"u1","content":"Usage limit reached again · set to continue automatically at 6pm"}"#,
+            r#"{"type":"system","subtype":"local_command","uuid":"s2","parentUuid":"s1","content":"<command-name>/restart</command-name>\n<command-args></command-args>"}"#,
+        ]);
+        assert_eq!(
+            ev,
+            vec![
+                Ev::User {
+                    text: "continue".into(),
+                    at: None,
+                },
+                Ev::Status {
+                    text: "Usage limit reached again · set to continue automatically at 6pm".into(),
+                },
+                Ev::User {
+                    text: "/restart".into(),
+                    at: None,
+                },
+            ]
+        );
     }
 
     #[test]

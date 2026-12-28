@@ -81,8 +81,8 @@ a shared helper to behave differently writes its own instead of changing the sha
      transcript verified inside the plugin's own session directory (re-checking `still_allowed`
      immediately before unlinking), defaulting to unsupported when omitted.
    - `usage_limit` recognizes only this agent's temporary limit wording or structured 429, with
-     reset details and dialog-dismiss keys. Ordinary prose and permanent auth/billing failures
-     return None.
+     reset details, dialog-dismiss keys, and any built-in agent auto-continue timer (target time
+     and cancel keys). Ordinary prose and permanent auth/billing failures return None.
    - `aside_command` returns the agent's read-only JSONL subprocess arguments and environment
      for a turn, summary, or fork aside (never putting prompt text in argv), or `None` if the
      agent has no structured aside mode; `aside_session` returns the plugin's `AsideSession`

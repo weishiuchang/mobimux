@@ -464,23 +464,38 @@ the old one.
 
 ## Usage limits and idle re-prompting
 
-- Usage-limit detection, with made-up screens and structured errors only: Claude's 5-hour,
-  weekly, Opus/extra-usage and raw `usage limit reached|<epoch>` messages yield only explicit
-  matches; ordinary prose about a limit yields none. IANA-zone reset times and retry-after are
-  checked. pi's 429/`rate_limit_error` reads nested reset/retry-after or generic backoff, while
-  401/403, invalid keys and insufficient quota without reset never match. Transcript-tail integration
-  tests preserve raw nested reset data while formatting display text.
+- Usage-limit detection, with made-up screens and structured errors only: Claude's 5-hour
+  (`You've hit your 5-hour limit · resets 6pm (Europe/London)`), weekly (`resets Dec 7, 1pm
+  (Europe/London)`), footer (`limit resets 6pm` + `Continuing automatically at 6pm · esc to
+  cancel`), Opus/extra-usage and raw `usage limit reached|<epoch>` messages yield only explicit
+  matches; scrolled-up limit text above a ruled input box without an active footer or tail error
+  and ordinary prose about limits yield none. IANA-zone reset times, date-before-time clocks,
+  built-in agent timers (`cancel_keys: [Escape]`, `dismiss_keys: []` on `esc to cancel`), and
+  retry-after are checked. Claude `system` `informational` records emit `Ev::Status` rather than
+  `Ev::User` so notices never render as user bubbles or reset retry sequences. pi's
+  429/`rate_limit_error` reads nested reset/retry-after or generic backoff, while 401/403, invalid
+  keys and insufficient quota without reset never match. Transcript-tail integration tests preserve
+  raw nested reset data while formatting display text.
 - Usage schedules, with a stand-in on a private tmux socket: a known reset writes its due time
   two minutes later, generic retries use two minutes/five minutes/one hour and stop after three.
   The 0600 schedule survives a mobimux restart, with no write on an unchanged scan. Queued prompts
-  and follow-ups stay held. Before continuing, an identity/transcript/progress change, a working
-  state, a closed pane, a browser prompt, or a changed screen-only terminal turn cancels rather
-  than sending. A recognized dialog's dismiss keys run before one exact-once `continue`; the screen
-  remaining unchanged cannot arm the same completed sequence again. Cancel and Resume now share
-  those guards, and home/chat countdowns update without rebuilding the touched row.
-  `usage::timed_reset_is_persisted_and_progress_reopens_the_turn` covers due-time persistence and
-  progress, the generic lifecycle test keeps two-minute/five-minute/one-hour attempts through three
-  automatic failures and rejects a later user turn, and the queue test proves queue retention.
+  and follow-ups stay held. Before continuing, rescheduling, or cancelling an agent timer, an
+  identity/transcript/progress change, a working state, a closed pane, a browser prompt, or a
+  changed screen-only terminal turn cancels rather than sending. A recognized blocking dialog's
+  dismiss keys run before one exact-once `continue`; the screen remaining unchanged cannot arm the
+  same completed sequence again.   **Retry at…** updates and persists the custom due time (rejecting
+  past timestamps or times more than 30 days ahead), restores the automatically detected time, and
+  optionally sends the plugin's agent-timer cancel keys without losing the schedule to the
+  resulting footer or status update; **Cancel** offers keeping vs stopping an active agent timer.
+  Cancel, Retry at…, and Resume now share those guards, and home/chat countdowns update without
+  rebuilding the touched row. `usage::timed_reset_is_persisted_and_progress_reopens_the_turn`
+  covers due-time persistence and progress, `usage::reschedule_and_cancel_agent_timer_survive_settle`
+  covers custom scheduling, agent-timer cancellation settle, and rejecting superseded commits,
+  `usage::failed_custom_delivery_backs_off_instead_of_dropping` covers transient delivery failures,
+  the generic lifecycle test keeps two-minute/five-minute/one-hour
+  attempts through three automatic failures and rejects a later user turn, the queue test proves
+  queue retention, and `usagetime.test.ts` checks banner/tag formatting and default cancel-timer
+  logic.
 - Idle re-prompting, with short stand-in delays on a private tmux socket: new global defaults are
   off/60 seconds/`continue`/three/no-tools-stop. The Settings popup saves each field. A session's
   Settings and home row menu change its tmux-local config and show a tappable ≠ default reset.

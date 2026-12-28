@@ -24,8 +24,12 @@ pub fn read(last_error: Option<&str>, now: SystemTime) -> Option<UsageLimit> {
         reset_at: structured_reset(error).or_else(|| retry_after(&lower, now)),
         matched: error.to_string(),
         dismiss_keys: Vec::new(),
+        agent_timer: None,
     })
 }
+
+const MAX_EPOCH_SECS: u64 = 32_503_680_000; // 3000-01-01 UTC
+const MAX_RETRY_AFTER_SECS: u64 = 365 * 86_400;
 
 fn structured_reset(error: &str) -> Option<SystemTime> {
     let start = error.find('{')?;
@@ -42,12 +46,16 @@ fn structured_reset(error: &str) -> Option<SystemTime> {
                 } else {
                     seconds
                 };
-                return Some(UNIX_EPOCH + Duration::from_secs(seconds));
+                return (seconds <= MAX_EPOCH_SECS)
+                    .then(|| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
+                    .flatten();
             }
             if let Some(text) = reset.as_str()
                 && let Ok(at) = DateTime::parse_from_rfc3339(text)
+                && let Ok(ms) = u64::try_from(at.timestamp_millis())
+                && ms / 1000 <= MAX_EPOCH_SECS
             {
-                return Some(UNIX_EPOCH + Duration::from_millis(at.timestamp_millis() as u64));
+                return UNIX_EPOCH.checked_add(Duration::from_millis(ms));
             }
         }
         if let Some(children) = object.as_object() {
@@ -64,8 +72,10 @@ fn retry_after(error: &str, now: SystemTime) -> Option<SystemTime> {
         };
         let tail = error[found + marker.len()..].trim_start_matches([' ', ':', '=', '"']);
         let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-        if let Ok(seconds) = digits.parse::<u64>() {
-            return Some(now + Duration::from_secs(seconds));
+        if let Ok(seconds) = digits.parse::<u64>()
+            && seconds <= MAX_RETRY_AFTER_SECS
+        {
+            return now.checked_add(Duration::from_secs(seconds));
         }
     }
     None
@@ -105,5 +115,21 @@ mod tests {
         assert!(read(Some("403 rate_limit_error"), UNIX_EPOCH).is_none());
         assert!(read(Some("429 insufficient_quota"), UNIX_EPOCH).is_none());
         assert!(read(Some("500 overloaded"), UNIX_EPOCH).is_none());
+    }
+
+    #[test]
+    fn oversized_reset_timestamps_fall_back_without_panicking() {
+        let huge_epoch = read(
+            Some(r#"429 {"error":{"type":"rate_limit_error","reset_at":18446744073709551615}}"#),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_eq!(huge_epoch.reset_at, None);
+        let huge_retry = read(
+            Some("429 rate_limit_error retry-after: 18446744073709551615"),
+            UNIX_EPOCH,
+        )
+        .unwrap();
+        assert_eq!(huge_retry.reset_at, None);
     }
 }

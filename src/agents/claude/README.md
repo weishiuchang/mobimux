@@ -26,8 +26,9 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   `isMeta` and `isCompactSummary` records are hidden; an AskUserQuestion result's record also
   gives the user's answers (`toolUseResult.answers`, by question text, in `questions` order, with
   `annotations.<question>.notes`) as an `answer` event after the call's result; `system-reminder` blocks are stripped; slash
-  commands and their output become notes; `isApiErrorMessage` assistant records become `error`
-  events. Nothing is matched by its text, so a prompt sent again shows again. The conversation is
+  commands and their output become notes; `system` `informational` records become status notes
+  (never user prompts); `isApiErrorMessage` assistant records become `error` events. Nothing is
+  matched by its text, so a prompt sent again shows again. The conversation is
   the branch that ends at the newest record. Going back to edit a prompt writes the new one beside
   the old (same parent; back to the start, a new root), and the abandoned branch stays in the file.
   A reply's blocks are records one after another, but calls made together hang off one another as
@@ -41,11 +42,15 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   record.
 - **Stored sessions and usage limits**: `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*.jsonl`
   supplies canonical session discovery; `cwd`, custom/ai titles and text-only user/assistant
-  records feed the index. Resume is `--resume <sessionId>`. Temporary screen wording must include
-  an explicit usage-limit phrase and reset information (or the structured `usage limit
-  reached|<epoch>` form); reset wall clocks honor a parenthesized IANA zone. Structured 429 /
-  `rate_limit_error` accepts a reset/retry-after, while 401/403, `invalid_api_key` and permanent
-  `insufficient_quota` do not match.
+  records feed the index. Resume is `--resume <sessionId>`.   Temporary usage limits match both transcript errors (`You've hit your 5-hour/weekly limit ·
+  resets …`, structured 429 / `rate_limit_error`) and screen notices (below the ruled input box
+  when one is present so scrolled-up history cannot re-arm after reset, or the whole screen
+  bottom-up for modal dialogs and bare screens). Wall-clock parsing handles `resets 6pm`, `resets
+  at 9pm`, date-before-time (`resets Dec 7, 1pm`), `Continuing automatically at 6pm`, and
+  parenthesized IANA zones; when the footer shows `Continuing automatically … · esc to cancel`,
+  `agent_timer` exposes the built-in timer and `Escape` as its cancel key (leaving
+  `dismiss_keys` empty). 401/403, `invalid_api_key` and permanent `insufficient_quota` do not
+  match.
 - **Background tasks** (`tasks.rs`): from the transcript, read on from where the last look stopped
   (12 MB in about 20 ms the first time), parsing only lines that may concern a task. A `Bash` call
   whose result has `toolUseResult.backgroundTaskId` (run in the background, or sent there with

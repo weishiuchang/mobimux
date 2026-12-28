@@ -47,12 +47,20 @@ pub struct SessionSummary {
     pub modified: u64,
 }
 
+/// A built-in auto-continue timer the agent itself is running, with how to cancel it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTimer {
+    pub at: Option<SystemTime>,
+    pub cancel_keys: Vec<Key>,
+}
+
 /// A usage limit an agent is currently showing, with how to clear its dialog before continuing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UsageLimit {
     pub reset_at: Option<SystemTime>,
     pub matched: String,
     pub dismiss_keys: Vec<Key>,
+    pub agent_timer: Option<AgentTimer>,
 }
 
 /// Where an agent's conversation is, when the plugin can tell for certain.

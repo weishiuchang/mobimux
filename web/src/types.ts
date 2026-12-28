@@ -73,6 +73,16 @@ export interface UsageLimitView {
   attempt: number;
   max_attempts: number;
   timed_reset: boolean;
+  /** True when the user explicitly chose this retry time. */
+  custom: boolean;
+  /** Originally detected automatic retry time (ms), when restorable. */
+  default_reset_at: number | null;
+  /** True while the agent currently reports its own built-in auto-continue timer. */
+  agent_timer: boolean;
+  /** When the agent's own timer is set to fire (ms), if known. */
+  agent_timer_at: number | null;
+  /** True when mobimux knows how to cancel the agent's own timer. */
+  can_cancel_agent_timer: boolean;
 }
 
 export interface IdleView {

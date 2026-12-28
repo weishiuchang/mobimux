@@ -411,7 +411,7 @@ trait AgentPlugin: Send + Sync {
     fn delete_session(&self, transcript: &Path, still_allowed: &(dyn Fn() -> bool + Sync)) -> Result<()>;
                                                   // pinned-fd deletion inside plugin roots; default: unsupported
     fn usage_limit(&self, screen: &str, last_error: Option<&str>, now: SystemTime)
-        -> Option<UsageLimit>; // verified temporary limits and reset/dismiss details
+        -> Option<UsageLimit>; // verified temporary limits, reset/dismiss details, and any agent-managed timer
     fn aside_command(&self, start: &AsideStart<'_>) -> Option<AsideCommand>; // JSONL read-only aside argv + env
     fn aside_session(&self) -> Option<Box<dyn AsideSession>>; // plugin-owned JSONL stream adapter
     fn headless_command<'a>(&'a self, model: Option<&'a str>, pid: u32, dir: &'a Path)
@@ -1012,22 +1012,30 @@ registered by a failed recovery; successful starts remain until reconciliation.
 
 ### Usage limits and idle re-prompting
 
-The connector gives each local `Agent` its plugin's verified `UsageLimit` and latest-turn tool
-count. Transcript errors keep their raw structured value separately from display text, so nested
-reset fields survive formatting. For screen-only agents, the screen hash is the same-turn progress
+The connector gives each local `Agent` its plugin's verified `UsageLimit` (including any
+plugin-reported `AgentTimer` with its target time and cancel keys) and latest-turn tool count.
+Transcript errors keep their raw structured value separately from display text, so nested reset
+fields survive formatting. For screen-only agents, the screen hash is the same-turn progress
 fingerprint; otherwise the transcript tail's progress is used. `usage.rs` persists
 `usage-limits.json` only when the schedule changes. A pending record holds the pane, matched text,
 agent identity, canonical transcript, user-turn fingerprint, turn progress, automatic-turn stage,
-due wall-clock milliseconds, retry count and whether its sequence is finished. Timed limits use
-reset plus two minutes; generic ones use 120s, 300s and 3600s before stopping after three attempts.
-The expected prompt and response from mobimux's own continue advance the same pending sequence's
-baseline and preserve its retry count; a different or later user turn clears it. Unchanged
-exhausted/finished screens cannot re-arm. Before any send, process identity, transcript, user turn,
+due wall-clock milliseconds, originally detected default due time, whether the user set a custom
+time, an optional short settle window after cancelling an agent-managed timer, retry count and
+whether its sequence is finished. Timed limits use reset plus two minutes; generic ones use 120s,
+300s and 3600s before stopping after three attempts. The expected prompt and response from
+mobimux's own continue advance the same pending sequence's baseline and preserve its retry count;
+a different or later user turn clears it. Unchanged exhausted/finished screens cannot re-arm.
+Before any send, reschedule, or timer cancellation, process identity, transcript, user turn,
 progress and non-working state must match; a screen-only user's terminal activity changes progress
 and cancels too. Fresh plugin dismiss keys run first, then `continue` uses the exact-once prompt
-ledger. Direct user prompts and queue-send-now cancel. `usage::View` supplies the home/chat
-countdown and Cancel / Resume now actions. Queues and follow-up triggers receive a wait set and
-retain, rather than drop, held work.
+ledger. Direct user prompts and queue-send-now cancel. `usage::View` enriches the pending record
+with live `agent_timer` details from the latest scan and supplies the home/chat clock time,
+countdown, and Cancel / Retry at… (`usage_reschedule`) / Resume now actions. When the user
+cancels an agent-managed timer (via `usage_reschedule` or `usage_cancel` with
+`cancel_agent_timer`), the plugin's `cancel_keys` run against the tmux pane and a brief idle
+settle window absorbs the resulting footer/status update on the same user turn without losing the
+chosen schedule or cancellation. Queues and follow-up triggers receive a wait set and retain,
+rather than drop, held work.
 
 `idle.rs` adds `Settings.idle_defaults` (off, 60s, `continue`, three attempts, stop-without-tools
 on) and optional `SessionConfig` overrides in `@mobimux-idle-reprompt`. The global defaults are
@@ -2415,8 +2423,10 @@ web/                 frontend (Vite)
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),
                      followups.ts (global defaults, per-session sheet and run page), idle.ts
-                     (re-prompt editors and automation banners), idleconfig.ts (override defaults
-                     plus its test), recovery.ts (snapshot timeline and session recovery), edits.ts
+                     (re-prompt editors, usage-limit retry picker, and automation banners),
+                     usagetime.ts (usage-limit clock/countdown formatting and retry-picker helpers,
+                     with usagetime.test.ts), idleconfig.ts (override defaults plus its test),
+                     recovery.ts (snapshot timeline and session recovery), edits.ts
                      (an edited prompt's note), usage.ts (context and tokens), zoom.ts
                      (gestures), zoomlock.ts (the zoom/text-size lock), statusdot.ts (the shared connection
                      dot), settingsrow.ts (live-summary popup rows), settingssearch.ts (inline and

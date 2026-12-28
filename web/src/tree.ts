@@ -17,7 +17,7 @@ import { onRowSettled, rowBusy, swipeRow } from "./rowgestures";
 import { connectionDot } from "./statusdot";
 import { followupMarks, openFollowups, openFollowupsFor } from "./followups";
 import { openRecovery } from "./recovery";
-import { automationBanner, openIdle, refreshAutomation } from "./idle";
+import { automationBanner, openIdle, refreshAutomation, usageStateTag } from "./idle";
 import { showAbout } from "./settings";
 import { askText, confirmSheet, menuSheet, openSheet } from "./sheet";
 import { renameSessionView } from "./chatview";
@@ -1572,11 +1572,7 @@ export function treeView(root: HTMLElement): () => void {
 
   /** What an agent's row says of its state, with how long it has been so. */
   function stateTag(a: Agent): HTMLElement {
-    if (a.usage_limit) {
-      const el = h("span", { class: "state usage-wait", "data-reset-at": a.usage_limit.reset_at }, "Usage limit");
-      refreshAutomation(el.parentElement ?? el);
-      return el;
-    }
+    if (a.usage_limit) return usageStateTag(a.usage_limit);
     if (a.alert) return timed("span", "state alert", a.alert.kind, a.alert.since);
     if (a.state === "asking") return h("span", { class: "state asking" }, "needs you");
     const kind = a.state === "working" ? "working" : a.unread ? "finished" : "idle";

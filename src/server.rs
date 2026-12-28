@@ -808,9 +808,17 @@ enum In {
     },
     UsageCancel {
         pane: String,
+        #[serde(default)]
+        cancel_agent_timer: bool,
     },
     UsageResume {
         pane: String,
+    },
+    UsageReschedule {
+        pane: String,
+        due_ms: u64,
+        #[serde(default)]
+        cancel_agent_timer: bool,
     },
     IdleDefaultsSave {
         config: crate::idle::Defaults,
@@ -2356,12 +2364,27 @@ async fn handle(
                 Some(json!({"t": "recovered", "outcomes": outcomes}).to_string())
             });
         }
-        In::UsageCancel { pane } => {
-            crate::usage::cancel(app, &pane);
+        In::UsageCancel {
+            pane,
+            cancel_agent_timer,
+        } => {
+            if let Err(e) = crate::usage::cancel_with_agent(app, &pane, cancel_agent_timer).await {
+                reply(failed(e)).await;
+            }
             app.refresh.notify_one();
         }
         In::UsageResume { pane } => {
             if let Err(e) = crate::usage::resume_now(app, &pane).await {
+                reply(failed(e)).await;
+            }
+            app.refresh.notify_one();
+        }
+        In::UsageReschedule {
+            pane,
+            due_ms,
+            cancel_agent_timer,
+        } => {
+            if let Err(e) = crate::usage::reschedule(app, &pane, due_ms, cancel_agent_timer).await {
                 reply(failed(e)).await;
             }
             app.refresh.notify_one();
