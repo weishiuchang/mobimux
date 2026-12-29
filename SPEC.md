@@ -1419,11 +1419,16 @@ An aside asks about one reply without steering the main conversation.
     words that follow; saying the wake word mid-sentence does not trigger. While **Engaged** in
     full-duplex, saying a stop phrase (such as **stop**, **be quiet**, **cancel**, **hold on**,
     **shut up**, **abort**, **stop talking**, **stop reading**, or **\<wake phrase\>, stop**) cuts
-    audio playback immediately without waiting for the spoken reply to finish—and returns quietly
-    to listening, or interrupts the attached agent too if it is working (including a prompt just
-    sent)—while background room chatter, negated phrases like **don't stop**, and echoed words from
-    Jarvis's own speech do not cut playback off (and echoed TTS narration is ignored so Jarvis
-    never answers its own permission prompts or dismisses itself). Saying a configured sleep phrase
+    audio playback immediately without waiting for the spoken reply to finish—even across a brief
+    post-playback grace window for network or Bluetooth buffering, or when echo-cancelled audio
+    leaks partial reply fragments or short onset artifacts ahead of the stop word—and returns
+    quietly to listening, or interrupts the attached agent too if it is working (including a prompt
+    just sent), with unambiguous agent-stop phrases (such as **stop working**, **stop the agent**,
+    or **cancel that**) interrupting immediately mid-utterance and standalone stop commands
+    finalizing after a shorter pause than normal prompts—while background room chatter, compound
+    nouns like **bus stop** or **next stop**, negated phrases like **don't stop**, and verbatim
+    echoed words from Jarvis's own speech do not cut playback off (and echoed TTS narration is
+    ignored so Jarvis never answers its own permission prompts or dismisses itself). Saying a configured sleep phrase
     (defaults include **thank you**, **thanks**, **that's all**, **stand by**, and **never mind**)
     alone cuts active speech and returns to **Standby** once any open question or working agent
     turn finishes; appending one to the end of a one-shot request returns to **Standby** after its
@@ -1434,7 +1439,9 @@ An aside asks about one reply without steering the main conversation.
     - Quick timeless questions (conversions, substitutions, short facts) are answered locally
       without waiting on a coding agent, while live, personal, tool-backed, or detailed requests
       route to the attached agent session without altering the prompt text (so the agent keeps full
-      detail in chat while Jarvis summarizes answers concisely for your ears).
+      detail in chat while Jarvis summarizes answers concisely for your ears). When Jarvis sends a
+      prompt to the session whose chat you are currently viewing, that chat scrolls straight to the
+      latest messages so the new prompt and reply follow into view automatically.
     - The concierge follows quiet-worker etiquette: it briefly confirms prompts, stays silent while
       the agent runs tools, speaks proactively while **Engaged** when the agent asks a question or
       finishes a reply (staying silent in **Standby**), and keeps the microphone open so you can

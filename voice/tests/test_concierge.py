@@ -27,6 +27,7 @@ from mobimux_voice.concierge import (
     match_barge_stop,
     match_dialog_action,
     match_disambiguation_choice,
+    match_explicit_agent_stop,
     match_fast_stop,
     match_sleep_phrase,
     match_wake_prefix,
@@ -2521,3 +2522,216 @@ def test_checkin_replies_survive_vad_hearing_transition() -> None:
                     break
             assert saw_sleep
             assert len(engines.llm_calls) == 1
+
+
+def test_barge_stop_handles_aec_fragments_onset_artifacts_and_explicit_agent_stop() -> None:
+    spoken = "The forecast for tomorrow in Springfield is cloudy with light rain in the afternoon."
+    # AEC drops words out of sequence: ordered echo fragments + novel stop word must trigger.
+    assert match_barge_stop("forecast rain stop", last_spoken=spoken) is True
+    assert match_fast_stop("forecast rain stop", was_speaking=True, last_spoken=spoken) is True
+    assert match_barge_stop("cloudy afternoon quiet", last_spoken=spoken) is True
+    # Streaming STT onset artifacts ("to stop" from Sherpa-ONNX, "no stop") must trigger.
+    assert match_barge_stop("to stop", last_spoken="") is True
+    assert match_fast_stop("to stop", was_speaking=False) is True
+    assert match_fast_stop("no stop", was_speaking=False) is True
+    # Ordinary speech sharing a few words with spoken text must NOT false-trigger.
+    assert match_barge_stop("rain is expected to stop", last_spoken=spoken) is False
+    assert match_fast_stop("rain is expected to stop", was_speaking=True, last_spoken=spoken) is False
+    # Gap-fragmented TTS echoes (omitted middle words) must NOT self-interrupt.
+    assert match_explicit_agent_stop("stop working", last_spoken="I will stop all working sessions") is False
+    assert match_barge_stop("stop now", last_spoken="Please stop by now") is False
+    assert match_barge_stop("tests stop", last_spoken="The tests say stop on failure") is False
+    # Compound-noun modifiers, embedded negations, and multi-word non-echo sentences must NOT trigger.
+    assert match_barge_stop("next stop", last_spoken=spoken) is False
+    assert match_barge_stop("pit stop", last_spoken=spoken) is False
+    assert match_barge_stop("I don't want you to be quiet", last_spoken=spoken) is False
+    assert match_fast_stop("we need to stop", was_speaking=False) is False
+    assert match_fast_stop("bus stop", was_speaking=False) is False
+    # Explicit multi-word agent stops vs negated / embedded / ambiguous partial prompts.
+    assert match_explicit_agent_stop("stop working") is True
+    assert match_explicit_agent_stop("please stop working") is True
+    assert match_explicit_agent_stop("to stop working") is True
+    assert match_explicit_agent_stop("forecast rain stop working", last_spoken=spoken) is True
+    assert match_explicit_agent_stop("stop the agent") is True
+    assert match_explicit_agent_stop("cancel that") is True
+    assert match_explicit_agent_stop("don't stop working") is False
+    assert match_explicit_agent_stop("I don't want you to stop working") is False
+    assert match_explicit_agent_stop("when should it stop working") is False
+    assert match_explicit_agent_stop("stop the server") is False
+    assert match_explicit_agent_stop("stop") is False
+
+
+def test_unchanged_partial_does_not_reinvoke_stop_matching(monkeypatch) -> None:
+    """Subsequent PCM chunks with an unchanged STT partial must reuse the cached fast-stop flag
+    instead of retokenizing the cumulative transcript on every 64 ms chunk."""
+    from mobimux_voice import server as server_mod
+
+    calls: list[str] = []
+    real_match = server_mod.match_fast_stop
+
+    def _counting_match(text: str, **kwargs):
+        calls.append(text)
+        return real_match(text, **kwargs)
+
+    monkeypatch.setattr(server_mod, "match_fast_stop", _counting_match)
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[["tell me about the architecture", "tell me about the architecture", "tell me about the architecture", "tell me about the architecture"]],
+        llm_replies=["ACTION: none\nSAY: Sure."],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-cache"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-cache"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "demo", "state": "idle", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            for _ in range(4):
+                ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            # Drain the single hearing update emitted for the first partial.
+            m = ws.receive_json()
+            assert m["t"] == "state" and m["phase"] == "hearing"
+            # Wait briefly so all 4 chunks have been processed by _audio_worker.
+            time.sleep(0.1)
+            assert len(calls) == 1, f"expected 1 cached match_fast_stop call, got {len(calls)}"
+
+
+def test_barge_interrupt_audio_is_sent_before_slow_tts_worker_exits() -> None:
+    """Partial barge-in must send `interrupt_audio` immediately without blocking behind an
+    in-flight blocking TTS engine call."""
+    release_tts = threading.Event()
+    in_tts = threading.Event()
+
+    class _SlowTtsEngines(_ConciergeFakeEngines):
+        def stream_tts(self, text: str, voice: str, cancel: threading.Event):
+            self.tts_calls.append((text, voice))
+            yield b"\x01\x00" * 4800
+            in_tts.set()
+            release_tts.wait(timeout=3.0)
+
+    engines = _SlowTtsEngines(
+        partial_sequences=[["stop"]],
+        llm_replies=["Here is a long detailed reply that keeps speaking."],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-fastcut"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+            with client.websocket_connect(
+                "/session",
+                headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-fastcut"},
+            ) as ws:
+                ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "demo", "state": "idle", "voice": "serena"})
+                assert ws.receive_json()["t"] == "ready"
+                assert ws.receive_json()["t"] == "state"
+
+                ws.send_json({"t": "event", "kind": "reply", "text": "Long reply text."})
+                for _ in range(15):
+                    m = ws.receive_json()
+                    if m.get("t") == "audio":
+                        break
+                assert in_tts.wait(timeout=2.0)
+
+                t0 = time.monotonic()
+                ws.send_json({"t": "audio", "pcm16": speech_pcm})
+                got_interrupt = False
+                for _ in range(15):
+                    m = ws.receive_json()
+                    if m.get("t") == "interrupt_audio":
+                        got_interrupt = True
+                        break
+                elapsed = time.monotonic() - t0
+                assert got_interrupt
+                assert elapsed < 0.5, f"interrupt_audio waited on slow TTS worker ({elapsed:.2f}s)"
+    finally:
+        release_tts.set()
+
+
+def test_explicit_agent_stop_interrupts_on_partial_and_standalone_stop_fast_finalizes() -> None:
+    """Explicit agent stop phrases ('stop working') dispatch interrupt on partial STT before
+    silence; standalone 'stop' fast-finalizes after STOP_END_SILENCE_MS (~260 ms) instead of 650 ms."""
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[
+            ["stop working"],
+            ["to stop"],
+        ],
+        llm_replies=[],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-faststop"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-faststop"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "demo", "state": "working", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # 1. Partial "stop working" interrupts immediately with NO silence frame sent yet.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            got_partial_interrupt = False
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "interrupt":
+                    got_partial_interrupt = True
+                    break
+            assert got_partial_interrupt
+
+            # Finalize utterance after 320 ms (must NOT send a duplicate interrupt).
+            time.sleep(0.32)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            dup_interrupts = 0
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "interrupt":
+                    dup_interrupts += 1
+                if m.get("t") == "audio_end":
+                    break
+            assert dup_interrupts == 0
+
+            # 2. Standalone "to stop" (Sherpa-ONNX artifact) while agent is working fast-finalizes
+            #    after 320 ms (< 650 ms VAD_END_SILENCE_MS) and dispatches interrupt.
+            ws.send_json({"t": "event", "kind": "meta", "state": "working"})
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.32)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            got_fast_stop = False
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "interrupt":
+                    got_fast_stop = True
+                    break
+            assert got_fast_stop
+
+
+def test_mlx_priority_gpu_executor_runs_vad_stt_ahead_of_queued_tts_llm() -> None:
+    from mobimux_voice.mlx_engines import _PriorityGpuExecutor
+
+    ex = _PriorityGpuExecutor(name="test-mlx-prio")
+    gate = threading.Event()
+    started = threading.Event()
+    order: list[str] = []
+
+    def blocker() -> None:
+        started.set()
+        gate.wait(timeout=2.0)
+        order.append("blocker")
+
+    f_block = ex.submit(blocker, priority=1)
+    assert started.wait(timeout=1.0)
+    f_tts1 = ex.submit(lambda: order.append("tts1"), priority=1)
+    f_tts2 = ex.submit(lambda: order.append("tts2"), priority=1)
+    f_vad = ex.submit(lambda: order.append("vad"), priority=0)
+    f_stt = ex.submit(lambda: order.append("stt"), priority=0)
+    gate.set()
+    for fut in (f_block, f_tts1, f_tts2, f_vad, f_stt):
+        fut.result(timeout=2.0)
+    assert order == ["blocker", "vad", "stt", "tts1", "tts2"]

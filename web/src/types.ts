@@ -834,7 +834,8 @@ export type ServerMsg =
       session_name: string | null;
       dialog?: Dialog | null;
     }
-  | { t: "jarvis.reply"; sid?: number; text: string };
+  | { t: "jarvis.reply"; sid?: number; text: string }
+  | { t: "jarvis.prompted"; sid?: number; pane: string };
 
 /** A file on the server: its kind, read from its content, and its size in bytes. */
 export interface FileInfo {

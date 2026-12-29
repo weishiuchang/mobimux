@@ -757,6 +757,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     seek = null;
     parked = null;
     hasNew = false;
+    pinned = true;
     stopGlide();
     scroller.scrollTop = scroller.scrollHeight;
     showJumps();
@@ -3115,6 +3116,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "chat.export":
         if (!forThisView(m)) break;
         shareAll(m.text);
+        break;
+      case "jarvis.prompted":
+        if (!sub && m.pane === pane) requestAnimationFrame(scrollToBottom);
         break;
       case "queue.failed":
         if (m.pane !== pane) break;

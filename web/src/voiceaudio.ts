@@ -9,7 +9,7 @@ const MAX_INCOMING_B64_CHARS = 256 * 1024; // ~192 KiB raw (~4 s at 24 kHz int16
 const MIN_SAMPLE_RATE = 8000;
 const MAX_SAMPLE_RATE = 96000;
 /** Acoustic echo tail after loudspeaker playback ends before reopening mic streaming on Android. */
-const HALF_DUPLEX_TAIL_S = 0.35;
+const HALF_DUPLEX_TAIL_S = 0.2;
 const ROUTE_STORAGE_KEY = "mobimux.voice.route";
 const OUTPUT_DEVICE_STORAGE_KEY = "mobimux.voice.outputDevice";
 

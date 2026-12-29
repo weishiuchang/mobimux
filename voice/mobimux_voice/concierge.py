@@ -456,6 +456,55 @@ _BARGE_STOP_PHRASES: tuple[tuple[str, ...], ...] = (
 )
 _BARGE_STOP_WORDS = frozenset({"stop", "cancel", "quiet", "silence", "abort", "halt", "hush"})
 _STOP_NEGATIONS = frozenset({"don't", "dont", "not", "never", "won't", "wont"})
+_STOP_NOUN_MODIFIERS = frozenset(
+    {
+        "bus",
+        "pit",
+        "door",
+        "truck",
+        "full",
+        "non",
+        "one",
+        "next",
+        "last",
+        "first",
+        "short",
+        "quick",
+        "train",
+        "metro",
+        "subway",
+        "tram",
+        "taxi",
+        "rest",
+        "fuel",
+        "gas",
+        "back",
+        "end",
+        "hard",
+        "soft",
+        "dead",
+        "emergency",
+    }
+)
+# Short leading onset artifacts produced when streaming STT starts mid-consonant (e.g. "to stop"
+# from Sherpa-ONNX) or conversational lead-ins ("no, stop", "oh stop").
+_STOP_ONSET_ARTIFACTS = frozenset(
+    {"to", "oh", "ah", "eh", "so", "and", "well", "no", "hey", "ok", "okay", "alright", "please", "um", "uh"}
+)
+# Multi-word stop phrases unambiguous enough to interrupt a working agent immediately on partial STT.
+_EXPLICIT_AGENT_STOP_PHRASES: tuple[tuple[str, ...], ...] = (
+    ("stop", "working"),
+    ("stop", "the", "agent"),
+    ("stop", "agent"),
+    ("cancel", "the", "agent"),
+    ("cancel", "agent"),
+    ("abort", "the", "agent"),
+    ("abort", "agent"),
+    ("interrupt", "the", "agent"),
+    ("interrupt", "agent"),
+    ("cancel", "that"),
+    ("abort", "that"),
+)
 
 _DIALOG_CANCEL_WORD_RE = re.compile(
     r"^(?:cancel|dismiss|escape|close\s+(?:dialog|question|prompt)|never\s*mind)$",
@@ -516,15 +565,100 @@ def is_tts_echo(text: str, spoken_words: tuple[str, ...] | str) -> bool:
     return _contains_token_seq(spoken, heard)
 
 
+def _is_ordered_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    """True when every word in `needle` appears in `haystack` in the same relative order
+    (catches AEC-fragmented TTS echoes where intermediate words were dropped)."""
+    if not needle or len(needle) > len(haystack):
+        return False
+    it = iter(haystack)
+    return all(w in it for w in needle)
+
+
+def _is_echo_or_artifact_prefix(prefix: tuple[str, ...], spoken: tuple[str, ...]) -> bool:
+    """True when `prefix` ahead of a stop word is an ordered TTS echo fragment or a single-word
+    STT onset artifact (e.g. 'to stop', 'no stop'), excluding negations and compound nouns."""
+    if not prefix:
+        return False
+    if any(w in _STOP_NEGATIONS for w in prefix):
+        return False
+    prev = prefix[-1]
+    if prev in _STOP_NOUN_MODIFIERS:
+        return False
+    if len(prefix) == 1 and prev in _STOP_ONSET_ARTIFACTS:
+        return True
+    if not spoken:
+        return False
+    return _is_ordered_subseq(spoken, prefix)
+
+
+def _match_tail_stop(heard: tuple[str, ...], spoken: tuple[str, ...], *, allow_echo_tail: bool) -> bool:
+    if allow_echo_tail:
+        for phrase in _BARGE_STOP_PHRASES:
+            plen = len(phrase)
+            if len(heard) < plen or heard[-plen:] != phrase:
+                continue
+            start = len(heard) - plen
+            if start > 0 and any(w in _STOP_NEGATIONS for w in heard[:start]):
+                return False
+            if not (spoken and _is_ordered_subseq(spoken, phrase)):
+                return True
+
+    last_word = heard[-1]
+    if last_word in _BARGE_STOP_WORDS and len(heard) >= 2:
+        prefix = heard[:-1]
+        if allow_echo_tail:
+            # Require the stop word itself to be novel (not spoken by the active TTS) so a
+            # gap-fragmented TTS echo containing both prefix and stop word cannot self-interrupt.
+            if not (spoken and last_word in spoken):
+                if _is_echo_or_artifact_prefix(prefix, spoken):
+                    return True
+        elif len(prefix) == 1 and prefix[0] in _STOP_ONSET_ARTIFACTS:
+            return True
+    return False
+
+
+def match_explicit_agent_stop(
+    text: str,
+    *,
+    last_spoken: str = "",
+    spoken_words: tuple[str, ...] | None = None,
+) -> bool:
+    """Matches unambiguous multi-word agent-interrupt phrases safe to fire immediately on partial
+    STT (e.g. 'stop working', 'stop the agent', 'cancel that') without cutting normal prompts."""
+    cleaned = re.sub(r"[.!?,;:\-—–]+$", "", text.strip()).strip()
+    if not cleaned:
+        return False
+    heard = tokenize_words(cleaned)
+    if not heard:
+        return False
+    spoken = _spoken_tokens(last_spoken, spoken_words)
+    if spoken and _is_ordered_subseq(spoken, heard):
+        return False
+    for phrase in _EXPLICIT_AGENT_STOP_PHRASES:
+        plen = len(phrase)
+        if len(heard) < plen or heard[-plen:] != phrase:
+            continue
+        start = len(heard) - plen
+        prefix = heard[:start]
+        if prefix and any(w in _STOP_NEGATIONS for w in prefix):
+            return False
+        if spoken and _is_ordered_subseq(spoken, phrase):
+            return False
+        if not prefix or prefix in (("please",), ("hey",)) or _is_echo_or_artifact_prefix(prefix, spoken):
+            return True
+    return False
+
+
 def match_barge_stop(
     text: str,
     *,
     last_spoken: str = "",
     spoken_words: tuple[str, ...] | None = None,
 ) -> bool:
-    """Fast partial-STT check while audio is playing: returns True on standalone stop commands,
-    imperative multi-word tail stop phrases, or echo-prefixed single stop words, while ignoring
-    negations ('don't stop'), noun uses ('bus stop'), and verbatim TTS echoes."""
+    """Fast partial-STT check while audio is playing (or during its post-playback grace tail):
+    returns True on standalone stop commands, imperative multi-word tail stop phrases, or
+    echo/artifact-prefixed single stop words, while ignoring negations ('don't stop'), noun uses
+    ('bus stop'), and contiguous or gap-fragmented TTS echoes."""
     cleaned = re.sub(r"[.!?,;:\-—–]+$", "", text.strip()).strip()
     if not cleaned:
         return False
@@ -533,30 +667,11 @@ def match_barge_stop(
         return False
     spoken = _spoken_tokens(last_spoken, spoken_words)
 
-    if spoken and _contains_token_seq(spoken, heard):
+    if spoken and _is_ordered_subseq(spoken, heard):
         return False
     if _FAST_STOP_RE.match(cleaned):
         return True
-
-    for phrase in _BARGE_STOP_PHRASES:
-        plen = len(phrase)
-        if len(heard) < plen or heard[-plen:] != phrase:
-            continue
-        start = len(heard) - plen
-        if start > 0 and heard[start - 1] in _STOP_NEGATIONS:
-            return False
-        if not (spoken and _contains_token_seq(spoken, phrase)):
-            return True
-
-    # Accept a bare single stop word after speaker-echo prefix (e.g. "the tests passed stop")
-    # without false-triggering on room nouns like "where is the nearest bus stop".
-    last_word = heard[-1]
-    if last_word in _BARGE_STOP_WORDS and len(heard) >= 2 and spoken:
-        if last_word not in spoken and heard[-2] not in _STOP_NEGATIONS:
-            prefix = heard[:-1]
-            if _contains_token_seq(spoken, prefix):
-                return True
-    return False
+    return _match_tail_stop(heard, spoken, allow_echo_tail=True)
 
 
 def match_fast_stop(
@@ -567,7 +682,7 @@ def match_fast_stop(
     spoken_words: tuple[str, ...] | None = None,
 ) -> bool:
     """Matches standalone stop/cancel/quiet commands, and on finalized barge-in utterances
-    (`was_speaking`) also catches imperative tail stop phrases or echo-prefixed stop words
+    (`was_speaking`) also catches imperative tail stop phrases or echo/artifact-prefixed stop words
     without swallowing new commands like 'stop, run tests' or noun uses like 'bus stop'."""
     cleaned = re.sub(r"[.!?,;:\-—–]+$", "", text.strip()).strip()
     if not cleaned:
@@ -577,29 +692,11 @@ def match_fast_stop(
         return False
     spoken = _spoken_tokens(last_spoken, spoken_words) if was_speaking else ()
 
-    if was_speaking and spoken and _contains_token_seq(spoken, heard):
+    if was_speaking and spoken and _is_ordered_subseq(spoken, heard):
         return False
     if _FAST_STOP_RE.match(cleaned):
         return True
-    if not was_speaking:
-        return False
-
-    for phrase in _BARGE_STOP_PHRASES:
-        plen = len(phrase)
-        if len(heard) < plen or heard[-plen:] != phrase:
-            continue
-        start = len(heard) - plen
-        if start > 0 and heard[start - 1] in _STOP_NEGATIONS:
-            return False
-        if not (spoken and _contains_token_seq(spoken, phrase)):
-            return True
-
-    last_word = heard[-1]
-    if last_word in _BARGE_STOP_WORDS and len(heard) >= 2 and spoken:
-        if last_word not in spoken and heard[-2] not in _STOP_NEGATIONS:
-            if _contains_token_seq(spoken, heard[:-1]):
-                return True
-    return False
+    return _match_tail_stop(heard, spoken, allow_echo_tail=was_speaking)
 
 _YES_RE = re.compile(r"^(?:yes|yeah|yep|yup|allow|approve|ok|okay|sure|confirm|go\s+ahead|do\s+it)$", re.IGNORECASE)
 _ALWAYS_RE = re.compile(r"^(?:always(?:\s+allow)?|allow\s+always|yes,?\s+always|allow\s+for\s+this\s+session)$", re.IGNORECASE)

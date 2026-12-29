@@ -48,6 +48,7 @@ from .concierge import (
     is_tts_echo,
     match_barge_stop,
     match_disambiguation_choice,
+    match_explicit_agent_stop,
     match_fast_stop,
     match_sleep_phrase,
     match_wake_prefix,
@@ -68,7 +69,9 @@ AUDIO_QUEUE_MAX = 16  # ~0.5-1.0 s of buffered mic chunks; drop oldest when over
 VAD_START_PROB = 0.55
 VAD_END_PROB = 0.35
 VAD_END_SILENCE_MS = 650
+STOP_END_SILENCE_MS = 260
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
+POST_PLAYBACK_GRACE_S = 1.2  # Extra stop/barge grace for Wi-Fi/relay/Bluetooth output tail
 MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
 CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
@@ -214,7 +217,14 @@ async def _iter_thread_gen(
     done_ev = asyncio.Event()
 
     def _put(item: tuple[str, Any]) -> None:
-        fut = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+        if stop_worker.is_set() or loop.is_closed():
+            return
+        coro = queue.put(item)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            coro.close()
+            return
         while not stop_worker.is_set():
             try:
                 fut.result(timeout=0.05)
@@ -326,7 +336,10 @@ class _SessionRuntime:
         # Monotonic timestamp through which the client's AudioWorklet still has sent PCM queued,
         # since local TTS synthesizes much faster than real time.
         self._playback_until = 0.0
+        self._recent_speech_until = 0.0
         self._barged_speech = False
+        self._interrupted_agent_in_utterance = False
+        self._partial_is_fast_stop = False
         self._sleep_after_reply = False
         self._pending_agent_turn = False
         self._pending_turn_idle_since: float | None = None
@@ -418,6 +431,7 @@ class _SessionRuntime:
         self._check_in_asked = False
         self._in_check_in = False
         self._check_in_deadline = None
+        self._recent_speech_until = 0.0
         self._pending_offer = None
         self._pending_disambiguation = []
         self._pending_disambiguation_prompt = ""
@@ -471,23 +485,29 @@ class _SessionRuntime:
         notify_client: bool = True,
         mark_barge: bool = False,
         force_interrupt_audio: bool = False,
+        wait: bool = True,
     ) -> None:
-        was_active = self._is_audio_active()
+        was_active = self._is_audio_active() or time.monotonic() < self._recent_speech_until
         if mark_barge and was_active:
             self._barged_speech = True
         self._gen_seq += 1
         self._cancel_gen.set()
-        if self._gen_task and not self._gen_task.done():
-            self._gen_task.cancel()
-            try:
-                await self._gen_task
-            except asyncio.CancelledError:
-                pass
-        self._gen_task = None
         self._speaking = False
         self._playback_until = 0.0
+        self._recent_speech_until = 0.0
+        task = self._gen_task
+        self._gen_task = None
+        if task and not task.done():
+            task.cancel()
+        # Notify the browser before waiting on worker thread wind-down so speaker playback cuts
+        # immediately (<10 ms) rather than waiting on an in-flight TTS/LLM engine step.
         if notify_client and (was_active or force_interrupt_audio):
             await self.send({"t": "interrupt_audio"})
+        if wait and task and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def handle_interrupt_cmd(self) -> None:
         await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
@@ -811,6 +831,8 @@ class _SessionRuntime:
                 self._standby_partial_norm = ""
                 self._standby_stable_steps = 0
                 self._wake_triggered_in_utterance = False
+                self._interrupted_agent_in_utterance = False
+                self._partial_is_fast_stop = False
                 self._discard_stt()
                 self._stt = await asyncio.to_thread(self.engines.new_stt)
                 pre = self._pre_roll.take()
@@ -857,6 +879,7 @@ class _SessionRuntime:
                     self._wake_triggered_in_utterance = True
                     self._partial_heard = partial
                     after = partial[wake.end_char :].lstrip(" ,.:;!?-—–").strip()
+                    self._partial_is_fast_stop = bool(after) and match_fast_stop(after, was_speaking=False)
                     await self._enter_engaged(phase="hearing", heard=after)
             elif partial and partial != self._partial_heard:
                 self._partial_heard = partial
@@ -864,23 +887,66 @@ class _SessionRuntime:
                 wake_hit = strip_wake_prefix(partial, self._wake_phrases)
                 if wake_hit is not None:
                     display = wake_hit[1]
-                if self._is_audio_active():
+                audio_or_grace = self._is_audio_active() or now < self._recent_speech_until
+                if audio_or_grace:
                     wake_barge = (
                         wake_hit is not None
                         and not self._wake_triggered_in_utterance
                         and not is_tts_echo(wake_hit[0], self._last_spoken_words)
                     )
                     if wake_barge or match_barge_stop(display, spoken_words=self._last_spoken_words):
-                        await self.cancel_speech(notify_client=True, mark_barge=True, force_interrupt_audio=True)
+                        await self.cancel_speech(
+                            notify_client=True,
+                            mark_barge=True,
+                            force_interrupt_audio=True,
+                            wait=False,
+                        )
+                self._partial_is_fast_stop = bool(display) and match_fast_stop(
+                    display,
+                    was_speaking=audio_or_grace or self._barged_speech,
+                    spoken_words=self._last_spoken_words,
+                )
+                agent_busy_now = (
+                    self.snapshot.attached
+                    and (self.snapshot.state == "working" or self._pending_agent_turn)
+                    and self.snapshot.can_interrupt
+                    and self.snapshot.dialog is None
+                )
+                if (
+                    agent_busy_now
+                    and not self._interrupted_agent_in_utterance
+                    and match_explicit_agent_stop(display, spoken_words=self._last_spoken_words)
+                ):
+                    self._interrupted_agent_in_utterance = True
+                    self._pending_agent_turn = False
+                    self._sleep_after_reply = False
+                    self._touch_activity()
+                    await self.cancel_speech(
+                        notify_client=True,
+                        mark_barge=True,
+                        force_interrupt_audio=True,
+                        wait=False,
+                    )
+                    await self.send(self._action_wire(ConciergeAction(op="interrupt")))
                 await self._emit_state("hearing", heard=display)
 
-            if (now - self._last_speech_at) * 1000.0 >= VAD_END_SILENCE_MS:
+            silence_ms = (
+                STOP_END_SILENCE_MS
+                if self._jarvis_mode == "engaged"
+                and (self._interrupted_agent_in_utterance or self._partial_is_fast_stop)
+                else VAD_END_SILENCE_MS
+            )
+            if (now - self._last_speech_at) * 1000.0 >= silence_ms:
                 await self._finish_utterance()
 
     async def _finish_utterance(self) -> None:
         self._in_speech = False
         was_speaking = self._is_audio_active() or self._barged_speech
+        stop_echo_window = was_speaking or (time.monotonic() < self._recent_speech_until)
+        interrupted_early = self._interrupted_agent_in_utterance
         self._barged_speech = False
+        self._interrupted_agent_in_utterance = False
+        self._partial_is_fast_stop = False
         final_text = self._partial_heard
         stt = self._stt
         self._stt = None
@@ -1007,17 +1073,26 @@ class _SessionRuntime:
         # 5. Fast-path stop/cancel (voice never mutes Jarvis).
         cleaned = re.sub(r"[.!?,]+$", "", user_text.strip())
         has_dialog = self.snapshot.attached and self.snapshot.dialog is not None
-        if cleaned and match_fast_stop(cleaned, was_speaking=was_speaking, spoken_words=self._last_spoken_words):
+        if interrupted_early and (
+            not cleaned
+            or match_fast_stop(cleaned, was_speaking=stop_echo_window, spoken_words=self._last_spoken_words)
+            or match_explicit_agent_stop(cleaned, spoken_words=self._last_spoken_words)
+        ):
+            self._touch_activity()
+            self._sleep_after_reply = False
+            self._start_generation(self._speak_plain_text("Stopping the agent."))
+            return
+        if cleaned and match_fast_stop(cleaned, was_speaking=stop_echo_window, spoken_words=self._last_spoken_words):
             if not (has_dialog and self.snapshot.can_answer and _DIALOG_CANCEL_WORD_RE.match(cleaned)):
                 self._touch_activity()
                 self._sleep_after_reply = False
-                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True, wait=False)
                 if agent_busy_now and self.snapshot.can_interrupt and not has_dialog:
                     self._pending_agent_turn = False
                     await self.send(self._action_wire(ConciergeAction(op="interrupt")))
                     self._start_generation(self._speak_plain_text("Stopping the agent."))
                     return
-                if was_speaking:
+                if stop_echo_window:
                     await self._emit_state(self._idle_engaged_phase(), heard=user_text)
                     return
                 self._start_generation(self._speak_plain_text("Listening."))
@@ -1136,6 +1211,7 @@ class _SessionRuntime:
                 dur_s = (len(pcm) / 2.0) / out_rate
                 utterance_audio_s += dur_s
                 self._playback_until = min(now + MAX_PLAYBACK_HORIZON_S, max(self._playback_until, now) + dur_s)
+                self._recent_speech_until = self._playback_until + POST_PLAYBACK_GRACE_S
                 await self.send(
                     {
                         "t": "audio",
@@ -1151,6 +1227,7 @@ class _SessionRuntime:
                 now + MAX_PLAYBACK_HORIZON_S,
                 self._playback_until + min(PLAYBACK_JITTER_CUSHION_S, utterance_audio_s),
             )
+            self._recent_speech_until = self._playback_until + POST_PLAYBACK_GRACE_S
             await self.send({"t": "audio_end"})
         if not cancel.is_set() and my_seq == self._gen_seq:
             phase = end_phase if end_phase is not None else self._idle_engaged_phase()

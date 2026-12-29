@@ -7,9 +7,11 @@ lets Silero VAD barge-in interleave cleanly between LLM tokens and TTS chunks.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+import itertools
 import logging
 from pathlib import Path
+import queue
 import threading
 from typing import Any, Callable, Iterator, TypeVar
 
@@ -183,6 +185,31 @@ def _discover_tts_voices(tts: Any, default_voice: str) -> list[str]:
     return [default_voice or "eponine"]
 
 
+class _PriorityGpuExecutor:
+    """Single-thread priority executor for Apple Silicon MLX so real-time VAD and STT barge-in
+    steps always preempt queued LLM tokens and TTS audio chunks on the shared Metal thread."""
+
+    def __init__(self, name: str = "mlx-gpu") -> None:
+        self._q: queue.PriorityQueue[tuple[int, int, Callable[[], Any], Future[Any]]] = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            _prio, _seq, fn, fut = self._q.get()
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn())
+                except BaseException as exc:
+                    fut.set_exception(exc)
+
+    def submit(self, fn: Callable[[], T], *, priority: int = 1) -> Future[T]:
+        fut: Future[T] = Future()
+        self._q.put((priority, next(self._seq), fn, fut))
+        return fut
+
+
 class MlxVoiceEngines:
     """Loads and keeps warm all four Apple Silicon MLX models on one dedicated GPU thread."""
 
@@ -190,7 +217,7 @@ class MlxVoiceEngines:
         self.cfg = cfg
         self.sample_rate_in = DEFAULT_SAMPLE_RATE_IN
         self.sample_rate_out = DEFAULT_SAMPLE_RATE_OUT
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-gpu")
+        self._executor = _PriorityGpuExecutor(name="mlx-gpu")
         self.voices: list[str] = []
         self.default_voice: str = cfg.default_voice
 
@@ -199,7 +226,10 @@ class MlxVoiceEngines:
         self._run(self._load_all)
 
     def _run(self, fn: Callable[[], T]) -> T:
-        return self._executor.submit(fn).result()
+        return self._executor.submit(fn, priority=1).result()
+
+    def _run_hi(self, fn: Callable[[], T]) -> T:
+        return self._executor.submit(fn, priority=0).result()
 
     def _load_all(self) -> None:
         cfg = self.cfg
@@ -252,10 +282,10 @@ class MlxVoiceEngines:
         return {"backend": "mlx"}
 
     def new_vad(self) -> VadStream:
-        return _MlxVadStream(self._vad, self._run)
+        return _MlxVadStream(self._vad, self._run_hi)
 
     def new_stt(self) -> SttStream:
-        return _MlxSttStream(self._stt, self._run, self.cfg.stt_delay_ms)
+        return _MlxSttStream(self._stt, self._run_hi, self.cfg.stt_delay_ms)
 
     def _step_llm(self, gen: Iterator[Any]) -> tuple[bool, str]:
         try:

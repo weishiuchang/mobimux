@@ -2026,17 +2026,31 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     switch or spawn sessions.
   - Because local TTS synthesizes much faster than real time, `server.py` tracks the estimated
     client playback end time (`_playback_until`) from sent PCM sample durations plus the
-    AudioWorklet jitter cushion (`_is_audio_active()`). During active playback, Jarvis avoids
-    false room-noise/echo cutoffs by running streaming partial stop-word and wake-prefix detection
-    (`match_barge_stop` / `match_fast_stop` in `concierge.py`, with negation and `last_spoken`
-    echo guards, plus Engaged wake-prefix stripping and `_pending_agent_turn` coverage), sending
-    `interrupt_audio` immediately while `VoiceAudioTransport.onPlayingChange` keeps the on-screen
-    **Stop** button visible for the full worklet playback duration.
+    AudioWorklet jitter cushion (`_is_audio_active()`), plus a 1.2 s post-playback stop/barge
+    grace window (`POST_PLAYBACK_GRACE_S`, separate from `is_tts_echo` so dialog answers right
+    after a question are never dropped) covering network, relay, and Bluetooth output latency.
+    During active playback or that grace tail, Jarvis avoids false room-noise/echo cutoffs by
+    running streaming partial stop-word and wake-prefix detection     (`match_barge_stop` / `match_fast_stop` / `match_explicit_agent_stop` in `concierge.py`,
+    tolerating ordered AEC-fragmented echo prefixes and single-word STT onset artifacts while
+    preserving negation, compound-noun, and contiguous/gap-fragmented `last_spoken` echo guards,
+    plus Engaged wake-prefix stripping and `_pending_agent_turn` coverage). `cancel_speech` marks
+    the generation cancelled and cancels its task, then emits `interrupt_audio` immediately before
+    optionally awaiting worker teardown (passing `wait=False` on live barge-in so `_audio_worker`
+    never stalls); unambiguous multi-word agent-stop phrases (`stop working`, `stop the agent`,
+    `cancel that`) dispatch `interrupt` on partial STT immediately, and standalone stop commands
+    (cached per changed partial so unchanged PCM chunks do O(1) work) finalize at
+    `STOP_END_SILENCE_MS` (260 ms) rather than `VAD_END_SILENCE_MS` (650 ms). On Apple Silicon
+    (`mlx_engines.py`), `_PriorityGpuExecutor` schedules VAD and STT ahead of queued LLM/TTS work
+    on the single Metal thread. `VoiceAudioTransport.onPlayingChange` keeps the on-screen **Stop**
+    button visible for the full worklet playback duration (and Android half-duplex uses a 200 ms
+    post-playback mic tail).
   - In Rust (`src/voice.rs`), `run_jarvis_session` is decoupled from chat views: it directly
     tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
     `app.chat_notify`, resolves spoken session names deterministically, creates voice-started
     sessions only when `Store.settings.jarvis.start` is explicitly configured (via
-    `actions::create_on`), hot-retargets via `set_session` (wiping daemon context, waiting through
+    `actions::create_on`), emits `jarvis.prompted { sid, pane }` after `send_prompt` or `steer` so
+    an open chat view on `pane` scrolls straight to the latest messages, hot-retargets via
+    `set_session` (wiping daemon context, waiting through
     `JARVIS_NEW_PANE_GRACE` when attaching a freshly spawned pane before its agent appears) and
     `jarvis.attached`, propagates cross-device Jarvis and speaker-voice edits live via
     `set_config` (and `VoiceCtrl::UpdateVoice` on `voice_set`), and handles

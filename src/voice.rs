@@ -1701,6 +1701,12 @@ async fn run_jarvis_session(
                                                     tracing::warn!(pane = %target_pane, "compound switch prompt failed: {e:#}");
                                                     let _ = send_guarded(&out, &*is_open, json!({"t": "error", "text": e.to_string()}).to_string()).await;
                                                     prompt_err = Some(e.to_string());
+                                                } else {
+                                                    let _ = send_guarded(&out, &*is_open, json!({
+                                                        "t": "jarvis.prompted",
+                                                        "sid": sid,
+                                                        "pane": target_pane,
+                                                    }).to_string()).await;
                                                 }
                                             }
                                             let res_frame = if let Some(err) = prompt_err {
@@ -1790,9 +1796,26 @@ async fn run_jarvis_session(
                                     if !open_c() {
                                         return;
                                     }
-                                    if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
-                                        tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
-                                        let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
+                                    match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
+                                        Ok(()) => {
+                                            if matches!(op.as_str(), "send_prompt" | "steer") {
+                                                let _ = send_guarded(
+                                                    &out_c,
+                                                    &*open_c,
+                                                    json!({
+                                                        "t": "jarvis.prompted",
+                                                        "sid": sid,
+                                                        "pane": pane_c,
+                                                    })
+                                                    .to_string(),
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
+                                            let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
+                                        }
                                     }
                                 });
                             }

@@ -576,10 +576,15 @@ the old one.
     (`ok`, `ambiguous`, `not_found`, `exists`, `no_profile`), single quiet check-in with 12 s
     response window (including `"yes"`, `"no thanks"`, and ignored chatter surviving VAD's
     `hearing` state transition), `chatter_cap_secs` ceiling, full-duplex stop-word barge-in across
-    the entire client playback horizon (`match_fast_stop` / `match_barge_stop` variants,
-    speaker-echo and negation guards, room-chatter resilience during playback, Engaged wake-prefixed
-    stop interrupting both working and newly dispatched `_pending_agent_turn` turns), fast-path
-    multiple-choice dialog selection (spoken number words, ordinals, STT homophones, partial and
+    the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /
+    `match_explicit_agent_stop` variants, ordered AEC-fragmented echo prefixes, STT onset
+    artifacts like `"to stop"`, compound-noun/embedded-negation and contiguous/gap-fragmented
+    speaker-echo guards, cached partial stop-matching across unchanged PCM chunks, immediate
+    `interrupt_audio` emitted before slow TTS worker teardown, immediate partial-STT agent
+    interrupt on `"stop working"`, 260 ms fast-finalize on standalone stop commands, room-chatter
+    resilience during playback, Engaged wake-prefixed stop interrupting both working and newly
+    dispatched `_pending_agent_turn` turns, and MLX `_PriorityGpuExecutor` VAD/STT priority over
+    queued LLM/TTS work), fast-path multiple-choice dialog selection (spoken number words, ordinals, STT homophones, partial and
     parenthetical labels, free-text answers, multi-select checkbox combinations, form navigation,
     and no false LLM confirmation on rejected dialog actions), `ActionStreamParser` split-token,
     omitted-`ACTION:` fallback, and truncated `SAY:` prefix safety,
@@ -623,10 +628,11 @@ the old one.
       anywhere on screen without opening the sheet; navigating to other chats/pages keeps the orb
       visible and attached to the original session without changing attachment.
     - Tapping the chat header **Jarvis** button on a different chat while Jarvis is already active
-      opens the hoverover sheet with a strong warning confirmation button (**Switch to
-      \<name\>?**, replacing the status banner) without switching until tapped; minimizing cancels
-      without switching, and tapping the button switches to that session while restoring the status
-      banner.
+      opens the hoverover sheet with a strong warning confirmation button (**Switch to \<name\>?**
+      replacing the status banner) without switching until tapped; minimizing cancels without
+      switching, and tapping the button switches to that session while restoring the status banner.
+    - When Jarvis sends a prompt to the currently open chat session while scrolled up, the chat
+      scrolls straight to the latest messages (`jarvis.prompted`).
     - Tapping the orb with a real touch tap (CDP `Input.dispatchTouchEvent` `touchStart` +
       `touchEnd`) expands the hoverover sheet and keeps it open (no ghost-click dismissal on the
       backdrop), and tapping the top-left **Minimize** button, backdrop, or pressing Escape
