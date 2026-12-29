@@ -714,11 +714,11 @@ every page sees it.
   falls back to that url. `notificationclick` focuses an open window and posts it `{t: "open",
   url}`, or opens one. Opening a chat closes its notifications.
 - **Badge**: `syncBadge` (in `sw.ts`, and the page's in `notifications.ts`) sets the app badge
-  (`navigator.setAppBadge`, `clearAppBadge` at 0) to `registration.getNotifications().length`,
-  where the API exists (not Chrome on Android). The worker runs it after showing a notification,
-  on `notificationclick` (after closing it) and `notificationclose`; the page after closing a
-  chat's notifications (closing from script fires no `notificationclose`), at start, and on
-  becoming visible.
+  (`navigator.setAppBadge`, `clearAppBadge` at 0) to the count of open notifications excluding
+  `mobimux-jarvis-release`, where the API exists (not Chrome on Android). The worker runs it after
+  showing a notification, on `notificationclick` (after closing it) and `notificationclose`; the
+  page after closing a chat's notifications (closing from script fires no `notificationclose`), at
+  start, and on becoming visible.
 - **Page** (`notifications.ts`): `PushManager.subscribe({userVisibleOnly, applicationServerKey})`
   after `Notification.requestPermission()`, then `push_subscribe`; settings asks `push_get` for this
   browser's endpoint to show its switches. The home page's bell (`notifyBell`) asks the same, and
@@ -2096,9 +2096,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `In::Chat` / `In::Term` / `In::Unview` view switches and interrupting Jarvis speech on
     `In::VoiceRead`).
   - Per-device preferences (`mobimux.jarvis.wakeSound`, `mobimux.jarvis.sleepSound`,
-    `mobimux.voice.route`, `mobimux.voice.outputDevice`, `mobimux.voiceRate`, and IndexedDB custom
-    wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser storage; server-wide settings live in
-    `Store.settings.jarvis` with label rename/delete propagation on `start.labels`. While Jarvis is
+    `mobimux.jarvis.releaseNotify`, `mobimux.voice.route`, `mobimux.voice.outputDevice`,
+    `mobimux.voiceRate`, and IndexedDB custom wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser
+    storage; server-wide settings live in `Store.settings.jarvis` with label rename/delete
+    propagation on `start.labels`. While Jarvis is
     actively listening (`Standby` or `Engaged`), `ScreenWakeLock` (`wakelock.ts`) requests
     `navigator.wakeLock.request("screen")` inside the start tap gesture and keeps it alive by
     re-acquiring on unexpected OS/browser `release` events (bounded backoff, reset after 10 s of
@@ -2108,7 +2109,17 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     (`/jarvis-focus.wav`, 3,244 B under existing `default-src 'self'` CSP, above Chromium's
     `-70 dBFS` audibility threshold) so Android Chrome claims `AUDIOFOCUS_GAIN` and pauses
     background music while Jarvis listens. Locking, hiding the tab, muting, or ending Jarvis
-    releases both the wake lock and audio focus immediately. Hiding the tab records the active
+    releases both the wake lock and audio focus immediately. When the per-device opt-in
+    `mobimux.jarvis.releaseNotify` (stored via `jarvisstate.ts` so `audiofocus.ts` stays in the
+    lazy Jarvis chunk) is enabled and notification permission is granted, explicitly tapping
+    **Mute** or **End** while `audioFocus.active` is true calls `notifyJarvisAudioReleased`
+    (`audiofocus.ts`), posting a silent ServiceWorker notification (awaiting `serviceWorker.ready`
+    if a registration is still installing) tagged `mobimux-jarvis-release` (`Jarvis audio
+    released` / `Jarvis muted` or `Jarvis ended`) with best-effort 2 s auto-dismiss while the page
+    stays open (plus immediate cancellation on Unmute/Resume, stale-cleanup on page start and
+    service-worker activation, badge exclusion in both `sw.ts` and `notifications.ts`, and
+    close-only tap handling) so Android automation (Samsung Modes and Routines, Tasker,
+    MacroDroid) can trigger media resume. Hiding the tab records the active
     listening mode (`jarvisHidePauseTarget`) in **Paused** state and automatically resumes into
     that previous mode (`Standby` or `Engaged`) when returning while unlocked (deferring cleanly
     across a mobile WebSocket reconnect if still offline, and never auto-resuming after explicit
@@ -2527,7 +2538,8 @@ web/                 frontend (Vite)
                      jarvissettings.ts (unified Settings → Jarvis sheet and session-create handoff),
                      jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
                      wakelock.ts (Screen Wake Lock lifecycle and OS-drop recovery, with wakelock.test.ts),
-                     audiofocus.ts (same-origin sub-audible AudioFocus holder, with audiofocus.test.ts),
+                     audiofocus.ts (same-origin sub-audible AudioFocus holder and optional silent
+                     audio-release notification for device automation, with audiofocus.test.ts),
                      asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,

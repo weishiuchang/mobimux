@@ -638,7 +638,11 @@ the old one.
     OS `release` events, stable-hold budget reset, focus/gesture recovery after rejection,
     in-flight sentinel release on early `release()`, and zero leftover timers or listeners;
     `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping configuration, release/reset,
-    pending-`play()` race cancellation, autoplay rejection safety, and headless no-op behavior.
+    pending-`play()` race cancellation, autoplay rejection safety, headless no-op behavior, and
+    the opt-in `notifyJarvisAudioReleased` / `cancelJarvisReleaseNotification` lifecycle
+    (per-device storage, permission/enable gating, tagged silent ServiceWorker notification +
+    auto-dismiss, installing-SW `ready` await, in-flight resume cancellation, stale async cleanup
+    never closing a newer notification, disabled-state zero-IPC cancel, and non-SW fallback).
   - Manual Playwright & hardware check: verify in phone portrait (390 × 844) and tablet landscape
     (1280 × 800) across dark, light, LCARS, and 8-bit themes:
     - Chat header shows the **Jarvis** mic button (hidden when `--voice-url` is absent) in place of
@@ -667,8 +671,10 @@ the old one.
     - Settings → **Jarvis** unifies health indicator (local healthy/offline, hosted healthy/offline,
       omitted when unconfigured), shared global **Voice** selector + **Test voice**, wake/sleep
       phrases, quiet check-in, chatter cap, start profile, wake chime + custom clip, standby tone,
-      Android audio route, and browser **Read aloud** Speed + Test voice (still shown when
-      `--voice-url` is omitted).
+      opt-in audio-release automation notification toggle (permission prompt + silent notification
+      on explicit Mute/End, cleared after 2 s or immediately on Unmute, never fired on hide/lock
+      or End while already muted/paused), Android audio route, and browser **Read aloud** Speed +
+      Test voice (still shown when `--voice-url` is omitted).
     - Per-reply **Read aloud** local TTS streaming under strict CSP via `/voice-worklet.js`,
       interruption of active Jarvis speech, and immediate mic/wake-lock teardown on lock/hide/Mute.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the

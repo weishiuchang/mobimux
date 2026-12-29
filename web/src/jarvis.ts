@@ -1,7 +1,11 @@
 // Floating Jarvis overlay: draggable double-heart-beating mic orb + user-driven hoverover sheet.
 // Mounted once on document.body so Jarvis stays live and attached across all routes.
 
-import { AudioFocusHolder } from "./audiofocus";
+import {
+  AudioFocusHolder,
+  cancelJarvisReleaseNotification,
+  notifyJarvisAudioReleased,
+} from "./audiofocus";
 import { conn } from "./conn";
 import { dialogView, openDialog } from "./dialog";
 import { h, toast } from "./dom";
@@ -849,6 +853,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     lastError = "";
     stopActiveReadAloud();
     audioFocus.acquire();
+    cancelJarvisReleaseNotification();
     // Request Screen Wake Lock synchronously within the tap gesture so Android/mobile browsers
     // do not reject after the async getUserMedia/AudioWorklet startup completes.
     acquireWakeLock();
@@ -965,6 +970,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   }
 
   function endJarvis() {
+    const wasHoldingAudio = audioFocus.active;
     if (dragRaf !== null) {
       window.cancelAnimationFrame(dragRaf);
       dragRaf = null;
@@ -978,6 +984,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     resumeAfterReconnect = false;
     starting = false;
     stopAudioAndBackend(true);
+    if (wasHoldingAudio) void notifyJarvisAudioReleased("ended");
     active = false;
     expanded = false;
     mode = "paused";
@@ -1010,8 +1017,11 @@ export function createJarvisOverlay(): JarvisOverlayController {
     resumeAfterReconnect = false;
     const action = nextJarvisModeOnMuteToggle(mode);
     if (action === "mute") {
+      const wasHoldingAudio = audioFocus.active;
       teardownTo("muted", true);
+      if (wasHoldingAudio) void notifyJarvisAudioReleased("muted");
     } else {
+      cancelJarvisReleaseNotification();
       void startListening(false);
     }
   }

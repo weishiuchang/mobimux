@@ -5,6 +5,7 @@
 import { conn } from "./conn";
 import { h, toast } from "./dom";
 import { bellIcon, bellOffIcon } from "./icons";
+import { JARVIS_RELEASE_NOTIFY_TAG, jarvisReleaseNotifyEnabled } from "./jarvisstate";
 import { autoEnableAction, DEFAULT_PREFS, type AutoNotifyState } from "./notifydefaults";
 import type { PushPrefs } from "./types";
 
@@ -453,6 +454,16 @@ export function clearNotifications(pane: string) {
     .catch(() => {});
 }
 
+/** Closes any leftover Jarvis audio-release notification if the page closed before its timer ran. */
+export function clearStaleJarvisReleaseNotifications() {
+  if (!jarvisReleaseNotifyEnabled() || !("serviceWorker" in navigator)) return;
+  navigator.serviceWorker
+    .getRegistration()
+    .then((reg) => reg?.getNotifications?.({ tag: JARVIS_RELEASE_NOTIFY_TAG }))
+    .then((list) => list?.forEach((n) => n.close()))
+    .catch(() => {});
+}
+
 /** Puts the number of mobimux notifications on screen on the installed app's icon, where the
  * system shows such numbers (not Android, whose launcher shows a dot of its own). The service
  * worker does the same as they come and go; the page does it for those it closes, and when it
@@ -460,7 +471,9 @@ export function clearNotifications(pane: string) {
 export async function syncBadge() {
   if (!("setAppBadge" in navigator) || !("serviceWorker" in navigator)) return;
   try {
-    const n = (await (await navigator.serviceWorker.ready).getNotifications()).length;
+    const n = (await (await navigator.serviceWorker.ready).getNotifications()).filter(
+      (item) => item.tag !== JARVIS_RELEASE_NOTIFY_TAG,
+    ).length;
     await (n ? navigator.setAppBadge(n) : navigator.clearAppBadge());
   } catch {
     // A badge is a nicety: one that cannot be set is left as it was.

@@ -25,7 +25,7 @@ import { h, toast } from "./dom";
 import "./install";
 import { labelEditView, labelsView } from "./labelpage";
 import "./passkey";
-import { syncBadge, watchDefaultNotifications } from "./notifications";
+import { clearStaleJarvisReleaseNotifications, syncBadge, watchDefaultNotifications } from "./notifications";
 import { nameHere, takeHandoff } from "./servers";
 import { settingsView } from "./settings";
 import { shareView } from "./share";
@@ -177,6 +177,7 @@ conn.start();
 watchForUpdate();
 // The app icon's badge counts the notifications on screen: those the system cleared while
 // mobimux was away come off it when it is back in view.
+clearStaleJarvisReleaseNotifications();
 void syncBadge();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") void syncBadge();

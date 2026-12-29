@@ -17,7 +17,11 @@ import {
   type WakeSoundPreset,
 } from "./jarvischime";
 import { notifyJarvisAudioRouteChanged } from "./jarvisoverlay";
-import { activeJarvisSettings } from "./jarvisstate";
+import {
+  activeJarvisSettings,
+  jarvisReleaseNotifyEnabled,
+  setJarvisReleaseNotifyEnabled,
+} from "./jarvisstate";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
 import { openSheet } from "./sheet";
@@ -37,6 +41,9 @@ import { activeServiceVoice, formatVoiceName, voiceStatus } from "./voicestatus"
 // One-shot hook so starting a new session from Jarvis's "+ Start new…" sheet attaches it in
 // Jarvis mode instead of letting main.ts perform a plain navigation without attaching.
 let pendingCreateAttach: ((pane: string) => void) | null = null;
+// Shared generation across settings sheet instances so a deferred Notification.requestPermission()
+// from a closed or superseded sheet can never commit stale state.
+let releaseNotifyPromptGen = 0;
 
 export function armJarvisCreate(onCreated: (pane: string) => void): () => void {
   pendingCreateAttach = onCreated;
@@ -343,6 +350,41 @@ export function openJarvisSettings(onClosed?: () => void) {
     if (sleepToneBox.checked) playStandbyTone(null, true);
   });
 
+  let sheetOpen = true;
+  const releaseNotifyBox = h("input", {
+    type: "checkbox",
+    checked: jarvisReleaseNotifyEnabled(),
+  }) as HTMLInputElement;
+  releaseNotifyBox.addEventListener("change", async () => {
+    const myGen = ++releaseNotifyPromptGen;
+    if (!releaseNotifyBox.checked) {
+      setJarvisReleaseNotifyEnabled(false);
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      releaseNotifyBox.checked = false;
+      setJarvisReleaseNotifyEnabled(false);
+      toast("Notifications are not available in this browser", "error");
+      return;
+    }
+    let perm: NotificationPermission = Notification.permission;
+    if (perm === "default") {
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = "denied";
+      }
+      if (!sheetOpen || myGen !== releaseNotifyPromptGen || !releaseNotifyBox.checked) return;
+    }
+    if (perm !== "granted") {
+      releaseNotifyBox.checked = false;
+      setJarvisReleaseNotifyEnabled(false);
+      toast("Allow browser notifications to enable audio-release automation", "error");
+      return;
+    }
+    setJarvisReleaseNotifyEnabled(true);
+  });
+
   let routeField: HTMLElement | null = null;
   if (isAndroidDevice()) {
     const routeSel = h(
@@ -553,6 +595,12 @@ export function openJarvisSettings(onClosed?: () => void) {
     h("div", { class: "jv-inline-row" }, soundSelect, testChimeBtn),
     customBox,
     h("label", { class: "check-row" }, sleepToneBox, h("span", null, "Play subtle tones when Jarvis hears a prompt or returns to Standby")),
+    h("label", { class: "check-row" }, releaseNotifyBox, h("span", null, "Notify when Jarvis releases audio (for device automation)")),
+    h(
+      "p",
+      { class: "hint" },
+      'Posts a silent, auto-clearing notification ("Jarvis audio released" · "Jarvis muted" or "Jarvis ended") when you tap Mute or End, so Samsung Modes and Routines or Android automation apps can resume music.',
+    ),
     routeField,
     h("h3", null, "Voice-created sessions"),
     h(
@@ -576,6 +624,8 @@ export function openJarvisSettings(onClosed?: () => void) {
 
   const close = openSheet(form);
   void close.done.then(() => {
+    sheetOpen = false;
+    releaseNotifyPromptGen++;
     testingService = false;
     offMsg();
     offTestStatus();

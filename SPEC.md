@@ -1411,7 +1411,13 @@ An aside asks about one reply without steering the main conversation.
     screen is being kept awake or if the browser or battery saver blocked it—and claims media
     audio focus so background music pauses while Jarvis listens. Hiding the tab, locking mobimux,
     muting, or ending Jarvis tears down the microphone, audio focus, and Screen Wake Lock
-    immediately. Switching away from mobimux (hiding the tab) keeps Jarvis attached and the orb in
+    immediately.     An opt-in per-device setting in **Settings → Jarvis** can also post a silent local
+    notification (**Jarvis audio released**, with body **Jarvis muted** or **Jarvis ended**)
+    whenever you explicitly tap **Mute** or **End** while Jarvis was holding audio, clearing it
+    after a couple of seconds while the page stays open (or on next load / service-worker
+    activation, and immediately if you unmute), so on-device automation such as Samsung Modes and
+    Routines or Android automation apps can resume background music automatically (it never fires
+    on tab hide, lock, or ending while already muted/paused). Switching away from mobimux (hiding the tab) keeps Jarvis attached and the orb in
     place in a **Paused** state and automatically resumes into the previous listening mode
     (**Standby** or **Engaged**) when you return while unlocked (never auto-resuming if you
     explicitly tapped **Mute** or after a passkey lock, and falling back to **Paused** if the

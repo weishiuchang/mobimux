@@ -5,6 +5,35 @@ import { activeServiceVoice, formatVoiceName, voiceStatus } from "./voicestatus.
 
 export type JarvisViewMode = "paused" | "muted" | "standby" | "engaged";
 
+export type JarvisAudioReleaseReason = "muted" | "ended";
+
+const RELEASE_NOTIFY_KEY = "mobimux.jarvis.releaseNotify";
+export const JARVIS_RELEASE_NOTIFY_TAG = "mobimux-jarvis-release";
+export const JARVIS_RELEASE_NOTIFY_TITLE = "Jarvis audio released";
+export const JARVIS_RELEASE_NOTIFY_DISMISS_MS = 2000;
+
+export function jarvisReleaseNotifyBody(reason: JarvisAudioReleaseReason): string {
+  return reason === "muted" ? "Jarvis muted" : "Jarvis ended";
+}
+
+export function jarvisReleaseNotifyEnabled(): boolean {
+  try {
+    return localStorage.getItem(RELEASE_NOTIFY_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setJarvisReleaseNotifyEnabled(enabled: boolean): boolean {
+  try {
+    if (enabled) localStorage.setItem(RELEASE_NOTIFY_KEY, "1");
+    else localStorage.removeItem(RELEASE_NOTIFY_KEY);
+  } catch {
+    // Storage unavailable (private browsing); keep current session non-throwing.
+  }
+  return enabled;
+}
+
 export interface OrbPos {
   x: number;
   y: number;
@@ -151,7 +180,7 @@ export function jarvisSettingsSearchItems(
       ? [
           {
             label: "Jarvis",
-            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled`,
+            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled notify audio released routine automation music resume`,
           },
         ]
       : []),

@@ -12,12 +12,14 @@ declare const self: ServiceWorkerGlobalScope;
 const CACHE = "mobimux-shell-v5";
 /** Where what was shared waits for the share page (share.ts says the same). */
 const SHARE_CACHE = "mobimux-share";
+const JARVIS_RELEASE_TAG = "mobimux-jarvis-release";
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => {
   e.waitUntil(
     caches.keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k))))
+      .then(() => self.registration.getNotifications({ tag: JARVIS_RELEASE_TAG }).then((list) => list.forEach((n) => n.close())).catch(() => {}))
       .then(() => self.clients.claim()),
   );
 });
@@ -168,7 +170,7 @@ async function showMessage(m: Pushed) {
 async function syncBadge() {
   if (!("setAppBadge" in self.navigator)) return;
   try {
-    const n = (await self.registration.getNotifications()).length;
+    const n = (await self.registration.getNotifications()).filter((item) => item.tag !== JARVIS_RELEASE_TAG).length;
     await (n ? self.navigator.setAppBadge(n) : self.navigator.clearAppBadge());
   } catch {
     // A badge is a nicety: one that cannot be set is left as it was.
@@ -234,6 +236,7 @@ async function avatar(name: string): Promise<string | null> {
 // opens so it can be seen to.
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
+  if (e.notification.tag === JARVIS_RELEASE_TAG) return;
   const data = (e.notification.data || {}) as { url?: string; pane?: string; sig?: string };
   const url = new URL(data.url || "/", self.location.origin).href;
   const n = e.action.startsWith("answer:") ? Number(e.action.slice(7)) : NaN;
