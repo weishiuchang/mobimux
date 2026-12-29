@@ -106,8 +106,7 @@
   .button.primary,
   .sheet .wide.primary,
   .welcome-other,
-  .dialog-send,
-  .hands-talk
+  .dialog-send
 ) {
   border-radius: 999px;
 }
@@ -118,7 +117,6 @@
   .sheet .wide.primary,
   .welcome-other,
   .dialog-send,
-  .hands-talk,
   .drawer-section,
   .state
 ) {
@@ -133,7 +131,6 @@
   .sheet .wide.primary,
   .welcome-other,
   .dialog-send,
-  .hands-talk,
   .update-banner,
   .fab,
   .composer .send,
@@ -176,21 +173,23 @@
 }
 :root[data-theme="lcars"] .composer textarea:focus { border-color: var(--lcars-orange); outline: none; }
 
-/* Jarvis counter display in LCARS: orange engaged rail, uppercase pills. */
-:root[data-theme="lcars"] .jv-shell[data-jarvis-mode="engaged"] {
+/* Floating Jarvis orb and hoverover sheet in LCARS: orange engaged rail, uppercase banner. */
+:root[data-theme="lcars"] .jv-orb[data-jarvis-mode="engaged"] {
+  background: var(--lcars-orange);
+  border-color: var(--lcars-orange);
+  color: var(--on-accent);
+}
+:root[data-theme="lcars"] .jv-sheet[data-jarvis-mode="engaged"] {
   border-color: var(--lcars-orange);
 }
 :root[data-theme="lcars"] .jv-banner {
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
-:root[data-theme="lcars"] .jv-reading-card {
-  border-left: 4px solid var(--lcars-orange);
-}
 :root[data-theme="lcars"] .jv-local-card {
   border-left: 4px solid var(--lcars-blue);
 }
-:root[data-theme="lcars"] :is(.jv-hero-start, .jv-ctrl-mode.is-engaged) {
+:root[data-theme="lcars"] :is(.jv-ctrl-mute.is-resume, .jv-ctrl-mode.is-engaged) {
   color: var(--on-accent);
 }
 :root[data-theme="lcars"] .jv-ctrl-mute.is-muted {

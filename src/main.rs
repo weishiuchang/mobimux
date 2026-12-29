@@ -96,8 +96,8 @@ struct Args {
     /// Do not listen on a port of mobimux's own: phones reach it only through --relay.
     #[arg(long, requires = "relay")]
     no_listen: bool,
-    /// Optional loopback URL of a local voice concierge daemon (e.g. `http://127.0.0.1:7878`).
-    /// When omitted, hands-free uses browser speech with zero local voice overhead.
+    /// Optional loopback URL of a local Jarvis voice daemon (e.g. `http://127.0.0.1:7878`).
+    /// When omitted, Jarvis mode is hidden and Read aloud uses browser speech.
     #[arg(long, value_name = "URL")]
     voice_url: Option<String>,
     /// Optional path to a file holding the bearer token for `--voice-url` (also read from

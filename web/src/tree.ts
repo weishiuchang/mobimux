@@ -7,8 +7,7 @@
 import { conn } from "./conn";
 import { dialogView, openDialog } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, micIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
-import { launchJarvisForPane } from "./jarvissettings";
+import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { modelLabel } from "./modelsearch";
 import { modelSelect } from "./modelselect";
@@ -261,7 +260,7 @@ const startIn = (agent: string, dir: string) => start({ agent, dir, session: "",
 export interface StartSessionOptions {
   /** Hide the plain shell option and shell templates (for views that attach to agent sessions). */
   agentOnly?: boolean;
-  /** Runs right before sending `create` (from the form or a template), e.g. to route the created pane back to Jarvis mode. */
+  /** Runs right before sending `create` (from the form or a template), e.g. to attach the created pane to the Jarvis overlay. */
   onStart?: () => void;
 }
 
@@ -1704,9 +1703,6 @@ export function treeView(root: HTMLElement): () => void {
       ...(caps?.archive !== false
         ? [{ label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) }]
         : []),
-      ...(latest?.voice && pane.agent && !session.reviewer && !session.aside && !session.archived
-        ? [{ label: "Jarvis mode", run: () => launchJarvisForPane(pane.key) }]
-        : []),
       ...(caps?.rename !== false
         ? [{ label: "Rename session", run: () => renameSession(pane.key, session.name) }]
         : []),
@@ -1815,9 +1811,6 @@ export function treeView(root: HTMLElement): () => void {
     const rightActions = session.reviewer
       ? []
       : [
-          ...(latest?.voice && pane.agent && !session.aside && !session.archived
-            ? [{ label: "Jarvis", icon: micIcon(), kind: "jarvis", run: () => launchJarvisForPane(pane.key) }]
-            : []),
           ...(caps?.rename !== false
             ? [
                 nestedShell

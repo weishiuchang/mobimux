@@ -14,7 +14,7 @@ import {
   updateSessionFollowups,
 } from "./sessionstate";
 import { confirmSheet, openSheet } from "./sheet";
-import { archiveIcon, clearIcon, fileIcon, laptopIcon, pencilIcon, powerIcon, reloadIcon, searchIcon, shareIcon } from "./icons";
+import { archiveIcon, clearIcon, fileIcon, laptopIcon, pencilIcon, powerIcon, reloadIcon, searchIcon, shareIcon, terminalIcon } from "./icons";
 import { continueOnComputer, currentTree, renameSession, sessionOf } from "./tree";
 import { endsWholeSession, sessionPanes } from "./sessionpanes";
 import { openIdle } from "./idle";
@@ -42,7 +42,7 @@ interface SessionChat {
   openFind(): void;
   /** Asks for a file from the agent's folder, and opens it. */
   viewFile(): void;
-  /** Text size and hands-free, always shown on the session page. */
+  /** Text size control, always shown on the session page. */
   quickControls(): Node[];
   /** The session's switches in the What to show popup. */
   viewControls(): Node[];
@@ -232,6 +232,11 @@ export function sessionPage(chat: SessionChat) {
       h("button", { class: `menu-item with-icon${cls ? ` ${cls}` : ""}`, disabled, onclick: run }, icon, label);
     const items = [
       item(searchIcon(), "Find in the conversation", () => (close(), chat.openFind())),
+      !chat.outside && m?.caps?.terminal !== false
+        ? item(terminalIcon(), "Terminal", () => {
+            location.hash = `#/term/${encodeURIComponent(chat.pane)}`;
+          })
+        : null,
       !chat.outside && m?.caps?.files !== false ? item(fileIcon(), "View file…", () => chat.viewFile()) : null,
       m?.source === "transcript" ? item(shareIcon(), "Share the conversation", () => chat.shareConversation()) : null,
       !chat.readOnly && m && m.caps?.rename !== false ? item(pencilIcon(), "Rename", () => renameSession(chat.pane, m.session)) : null,

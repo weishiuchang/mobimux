@@ -1,13 +1,13 @@
-//! Optional loopback bridge to a local voice concierge daemon (`--voice-url`).
+//! Optional loopback bridge to a local Jarvis voice daemon (`--voice-url`).
 //!
 //! When `--voice-url` is not configured, this module does nothing: no background poller runs,
-//! `Tree.voice` is omitted, and hands-free uses browser speech as before.
+//! `Tree.voice` is omitted, and Read aloud uses browser speech.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -62,7 +62,7 @@ const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum concurrent concierge action tasks per session.
 const MAX_CONCURRENT_ACTIONS: usize = 4;
 /// Maximum characters kept for concierge reply narration/context.
-pub const MAX_VOICE_REPLY_CHARS: usize = 3000;
+const MAX_VOICE_REPLY_CHARS: usize = 3000;
 
 /// Reserves channel capacity before checking `is_open`, preventing a locked connection from
 /// emitting a frame that waited on outbox backpressure before the lock took effect.
@@ -78,36 +78,29 @@ async fn send_guarded<F: Fn() -> bool + ?Sized>(out: &Out, is_open: &F, msg: Str
 }
 
 /// Truncates `s` on a UTF-8 character boundary to at most `MAX_VOICE_REPLY_CHARS` characters.
-pub fn truncate_reply(s: &str) -> String {
+fn truncate_reply(s: &str) -> String {
     if s.chars().count() <= MAX_VOICE_REPLY_CHARS {
         return s.to_string();
     }
     s.chars().take(MAX_VOICE_REPLY_CHARS).collect()
 }
 
-/// Shared handle letting `views::chat` push live agent events into an active voice session.
-pub type VoiceTap = Arc<Mutex<Option<mpsc::Sender<AgentEvent>>>>;
-
 /// Whether a configured voice service runs local models or a hosted provider.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceKind {
-    #[default]
     Local,
     Hosted,
 }
 
 /// Public voice capability status published in `Tree.voice` only when a voice service is
 /// configured.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TreeVoice {
-    #[serde(default)]
     pub kind: VoiceKind,
     pub ready: bool,
     pub voices: Vec<String>,
     pub default_voice: String,
-    pub sample_rate_in: u32,
-    pub sample_rate_out: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,17 +113,10 @@ struct DaemonHealth {
     voices: Vec<String>,
     #[serde(default = "default_voice_name")]
     default_voice: String,
-    #[serde(default = "default_in_rate")]
-    sample_rate_in: u32,
-    #[serde(default = "default_out_rate")]
-    sample_rate_out: u32,
 }
 
 fn default_voice_name() -> String {
     "eponine".into()
-}
-fn default_in_rate() -> u32 {
-    16000
 }
 fn default_out_rate() -> u32 {
     24000
@@ -138,7 +124,6 @@ fn default_out_rate() -> u32 {
 
 #[derive(Debug, Deserialize)]
 pub struct SpeakTestAudio {
-    pub voice: String,
     pub sample_rate: u32,
     pub pcm16: String,
 }
@@ -146,28 +131,12 @@ pub struct SpeakTestAudio {
 /// Dedicated reliable browser control commands (never dropped behind mic audio).
 #[derive(Debug)]
 pub enum VoiceCtrl {
-    Replay,
     Attach(Option<String>),
     Wake,
     Standby,
     Interrupt,
     UpdateConfig(JarvisSettings),
     UpdateVoice(String),
-}
-
-/// Live agent session events tapped from `views::chat` into the active voice concierge.
-#[derive(Debug, Clone)]
-pub enum AgentEvent {
-    Meta {
-        session: String,
-        state: State,
-        dialog: Option<Dialog>,
-    },
-    Tool {
-        name: String,
-    },
-    Dialog(Dialog),
-    Reply(String),
 }
 
 /// Validated loopback base address for the companion voice daemon.
@@ -256,8 +225,6 @@ impl VoiceClient {
                 ready: false,
                 voices: Vec::new(),
                 default_voice: default_voice_name(),
-                sample_rate_in: default_in_rate(),
-                sample_rate_out: default_out_rate(),
             }),
             last_probe: tokio::sync::Mutex::new(None),
             poll_wake: tokio::sync::Notify::new(),
@@ -314,8 +281,6 @@ impl VoiceClient {
                         ready: h.ready && !h.voices.is_empty(),
                         voices: h.voices,
                         default_voice: h.default_voice,
-                        sample_rate_in: h.sample_rate_in,
-                        sample_rate_out: h.sample_rate_out,
                     },
                     Err(e) => {
                         tracing::debug!("voice /health parse error: {e}");
@@ -353,8 +318,6 @@ impl VoiceClient {
             ready: false,
             voices: Vec::new(),
             default_voice: default_voice_name(),
-            sample_rate_in: default_in_rate(),
-            sample_rate_out: default_out_rate(),
         }
     }
 
@@ -587,7 +550,6 @@ async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>> {
 pub struct ActiveVoice {
     pub audio_tx: mpsc::Sender<String>,
     pub ctrl_tx: mpsc::Sender<VoiceCtrl>,
-    pub event_tx: mpsc::Sender<AgentEvent>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -597,69 +559,25 @@ impl ActiveVoice {
     }
 }
 
-/// Starts one per-connection voice concierge bridge for `pane` (per-chat hands-free mode).
-pub fn start_session(
-    app: Arc<App>,
-    client: Arc<VoiceClient>,
-    pane: String,
-    sid: u64,
-    out: Out,
-    is_open: Arc<dyn Fn() -> bool + Send + Sync>,
-) -> ActiveVoice {
-    let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAP);
-    let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-    let (event_tx, event_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-    let pane_task = pane.clone();
-    let task = tokio::spawn(async move {
-        if let Err(e) = run_session(
-            app,
-            client,
-            &pane_task,
-            sid,
-            out.clone(),
-            is_open.clone(),
-            audio_rx,
-            ctrl_rx,
-            event_rx,
-        )
-        .await
-        {
-            tracing::warn!(pane = %pane_task, "local voice session ended: {e:#}");
-            let _ = send_guarded(
-                &out,
-                &*is_open,
-                json!({"t": "voice.error", "pane": pane_task, "sid": sid, "text": e.to_string()})
-                    .to_string(),
-            )
-            .await;
-        }
-    });
-    ActiveVoice {
-        audio_tx,
-        ctrl_tx,
-        event_tx,
-        task,
-    }
-}
-
-/// Starts one per-connection always-listening Jarvis bridge (`#/jarvis`), decoupled from
-/// any open chat view and hot-retargetable across sessions.
+/// Starts one per-connection Jarvis voice bridge, decoupled from any open chat view and
+/// hot-retargetable across sessions.
 pub fn start_jarvis_session(
     app: Arc<App>,
     client: Arc<VoiceClient>,
     initial_pane: Option<String>,
+    engaged: bool,
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> ActiveVoice {
     let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAP);
     let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
-    let (event_tx, _event_rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         if let Err(e) = run_jarvis_session(
             app,
             client,
             initial_pane,
+            engaged,
             sid,
             out.clone(),
             is_open.clone(),
@@ -672,14 +590,13 @@ pub fn start_jarvis_session(
             let _ = send_guarded(
                 &out,
                 &*is_open,
-                json!({"t": "voice.error", "pane": "", "sid": sid, "text": e.to_string()})
-                    .to_string(),
+                json!({"t": "voice.error", "sid": sid, "text": e.to_string()}).to_string(),
             )
             .await;
             let _ = send_guarded(
                 &out,
                 &*is_open,
-                json!({"t": "voice.exit", "pane": "", "sid": sid}).to_string(),
+                json!({"t": "voice.exit", "sid": sid}).to_string(),
             )
             .await;
         }
@@ -687,7 +604,6 @@ pub fn start_jarvis_session(
     ActiveVoice {
         audio_tx,
         ctrl_tx,
-        event_tx,
         task,
     }
 }
@@ -696,25 +612,13 @@ pub fn start_jarvis_session(
 #[serde(tag = "t")]
 enum DaemonMsg {
     #[serde(rename = "ready")]
-    Ready {
-        voice: String,
-        sample_rate_in: u32,
-        sample_rate_out: u32,
-    },
+    Ready,
     #[serde(rename = "audio")]
     Audio { sample_rate: u32, pcm16: String },
     #[serde(rename = "audio_end")]
     AudioEnd,
     #[serde(rename = "interrupt_audio")]
     InterruptAudio,
-    #[serde(rename = "status")]
-    Status {
-        phase: String,
-        #[serde(default)]
-        heard: Option<String>,
-        #[serde(default)]
-        spoken: Option<String>,
-    },
     #[serde(rename = "state")]
     State {
         mode: String,
@@ -727,15 +631,9 @@ enum DaemonMsg {
         awaiting_sleep: bool,
     },
     #[serde(rename = "wake")]
-    Wake {
-        #[serde(default)]
-        phrase: String,
-    },
+    Wake,
     #[serde(rename = "sleep")]
-    Sleep {
-        #[serde(default)]
-        reason: String,
-    },
+    Sleep,
     #[serde(rename = "local_reply")]
     LocalReply { text: String },
     #[serde(rename = "action")]
@@ -758,8 +656,6 @@ enum DaemonMsg {
         #[serde(default)]
         sig: String,
     },
-    #[serde(rename = "exit")]
-    Exit,
     #[serde(rename = "error")]
     Error { text: String },
 }
@@ -786,261 +682,6 @@ fn dialog_json(d: &Dialog) -> serde_json::Value {
         "nav": d.nav,
         "steps": d.steps,
     })
-}
-
-fn session_caps_flags(app: &App, pane: &str) -> (bool, bool, bool) {
-    match app.session(pane) {
-        Some(rec) => {
-            let c = rec.caps();
-            (c.prompt, c.answer, c.interrupt)
-        }
-        None => (false, false, false),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_session(
-    app: Arc<App>,
-    client: Arc<VoiceClient>,
-    pane: &str,
-    sid: u64,
-    out: Out,
-    is_open: Arc<dyn Fn() -> bool + Send + Sync>,
-    mut audio_rx: mpsc::Receiver<String>,
-    mut ctrl_rx: mpsc::Receiver<VoiceCtrl>,
-    mut event_rx: mpsc::Receiver<AgentEvent>,
-) -> Result<()> {
-    let ws = client.connect_ws().await?;
-    let (mut sink, mut stream) = ws.split();
-
-    let (session_name, state, dialog, last_reply, can_prompt, can_answer, can_interrupt) = {
-        let rec = app.session(pane);
-        let (can_prompt, can_answer, can_interrupt) = session_caps_flags(&app, pane);
-        let name = rec
-            .as_ref()
-            .map(|r| r.info.name.clone())
-            .unwrap_or_else(|| pane.to_string());
-        let agent = rec.as_ref().and_then(|r| r.agent.as_ref());
-        let state = agent.map_or(State::Idle, |a| a.state);
-        let dialog = agent.and_then(|a| a.dialog.as_ref()).map(dialog_json);
-        let reply = agent
-            .and_then(|a| {
-                a.reply
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(a.preview.as_deref())
-            })
-            .map(truncate_reply)
-            .unwrap_or_default();
-        (
-            name,
-            state,
-            dialog,
-            reply,
-            can_prompt,
-            can_answer,
-            can_interrupt,
-        )
-    };
-
-    let chosen_voice = client.resolve_voice(&app.store.settings().voice);
-
-    let start_frame = json!({
-        "t": "start",
-        "pane": pane,
-        "session_name": session_name,
-        "voice": chosen_voice,
-        "state": state,
-        "can_prompt": can_prompt,
-        "can_answer": can_answer,
-        "can_interrupt": can_interrupt,
-        "dialog": dialog,
-        "last_reply": last_reply,
-    });
-    sink.send(Message::Text(start_frame.to_string().into()))
-        .await
-        .context("failed to initialize voice session")?;
-
-    // Tracked concurrent action tasks so slow operations (e.g. interrupt waiting up to 8 s)
-    // never block audio forwarding or status/barge-in traffic, and abort cleanly on teardown.
-    let mut actions = JoinSet::new();
-
-    let res = loop {
-        if !is_open() {
-            actions.abort_all();
-            let _ = sink
-                .send(Message::Text(json!({"t": "stop"}).to_string().into()))
-                .await;
-            break Ok(());
-        }
-        tokio::select! {
-            biased;
-            // Reap finished background actions.
-            Some(_) = actions.join_next(), if !actions.is_empty() => {}
-            // Reliable control commands always take priority over audio frames.
-            ctrl = ctrl_rx.recv() => {
-                let Some(cmd) = ctrl else {
-                    let _ = sink.send(Message::Text(json!({"t": "stop"}).to_string().into())).await;
-                    break Ok(());
-                };
-                let frame = match cmd {
-                    VoiceCtrl::Replay => json!({"t": "replay"}).to_string(),
-                    VoiceCtrl::UpdateVoice(voice) => {
-                        let resolved = client.resolve_voice(&voice);
-                        json!({"t": "set_config", "voice": resolved}).to_string()
-                    }
-                    _ => continue,
-                };
-                if let Err(e) = sink.send(Message::Text(frame.into())).await {
-                    break Err(anyhow!("voice daemon closed: {e}"));
-                }
-            }
-            ev = event_rx.recv() => {
-                let Some(ev) = ev else {
-                    continue;
-                };
-                let frame = match ev {
-                    AgentEvent::Meta { session, state, dialog } => {
-                        let (can_prompt, can_answer, can_interrupt) = session_caps_flags(&app, pane);
-                        json!({
-                            "t": "event",
-                            "kind": "meta",
-                            "session_name": session,
-                            "state": state,
-                            "can_prompt": can_prompt,
-                            "can_answer": can_answer,
-                            "can_interrupt": can_interrupt,
-                            "dialog": dialog.as_ref().map(dialog_json),
-                        })
-                    }
-                    AgentEvent::Tool { name } => json!({
-                        "t": "event",
-                        "kind": "tool",
-                        "name": name,
-                    }),
-                    AgentEvent::Dialog(d) => json!({
-                        "t": "event",
-                        "kind": "dialog",
-                        "dialog": dialog_json(&d),
-                    }),
-                    AgentEvent::Reply(text) => json!({
-                        "t": "event",
-                        "kind": "reply",
-                        "text": text,
-                    }),
-                };
-                if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
-                    break Err(anyhow!("voice daemon closed: {e}"));
-                }
-            }
-            audio = audio_rx.recv() => {
-                let Some(pcm16) = audio else {
-                    let _ = sink.send(Message::Text(json!({"t": "stop"}).to_string().into())).await;
-                    break Ok(());
-                };
-                if pcm16.len() > MAX_AUDIO_B64_LEN {
-                    continue;
-                }
-                let frame = json!({"t": "audio", "pcm16": pcm16}).to_string();
-                if let Err(e) = sink.send(Message::Text(frame.into())).await {
-                    break Err(anyhow!("voice daemon closed: {e}"));
-                }
-            }
-            inbound = stream.next() => {
-                let Some(msg) = inbound else {
-                    break Err(anyhow!("voice daemon disconnected"));
-                };
-                match msg {
-                    Ok(Message::Text(txt)) => {
-                        let Ok(parsed) = serde_json::from_str::<DaemonMsg>(txt.as_str()) else {
-                            continue;
-                        };
-                        match parsed {
-                            DaemonMsg::Ready { voice, sample_rate_in, sample_rate_out } => {
-                                let _ = send_guarded(&out, &*is_open, json!({
-                                    "t": "voice.ready",
-                                    "pane": pane,
-                                    "sid": sid,
-                                    "voice": voice,
-                                    "sample_rate_in": sample_rate_in,
-                                    "sample_rate_out": sample_rate_out,
-                                }).to_string()).await;
-                            }
-                            DaemonMsg::Audio { sample_rate, pcm16 } => {
-                                // Non-blocking lossy audio delivery: never let a slow browser
-                                // outbox stall mic forwarding, barge-in, or control frames.
-                                if is_open() {
-                                    let _ = out.try_send(json!({
-                                        "t": "voice.audio",
-                                        "pane": pane,
-                                        "sid": sid,
-                                        "sample_rate": sample_rate,
-                                        "pcm16": pcm16,
-                                    }).to_string());
-                                }
-                            }
-                            DaemonMsg::AudioEnd => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.audio_end", "pane": pane, "sid": sid}).to_string()).await;
-                            }
-                            DaemonMsg::InterruptAudio => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "pane": pane, "sid": sid}).to_string()).await;
-                            }
-                            DaemonMsg::Status { phase, heard, spoken } => {
-                                let _ = send_guarded(&out, &*is_open, json!({
-                                    "t": "voice.status",
-                                    "pane": pane,
-                                    "sid": sid,
-                                    "phase": phase,
-                                    "heard": heard,
-                                    "spoken": spoken,
-                                }).to_string()).await;
-                            }
-                            DaemonMsg::Action { op, text, option, options, sig, .. } => {
-                                if actions.len() >= MAX_CONCURRENT_ACTIONS {
-                                    tracing::warn!(pane = %pane, op = %op, "dropping concierge action: too many in flight");
-                                    continue;
-                                }
-                                let app_c = app.clone();
-                                let pane_c = pane.to_string();
-                                let out_c = out.clone();
-                                let open_c = is_open.clone();
-                                actions.spawn(async move {
-                                    if !open_c() {
-                                        return;
-                                    }
-                                    if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
-                                        tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
-                                        let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
-                                    }
-                                });
-                            }
-                            DaemonMsg::State { .. } | DaemonMsg::Wake { .. } | DaemonMsg::Sleep { .. } | DaemonMsg::LocalReply { .. } => {}
-                            DaemonMsg::Exit => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.exit", "pane": pane, "sid": sid}).to_string()).await;
-                                break Ok(());
-                            }
-                            DaemonMsg::Error { text } => {
-                                break Err(anyhow!("{text}"));
-                            }
-                        }
-                    }
-                    Ok(Message::Ping(p)) => {
-                        let _ = sink.send(Message::Pong(p)).await;
-                    }
-                    Ok(Message::Close(_)) => {
-                        // Intentional exits already return on DaemonMsg::Exit above; any Close
-                        // frame here is an unexpected daemon shutdown and must trigger fallback.
-                        break Err(anyhow!("voice daemon closed connection"));
-                    }
-                    Ok(_) => {}
-                    Err(e) => break Err(anyhow!("voice stream error: {e}")),
-                }
-            }
-        }
-    };
-
-    actions.abort_all();
-    res
 }
 
 fn dialog_sig_matches(expected_sig: &str, live_sig: &str) -> bool {
@@ -1415,19 +1056,12 @@ fn latest_assistant_reply(events: &[Ev]) -> Option<String> {
     })
 }
 
-fn session_wire_list(sessions: &[Session]) -> Vec<(String, String)> {
-    sessions
-        .iter()
-        .map(|s| (s.key.clone(), s.info.name.clone()))
-        .collect()
+fn session_wire_list(sessions: &[Session]) -> Vec<String> {
+    sessions.iter().map(|s| s.info.name.clone()).collect()
 }
 
-fn sessions_json(list: &[(String, String)]) -> serde_json::Value {
-    serde_json::Value::Array(
-        list.iter()
-            .map(|(pane, name)| json!({"pane": pane, "name": name}))
-            .collect(),
-    )
+fn sessions_json(list: &[String]) -> serde_json::Value {
+    serde_json::Value::Array(list.iter().map(|name| json!(name)).collect())
 }
 
 /// Snapshot of an attached Jarvis pane built during hot retargeting.
@@ -1570,7 +1204,6 @@ enum StartSessionOutcome {
         has_prompt: bool,
     },
     Exists {
-        pane: String,
         session_name: String,
     },
     NoProfile,
@@ -1604,7 +1237,6 @@ async fn run_start_session(
         sp == norm_sp || cp == norm_cp
     }) {
         return StartSessionOutcome::Exists {
-            pane: existing.key.clone(),
             session_name: existing.info.name.clone(),
         };
     }
@@ -1639,6 +1271,7 @@ async fn run_jarvis_session(
     app: Arc<App>,
     client: Arc<VoiceClient>,
     initial_pane: Option<String>,
+    engaged: bool,
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1662,7 +1295,8 @@ async fn run_jarvis_session(
     let mut last_fallback_reply = snap.full_reply.clone().unwrap_or_default();
     let mut missing_since: Option<Instant> =
         (!snap.seen_live && snap.pane.is_some()).then(Instant::now);
-    let mut daemon_mode = "standby".to_string();
+    let initial_mode = if engaged { "engaged" } else { "standby" };
+    let mut daemon_mode = initial_mode.to_string();
     let mut attach_epoch: u64 = 0;
 
     let eligible = eligible_jarvis_sessions(&app);
@@ -1674,7 +1308,7 @@ async fn run_jarvis_session(
 
     let start_frame = json!({
         "t": "start",
-        "mode": "jarvis",
+        "initial_mode": initial_mode,
         "pane": snap.pane,
         "session_name": snap.session_name,
         "voice": chosen_voice,
@@ -1694,7 +1328,7 @@ async fn run_jarvis_session(
         .await
         .context("failed to initialize Jarvis voice session")?;
 
-    // Sync the initial attachment + pinned reply/dialog to the browser immediately.
+    // Sync the initial attachment + open dialog to the browser immediately.
     let _ = send_guarded(
         &out,
         &*is_open,
@@ -1703,7 +1337,6 @@ async fn run_jarvis_session(
             "sid": sid,
             "pane": snap.pane,
             "session_name": snap.session_name,
-            "reply": snap.full_reply,
             "dialog": snap.dialog,
         })
         .to_string(),
@@ -1772,7 +1405,6 @@ async fn run_jarvis_session(
                         let res_frame = json!({
                             "t": "action_result",
                             "id": done.action_id,
-                            "op": "start_session",
                             "status": "error",
                             "detail": format!("Started {session_name} in the background while you switched sessions."),
                         });
@@ -1813,28 +1445,23 @@ async fn run_jarvis_session(
                             "sid": sid,
                             "pane": snap.pane,
                             "session_name": last_session_name,
-                            "reply": snap.full_reply,
                             "dialog": snap.dialog,
                         }).to_string()).await;
                         let res_frame = json!({
                             "t": "action_result",
                             "id": done.action_id,
-                            "op": "start_session",
                             "status": "ok",
-                            "pane": pane,
                             "session_name": session_name,
                         });
                         if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
                             break Err(anyhow!("voice daemon closed: {e}"));
                         }
                     }
-                    StartSessionOutcome::Exists { pane, session_name } => {
+                    StartSessionOutcome::Exists { session_name } => {
                         let res_frame = json!({
                             "t": "action_result",
                             "id": done.action_id,
-                            "op": "start_session",
                             "status": "exists",
-                            "pane": pane,
                             "session_name": session_name,
                         });
                         if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
@@ -1845,7 +1472,6 @@ async fn run_jarvis_session(
                         let res_frame = json!({
                             "t": "action_result",
                             "id": done.action_id,
-                            "op": "start_session",
                             "status": "no_profile",
                         });
                         if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
@@ -1856,7 +1482,6 @@ async fn run_jarvis_session(
                         let res_frame = json!({
                             "t": "action_result",
                             "id": done.action_id,
-                            "op": "start_session",
                             "status": "error",
                             "detail": detail,
                         });
@@ -1872,11 +1497,6 @@ async fn run_jarvis_session(
                     break Ok(());
                 };
                 match cmd {
-                    VoiceCtrl::Replay => {
-                        if let Err(e) = sink.send(Message::Text(json!({"t": "replay"}).to_string().into())).await {
-                            break Err(anyhow!("voice daemon closed: {e}"));
-                        }
-                    }
                     VoiceCtrl::Wake => {
                         if let Err(e) = sink.send(Message::Text(json!({"t": "manual_wake"}).to_string().into())).await {
                             break Err(anyhow!("voice daemon closed: {e}"));
@@ -1949,7 +1569,6 @@ async fn run_jarvis_session(
                             "sid": sid,
                             "pane": snap.pane,
                             "session_name": snap.session_name,
-                            "reply": snap.full_reply,
                             "dialog": snap.dialog,
                         }).to_string()).await;
                     }
@@ -1978,21 +1597,16 @@ async fn run_jarvis_session(
                             continue;
                         };
                         match parsed {
-                            DaemonMsg::Ready { voice, sample_rate_in, sample_rate_out } => {
+                            DaemonMsg::Ready => {
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "voice.ready",
-                                    "pane": "",
                                     "sid": sid,
-                                    "voice": voice,
-                                    "sample_rate_in": sample_rate_in,
-                                    "sample_rate_out": sample_rate_out,
                                 }).to_string()).await;
                             }
                             DaemonMsg::Audio { sample_rate, pcm16 } => {
                                 if is_open() {
                                     let _ = out.try_send(json!({
                                         "t": "voice.audio",
-                                        "pane": "",
                                         "sid": sid,
                                         "sample_rate": sample_rate,
                                         "pcm16": pcm16,
@@ -2000,24 +1614,22 @@ async fn run_jarvis_session(
                                 }
                             }
                             DaemonMsg::AudioEnd => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.audio_end", "pane": "", "sid": sid}).to_string()).await;
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.audio_end", "sid": sid}).to_string()).await;
                             }
                             DaemonMsg::InterruptAudio => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "pane": "", "sid": sid}).to_string()).await;
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "sid": sid}).to_string()).await;
                             }
-                            DaemonMsg::Wake { phrase } => {
+                            DaemonMsg::Wake => {
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.wake",
                                     "sid": sid,
-                                    "phrase": phrase,
                                 }).to_string()).await;
                             }
-                            DaemonMsg::Sleep { reason } => {
+                            DaemonMsg::Sleep => {
                                 daemon_mode = "standby".to_string();
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.sleep",
                                     "sid": sid,
-                                    "reason": reason,
                                 }).to_string()).await;
                             }
                             DaemonMsg::State { mode, phase, heard, spoken, awaiting_sleep } => {
@@ -2027,8 +1639,6 @@ async fn run_jarvis_session(
                                     "sid": sid,
                                     "mode": mode,
                                     "phase": phase,
-                                    "pane": snap.pane,
-                                    "session_name": snap.session_name,
                                     "heard": heard,
                                     "spoken": spoken,
                                     "awaiting_sleep": awaiting_sleep,
@@ -2038,8 +1648,6 @@ async fn run_jarvis_session(
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.reply",
                                     "sid": sid,
-                                    "pane": snap.pane,
-                                    "source": "local",
                                     "text": text,
                                 }).to_string()).await;
                             }
@@ -2083,7 +1691,6 @@ async fn run_jarvis_session(
                                                 "sid": sid,
                                                 "pane": snap.pane,
                                                 "session_name": target_name,
-                                                "reply": snap.full_reply,
                                                 "dialog": snap.dialog,
                                             }).to_string()).await;
                                             let mut prompt_err: Option<String> = None;
@@ -2100,9 +1707,7 @@ async fn run_jarvis_session(
                                                 json!({
                                                     "t": "action_result",
                                                     "id": id,
-                                                    "op": "switch_session",
                                                     "status": "error",
-                                                    "pane": target_pane,
                                                     "session_name": target_name,
                                                     "detail": format!("Switched to {target_name}, but could not send your request: {err}"),
                                                 })
@@ -2110,9 +1715,7 @@ async fn run_jarvis_session(
                                                 json!({
                                                     "t": "action_result",
                                                     "id": id,
-                                                    "op": "switch_session",
                                                     "status": "ok",
-                                                    "pane": target_pane,
                                                     "session_name": target_name,
                                                 })
                                             };
@@ -2124,7 +1727,6 @@ async fn run_jarvis_session(
                                             let res_frame = json!({
                                                 "t": "action_result",
                                                 "id": id,
-                                                "op": "switch_session",
                                                 "status": "ambiguous",
                                                 "candidates": candidates,
                                             });
@@ -2137,7 +1739,6 @@ async fn run_jarvis_session(
                                             let res_frame = json!({
                                                 "t": "action_result",
                                                 "id": id,
-                                                "op": "switch_session",
                                                 "status": "not_found",
                                                 "session_name": clean,
                                             });
@@ -2153,7 +1754,6 @@ async fn run_jarvis_session(
                                         let _ = sink.send(Message::Text(json!({
                                             "t": "action_result",
                                             "id": id,
-                                            "op": "start_session",
                                             "status": "error",
                                             "detail": "Too many actions in flight",
                                         }).to_string().into())).await;
@@ -2195,11 +1795,6 @@ async fn run_jarvis_session(
                                         let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
                                     }
                                 });
-                            }
-                            DaemonMsg::Status { .. } => {}
-                            DaemonMsg::Exit => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.exit", "pane": "", "sid": sid}).to_string()).await;
-                                break Ok(());
                             }
                             DaemonMsg::Error { text } => {
                                 break Err(anyhow!("{text}"));
@@ -2317,7 +1912,6 @@ async fn run_jarvis_session(
                         "sid": sid,
                         "pane": null,
                         "session_name": null,
-                        "reply": null,
                         "dialog": null,
                     })
                     .to_string(),
@@ -2365,20 +1959,7 @@ async fn run_jarvis_session(
                 if let Some(reply) = latest_assistant_reply(events)
                     && snap.full_reply.as_deref() != Some(reply.as_str())
                 {
-                    snap.full_reply = Some(reply.clone());
-                    let _ = send_guarded(
-                        &out,
-                        &*is_open,
-                        json!({
-                            "t": "jarvis.reply",
-                            "sid": sid,
-                            "pane": attached_pane,
-                            "source": "agent",
-                            "text": reply,
-                        })
-                        .to_string(),
-                    )
-                    .await;
+                    snap.full_reply = Some(reply);
                 }
             } else if events.len() > snap.seen_events {
                 let appended = &events[snap.seen_events..];
@@ -2415,20 +1996,7 @@ async fn run_jarvis_session(
                     break Err(err);
                 }
                 if let Some(full) = newest_reply {
-                    snap.full_reply = Some(full.clone());
-                    let _ = send_guarded(
-                        &out,
-                        &*is_open,
-                        json!({
-                            "t": "jarvis.reply",
-                            "sid": sid,
-                            "pane": attached_pane,
-                            "source": "agent",
-                            "text": full,
-                        })
-                        .to_string(),
-                    )
-                    .await;
+                    snap.full_reply = Some(full);
                     if daemon_mode == "engaged"
                         && let Some(a) = agent
                         && let Some(mark) = crate::monitor::reply_mark(a)
@@ -2464,19 +2032,6 @@ async fn run_jarvis_session(
                 if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
                     break Err(anyhow!("voice daemon closed: {e}"));
                 }
-                let _ = send_guarded(
-                    &out,
-                    &*is_open,
-                    json!({
-                        "t": "jarvis.reply",
-                        "sid": sid,
-                        "pane": attached_pane,
-                        "source": "agent",
-                        "text": reply,
-                    })
-                    .to_string(),
-                )
-                .await;
             }
         }
 
@@ -2556,7 +2111,6 @@ async fn run_jarvis_session(
                         "sid": sid,
                         "pane": attached_pane,
                         "session_name": cur_name,
-                        "reply": snap.full_reply,
                         "dialog": cur_dialog,
                     })
                     .to_string(),
@@ -2703,9 +2257,7 @@ mod tests {
                             "ok": true,
                             "ready": true,
                             "voices": ["serena", "ryan"],
-                            "default_voice": "serena",
-                            "sample_rate_in": 16000,
-                            "sample_rate_out": 24000
+                            "default_voice": "serena"
                         })),
                     )
                 }),
@@ -2722,7 +2274,6 @@ mod tests {
                     (
                         StatusCode::OK,
                         axum::Json(json!({
-                            "voice": "serena",
                             "sample_rate": 24000,
                             "pcm16": "AAAA"
                         })),
@@ -2747,7 +2298,6 @@ mod tests {
         assert_eq!(client.resolve_voice(""), "serena");
 
         let audio = client.speak_test("serena").await.unwrap();
-        assert_eq!(audio.voice, "serena");
         assert_eq!(audio.sample_rate, 24000);
         assert_eq!(audio.pcm16, "AAAA");
 
@@ -2910,18 +2460,14 @@ mod tests {
                         axum::Json(json!({
                             "ready": true,
                             "voices": ["eponine"],
-                            "default_voice": "eponine",
-                            "sample_rate_in": 16000,
-                            "sample_rate_out": 24000
+                            "default_voice": "eponine"
                         }))
                     } else {
                         axum::Json(json!({
                             "kind": "hosted",
                             "ready": true,
                             "voices": ["nova"],
-                            "default_voice": "nova",
-                            "sample_rate_in": 16000,
-                            "sample_rate_out": 24000
+                            "default_voice": "nova"
                         }))
                     }
                 }
@@ -3212,8 +2758,7 @@ mod tests {
         )
         .await;
         match dup {
-            StartSessionOutcome::Exists { pane, session_name } => {
-                assert_eq!(pane, "default:0");
+            StartSessionOutcome::Exists { session_name } => {
                 assert_eq!(session_name, "cooking");
             }
             _ => panic!("expected Exists for duplicate name"),
@@ -3330,16 +2875,7 @@ mod tests {
                 async move {
                     ws.on_upgrade(move |mut sock: WebSocket| async move {
                         let _ = sock
-                            .send(WsMsg::Text(
-                                json!({
-                                    "t": "ready",
-                                    "voice": "serena",
-                                    "sample_rate_in": 16000,
-                                    "sample_rate_out": 24000,
-                                })
-                                .to_string()
-                                .into(),
-                            ))
+                            .send(WsMsg::Text(json!({"t": "ready"}).to_string().into()))
                             .await;
                         while let Some(Ok(WsMsg::Text(txt))) = sock.recv().await {
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
@@ -3362,18 +2898,19 @@ mod tests {
             app.clone(),
             client,
             Some("default:0".into()),
+            true,
             42,
             browser_tx,
             Arc::new(|| true),
         );
 
-        // 1. Daemon receives start frame with mode=jarvis attached to alpha.
+        // 1. Daemon receives start frame with initial_mode=engaged attached to alpha.
         let start_msg = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(start_msg["t"], "start");
-        assert_eq!(start_msg["mode"], "jarvis");
+        assert_eq!(start_msg["initial_mode"], "engaged");
         assert_eq!(start_msg["pane"], "default:0");
         assert_eq!(start_msg["session_name"], "alpha");
 
@@ -3387,7 +2924,7 @@ mod tests {
         .unwrap();
         assert_eq!(attached_a["t"], "jarvis.attached");
         assert_eq!(attached_a["pane"], "default:0");
-        assert_eq!(attached_a["reply"], "Alpha reply");
+        assert_eq!(attached_a["session_name"], "alpha");
 
         // 2. Hot-retarget to beta via VoiceCtrl::Attach.
         active
@@ -3402,6 +2939,7 @@ mod tests {
         assert_eq!(set_b["t"], "set_session");
         assert_eq!(set_b["pane"], "default:1");
         assert_eq!(set_b["session_name"], "beta");
+        assert_eq!(set_b["last_reply"], "Beta reply");
 
         let mut saw_attached_b = false;
         for _ in 0..10 {
@@ -3411,7 +2949,8 @@ mod tests {
                 .unwrap();
             let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
             if v["t"] == "jarvis.attached" && v["pane"] == "default:1" {
-                assert_eq!(v["reply"], "Beta reply");
+                assert_eq!(v["session_name"], "beta");
+                assert!(v.get("reply").is_none());
                 saw_attached_b = true;
                 break;
             }

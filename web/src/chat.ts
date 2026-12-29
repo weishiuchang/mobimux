@@ -9,7 +9,6 @@ import { deleteFile, getFile, putFile } from "./filestore";
 import { isImageFile, stripImageMetadata } from "./imagemeta";
 import { fillDraft, getDraft, getDraftEdit, getDraftFiles, setDraft, setDraftEdit, setDraftFiles, takeFilled } from "./drafts";
 import { asEdit, quoteOf, splitEdit } from "./edits";
-import { splitHandsFreePrompt } from "./voiceinput";
 import { askFile, linkFiles, sentFileChip, toolFiles, whenSeen } from "./files";
 import { changeAgentModel, modelLabel } from "./modelaction";
 import { clearNotifications, onSubscriptionChange, PREF_ROWS, prefsSummary, subscription, unsupported } from "./notifications";
@@ -27,7 +26,7 @@ import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen, type SpeechSegment } from "./speech";
 import { DictationSession, shiftCaret } from "./dictation";
 import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
-import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown, whenMathReady } from "./markdown";
+import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
 import { ActivityState, typingBubbleMode } from "./activity";
@@ -37,7 +36,7 @@ import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
-import { handsFree, handsFreeSupported } from "./handsfree";
+import { jarvisState, notifyReadAloudStarted, openJarvisFromChat, registerReadAloudStopper, watchJarvis } from "./jarvisoverlay";
 import { takeShared } from "./share";
 import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { automationBanner, refreshAutomation } from "./idle";
@@ -458,11 +457,36 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     ctxText,
     h("span", { class: "ctx-bar" }, ctxFill),
   );
-  const terminalLink = h("a", {
-    class: "icon",
-    title: "Terminal",
-    href: `#/term/${pane}`,
-  }, "⌨");
+  const jarvisBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "icon jarvis-hdr-btn",
+      hidden: true,
+      title: "Start Jarvis on this session",
+      "aria-label": "Start Jarvis on this session",
+      "aria-pressed": "false",
+      onclick: () => openJarvisFromChat(pane),
+    },
+    micIcon(),
+  ) as HTMLButtonElement;
+  function renderJarvisBtn() {
+    const s = sessionOf(pane);
+    const allowed = Boolean(currentTree()?.voice) && !readOnly && !sub && !outside && !meta?.aside && !s?.reviewer && !s?.archived;
+    jarvisBtn.hidden = !allowed;
+    if (!allowed) return;
+    const jv = jarvisState();
+    const attachedHere = jv.active && jv.pane === pane;
+    jarvisBtn.classList.toggle("on", attachedHere);
+    jarvisBtn.setAttribute("aria-pressed", String(attachedHere));
+    const label = attachedHere
+      ? "Jarvis controls"
+      : jv.active
+        ? "Switch Jarvis to this session"
+        : "Start Jarvis on this session";
+    jarvisBtn.title = label;
+    jarvisBtn.setAttribute("aria-label", label);
+  }
   const header = h(
     "header",
     null,
@@ -470,8 +494,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     titles,
     ctxBtn,
     h("button", { class: "icon", title: "Session: settings and actions (swipe left)", "aria-label": "Session", onclick: () => page.show() }, gearIcon()),
-    outside ? null : terminalLink,
+    jarvisBtn,
   );
+  const offJarvis = watchJarvis(() => renderJarvisBtn());
+  renderJarvisBtn();
 
   /** The chat title's popup: the session's name and the project folder Follow-ups uses. */
   function sessionSheet() {
@@ -707,44 +733,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     : outside
     ? h("div", { class: "composer note" }, "View only: another application runs this agent, outside tmux")
     : h("div", { class: "composer" }, attachBtn, picker, photoPicker, cameraPicker, clearable(input), micBtn, sendBtn);
-  // Ordinary dictation stays in the composer. Zero-tap hands-free replaces it while enabled.
-  const hands = handsFree({
-    pane,
-    storageKey: `mobimux.handsfree.${pane}`,
-    replaceComposer: (on) => {
-      composer.hidden = on;
-      if (!on) requestAnimationFrame(grow);
-    },
-    state: () => ({ state: meta?.state ?? "idle", dialog: meta?.dialog ?? null }),
-    lastReply: () => {
-      const r = [...replies.values()].reduce<Reply | null>((a, r) => (!a || r.index > a.index ? r : a), null);
-      const md = r?.el.querySelector<HTMLElement>(".md");
-      if (!r || !md) return null;
-      const text = speakable(md);
-      return text ? { index: r.index, text } : null;
-    },
-    reading: () => reading !== null,
-    stopReading: () => stopReading(),
-    send: (text) => {
-      conn.prompt(pane, text, sentAfter());
-      requestAnimationFrame(scrollToBottom);
-    },
-    answer: (n, text) => {
-      const d = meta?.dialog;
-      if (!d) return;
-      for (const b of dialogBox.querySelectorAll("button")) b.disabled = true;
-      conn.send({ t: "answer", pane, n, sig: d.sig, text });
-    },
-    nextQuestion: () => {
-      const d = meta?.dialog;
-      if (d?.nav) conn.send({ t: "dialog_move", pane, sig: d.sig, back: false });
-    },
-    stop: () => {
-      const d = meta?.dialog;
-      if (d) conn.send({ t: "dialog_close", pane, sig: d.sig });
-      else if (meta?.state === "working") conn.send({ t: "interrupt", pane });
-    },
-  });
   const completion = readOnly
     ? null
     : pathCompletion(input, { pane }, () => {
@@ -752,7 +740,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         grow();
         setDraft(pane, input.value);
       });
-  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, automationBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), hands.bar, composer, footerBox);
+  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, automationBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), composer, footerBox);
   applyView();
 
   const scrollerOf = () => scroller;
@@ -1316,7 +1304,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           if (!md) return;
           const text = speakable(md);
           if (!text) return;
-          if (hands.on) hands.pause();
+          notifyReadAloudStarted();
           stopReading();
           reading = r;
           refreshRead(r);
@@ -1463,99 +1451,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     viewBox.dispatchEvent(new Event("mobimux:session-settings"));
   }
 
-  /** The session page's always-visible text-size and hands-free controls. */
+  /** The session page's always-visible text-size control. */
   function quickControls(): Node[] {
     const size = h("span", { class: "font-size", "data-text-size": "" }, `${textPx()}px`);
     const setSize = (px: number) => {
       size.textContent = `${setTextPx(px)}px`;
       grow();
     };
-    const hfHint = h("div", { class: "hint" });
-    const hfBtn = h(
-      "button",
-      {
-        type: "button",
-        class: `hands-trigger${hands.on ? " on" : ""}`,
-        "aria-label": hands.on ? "Turn off hands-free" : "Start hands-free",
-        "aria-pressed": `${hands.on}`,
-        title: hands.on ? "Turn off hands-free" : "Start hands-free",
-      },
-      micIcon(),
-    ) as HTMLButtonElement;
-    const syncHf = () => {
-      const hfAvailable = handsFreeSupported();
-      const localVoiceOn = Boolean(currentTree()?.voice?.ready);
-      hfBtn.disabled = !hfAvailable;
-      hfBtn.classList.toggle("on", hands.on);
-      hfBtn.replaceChildren(hands.on ? stopIcon() : micIcon());
-      hfBtn.setAttribute("aria-label", hands.on ? "Turn off hands-free" : "Start hands-free");
-      hfBtn.setAttribute("aria-pressed", `${hands.on}`);
-      hfBtn.title = hands.on ? "Turn off hands-free" : "Start hands-free";
-      hfHint.textContent = !hfAvailable
-        ? "This browser cannot speak or listen"
-        : hands.on
-          ? "Active — tap stop to turn off"
-          : localVoiceOn
-            ? "Uses your local voice concierge for low-latency conversation"
-            : "Reads each new reply aloud, then listens for your answer and sends it";
-    };
-    syncHf();
-    const triggerHandsFree = () => {
-      if (!handsFreeSupported()) return;
-      if (!hands.on) {
-        const closeConfirm = openSheet(
-          h("h2", null, "Start hands-free?"),
-          h(
-            "p",
-            { class: "sheet-text" },
-            "Hands-free listens continuously, sends spoken prompts after a pause, and reads replies aloud. Say “stop hands free” any time to turn it off.",
-          ),
-          h(
-            "div",
-            { class: "sheet-actions" },
-            h("button", { onclick: () => closeConfirm() }, "Cancel"),
-            h(
-              "button",
-              {
-                class: "primary",
-                onclick: () => {
-                  // Start inside this tap so mobile browsers unlock microphone and speech immediately.
-                  hands.set(true);
-                  syncHf();
-                  void closeConfirm().then(() => page.close());
-                },
-              },
-              "Start",
-            ),
-          ),
-        );
-      } else {
-        confirmSheet(
-          "Turn off hands-free?",
-          "Stop listening and return to the normal message composer?",
-          "Turn off",
-          () => {
-            hands.set(false);
-            syncHf();
-          },
-        );
-      }
-    };
-    hfBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      triggerHandsFree();
-    });
-    const hfRow = readOnly
-      ? null
-      : h(
-          "div",
-          {
-            class: `switch-row hands-row${handsFreeSupported() ? "" : " off"}`,
-            onclick: triggerHandsFree,
-          },
-          h("span", { class: "switch-text" }, h("div", null, "Hands-free"), hfHint),
-          hfBtn,
-        );
     return [
       h("h3", { class: "sheet-sub" }, "Text size"),
       h(
@@ -1567,8 +1469,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         zoomControl(h("button", { title: `Default size (${DEFAULT_TEXT}px)`, onclick: () => setSize(DEFAULT_TEXT) }, "Reset")),
       ),
       h("p", { class: "hint" }, "For this device, chat and every other page. Pinch a page with two fingers; the conversation has its own pinch."),
-      hfRow ? h("div", { class: "switch-list" }, hfRow) : null,
-    ].filter((x) => x !== null);
+    ];
   }
 
   /** The What to show popup's session-specific switches. */
@@ -1740,9 +1641,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   const tail = new Renderer(list);
 
-  /** Serializes hands-free reply narration if a first math chunk is still hydrating. */
-  let pendingHands: Promise<void> | null = null;
-  let resetGen = 0;
   /** The index the next appended event will have. */
   let next = 0;
   /** What the user said in the conversation by index, to tell a delivered prompt when it is there:
@@ -1766,7 +1664,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const wasOpen = openMode !== null;
     const keep = wasOpen && !following() ? capturePosition() : null;
     pendingRestore = null;
-    resetGen++;
     activity.onReset(events);
     disposeZoomBoxes(list);
     list.replaceChildren();
@@ -1794,8 +1691,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
     loaded = true;
-    const latestReplyIdx = [...replies.values()].reduce((max, r) => Math.max(max, r.index), -1);
-    hands.syncCursor(latestReplyIdx, !wasOpen);
     renderPrinted();
     showEmpty();
     if (!wasOpen) {
@@ -1837,7 +1732,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (stick) hasNew = false;
     else if (events.length) hasNew = true;
     activity.onAppend(events);
-    const base = next;
     for (const ev of events) {
       hear(ev, next);
       tail.add(ev, next++);
@@ -1853,46 +1747,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderTyping();
     if (stick) showEnd(true);
     else showJumps();
-    if (!readOnly && events.length) {
-      // Track turn/tool markers before handing replies to hands-free so a reply accompanied by a
-      // tool call in the same batch never re-opens the mic early.
-      for (const ev of events) {
-        if (ev.k === "user") hands.onTurnStart();
-        else if (ev.k === "tool") hands.onTool(ev.id);
-        else if (ev.k === "result") hands.onToolResult(ev.id);
-      }
-      if (hands.on) {
-        const gen = resetGen;
-        const captured: Array<{ index: number; md: HTMLElement }> = [];
-        const waits: Promise<void>[] = [];
-        events.forEach((ev, i) => {
-          if (ev.k !== "assistant") return;
-          const r = replies.get(base + i);
-          const md = r?.el.querySelector<HTMLElement>(".md");
-          if (!r || !md) return;
-          captured.push({ index: r.index, md });
-          const wait = whenMathReady(md);
-          if (wait) waits.push(wait);
-        });
-        const speakReplies = () => {
-          if (!hands.on || gen !== resetGen) return;
-          for (const item of captured) {
-            if (item.md.isConnected) hands.onReply(item.index, speakable(item.md));
-          }
-        };
-        if (waits.length || pendingHands) {
-          const prev = pendingHands;
-          const run = Promise.all([prev, ...waits])
-            .then(speakReplies)
-            .finally(() => {
-              if (pendingHands === run) pendingHands = null;
-            });
-          pendingHands = run;
-        } else {
-          speakReplies();
-        }
-      }
-    }
   }
 
   function prepend(start: number, events: Ev[]) {
@@ -2037,7 +1891,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       meta?.caps?.model !== m.caps?.model;
     meta = m;
     activity.onMeta(m.state, m.agent?.thinking ?? null);
-    terminalLink.hidden = !(m.caps?.terminal ?? !m.outside);
+    renderJarvisBtn();
     if (usageMetaChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
     if (m.session_key !== viewKey) {
       viewKey = m.session_key;
@@ -2087,14 +1941,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     renderFooter();
     input.placeholder = !readOnly && m.agent && m.state !== "idle" ? "Hold ➤ to queue" : " ";
     if (!readOnly && m.state !== "working") markSeen();
-    const dialogNotified = renderDialog();
+    renderDialog();
     renderAlert();
     automationBox.hidden = !agent?.usage_limit && !agent?.idle?.enabled;
     automationBox.replaceChildren(...(automationBox.hidden || sub ? [] : [automationBanner(pane, agent!, sessionOf(pane) ?? undefined)].filter((el): el is HTMLElement => el !== null)));
     refreshAutomation(automationBox);
     renderPanel();
     renderPrinted();
-    flashForState(m.state, dialogNotified);
+    flashForState(m.state);
     page.changed();
   }
 
@@ -2215,11 +2069,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   /** Flashes on a change of the agent's state to waiting on the user: asking for input (its
    * question, else its latest bubble) or finished (its latest bubble). The bubble is looked up a
    * moment later: the reply that ends a turn can arrive just after the change. */
-  function flashForState(state: string, dialogNotified = false) {
+  function flashForState(state: string) {
     const was = shownState;
     shownState = state;
     if (readOnly || was === null || was === state) return;
-    if (!dialogNotified) hands.changed(state);
     clearTimeout(flashTimer);
     if (state === "asking" && !dialogBox.hidden) return; // the new question flashes itself
     if (state === "asking" || state === "idle") flashTimer = window.setTimeout(() => flash(lastAgentBubble()), 800);
@@ -2322,36 +2175,32 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     );
   }
 
-  function renderDialog(): boolean {
+  function renderDialog(): void {
     const d = readOnly ? null : openDialog(pane, meta?.dialog);
     const wasShown = !dialogBox.hidden;
     dialogBox.hidden = !d;
     if (!d) {
       if (wasShown) questionGone = Date.now();
-      return false;
+      return;
     }
     // The same question back within moments is the agent redrawing its screen, not a new one.
-    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return false;
+    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return;
     // A new question: flashed unless it was there when the chat opened.
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
     dialogBox.replaceChildren(...dialogView(pane, d, renderDialog));
-    hands.changed(meta?.state ?? "idle");
-    return true;
   }
 
   // ---- prompts: shown with their files, and a long press to edit and send again ----
   function bubbleOf(prompt: string, when?: number): HTMLElement {
     const { text: whole, files: named } = splitAttachments(prompt);
-    const { text: body, replaces } = splitEdit(whole);
-    const { text, handsFree: voiced } = splitHandsFreePrompt(body);
+    const { text, replaces } = splitEdit(whole);
     return bubbleWrap(
     when,
     h(
       "div",
       { class: "bubble" },
       replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
-      voiced ? h("div", { class: "edited-mark" }, "Hands-free") : null,
       text || null,
       named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
     ),
@@ -2378,7 +2227,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       onLongPress(el, () =>
         menuSheet("Your message", [
           { label: "Edit and send again", run: () => editPrompt(prompt, { reached: true }) },
-          { label: "Copy", run: () => copyText(splitHandsFreePrompt(splitEdit(splitAttachments(prompt).text).text).text, "Message copied") },
+          { label: "Copy", run: () => copyText(splitEdit(splitAttachments(prompt).text).text, "Message copied") },
         ]),
       );
     }
@@ -2392,8 +2241,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const fill = () => {
       taken?.();
       const { text: whole, files: named } = splitAttachments(prompt);
-      const { text: body, replaces } = splitEdit(whole);
-      const { text } = splitHandsFreePrompt(body);
+      const { text, replaces } = splitEdit(whole);
       input.value = text;
       dictation?.syncUserEdit(text);
       setDraft(pane, text);
@@ -2704,7 +2552,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     micBtn.setAttribute("aria-pressed", "true");
     micBtn.title = "Stop listening";
     listening = listen(
-      (_said, _latest, segments) => applyDictation(segments),
+      (segments) => applyDictation(segments),
       (problem) => {
         listening = null;
         if (!composing) {
@@ -2717,7 +2565,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         micBtn.title = "Speak";
         if (problem) toast(problem, "error");
       },
-      { segmentsOnly: true },
     );
   }
 
@@ -3278,7 +3125,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "withdrawn":
         // It reached the agent before it could be taken back: the edit replaces it.
         if (m.client === conn.client && m.seq === withdrawing?.seq && m.typed && !editing && input.value.trim()) {
-          setEditing(quoteOf(splitHandsFreePrompt(splitEdit(splitAttachments(withdrawing.text).text).text).text));
+          setEditing(quoteOf(splitEdit(splitAttachments(withdrawing.text).text).text));
         }
         if (m.seq === withdrawing?.seq) withdrawing = null;
         break;
@@ -3337,6 +3184,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       }
       case "tree":
         renderQuick();
+        renderJarvisBtn();
         page.changed();
         break;
       case "gone":
@@ -3365,9 +3213,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       renderNotify();
     }
   });
+  const offReadStop = registerReadAloudStopper(() => {
+    if (reading || activeReadId) stopReading();
+  });
   const automationTicker = window.setInterval(() => refreshAutomation(automationBox), 1000);
   conn.open({ t: "chat", pane, sub });
-  if (!readOnly) hands.restore();
   if (!sub) clearNotifications(pane);
   if (!readOnly) {
     void loadFiles();
@@ -3413,12 +3263,13 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     offStatus();
     offLocked();
     offSub();
+    offJarvis();
+    offReadStop();
     olderObserver.disconnect();
     sizes.disconnect();
     flushDraft();
     cancelDictation();
     completion?.stop();
-    hands.close();
     disposeZoomBoxes(root);
     page.remove();
     stopGlide();

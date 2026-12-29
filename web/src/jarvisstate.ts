@@ -1,8 +1,18 @@
-// Pure state, banner, and settings-summary helpers for always-listening Jarvis mode.
+// Pure state, banner, orb-geometry, and merged Settings -> Jarvis helpers.
 
-import type { Agent, JarvisSettings, Pane, Session, Tree } from "./types.ts";
+import type { Agent, JarvisSettings, Pane, Session, Tree } from "./types.js";
+import { activeServiceVoice, formatVoiceName, voiceStatus } from "./voicestatus.js";
 
-export type JarvisViewMode = "unstarted" | "muted" | "standby" | "engaged";
+export type JarvisViewMode = "paused" | "muted" | "standby" | "engaged";
+
+export interface OrbPos {
+  x: number;
+  y: number;
+}
+
+export const ORB_EDGE_MARGIN = 12;
+export const ORB_COMPOSER_GAP = 16;
+export const ORB_FALLBACK_BOTTOM = 88;
 
 export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
   wake_phrases: ["computer"],
@@ -35,7 +45,20 @@ export function activeJarvisSettings(tree: Tree | null | undefined): JarvisSetti
   };
 }
 
-/** Formats the main state banner text for #/jarvis. */
+/** Formats the configured activation phrase for the manual-wake action button (e.g. "Computer"). */
+export function formatWakeButtonLabel(firstWakePhrase: string): string {
+  const clean = firstWakePhrase.trim();
+  if (!clean) return "Computer";
+  return clean[0].toUpperCase() + clean.slice(1);
+}
+
+/** Warning banner label shown when tapping the Jarvis icon on a chat not attached to Jarvis. */
+export function switchSessionPromptLabel(sessionName: string): string {
+  const clean = sessionName.trim();
+  return clean ? `Switch to ${clean}?` : "Switch to this session?";
+}
+
+/** Formats the main state banner text for the Jarvis hoverover sheet. */
 export function jarvisBannerText(
   mode: JarvisViewMode,
   phase: string,
@@ -43,7 +66,7 @@ export function jarvisBannerText(
   awaitingSleep = false,
 ): string {
   if (mode === "muted") return "Mic muted · Tap to unmute";
-  if (mode === "unstarted") return "Paused · Tap Start listening";
+  if (mode === "paused") return "Paused · Tap Resume";
   if (mode === "standby") {
     const phrase = firstWakePhrase.trim() || "Computer";
     return `Standby · Say "${phrase}"`;
@@ -60,29 +83,113 @@ export function jarvisBannerText(
   return awaitingSleep ? `${base} · Standby next` : base;
 }
 
-/** Pure transition on tap-only Mute/Unmute toggle. */
+/** Pure transition on tap-only Mute/Unmute (or Resume) toggle. */
 export function nextJarvisModeOnMuteToggle(mode: JarvisViewMode): "mute" | "unmute" {
-  return mode === "muted" || mode === "unstarted" ? "unmute" : "mute";
+  return mode === "muted" || mode === "paused" ? "unmute" : "mute";
 }
 
-/** Pure transition when mobimux locks or the page hides/leaves: always tears down listening. */
-export function nextJarvisModeOnTeardown(reason: "locked" | "hidden" | "left"): JarvisViewMode {
-  void reason;
-  return "unstarted";
+/** Pure transition when mobimux locks or the page hides: always drops mic and pauses. */
+export function nextJarvisModeOnTeardown(): JarvisViewMode {
+  return "paused";
 }
 
-/** One-line summary shown on Settings -> Jarvis row. */
-export function jarvisSettingsSummary(tree: Tree | null | undefined): string {
+/** One-line summary shown on the merged Settings -> Jarvis row. */
+export function jarvisRowSummary(
+  tree: Tree | null | undefined,
+  browserAvailable: boolean,
+  rate: number,
+): string {
+  const voice = tree?.voice;
+  const st = voiceStatus(voice);
+  if (st) {
+    const c = activeJarvisSettings(tree);
+    const wake = c.wake_phrases[0] ?? "computer";
+    if (st.healthy) {
+      const picked = activeServiceVoice(voice, tree?.settings.voice);
+      const voicePart = picked ? `${st.source} · ${formatVoiceName(picked)}` : `${st.source} · Healthy`;
+      return `${voicePart} · Wake: "${wake}"`;
+    }
+    return `${st.source} · Offline · Wake: "${wake}"`;
+  }
+  return browserAvailable ? `Read aloud · ${rate.toFixed(1)}×` : "Not available in this browser";
+}
+
+/** Search index items for the merged Settings -> Jarvis row. */
+export function jarvisSettingsSearchItems(
+  tree: Tree | null | undefined,
+  rate: number,
+): Array<{ label: string; text: string }> {
+  const voice = tree?.voice;
+  const st = voiceStatus(voice);
+  const voices = voice?.voices ?? [];
   const c = activeJarvisSettings(tree);
-  const wake = c.wake_phrases[0] ?? "computer";
-  const checkin = c.checkin_secs > 0 ? `Check-in ${c.checkin_secs}s` : "No check-in";
-  return `Wake: "${wake}" · ${checkin}`;
+  return [
+    ...(st
+      ? [{ label: "Service status", text: `Jarvis Voice read aloud ${st.label} ${st.source} status health llm models` }]
+      : []),
+    ...(voices.length
+      ? [{ label: "Voice", text: `Jarvis Voice read aloud concierge speaker ${voices.join(" ")}` }]
+      : []),
+    ...(voice
+      ? [
+          {
+            label: "Jarvis",
+            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled`,
+          },
+        ]
+      : []),
+    { label: "Speed", text: `Jarvis Voice read aloud Speed rate ${rate.toFixed(1)} slider 0.6 1.6` },
+    { label: "Test voice", text: "Jarvis Voice read aloud Test voice per browser only device text-to-speech" },
+  ];
 }
 
-/** Search index terms for Settings -> Jarvis. */
-export function jarvisSettingsSearchText(tree: Tree | null | undefined): string {
-  const c = activeJarvisSettings(tree);
-  return `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled`;
+/** Clamps a floating orb's top-left coordinates cleanly inside the visible viewport. */
+export function clampOrbPos(
+  pos: OrbPos,
+  vw: number,
+  vh: number,
+  orbSize: number,
+  safeTop = 0,
+  safeBottom = 0,
+): OrbPos {
+  const minX = ORB_EDGE_MARGIN;
+  const maxX = Math.max(minX, vw - orbSize - ORB_EDGE_MARGIN);
+  const minY = ORB_EDGE_MARGIN + safeTop;
+  const maxY = Math.max(minY, vh - orbSize - ORB_EDGE_MARGIN - safeBottom);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(minX, pos.x))),
+    y: Math.round(Math.min(maxY, Math.max(minY, pos.y))),
+  };
+}
+
+/** Starting position for the floating Jarvis orb: horizontally centered just above the chat
+ * composer bar (or a sensible lower-center offset when no composer is visible). */
+export function defaultOrbPos(
+  vw: number,
+  vh: number,
+  orbSize: number,
+  composerTop: number | null,
+  safeTop = 0,
+  safeBottom = 0,
+): OrbPos {
+  const x = (vw - orbSize) / 2;
+  const rawY =
+    composerTop !== null && Number.isFinite(composerTop) && composerTop > orbSize + ORB_EDGE_MARGIN
+      ? composerTop - orbSize - ORB_COMPOSER_GAP
+      : vh - orbSize - ORB_FALLBACK_BOTTOM - safeBottom;
+  return clampOrbPos({ x, y: rawY }, vw, vh, orbSize, safeTop, safeBottom);
+}
+
+/** Returns true when `location.hash` is currently showing `paneKey`'s main chat view. */
+export function isViewingPane(hash: string, paneKey: string | null): boolean {
+  if (!paneKey) return false;
+  const [, mode, pane, sub] = hash.replace(/^#/, "").split("/");
+  if (mode !== "chat" || !pane || sub) return false;
+  try {
+    return decodeURIComponent(pane) === paneKey;
+  } catch {
+    return pane === paneKey;
+  }
 }
 
 /** A live, unarchived agent pane that Jarvis mode can attach to. */
@@ -97,7 +204,7 @@ export function findLiveAgentPane(tree: Tree | null | undefined, paneKey: string
   if (!tree || !paneKey) return null;
   for (const srv of tree.servers) {
     for (const s of srv.sessions) {
-      if (s.archived) continue;
+      if (s.archived || s.aside || s.reviewer) continue;
       for (const w of s.windows) {
         for (const p of w.panes) {
           if (p.key === paneKey && p.agent) {
@@ -108,67 +215,4 @@ export function findLiveAgentPane(tree: Tree | null | undefined, paneKey: string
     }
   }
   return null;
-}
-
-/** Outcome of resolving a client-remembered Jarvis pane against the current tree snapshot.
- * While `tree` is still `null` (before WebSocket connect/unlock), returns `"defer"` so
- * `localStorage` is never wiped before the first snapshot arrives. */
-export type RememberedPaneResolution =
-  | { status: "none" }
-  | { status: "defer"; paneKey: string }
-  | { status: "found"; target: LiveAgentTarget }
-  | { status: "gone" };
-
-export function resolveRememberedPane(
-  tree: Tree | null | undefined,
-  rememberedPaneKey: string | null,
-): RememberedPaneResolution {
-  const key = rememberedPaneKey?.trim() ?? "";
-  if (!key) return { status: "none" };
-  if (!tree) return { status: "defer", paneKey: key };
-  const target = findLiveAgentPane(tree, key);
-  return target ? { status: "found", target } : { status: "gone" };
-}
-
-/** One-shot handoff when launching Jarvis mode from a session action (e.g. swipe right). */
-export interface PendingJarvisLaunch {
-  pane: string;
-  autoStart: boolean;
-  at: number;
-  audioCtx?: AudioContext | null;
-}
-
-const LAUNCH_TTL_MS = 10_000;
-let pendingLaunch: PendingJarvisLaunch | null = null;
-
-function closeUnusedCtx(ctx?: AudioContext | null) {
-  if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
-}
-
-export function armJarvisLaunch(
-  pane: string,
-  autoStart = true,
-  now = Date.now(),
-  audioCtx?: AudioContext | null,
-): void {
-  const key = pane.trim();
-  if (!key) {
-    closeUnusedCtx(audioCtx);
-    return;
-  }
-  if (pendingLaunch?.audioCtx && pendingLaunch.audioCtx !== audioCtx) {
-    closeUnusedCtx(pendingLaunch.audioCtx);
-  }
-  pendingLaunch = { pane: key, autoStart, at: now, ...(audioCtx ? { audioCtx } : {}) };
-}
-
-export function consumeJarvisLaunch(now = Date.now()): PendingJarvisLaunch | null {
-  const cur = pendingLaunch;
-  pendingLaunch = null;
-  if (!cur) return null;
-  if (now - cur.at > LAUNCH_TTL_MS) {
-    closeUnusedCtx(cur.audioCtx);
-    return null;
-  }
-  return cur;
 }

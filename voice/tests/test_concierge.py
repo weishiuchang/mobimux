@@ -17,12 +17,10 @@ from mobimux_voice.concierge import (
     ConciergeAction,
     PcmPreRollBuffer,
     SentenceBuffer,
-    build_jarvis_user_messages,
     build_event_messages,
     build_user_messages,
     extract_start_session,
     extract_switch_session,
-    fast_path_command,
     fast_path_dialog_answer,
     is_same_checkbox_question,
     is_tts_echo,
@@ -34,7 +32,7 @@ from mobimux_voice.concierge import (
     match_wake_prefix,
     parse_action_line,
     strip_wake_prefix,
-    validate_jarvis_action,
+    validate_action,
     validate_user_action,
 )
 from mobimux_voice.config import VoiceConfig, is_loopback_host, is_loopback_host_header
@@ -136,17 +134,10 @@ def test_loopback_host_and_header_checks() -> None:
     assert not is_loopback_host_header(None)
 
 
-def test_fast_path_stop_and_exit() -> None:
-    res = fast_path_command("stop hands free.", was_speaking=False, agent_state="idle", has_dialog=False)
-    assert res == (ConciergeAction(op="exit"), "Hands-free off.")
-
-    res = fast_path_command("stop", was_speaking=False, agent_state="working", has_dialog=False)
-    assert res == (ConciergeAction(op="interrupt"), "Stopping the agent.")
-
-    res = fast_path_command("be quiet", was_speaking=True, agent_state="idle", has_dialog=False)
-    assert res == (ConciergeAction(op="none"), "")
-
-    assert fast_path_command("please run tests", was_speaking=False, agent_state="idle", has_dialog=False) is None
+def test_fast_stop_phrases() -> None:
+    assert match_fast_stop("stop", was_speaking=False)
+    assert match_fast_stop("be quiet", was_speaking=True)
+    assert not match_fast_stop("please run tests", was_speaking=False)
 
 
 @pytest.mark.parametrize("split_at", range(1, len("ACTION: send_prompt\nSAY: Ready now.")))
@@ -314,7 +305,15 @@ def test_auth_origin_and_host_enforcement() -> None:
         assert h.status_code == 200
         assert h.json()["default_voice"] == "serena"
         assert h.json()["ready"] is True
+        assert "sample_rate_in" not in h.json() and "sample_rate_out" not in h.json()
         assert h.json()["engine"] == {"backend": "fake"}
+        preview = client.post(
+            "/speak_test",
+            headers={"Authorization": "Bearer secret-token-123"},
+            json={"voice": "serena", "text": "Hello."},
+        )
+        assert preview.status_code == 200
+        assert set(preview.json()) == {"pcm16", "sample_rate"}
         # An engine that cannot serve (such as a stopped llama.cpp server) reports not ready.
         engines.ready = False
         h = client.get("/health", headers={"Authorization": "Bearer secret-token-123"})
@@ -352,6 +351,7 @@ def test_ws_session_prompt_injection_and_dialog_narration() -> None:
             ws.send_json(
                 {
                     "t": "start",
+                    "initial_mode": "engaged",
                     "pane": "tmux:default:%1",
                     "session_name": "demo",
                     "voice": "serena",
@@ -361,8 +361,10 @@ def test_ws_session_prompt_injection_and_dialog_narration() -> None:
                 }
             )
             ready = ws.receive_json()
-            assert ready["t"] == "ready"
-            assert ready["voice"] == "serena"
+            assert ready == {"t": "ready"}
+            init_state = ws.receive_json()
+            assert init_state["t"] == "state"
+            assert init_state["mode"] == "engaged"
 
             # Quiet-worker: tool events emit nothing.
             ws.send_json({"t": "event", "kind": "tool", "name": "bash", "summary": "cargo test"})
@@ -379,7 +381,7 @@ def test_ws_session_prompt_injection_and_dialog_narration() -> None:
             for _ in range(12):
                 msg = ws.receive_json()
                 frames.append(msg)
-                if msg["t"] == "status" and msg.get("phase") == "listening":
+                if msg["t"] == "state" and msg.get("phase") == "listening":
                     break
             assert any(f["t"] == "audio" for f in frames)
             assert not any(f["t"] == "action" for f in frames)
@@ -399,7 +401,7 @@ def test_ws_session_prompt_injection_and_dialog_narration() -> None:
             for _ in range(20):
                 msg = ws.receive_json()
                 turn_frames.append(msg)
-                if msg["t"] == "status" and msg.get("phase") == "listening":
+                if msg["t"] == "state" and msg.get("phase") == "listening":
                     break
             assert not any(f["t"] == "action" for f in turn_frames)
             ws.send_json({"t": "stop"})
@@ -415,8 +417,17 @@ def test_ws_barge_in_stop_stays_silent() -> None:
 
     with TestClient(app, base_url="http://127.0.0.1:7878") as client:
         with client.websocket_connect("/session", headers={"Host": "127.0.0.1:7878"}) as ws:
-            ws.send_json({"t": "start", "pane": "tmux:default:%1", "session_name": "demo", "state": "idle"})
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "tmux:default:%1",
+                    "session_name": "demo",
+                    "state": "idle",
+                }
+            )
             assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["mode"] == "engaged"
 
             # Trigger reply narration so TTS is actively playing.
             ws.send_json({"t": "event", "kind": "reply", "text": "All tests passed."})
@@ -441,7 +452,7 @@ def test_ws_barge_in_stop_stays_silent() -> None:
             for _ in range(15):
                 m = ws.receive_json()
                 after.append(m)
-                if m["t"] == "status" and m.get("phase") == "listening":
+                if m["t"] == "state" and m.get("phase") == "listening":
                     break
             assert any(m["t"] == "interrupt_audio" for m in after)
             # Saying "stop" after barging into TTS must NOT synthesize a fresh "Listening." reply!
@@ -449,35 +460,36 @@ def test_ws_barge_in_stop_stays_silent() -> None:
             ws.send_json({"t": "stop"})
 
 
-def test_ws_barge_in_exit_speaks_farewell_and_audio_error_notifies_client() -> None:
-    # 1. Barging into TTS with "stop hands free" still speaks "Hands-free off." before exit.
-    engines = _FakeEngines(
-        llm_reply="Here is a long summary.",
-        transcripts=["stop hands free"],
-        tts_delay_s=0.12,
-    )
+def test_ws_initial_engaged_and_audio_error_notifies_client() -> None:
+    # 1. Starting with initial_mode="engaged" emits engaged immediately and arms check-in watchdog.
+    engines = _FakeEngines(llm_reply="ACTION: none\nSAY: Ready.")
     app = create_app(cfg=VoiceConfig(), engines_factory=lambda _c: engines)
     with TestClient(app, base_url="http://127.0.0.1:7878") as client:
         with client.websocket_connect("/session", headers={"Host": "127.0.0.1:7878"}) as ws:
-            ws.send_json({"t": "start", "pane": "tmux:default:%1", "session_name": "demo", "state": "idle"})
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "tmux:default:%1",
+                    "session_name": "demo",
+                    "state": "idle",
+                    "checkin_secs": 0.3,
+                    "chatter_cap_secs": 5.0,
+                }
+            )
             assert ws.receive_json()["t"] == "ready"
-            ws.send_json({"t": "event", "kind": "reply", "text": "Done."})
-            for _ in range(10):
-                if ws.receive_json()["t"] == "audio":
-                    break
-            speech_b64 = base64.b64encode(b"\x50\x00" * 1600).decode("ascii")
-            silence_b64 = base64.b64encode(b"\x00\x00" * 1600).decode("ascii")
-            ws.send_json({"t": "audio", "pcm16": speech_b64})
-            time.sleep(0.75)
-            ws.send_json({"t": "audio", "pcm16": silence_b64})
-            seen_exit = False
-            for _ in range(20):
+            st = ws.receive_json()
+            assert st["t"] == "state"
+            assert st["mode"] == "engaged"
+            assert st["phase"] == "listening"
+            saw_checkin = False
+            for _ in range(15):
                 m = ws.receive_json()
-                if m["t"] == "exit":
-                    seen_exit = True
+                if m["t"] == "state" and m.get("phase") == "check_in":
+                    saw_checkin = True
                     break
-            assert seen_exit
-            assert any("Hands-free off" in txt for txt, _ in engines.tts_calls)
+            assert saw_checkin
+            ws.send_json({"t": "stop"})
 
     # 2. A VAD/STT failure inside _audio_worker surfaces an error frame instead of dying silently.
     class _BrokenVad:
@@ -493,6 +505,7 @@ def test_ws_barge_in_exit_speaks_farewell_and_audio_error_notifies_client() -> N
         with client.websocket_connect("/session", headers={"Host": "127.0.0.1:7878"}) as ws:
             ws.send_json({"t": "start", "pane": "tmux:default:%1", "session_name": "demo", "state": "idle"})
             assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
             ws.send_json({"t": "audio", "pcm16": base64.b64encode(b"\x50\x00" * 64).decode("ascii")})
             err = ws.receive_json()
             assert err["t"] == "error"
@@ -612,7 +625,7 @@ def test_speak_streaming_endpoint_chunks_and_auth():
         )
         assert r.status_code == 200
         assert r.headers["x-sample-rate"] == "24000"
-        assert r.headers["x-voice"] == "ryan"
+        assert "x-voice" not in r.headers
         assert len(r.content) > 0 and len(r.content) % 2 == 0
         assert [t for t, _ in engines.tts_calls] == ["First sentence.", "Second sentence."]
         assert all(v == "ryan" for _, v in engines.tts_calls)
@@ -792,7 +805,6 @@ def test_multiple_choice_dialog_matching_and_fast_path() -> None:
     assert match_dialog_action("option three slate blue", single_dialog) == pick(3, "slate blue")
 
     # Navigation & cancel: "cancel" on an idle open dialog routes to dialog cancellation.
-    assert fast_path_command("cancel", was_speaking=False, agent_state="asking", has_dialog=True) is None
     assert match_dialog_action("cancel", single_dialog) == ConciergeAction(op="dialog_cancel", sig="sig-color")
     assert match_dialog_action("next", single_dialog) == ConciergeAction(op="dialog_next", sig="sig-color")
     assert match_dialog_action("go back", single_dialog) == ConciergeAction(op="dialog_back", sig="sig-color")
@@ -897,6 +909,8 @@ def test_ws_session_dialog_fast_path_and_no_false_confirmation() -> None:
             ws.send_json(
                 {
                     "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "tmux:default:%1",
                     "voice": "serena",
                     "session_name": "mc-demo",
                     "state": "asking",
@@ -905,6 +919,7 @@ def test_ws_session_dialog_fast_path_and_no_false_confirmation() -> None:
                 }
             )
             assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["mode"] == "engaged"
 
             def speak_turn() -> tuple[list[dict], list[str]]:
                 ws.send_json({"t": "audio", "pcm16": speech_pcm})
@@ -918,15 +933,15 @@ def test_ws_session_dialog_fast_path_and_no_false_confirmation() -> None:
                     msg = ws.receive_json()
                     if msg.get("t") == "action":
                         acts.append(msg)
-                    if msg.get("t") == "status" and msg.get("spoken"):
+                    if msg.get("t") == "state" and msg.get("spoken"):
                         said.append(msg["spoken"])
-                    if msg.get("t") == "status" and msg.get("phase") == "listening":
+                    if msg.get("t") == "state" and msg.get("phase") == "listening":
                         break
                 return acts, said
 
             # 1. User says "let's go with option two" -> instant deterministic answer_dialog 2, LLM never called.
             actions, spoken = speak_turn()
-            assert actions == [{"t": "action", "op": "answer_dialog", "option": 2, "sig": "sig-mc-1"}]
+            assert actions == [{"t": "action", "op": "answer_dialog", "option": 2, "sig": "sig-mc-1", "pane": "tmux:default:%1"}]
             assert any("Charcoal grey" in s for s in spoken)
             assert len(engines.llm_calls) == 0
 
@@ -1031,7 +1046,7 @@ def test_jarvis_session_extraction_and_grounding_blocks_injection() -> None:
         available_sessions=["cooking", "work"],
     )
     assert (
-        validate_jarvis_action(
+        validate_action(
             ConciergeAction(op="switch_session", name="work"),
             "how many grams in a cup of flour?",
             snap,
@@ -1039,7 +1054,7 @@ def test_jarvis_session_extraction_and_grounding_blocks_injection() -> None:
         == ConciergeAction(op="none")
     )
     assert (
-        validate_jarvis_action(
+        validate_action(
             ConciergeAction(op="start_session", name="pwned"),
             "how many grams in a cup of flour?",
             snap,
@@ -1049,7 +1064,7 @@ def test_jarvis_session_extraction_and_grounding_blocks_injection() -> None:
     # Unattached session rejects send_prompt deterministically.
     unattached = AgentSnapshot(pane="", session_name="", attached=False, can_prompt=False)
     assert (
-        validate_jarvis_action(
+        validate_action(
             ConciergeAction(op="send_prompt", text="check email"),
             "check my email",
             unattached,
@@ -1057,7 +1072,7 @@ def test_jarvis_session_extraction_and_grounding_blocks_injection() -> None:
         == ConciergeAction(op="none")
     )
     # Context includes neutralized session names.
-    msgs = build_jarvis_user_messages(
+    msgs = build_user_messages(
         AgentSnapshot(
             pane="default:0",
             session_name="cooking",
@@ -1154,7 +1169,7 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "cooking",
                     "voice": "serena",
@@ -1162,7 +1177,7 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
                     "wake_phrases": ["computer"],
                     "checkin_secs": 45,
                     "chatter_cap_secs": 240,
-                    "sessions": [{"pane": "default:0", "name": "cooking"}],
+                    "sessions": ["cooking"],
                 }
             )
             assert ws.receive_json()["t"] == "ready"
@@ -1183,7 +1198,7 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
                 msgs.append(m)
                 if m.get("t") == "state" and m.get("mode") == "engaged" and m.get("phase") == "listening":
                     break
-            assert any(m.get("t") == "wake" and m.get("phrase") == "computer" for m in msgs)
+            assert any(m == {"t": "wake"} for m in msgs)
             # Pre-roll frame was fed into the fresh STT stream ahead of the speech trigger frame.
             assert engines.stt_fed[0][0] == pre_pcm_raw
             assert engines.stt_fed[0][1] == speech_pcm_raw
@@ -1233,7 +1248,7 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
                     saw_sleep = m
                 if m.get("t") == "state" and m.get("mode") == "standby" and saw_sleep is not None:
                     break
-            assert saw_sleep == {"t": "sleep", "reason": "phrase"}
+            assert saw_sleep == {"t": "sleep"}
 
 
 def test_jarvis_set_session_wipes_history_and_session_switch_action_result() -> None:
@@ -1261,7 +1276,7 @@ def test_jarvis_set_session_wipes_history_and_session_switch_action_result() -> 
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "cooking",
                     "voice": "serena",
@@ -1316,9 +1331,7 @@ def test_jarvis_set_session_wipes_history_and_session_switch_action_result() -> 
                 {
                     "t": "action_result",
                     "id": switch_act["id"],
-                    "op": "switch_session",
                     "status": "ok",
-                    "pane": "default:1",
                     "session_name": "work",
                 }
             )
@@ -1367,7 +1380,7 @@ def test_jarvis_standby_stt_cap_and_checkin_chatter_cap(monkeypatch: pytest.Monk
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "cooking",
                     "voice": "serena",
@@ -1394,7 +1407,7 @@ def test_jarvis_standby_stt_cap_and_checkin_chatter_cap(monkeypatch: pytest.Monk
                 m = ws.receive_json()
                 if m.get("t") == "state" and m.get("phase") == "check_in":
                     saw_checkin = True
-                if m.get("t") == "sleep" and m.get("reason") == "timeout":
+                if m == {"t": "sleep"}:
                     saw_timeout_sleep = True
                     break
             assert saw_checkin
@@ -1409,7 +1422,7 @@ def test_jarvis_standby_stt_cap_and_checkin_chatter_cap(monkeypatch: pytest.Monk
             saw_cap_sleep = False
             for _ in range(30):
                 m = ws.receive_json()
-                if m.get("t") == "sleep" and m.get("reason") in ("timeout", "chatter_cap"):
+                if m == {"t": "sleep"}:
                     saw_cap_sleep = True
                     break
             assert saw_cap_sleep
@@ -1435,7 +1448,7 @@ def test_jarvis_session_offers_disambiguation_and_no_profile() -> None:
             "/session",
             headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-o"},
         ) as ws:
-            ws.send_json({"t": "start", "mode": "jarvis", "pane": None, "voice": "serena"})
+            ws.send_json({"t": "start", "initial_mode": "standby", "pane": None, "voice": "serena"})
             assert ws.receive_json()["t"] == "ready"
             assert ws.receive_json()["t"] == "state"
             ws.send_json({"t": "manual_wake"})
@@ -1469,7 +1482,6 @@ def test_jarvis_session_offers_disambiguation_and_no_profile() -> None:
                 {
                     "t": "action_result",
                     "id": act1["id"],
-                    "op": "switch_session",
                     "status": "ambiguous",
                     "candidates": ["cook-dinner", "cook-baking"],
                 }
@@ -1483,9 +1495,7 @@ def test_jarvis_session_offers_disambiguation_and_no_profile() -> None:
                 {
                     "t": "action_result",
                     "id": act2["id"],
-                    "op": "switch_session",
                     "status": "ok",
-                    "pane": "default:2",
                     "session_name": "cook-baking",
                 }
             )
@@ -1498,7 +1508,6 @@ def test_jarvis_session_offers_disambiguation_and_no_profile() -> None:
                 {
                     "t": "action_result",
                     "id": act3["id"],
-                    "op": "switch_session",
                     "status": "not_found",
                     "session_name": "missing",
                 }
@@ -1511,7 +1520,6 @@ def test_jarvis_session_offers_disambiguation_and_no_profile() -> None:
                 {
                     "t": "action_result",
                     "id": act4["id"],
-                    "op": "start_session",
                     "status": "no_profile",
                 }
             )
@@ -1551,7 +1559,7 @@ def test_jarvis_ws_exists_offer_dialog_sleep_drain_and_never_mind() -> None:
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "alpha",
                     "voice": "serena",
@@ -1588,9 +1596,7 @@ def test_jarvis_ws_exists_offer_dialog_sleep_drain_and_never_mind() -> None:
                 {
                     "t": "action_result",
                     "id": act1["id"],
-                    "op": "start_session",
                     "status": "exists",
-                    "pane": "default:2",
                     "session_name": "cooking",
                 }
             )
@@ -1622,9 +1628,7 @@ def test_jarvis_ws_exists_offer_dialog_sleep_drain_and_never_mind() -> None:
                 {
                     "t": "action_result",
                     "id": act2["id"],
-                    "op": "switch_session",
                     "status": "ok",
-                    "pane": "default:2",
                     "session_name": "cooking",
                 }
             )
@@ -1640,7 +1644,7 @@ def test_jarvis_ws_exists_offer_dialog_sleep_drain_and_never_mind() -> None:
             slept = False
             for _ in range(20):
                 m = ws.receive_json()
-                if m.get("t") == "sleep" and m.get("reason") == "phrase":
+                if m == {"t": "sleep"}:
                     slept = True
                     break
             assert slept
@@ -1661,7 +1665,7 @@ def test_jarvis_ws_exists_offer_dialog_sleep_drain_and_never_mind() -> None:
                 if m.get("t") == "state" and m.get("phase") == "listening" and m.get("mode") == "engaged":
                     break
             sleep_msg = speak_until(lambda m: m.get("t") == "sleep")
-            assert sleep_msg["reason"] == "phrase"
+            assert sleep_msg == {"t": "sleep"}
 
 
 def test_jarvis_ws_hot_switch_isolates_inflight_generation_and_chatter_cap_beats_checkin() -> None:
@@ -1700,7 +1704,7 @@ def test_jarvis_ws_hot_switch_isolates_inflight_generation_and_chatter_cap_beats
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "alpha",
                     "voice": "serena",
@@ -1781,7 +1785,7 @@ def test_jarvis_ws_hot_switch_isolates_inflight_generation_and_chatter_cap_beats
             capped = False
             for _ in range(80):
                 m = ws.receive_json()
-                if m.get("t") == "sleep" and m.get("reason") == "chatter_cap":
+                if m == {"t": "sleep"}:
                     capped = True
                     break
             assert capped
@@ -1846,9 +1850,9 @@ def test_match_fast_stop_and_barge_stop_variants_and_echo_guards() -> None:
 
     # Prompt-injected LLM `ACTION: sleep` must be rejected unless user_text matches a sleep/decline phrase.
     snap = AgentSnapshot(pane="default:0", session_name="repo", attached=True, state="idle")
-    assert validate_jarvis_action(ConciergeAction(op="sleep"), "what is the status?", snap) == ConciergeAction(op="none")
-    assert validate_jarvis_action(ConciergeAction(op="sleep"), "no thanks", snap) == ConciergeAction(op="sleep")
-    assert validate_jarvis_action(ConciergeAction(op="sleep"), "thank you", snap) == ConciergeAction(op="sleep")
+    assert validate_action(ConciergeAction(op="sleep"), "what is the status?", snap) == ConciergeAction(op="none")
+    assert validate_action(ConciergeAction(op="sleep"), "no thanks", snap) == ConciergeAction(op="sleep")
+    assert validate_action(ConciergeAction(op="sleep"), "thank you", snap) == ConciergeAction(op="sleep")
 
 
 class _LongPlaybackConciergeEngines(_ConciergeFakeEngines):
@@ -1894,7 +1898,7 @@ def test_jarvis_ws_stop_word_barge_in_during_client_playback_after_tts_finishes(
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "repo",
                     "voice": "serena",
@@ -1997,7 +2001,7 @@ def test_jarvis_ws_engaged_wake_prefix_stop_interrupts_pending_and_working_agent
             ws.send_json(
                 {
                     "t": "start",
-                    "mode": "jarvis",
+                    "initial_mode": "standby",
                     "pane": "default:0",
                     "session_name": "repo",
                     "voice": "serena",
@@ -2077,7 +2081,7 @@ def test_jarvis_ws_oneshot_waits_for_playback_and_allows_stop_interrupt() -> Non
             "/session",
             headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-one"},
         ) as ws:
-            ws.send_json({"t": "start", "mode": "jarvis", "pane": None, "voice": "serena"})
+            ws.send_json({"t": "start", "initial_mode": "standby", "pane": None, "voice": "serena"})
             assert ws.receive_json()["t"] == "ready"
             assert ws.receive_json()["t"] == "state"
             ws.send_json({"t": "manual_wake"})
@@ -2136,7 +2140,7 @@ def test_jarvis_ws_tts_echo_never_answers_permission_dialog_and_never_mind_cance
             "/session",
             headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-dlg-echo"},
         ) as ws:
-            ws.send_json({"t": "start", "mode": "jarvis", "pane": "default:0", "session_name": "repo", "voice": "serena"})
+            ws.send_json({"t": "start", "initial_mode": "standby", "pane": "default:0", "session_name": "repo", "voice": "serena"})
             assert ws.receive_json()["t"] == "ready"
             assert ws.receive_json()["t"] == "state"
             ws.send_json({"t": "manual_wake"})
@@ -2239,7 +2243,7 @@ def test_jarvis_ws_stop_during_reply_narration_does_not_interrupt_idle_agent_and
             "/session",
             headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-ovl"},
         ) as ws:
-            ws.send_json({"t": "start", "mode": "jarvis", "pane": "default:0", "session_name": "repo", "voice": "serena", "state": "idle"})
+            ws.send_json({"t": "start", "initial_mode": "standby", "pane": "default:0", "session_name": "repo", "voice": "serena", "state": "idle"})
             assert ws.receive_json()["t"] == "ready"
             assert ws.receive_json()["t"] == "state"
             ws.send_json({"t": "manual_wake"})
@@ -2295,3 +2299,38 @@ def test_jarvis_ws_stop_during_reply_narration_does_not_interrupt_idle_agent_and
                         got_second = True
                         break
             assert got_second
+
+
+def test_initial_mode_engaged_starts_engaged_immediately():
+    """Starting a session with initial_mode='engaged' enters Engaged immediately without a wake word."""
+    engines = _FakeEngines(
+        llm_reply="ACTION: none\nSAY: Four.",
+        transcripts=["what is two plus two"],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-eng"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-eng"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "repo", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            st = ws.receive_json()
+            assert st["t"] == "state"
+            assert st["mode"] == "engaged"
+            assert st["phase"] == "listening"
+
+            # Direct question with no wake word is handled right away.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            got_reply = False
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("t") == "local_reply" and "Four" in m.get("text", ""):
+                    got_reply = True
+                    break
+            assert got_reply

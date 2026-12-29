@@ -183,7 +183,7 @@ describe("voiceaudio PCM helpers", () => {
 
       const outputs = await listAudioOutputs();
       assert.deepEqual(outputs, [
-        { id: "", label: "System default", subtitle: "MacBook Pro Speakers" },
+        { id: "", label: "System default" },
         { id: "spk-1", label: "MacBook Pro Speakers" },
         { id: "spk-2", label: "Kitchen HomePod" },
         { id: "spk-3", label: "Speaker 1" },

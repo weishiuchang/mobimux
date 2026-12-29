@@ -531,149 +531,111 @@ the old one.
   (1 s, .5 to .1, or .6 to .8 in the dark, contrast and LCARS themes) until the view reaches the
   bottom or ↓ is tapped; the arrow stays readable against the fill in every theme. A reply that
   arrived while at the bottom does not fill or pulse it when scrolling up afterwards.
-- Hands-free, with stand-in speech: tapping the session page's Quick controls microphone button
-  prompts for confirmation, and confirming **Start** enables hands-free and returns straight to the
-  chat (with the large panel replacing the composer). It hears and sends a prompt prefixed for brief
-  spoken replies (rendered in chat with a **Hands-free** mark and stripped on copy/edit), speaks
-  each newly appended reply block immediately as it lands (queueing additional blocks without
-  cancelling playback), and re-opens listening once playback finishes and the agent is idle (with no
-  pending tool calls). Saying an exact exit phrase ("stop hands free",
-  "turn off hands free", "exit hands free", "hands free off") speaks "Hands-free off" and closes
-  the panel without sending to the agent; closing hands-free restores the composer at its normal
-  full height. Say again repeats the last spoken text, Stop/Cancel stops current speech or work, ✕
-  turns it off, and silent pauses automatically rearm listening without requiring another tap
-  (pausing with Talk only after explicit Stop/mute, errors, or repeated rapid browser refusals).
-  Reloading with the session flag on restores the panel silently until its first tap. Only a
-  visible tab speaks, and returning speaks only the current question or latest reply. A connection
-  loss longer than four seconds and its restoration are announced at most every 30 seconds.
-  Settings → Voice changes speed and Test voice uses it. The ordinary composer mic still
+- Composer dictation and Read aloud: Settings → **Jarvis** changes browser speech speed and **Test
+  voice** previews it (or uses the local voice service when healthy). The ordinary composer mic
   dictates without sending until Send, and inline edits made while dictating (fixing typos in
   finalized or interim words, typing before or after, or clearing the box) stay intact and weave
-  with continuing speech when speech updates, stops, or submits. On the asking stand-in, "yes",
-  "always", "deny", "no",
-  "option two", ordinals and option labels answer the matching choice; multiple-question forms
-  advance, and answering stops speech at once. `voiceinput.test.ts` covers matching, concise
-  permission speech, prompt prefix round-tripping, exact stop phrases, barge-in stop/exit matching
-  (including speaker-echo and negation guards and multi-word cut-through), and pronunciation cleanup;
-  `handsfreechanges.test.ts` covers immediate `asking` / spoken-`idle` advances, the 250 ms fallback
-  grace, silence rearming/rapid-refusal cutoff, and `CheckboxAdvance` post-toggle signature ordering
-  and timeout cleanup; `speak.test.ts` verifies that idle
+  with continuing speech when speech updates, stops, or submits. `speak.test.ts` verifies that idle
   `stopSpeaking()` skips no-op browser cancellation and `speechQueue` appends seamlessly while
-  compacting consumed pieces; `speech.test.ts` verifies `silenceMs`
-  endpointing (finalized vs interim windows, duplicate interim suppression, and cancel cleanup),
-  that `cancel()` (used when tapping Send while dictating) ignores late final recognition results
-  instead of repopulating the cleared composer, and that `latest` tracks only the active
-  `resultIndex` segment in continuous mode; `dictation.test.ts` covers weaving inline composer
-  edits with finalized and interim speech, capitalization/punctuation finalization, merged/revised
-  interim words, re-tokenization, CJK spacing, clear while dictating, and caret preservation
-  (including right before a live interim span); `fswatch.rs` unit tests verify immediate wakeups on
-  transcript appends and atomic status-receipt renames while ignoring read-only opens and sibling
-  writes.
-- Optional local voice concierge:   `voice.rs` unit tests verify loopback URL validation (rejecting
-  non-loopback hosts, credentials, queries, and unsupported schemes), blocking HTTP 302 redirects,
-  Bearer token authentication on `/health`, `/speak_test`, and `/speak` streaming (including odd-byte
-  HTTP chunk alignment and lock-during-backpressure frame suppression), structured `dialog_json`
-  option metadata, multi-select target deduplication and checkbox dialog identity verification across
-  toggles, and exact dialog-signature matching;
-  `voice.rs` tests verify local vs. hosted `TreeVoice.kind` handling and rate-limited `probe_fresh`
-  on-demand `/health` probing;
-  `monitor.rs` tests verify omitting `tree.voice` when `--voice-url` is absent; `voicestatus.test.ts`
-  verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
-  `voiceaudio.test.ts`
-  verifies 48 kHz → 16 kHz PCM16 resampling, base64 little-endian round-tripping, bounded
-  playback-ahead checks, `VoiceReadPlayer` chunk queueing and end-of-stream completion, Android
-  Speaker vs. Earpiece `getUserMedia` constraints, and half-duplex
-  playback mic gating; `voice/tests/test_concierge.py` verifies loopback Host/Origin, disabled
-  `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
-  Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
-  raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, fast-path stop/exit
-  and multiple-choice dialog selection (spoken number words, ordinals, STT homophones, partial and
-  parenthetical labels, free-text answers and empty-text prompts, multi-select checkbox
-  combinations and silent checkbox re-updates, form navigation and review-screen submit/cancel, and
-  no false LLM confirmation on rejected dialog actions), `ActionStreamParser` split-token and
-  truncated `SAY:` prefix safety, deterministic prompt-injection defense on untrusted replies,
-  `SentenceBuffer` chunking, quiet-worker tool
-  silence, proactive dialog narration, audio barge-in with silent `"stop"` and audible farewell on
-  `"stop hands free"`, audio-worker failure reporting, Nemotron `list[str]` token accumulation,
-  GPU-thread VAD materialization, TTS speech gain/soft-limiting against mocked engines, and
-  `/health` readiness following the engines'; `voice/tests/test_cuda_engines.py` (Linux engine
-  libraries only, skipped elsewhere) verifies, against stand-in Kokoro sessions (which pause after
-  a run's last mark as Kokoro's v1.1 model does), stand-in VAD and speech recognition sessions and
-  a stand-in llama.cpp server (`httpx.MockTransport`): that Kokoro speaks long text in runs within
-  the phoneme limit joined with only its own pauses, streams the first run before synthesizing
-  the next and stops on cancel, phonemizes on one long-lived thread, speaks a run the GPU fails on
-  the CPU and counts it, runs CPU speech without waiting for the GPU lock, keeps or drops the GPU
-  by the startup check (cutting a run without spaces at the limit); that VAD carries partial
-  frames and the previous frame's tail, and speech recognition flushes on close and ignores audio
-  after it; that prompts that fit go unchanged, oldest history goes first, an oversized update
-  keeps its start, end and tags, a minute of user speech survives whole with both section tags
-  while the agent context shrinks, speech too long even alone is shortened inside its tags, a
-  prompt that cannot shrink enough gets a shorter reply limit, and a server that cannot report
-  its context leaves the prompt unchanged; that a cancelled reply hangs up within half a second
-  while a real socket server is still silent on the prompt; and that readiness follows llama.cpp's
-  `/health`, the served model is read from `/props`, and the LLM client sends its key only when
-  set; `voice/tests/test_config.py`
-  verifies the platform's engine settings, Linux settings from the environment, out-of-range
-  numbers and empty secret files refused, secrets kept out of `repr`, and that `0.0.0.0` binds
-  only inside a container with a token and the opt-in; `test_concierge.py` also verifies that
-  agent text cannot forge the prompt's section tags (any case or spacing, in the context, an
-  update or history), and that a finished reply is narrated from one copy of it. Run them on macOS with
-  `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
-  container, which runs this checkout's `voice/` as `/src`:
-  `docker exec -w /tmp mobimux-voice /app/venv/bin/python -m pytest -p no:cacheprovider /src/tests`.
-  On a Linux install, the live check is `/health`'s `engine` (`tts_device` `"cuda"`,
-  `tts_gpu_failures` 0) after a long reply is read aloud, and `docker logs mobimux-voice` free of
-  `Kokoro failed` and HTTP 400 lines.
-- Always-listening Jarvis mode:
-  - Python (`voice/tests/test_concierge.py`): verifies 300 ms PCM pre-roll ring buffer, streaming
-    partial wake-prefix detection (start-of-utterance, optional filler, word-boundary stability,
-    mid-sentence rejection, wake-only pause without LLM call), standalone and trailing one-shot
-    sleep phrases (including `"never mind"` cancelling an open dialog while staying Engaged and
-    returning to Standby when idle, plus standalone sleep draining cleanly when an open dialog
-    closes), Standby silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION:
-    ignore` history exclusion, `set_session` history/offer wipe and in-flight generation isolation
-    across hot A→B switches, deterministic prompt-injection grounding blocking untrusted
-    `switch_session`/`start_session`, `action_result` outcomes (`ok`, `ambiguous` disambiguation,
-    `not_found` start offer, `exists` switch offer, `no_profile`), single quiet check-in with 12 s
-    response window, `chatter_cap_secs` ceiling (even under continuous VAD speech after check-in),
-    full-duplex stop-word barge-in across the entire client playback horizon after fast TTS
-    synthesis finishes (`match_fast_stop` / `match_barge_stop` variants, speaker-echo and negation
-    guards, room-chatter resilience during playback, Engaged wake-prefixed stop interrupting both
-    working and newly dispatched `_pending_agent_turn` turns, and deferred one-shot sleep waiting
-    for playback and speech to finish).
-  - Rust (`cargo test`): `store::tests::jarvis_settings_validate_persist_and_follow_labels`
-    verifies `JarvisSettings` defaults, validation bounds, persistence, and label rename/delete
-    propagation; `voice::tests::jarvis_session_name_resolution_and_sanitization`,
-    `jarvis_start_session_requires_profile_and_detects_existing_name`, and
-    `jarvis_hot_retarget_and_pane_exit_detach` verify deterministic session matching, spoken
-    name sanitization, locked-session mutation refusal, explicit start-profile requirement,
+  compacting consumed pieces; `speech.test.ts` verifies that `cancel()` (used when tapping Send
+  while dictating) ignores late final recognition results instead of repopulating the cleared
+  composer and that `onresult` updates only segments from `resultIndex` onward; `dictation.test.ts`
+  covers weaving inline composer edits with finalized and interim speech,
+  capitalization/punctuation finalization, merged/revised interim words, re-tokenization, CJK
+  spacing, clear while dictating, and caret preservation (including right before a live interim
+  span); `fswatch.rs` unit tests verify immediate wakeups on transcript appends and atomic
+  status-receipt renames while ignoring read-only opens and sibling writes.
+- Optional local voice service & persistent floating Jarvis overlay:
+  - Rust (`cargo test`): `voice.rs` unit tests verify loopback URL validation (rejecting
+    non-loopback hosts, credentials, queries, and unsupported schemes), blocking HTTP 302 redirects,
+    Bearer token authentication on `/health`, `/speak_test`, and `/speak` streaming (including
+    odd-byte HTTP chunk alignment and lock-during-backpressure frame suppression), structured
+    `dialog_json` option metadata, multi-select target deduplication and checkbox dialog identity
+    verification across toggles, exact dialog-signature matching, local vs. hosted `TreeVoice.kind`
+    handling, rate-limited `probe_fresh` on-demand `/health` probing, deterministic session matching,
+    spoken name sanitization, locked-session mutation refusal, explicit start-profile requirement,
     duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit, and
-    attaching a freshly spawned pane before `app.tree` scans its agent.
-  - Frontend (`cd web && npm test`): `jarvis.test.ts` verifies banner/phase formatting, tap-only
-    Mute toggle, unconditional lock/hide/leave teardown, deferred client-side remembered-pane
-    restoration across reloads before `tree` arrives, one-shot swipe-right launch handoff and TTL
-    expiry, pending `VoiceAudioTransport.start()` cancellation on early `stop()`, settings
-    summaries, local Web Audio wake chimes (zero mic gating) and standby tone, and custom clip >
-    256 KiB rejection; `voiceaudio.test.ts` also verifies full-duplex Android route default,
-    `listAudioOutputs` deduplication/default ordering, and `applyAudioOutput` fallback when a saved
-    sink disappears.
-  - Manual Playwright & hardware check: verify `#/jarvis` in tablet landscape (1280 × 800) and
-    phone portrait (390 × 844) across dark, light, LCARS, and 8-bit themes, compact dismissible
-    quick-answer card above pinned Markdown reply, drawer **Jarvis** toggle (hidden when
-    `--voice-url` is absent; toggles back to `#/` when active), swipe-right **Jarvis** action on a
-    session row attaching and auto-starting listening, bottom **Speaker** output picker, session
-    picker + shared Start-session sheet (auto-attaching the newly created named session), Jarvis
-    settings popup (including live Voice selector), client-side last-session persistence across
-    reload, and immediate teardown on lock/hide/leave/Mute.
-  Manual Playwright phone check (ad-hoc against a private tmux socket and local server): verify
-  Settings → Voice green/red health status (local healthy, local offline, hosted healthy/offline,
-  and omitted when neither is configured), global selector (defaulting to the daemon's default
-  voice) and preview, per-reply Read aloud
-  local TTS streaming and Stop, local hands-free audio streaming under strict CSP via
-  `/voice-worklet.js`, the active Stop icon on the hands-free panel and Session sheet triggers,
-  live Android Speaker ↔ Earpiece switching without dropping the voice session (and hiding the
-  toggle on desktop), concierge prompt delivery without the brevity prefix, Stop/Cancel
-  interruption, and browser-only UI when `--voice-url` is omitted.
+    attaching a freshly spawned pane before `app.tree` scans its agent; `monitor.rs` tests verify
+    omitting `tree.voice` when `--voice-url` is absent; `store::tests::jarvis_settings_validate_persist_and_follow_labels`
+    verifies `JarvisSettings` defaults, validation bounds, persistence, and label rename/delete
+    propagation.
+  - Python (`voice/tests/test_concierge.py`): verifies loopback Host/Origin, disabled
+    `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
+    Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
+    raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, `initial_mode`
+    (`"engaged"` vs `"standby"`) startup, 300 ms PCM pre-roll ring buffer, streaming partial
+    wake-prefix detection (start-of-utterance, optional filler, word-boundary stability, mid-sentence
+    rejection, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
+    (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
+    Standby when idle, plus standalone sleep draining cleanly when an open dialog closes), Standby
+    silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION: ignore` history
+    exclusion, `set_session` history/offer wipe and in-flight generation isolation across hot A→B
+    switches, deterministic prompt-injection grounding blocking untrusted `switch_session` /
+    `start_session` and untrusted section-tag spoofing, `action_result` outcomes (`ok`, `ambiguous`,
+    `not_found`, `exists`, `no_profile`), single quiet check-in with 12 s response window,
+    `chatter_cap_secs` ceiling, full-duplex stop-word barge-in across the entire client playback
+    horizon (`match_fast_stop` / `match_barge_stop` variants, speaker-echo and negation guards,
+    room-chatter resilience during playback, Engaged wake-prefixed stop interrupting both working
+    and newly dispatched `_pending_agent_turn` turns), fast-path multiple-choice dialog selection
+    (spoken number words, ordinals, STT homophones, partial and parenthetical labels, free-text
+    answers, multi-select checkbox combinations, form navigation, and no false LLM confirmation on
+    rejected dialog actions), `ActionStreamParser` split-token and truncated `SAY:` prefix safety,
+    `SentenceBuffer` chunking, quiet-worker tool silence, proactive dialog narration, audio-worker
+    failure reporting, Nemotron `list[str]` token accumulation, GPU-thread VAD materialization, TTS
+    speech gain/soft-limiting against mocked engines, and `/health` readiness following the engines'.
+    `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere) and
+    `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior and config
+    validation. Run them on macOS with
+    `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
+    container, which runs this checkout's `voice/` as `/src`:
+    `docker exec -w /tmp mobimux-voice /app/venv/bin/python -m pytest -p no:cacheprovider /src/tests`.
+    On a Linux install, the live check is `/health`'s `engine` (`tts_device` `"cuda"`,
+    `tts_gpu_failures` 0) after a long reply is read aloud, and `docker logs mobimux-voice` free of
+    `Kokoro failed` and HTTP 400 lines.
+  - Frontend (`cd web && npm test`): `jarvis.test.ts` verifies banner/phase formatting (including
+    `paused`, `muted`, `standby`, and `engaged` sub-phases), dynamic `<ActivationWord> / Stand by`
+    button labeling (`formatWakeButtonLabel`), tap-only Mute toggle, unconditional lock/hide
+    teardown, centered above-composer default orb placement and viewport drag clamping, route-pane
+    matching, merged Settings → Jarvis summaries (both with and without `--voice-url`), pending
+    `VoiceAudioTransport.start()` cancellation on early `stop()`, local Web Audio wake chimes (zero
+    mic gating) and standby tone, and custom clip > 256 KiB rejection; `voicestatus.test.ts`
+    verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
+    `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling, base64 little-endian
+    round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
+    end-of-stream completion, Android Speaker vs. Earpiece `getUserMedia` constraints, half-duplex
+    playback mic gating, full-duplex Android route default, `listAudioOutputs` deduplication /
+    default ordering, and `applyAudioOutput` fallback when a saved sink disappears.
+  - Manual Playwright & hardware check: verify in phone portrait (390 × 844) and tablet landscape
+    (1280 × 800) across dark, light, LCARS, and 8-bit themes:
+    - Chat header shows the **Jarvis** mic button (hidden when `--voice-url` is absent) in place of
+      the Terminal button, while **Terminal** sits in Session page → **Actions**; navigation drawer
+      and home swipe-right have no Jarvis launch entries.
+    - Tapping the chat header **Jarvis** button spawns the floating double-heart-beating mic orb
+      centered just above the composer stack in **Standby** mode (waiting for the activation word,
+      default **Computer**).
+    - Dragging the orb (including touch drag via CDP `Input.dispatchTouchEvent`) moves it freely
+      anywhere on screen without opening the sheet; navigating to other chats/pages keeps the orb
+      visible and attached to the original session without changing attachment.
+    - Tapping the chat header **Jarvis** button on a different chat while Jarvis is already active
+      opens the hoverover sheet with a strong warning confirmation button (**Switch to
+      \<name\>?**, replacing the status banner) without switching until tapped; minimizing cancels
+      without switching, and tapping the button switches to that session while restoring the status
+      banner.
+    - Tapping the orb with a real touch tap (CDP `Input.dispatchTouchEvent` `touchStart` +
+      `touchEnd`) expands the hoverover sheet and keeps it open (no ghost-click dismissal on the
+      backdrop), and tapping the top-left **Minimize** button, backdrop, or pressing Escape
+      collapses it; Jarvis speech never auto-expands or auto-collapses; the sheet
+      shows heard/spoken text only (never duplicate agent reply text), dynamic `<ActivationWord> /
+      Stand by`, **Mute / Unmute / Resume**, **Stop**, **Audio** output picker (live Android
+      Speaker ↔ Earpiece switching without dropping the session), **Chat**, and **End** (which
+      stops Jarvis and resets the orb position).
+    - Settings → **Jarvis** unifies health indicator (local healthy/offline, hosted healthy/offline,
+      omitted when unconfigured), shared global **Voice** selector + **Test voice**, wake/sleep
+      phrases, quiet check-in, chatter cap, start profile, wake chime + custom clip, standby tone,
+      Android audio route, and browser **Read aloud** Speed + Test voice (still shown when
+      `--voice-url` is omitted).
+    - Per-reply **Read aloud** local TTS streaming under strict CSP via `/voice-worklet.js`,
+      interruption of active Jarvis speech, and immediate mic/wake-lock teardown on lock/hide/Mute.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
   server's host name in both `name` and `short_name`, and keeps `id: /mobimux`; the unit test
   checks those fields and that the start URL and icons survive.
@@ -782,7 +744,7 @@ the old one.
   stand-in (Clear asks first, and Cancel types nothing); renaming from the title changes the chat's
   title and the tree's.
 - Session page, on the stand-in pi (which records real times): a swipe left on the chat opens it,
-  and ⚙ does too. Project folder, Quick controls (Hands-free and text size) and Actions stay
+  and ⚙ does too. Project folder, Quick controls (text size) and Actions stay
   inline and first, with no Stats card. The popup rows then appear in order: Asides, What to show,
   Notifications, Follow-ups, Idle re-prompting, Labels & instructions. Their one-line summaries
   update with the session: aside count/unread badge, What to show and Notifications ≠ default
@@ -792,14 +754,15 @@ the old one.
   its parent sheet and Session page open. A shell still has only its existing single compact sheet.
   Project folder is the same value as Follow-ups and the chat
   title's session sheet, with the shared explanation; clearing it switches off the session's
-  reviewers and actions. Every action has an icon, left-aligned with its name, Find first and
-  Reload harness just before Clear session, and neither Pin nor Compact is among them; Reload
-  harness asks first,
+  reviewers and actions. Every action has an icon, left-aligned with its name, Find first, Terminal
+  second (for live tmux agents), and Reload harness just before Clear session, and neither Pin nor
+  Compact is among them; Reload harness asks first,
   then queues `/reload` (a dashed queued bubble while the stand-in works, typed once it stops).
   Asides starts with none, and its popup's **+ New** opens a new aside about the latest reply;
   Labels & instructions shows the label with its instructions, Edit label opens the editor, and
   its button fills the message box; Share the conversation is there, and the chat's header has no
-  share button but keeps ⌨; a swipe right, or the back gesture, returns to the chat.
+  share button and shows the Jarvis mic button (when a voice service is configured); a swipe right,
+  or the back gesture, returns to the chat.
 - Context and tokens (412 × 915), after two turns with growing context and costs are appended to
   the stand-in pi garden's conversation: "101k of 1M tokens" and "Room for about 39 more turns like
   the last"; Latest turn "1m 20s", 2 requests, context "+23k" over "78k → 101k", sent "192k" over
@@ -1173,7 +1136,7 @@ second card; `/settings` is a panel and adds
 ## Settings, status and updates
 
 - Settings: Search settings, Theme, Text size and Notifications stay inline. Chat & prompts holds
-  What chats show, Voice, Saved prompts and Suggested prompts; Automation holds Stuck &
+  What chats show, Jarvis, Saved prompts and Suggested prompts; Automation holds Stuck &
   loop detection, Follow-ups and Idle re-prompting; System & security holds Session recovery,
   Passkey lock and About. Every row has a current one-line summary and ›, opens its own sheet, and
   returns to Settings on Back. Each theme (System, Dark, Light, High contrast, LCARS, 8 bit),
@@ -1194,7 +1157,7 @@ second card; `/settings` is a panel and adds
   and the page opening with the server unreachable, with Open Tailscale and Try again now.
 - Accent, warning and danger fills, in every theme: the update bar, primary and start buttons,
   the floating action button, send, the question, unread and alert badges, label chips, swipe
-  actions, task stops, the hands-free and unlock buttons, and the key bar's on key have readable
+  actions, task stops, the Jarvis floating orb and unlock buttons, and the key bar's on key have readable
   text and icons (4.5:1, or 3:1 for large symbols); a checked switch's knob has 3:1 against its
   track. Dark, high contrast, LCARS and 8 bit all keep their own contrasting foreground.
 - LCARS: at phone width, black panels carry the orange, lilac, blue and peach rails and accents;

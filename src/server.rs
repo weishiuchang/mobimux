@@ -1076,20 +1076,10 @@ enum In {
     },
     /// Triggers a rate-limited live health check for the configured voice service.
     VoiceProbe,
-    /// Opens a local voice concierge session for `pane`.
-    VoiceStart {
-        pane: String,
-        #[serde(default)]
-        sid: u64,
-    },
-    /// Stops this connection's active local voice concierge session.
-    VoiceStop,
-    /// One 16 kHz mono int16 PCM mic audio chunk (base64) for the active voice session.
+    /// One 16 kHz mono int16 PCM mic audio chunk (base64) for the active Jarvis voice session.
     VoiceAudio {
         pcm16: String,
     },
-    /// Replays the concierge's last spoken utterance.
-    VoiceReplay,
     /// Streams one reply through the optional local voice daemon's TTS for Read aloud.
     VoiceRead {
         id: u64,
@@ -1103,6 +1093,8 @@ enum In {
         pane: Option<String>,
         #[serde(default)]
         sid: u64,
+        #[serde(default)]
+        engaged: bool,
     },
     /// Hot-switches the active Jarvis session to `pane` (or detaches when `null`).
     JarvisAttach {
@@ -1124,10 +1116,8 @@ enum In {
 }
 
 struct View {
-    pane: String,
     task: JoinHandle<()>,
     requests: Option<mpsc::Sender<ChatReq>>,
-    voice_tap: Option<crate::voice::VoiceTap>,
 }
 
 /// A page's channel: its handshake is answered with `hello`, then it runs locked (only the
@@ -1427,10 +1417,7 @@ impl UnlockedTasks {
         }
     }
 
-    fn stop_voice(&mut self, view: &Option<View>) {
-        if let Some(tap) = view.as_ref().and_then(|v| v.voice_tap.as_ref()) {
-            *tap.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
+    fn stop_voice(&mut self) {
         if let Some(v) = self.voice.take() {
             v.abort();
         }
@@ -1582,9 +1569,7 @@ impl UnlockedTasks {
         if let Some(worker) = self.models_worker.take() {
             worker.abort();
         }
-        if let Some(v) = self.voice.take() {
-            v.abort();
-        }
+        self.stop_voice();
         self.stop_voice_read();
         for h in self.handles.drain(..) {
             h.abort();
@@ -1767,45 +1752,25 @@ async fn handle(
     let failed = |e: anyhow::Error| json!({"t": "error", "text": e.to_string()});
     match req {
         In::Chat { pane, sub } => {
-            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
             let (tx, rx) = mpsc::channel(4);
-            // Allocate a voice tap only when `--voice-url` is configured so unconfigured servers
-            // incur zero lock or clone overhead on the chat stream.
-            let voice_tap: Option<crate::voice::VoiceTap> = app.voice().map(|_| Default::default());
-            let tap_arg = voice_tap.clone();
-            let pane_name = pane.clone();
             *view = Some(View {
-                pane: pane_name,
-                task: tokio::spawn(views::chat(
-                    app.clone(),
-                    pane,
-                    sub,
-                    out.clone(),
-                    rx,
-                    tap_arg,
-                )),
+                task: tokio::spawn(views::chat(app.clone(), pane, sub, out.clone(), rx)),
                 requests: Some(tx),
-                voice_tap,
             });
         }
         In::Term { pane } => {
-            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
-            let pane_name = pane.clone();
             *view = Some(View {
-                pane: pane_name,
                 task: tokio::spawn(views::terminal(app.clone(), pane, out.clone())),
                 requests: None,
-                voice_tap: None,
             });
         }
         In::Unview => {
-            tasks.stop_voice(view);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
@@ -1832,7 +1797,6 @@ async fn handle(
                         json!({
                             "t": "voice.test_audio",
                             "sample_rate": res.sample_rate,
-                            "voice": res.voice,
                             "pcm16": res.pcm16,
                         })
                         .to_string(),
@@ -1855,52 +1819,16 @@ async fn handle(
                 None
             });
         }
-        In::VoiceStart { pane, sid } => {
-            if let Some(aborted_id) = tasks.stop_voice_read() {
-                reply(json!({"t": "voice.read_end", "id": aborted_id})).await;
-            }
-            tasks.stop_voice(view);
-            let Some(vc) = app.voice() else {
-                reply(json!({"t": "voice.error", "pane": pane, "sid": sid, "text": "Local voice daemon is not configured"})).await;
-                return;
-            };
-            let allowed = app.session(&pane).is_some_and(|rec| rec.caps().prompt);
-            if !allowed {
-                reply(json!({"t": "voice.error", "pane": pane, "sid": sid, "text": "This session cannot be controlled by hands-free voice"})).await;
-                return;
-            }
-            let guard = tasks.guard();
-            let active = crate::voice::start_session(
-                app.clone(),
-                vc,
-                pane.clone(),
-                sid,
-                out.clone(),
-                Arc::new(move || guard.is_open()),
-            );
-            if let Some(v) = view.as_ref()
-                && v.pane == pane
-                && let Some(tap) = &v.voice_tap
-            {
-                *tap.lock().unwrap_or_else(|e| e.into_inner()) = Some(active.event_tx.clone());
-            }
-            tasks.voice = Some(active);
-        }
-        In::VoiceStop => {
-            tasks.stop_voice(view);
-        }
         In::VoiceAudio { pcm16 } => {
             if let Some(v) = &tasks.voice {
                 let _ = v.audio_tx.try_send(pcm16);
             }
         }
-        In::VoiceReplay => {
-            if let Some(v) = &tasks.voice {
-                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Replay);
-            }
-        }
         In::VoiceRead { id, text } => {
             tasks.stop_voice_read();
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Interrupt);
+            }
             let Some(vc) = app.voice() else {
                 reply(json!({"t": "voice.read_error", "id": id, "text": "Local voice daemon is not configured"})).await;
                 return;
@@ -1930,13 +1858,13 @@ async fn handle(
         In::VoiceReadStop => {
             tasks.stop_voice_read();
         }
-        In::JarvisStart { pane, sid } => {
+        In::JarvisStart { pane, sid, engaged } => {
             if let Some(aborted_id) = tasks.stop_voice_read() {
                 reply(json!({"t": "voice.read_end", "id": aborted_id})).await;
             }
-            tasks.stop_voice(view);
+            tasks.stop_voice();
             let Some(vc) = app.voice() else {
-                reply(json!({"t": "voice.error", "pane": "", "sid": sid, "text": "Local voice daemon is not configured"})).await;
+                reply(json!({"t": "voice.error", "sid": sid, "text": "Local voice daemon is not configured"})).await;
                 return;
             };
             let guard = tasks.guard();
@@ -1944,6 +1872,7 @@ async fn handle(
                 app.clone(),
                 vc,
                 pane,
+                engaged,
                 sid,
                 out.clone(),
                 Arc::new(move || guard.is_open()),
@@ -1956,7 +1885,7 @@ async fn handle(
             }
         }
         In::JarvisStop => {
-            tasks.stop_voice(view);
+            tasks.stop_voice();
         }
         In::JarvisWake => {
             if let Some(v) = &tasks.voice {

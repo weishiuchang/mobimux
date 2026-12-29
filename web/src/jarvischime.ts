@@ -4,6 +4,8 @@
 // VoiceAudioTransport's `activeSources` or half-duplex mic gating so words spoken right after the
 // wake word are never clipped.
 
+import { voiceOutputDeviceId } from "./voiceaudio.js";
+
 export type WakeSoundPreset = "star_trek" | "soft_bell" | "two_tone" | "off" | "custom";
 
 export const MAX_CUSTOM_CHIME_BYTES = 256 * 1024;
@@ -11,7 +13,6 @@ export const MAX_CUSTOM_CHIME_SECS = 1.5;
 
 const WAKE_SOUND_KEY = "mobimux.jarvis.wakeSound";
 const SLEEP_SOUND_KEY = "mobimux.jarvis.sleepSound";
-const OUTPUT_DEVICE_KEY = "mobimux.voice.outputDevice";
 const IDB_NAME = "mobimux-jarvis";
 const IDB_STORE = "clips";
 const CUSTOM_CLIP_KEY = "wake";
@@ -273,12 +274,7 @@ function playSynthWake(ctx: AudioContext, preset: Exclude<WakeSoundPreset, "off"
 async function applySavedOutput(ctx: AudioContext): Promise<void> {
   const sinkCtx = ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
   if (typeof sinkCtx.setSinkId !== "function") return;
-  let sink = "";
-  try {
-    sink = localStorage.getItem(OUTPUT_DEVICE_KEY)?.trim() ?? "";
-  } catch {
-    return;
-  }
+  const sink = voiceOutputDeviceId();
   if (!sink) return;
   try {
     await sinkCtx.setSinkId(sink);

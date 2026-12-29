@@ -1,6 +1,8 @@
-// Jarvis settings popup, pure state/banner helpers, and session-creation handoff hook.
-// Shared between Settings -> Jarvis and the #/jarvis gear button.
+// Unified Jarvis & voice settings sheet, shared between Settings -> Jarvis and the Jarvis
+// hoverover sheet's gear button, plus the one-shot session-creation attach hook.
 
+import { conn } from "./conn";
+import { clearable, h, toast } from "./dom";
 import {
   clearCustomChime,
   customChimeName,
@@ -14,64 +16,26 @@ import {
   wakeSoundPreset,
   type WakeSoundPreset,
 } from "./jarvischime";
-import {
-  activeJarvisSettings,
-  armJarvisLaunch,
-  consumeJarvisLaunch,
-  jarvisBannerText,
-  jarvisSettingsSearchText,
-  jarvisSettingsSummary,
-  DEFAULT_JARVIS_SETTINGS,
-  nextJarvisModeOnMuteToggle,
-  nextJarvisModeOnTeardown,
-  type JarvisViewMode,
-} from "./jarvisstate";
-import { conn } from "./conn";
-import { clearable, h, toast } from "./dom";
+import { notifyJarvisAudioRouteChanged } from "./jarvisoverlay";
+import { activeJarvisSettings } from "./jarvisstate";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
 import { openSheet } from "./sheet";
+import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { currentTree } from "./tree";
 import type { JarvisSettings, ServerMsg } from "./types";
 import {
-  audioConstraintsForRoute,
-  createUnlockedAudioContext,
   isAndroidDevice,
+  playPcm16Preview,
   setVoiceAudioRoute,
+  stopPcm16Preview,
+  unlockPreviewAudio,
   voiceAudioRoute,
-  type VoiceAudioRoute,
 } from "./voiceaudio";
-import { activeServiceVoice, formatVoiceName } from "./voicestatus";
+import { activeServiceVoice, formatVoiceName, voiceStatus } from "./voicestatus";
 
-export {
-  activeJarvisSettings,
-  consumeJarvisLaunch,
-  jarvisBannerText,
-  jarvisSettingsSearchText,
-  jarvisSettingsSummary,
-  DEFAULT_JARVIS_SETTINGS,
-  nextJarvisModeOnMuteToggle,
-  nextJarvisModeOnTeardown,
-  type JarvisViewMode,
-};
-
-/** Opens Jarvis mode attached to `pane` and immediately begins listening. */
-export function launchJarvisForPane(pane: string): void {
-  const key = pane.trim();
-  if (!key) return;
-  try {
-    localStorage.setItem("mobimux.jarvis.pane", key);
-  } catch {
-    // ignore storage errors
-  }
-  const { halfDuplex } = audioConstraintsForRoute(isAndroidDevice(), voiceAudioRoute());
-  const preCtx = createUnlockedAudioContext(halfDuplex);
-  armJarvisLaunch(key, true, Date.now(), preCtx);
-  location.hash = "#/jarvis";
-}
-
-// One-shot hook so starting a new session from #/jarvis's "+ Start new…" sheet attaches it in
-// Jarvis mode instead of navigating away to #/chat/<pane>.
+// One-shot hook so starting a new session from Jarvis's "+ Start new…" sheet attaches it in
+// Jarvis mode instead of letting main.ts perform a plain navigation without attaching.
 let pendingCreateAttach: ((pane: string) => void) | null = null;
 
 export function armJarvisCreate(onCreated: (pane: string) => void): () => void {
@@ -96,12 +60,168 @@ function parsePhraseList(raw: string): string[] {
     .filter(Boolean);
 }
 
-/** Opens the Jarvis settings sheet (shared between Settings -> Jarvis and #/jarvis gear). */
-export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => void) {
-  const tree = currentTree();
-  const cfg = activeJarvisSettings(tree);
-  const agents = tree?.agents ?? [];
-  const allLabels = tree?.labels ?? [];
+/** Opens the unified Jarvis & voice settings sheet. */
+export function openJarvisSettings(onClosed?: () => void) {
+  const initialTree = currentTree();
+  const hasVoiceService = Boolean(initialTree?.voice);
+
+  if (hasVoiceService && conn.online) {
+    conn.send({ t: "voice_probe" });
+  }
+
+  let chosenVoice = activeServiceVoice(initialTree?.voice, initialTree?.settings.voice);
+  let pendingVoice: string | null = null;
+  let renderedVoicesKey = "";
+
+  const statusDot = h("span", { class: "dot", "aria-hidden": "true" });
+  const statusText = h("span", { class: "voice-status-text" });
+  const statusBox = h("div", { class: "voice-status", role: "status", hidden: true }, statusDot, statusText);
+  const fallbackNote = h("p", { class: "hint", hidden: true });
+  const voiceHint = h("p", { class: "hint", hidden: true }, "Shared speaker voice for Jarvis mode and Read aloud across every session.");
+  const voiceSelect = h("select", { "aria-label": "Voice" }) as HTMLSelectElement;
+  const testVoiceBtn = h("button", { type: "button" }, "Test voice") as HTMLButtonElement;
+  const voiceRow = h("div", { class: "jv-inline-row" }, voiceSelect, testVoiceBtn);
+  const voiceLabel = h("div", { class: "jv-voice-field" }, h("span", { class: "field-label" }, "Voice"), voiceRow);
+
+  voiceSelect.addEventListener("change", () => {
+    chosenVoice = voiceSelect.value;
+    pendingVoice = chosenVoice;
+    conn.send({ t: "voice_set", voice: chosenVoice });
+  });
+
+  const speedHint = h("p", { class: "hint" });
+  const speedValue = h("span", null, `${voiceRate().toFixed(1)}×`);
+  const speed = h("input", {
+    type: "range",
+    min: "0.6",
+    max: "1.6",
+    step: "0.1",
+    value: String(voiceRate()),
+    "aria-label": "Speed",
+  }) as HTMLInputElement;
+  speed.addEventListener("input", () => {
+    const value = Number(speed.value);
+    setVoiceRate(value);
+    speedValue.textContent = `${value.toFixed(1)}×`;
+  });
+
+  let testingService = false;
+  const isServiceReady = () => Boolean(voiceStatus(currentTree()?.voice)?.healthy);
+  const syncTestBtn = () => {
+    if (testingService) {
+      testVoiceBtn.disabled = true;
+      testVoiceBtn.textContent = "Testing…";
+    } else {
+      testVoiceBtn.disabled = !isServiceReady() && !canSpeak();
+      testVoiceBtn.textContent = "Test voice";
+    }
+  };
+
+  const syncVoiceSection = () => {
+    const tree = currentTree();
+    const info = tree?.voice;
+    const st = voiceStatus(info);
+    if (st) {
+      statusBox.hidden = false;
+      statusDot.classList.toggle("online", st.healthy);
+      statusText.textContent = st.label;
+    } else {
+      statusBox.hidden = true;
+    }
+    if (st?.fallbackHint) {
+      fallbackNote.hidden = false;
+      fallbackNote.textContent = st.fallbackHint;
+    } else {
+      fallbackNote.hidden = true;
+    }
+    const ready = Boolean(st?.healthy && info);
+    voiceHint.hidden = !ready;
+    voiceSelect.hidden = !ready;
+    if (ready && info) {
+      const nextKey = info.voices.join("\0");
+      const active = activeServiceVoice(info, tree?.settings.voice);
+      if (pendingVoice && active === pendingVoice) pendingVoice = null;
+      if (nextKey !== renderedVoicesKey) {
+        renderedVoicesKey = nextKey;
+        chosenVoice = info.voices.includes(chosenVoice) ? chosenVoice : active;
+        voiceSelect.replaceChildren(
+          ...info.voices.map((v) => h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v))),
+        );
+        voiceSelect.value = chosenVoice;
+      } else if (active && !pendingVoice && document.activeElement !== voiceSelect) {
+        chosenVoice = active;
+        voiceSelect.value = chosenVoice;
+      }
+    }
+    speedHint.textContent = ready
+      ? "Browser Read aloud speed (used when voice service is unavailable)."
+      : hasVoiceService
+        ? "Browser Read aloud speed (used while voice service is offline)."
+        : "For this browser only. Used by Read aloud. Voice comes from your device's text-to-speech settings. Start mobimux with --voice-url to enable Jarvis mode.";
+    syncTestBtn();
+  };
+
+  const resetTestBtn = () => {
+    testingService = false;
+    syncTestBtn();
+  };
+
+  testVoiceBtn.addEventListener("click", () => {
+    if (isServiceReady() && chosenVoice) {
+      if (!conn.online) {
+        toast("Offline — cannot test voice service", "error");
+        return;
+      }
+      unlockPreviewAudio();
+      testingService = true;
+      syncTestBtn();
+      conn.send({ t: "voice_test", voice: chosenVoice });
+    } else {
+      speak("This is your voice preview. Pull request forty two is ready.", (problem) => problem && toast(problem, "error"));
+    }
+  });
+
+  const offTestStatus = conn.onStatus((online) => {
+    if (!online && testingService) {
+      resetTestBtn();
+      toast("Connection lost during voice test", "error");
+    }
+  });
+
+  const onHide = () => {
+    if (document.visibilityState !== "visible") stopPcm16Preview();
+  };
+  document.addEventListener("visibilitychange", onHide);
+  const offLockPreview = conn.onLocked(() => stopPcm16Preview());
+
+  // Browser-only mode (no `--voice-url` configured): Read aloud browser speed + Test voice.
+  if (!hasVoiceService) {
+    syncVoiceSection();
+    const offSheet = conn.on((m: ServerMsg) => {
+      if (m.t === "tree") syncVoiceSection();
+    });
+    const close = openSheet(
+      h("h2", null, "Jarvis"),
+      speedHint,
+      h("label", null, "Speed ", speedValue, speed),
+      h("div", { class: "sheet-actions" }, testVoiceBtn, h("button", { type: "button", class: "primary", onclick: () => void close() }, "Done")),
+    );
+    void close.done.then(() => {
+      testingService = false;
+      offSheet();
+      offTestStatus();
+      offLockPreview();
+      document.removeEventListener("visibilitychange", onHide);
+      stopPcm16Preview();
+      onClosed?.();
+    });
+    return;
+  }
+
+  // Full Jarvis + Voice settings when `--voice-url` is configured.
+  const cfg = activeJarvisSettings(initialTree);
+  const agents = initialTree?.agents ?? [];
+  const allLabels = initialTree?.labels ?? [];
 
   const wakeInput = h("textarea", {
     rows: 2,
@@ -139,7 +259,6 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     "aria-label": "Idle chatter cap in seconds",
   }) as HTMLInputElement;
 
-  // Device-local chime settings (saved immediately on this device).
   let chosenSound: WakeSoundPreset = wakeSoundPreset();
   const soundSelect = h(
     "select",
@@ -224,23 +343,6 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     if (sleepToneBox.checked) playStandbyTone(null, true);
   });
 
-  // Shared speaker voice selector (same global voice as Settings -> Voice; updates live).
-  let voiceField: HTMLElement | null = null;
-  const voiceInfo = tree?.voice;
-  if (voiceInfo?.ready && voiceInfo.voices.length) {
-    const activeVoice = activeServiceVoice(voiceInfo, tree?.settings.voice);
-    const voiceSel = h(
-      "select",
-      { "aria-label": "Voice" },
-      ...voiceInfo.voices.map((v) => h("option", { value: v, selected: v === activeVoice }, formatVoiceName(v))),
-    ) as HTMLSelectElement;
-    voiceSel.addEventListener("change", () => {
-      conn.send({ t: "voice_set", voice: voiceSel.value });
-    });
-    voiceField = h("label", null, "Voice", voiceSel);
-  }
-
-  // Device-local Android audio route selector (Echo-cancelled full-duplex vs Loud speaker half-duplex).
   let routeField: HTMLElement | null = null;
   if (isAndroidDevice()) {
     const routeSel = h(
@@ -250,8 +352,8 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
       h("option", { value: "speaker", selected: voiceAudioRoute() === "speaker" }, "Loud speaker (half-duplex)"),
     ) as HTMLSelectElement;
     routeSel.addEventListener("change", () => {
-      const next = setVoiceAudioRoute(routeSel.value === "speaker" ? "speaker" : "earpiece");
-      onRouteChanged?.(next);
+      setVoiceAudioRoute(routeSel.value === "speaker" ? "speaker" : "earpiece");
+      notifyJarvisAudioRouteChanged();
     });
     routeField = h(
       "label",
@@ -266,7 +368,6 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     );
   }
 
-  // Explicit default start profile for voice session creation (`start new '<name>' session`).
   const startProfile = cfg.start;
   const agentSel = h(
     "select",
@@ -321,16 +422,33 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     });
   }
 
-  const offModels = conn.on((m: ServerMsg) => {
-    if (m.t !== "models" || m.req !== modelReq) return;
-    picker.setModels(m.models, chosenModel);
-    picker.setDisabled(false);
+  const offMsg = conn.on((m: ServerMsg) => {
+    if (m.t === "tree") {
+      syncVoiceSection();
+      return;
+    }
+    if (m.t === "models" && m.req === modelReq) {
+      picker.setModels(m.models, chosenModel);
+      picker.setDisabled(false);
+      return;
+    }
+    if (!testingService) return;
+    if (m.t === "voice.test_audio") {
+      resetTestBtn();
+      void playPcm16Preview(m.pcm16, m.sample_rate).catch((e) =>
+        toast(e instanceof Error ? e.message : "Could not play voice preview", "error"),
+      );
+    } else if (m.t === "voice.test_error") {
+      resetTestBtn();
+      toast(m.text, "error");
+      if (conn.online) conn.send({ t: "voice_probe" });
+    }
   });
 
   const bare = (f: string) => f.replace(/\/+$/, "");
   const knownFolders = (typed: string) =>
-    (tree?.folders ?? [])
-      .map((f) => (typed.startsWith("~") && tree?.home && (f === tree.home || f.startsWith(`${tree.home}/`)) ? `~${f.slice(tree.home.length)}` : f))
+    (initialTree?.folders ?? [])
+      .map((f) => (typed.startsWith("~") && initialTree?.home && (f === initialTree.home || f.startsWith(`${initialTree.home}/`)) ? `~${f.slice(initialTree.home.length)}` : f))
       .filter((f) => f.toLowerCase().startsWith(typed.toLowerCase()) && bare(f) !== bare(typed))
       .map((f) => `${bare(f)}/`);
 
@@ -347,6 +465,7 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     if (agentSel.value) refreshModels();
   });
   refreshModels();
+  syncVoiceSection();
 
   profileFields.append(
     h("label", null, "Model", picker.el),
@@ -417,8 +536,11 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
         void close();
       },
     },
-    h("h2", null, "Jarvis settings"),
-    voiceField,
+    h("h2", null, "Jarvis"),
+    statusBox,
+    fallbackNote,
+    voiceHint,
+    voiceLabel,
     h("label", null, "Wake phrases (comma or line separated)", clearable(wakeInput)),
     h("label", null, "Sleep phrases (comma or line separated)", clearable(sleepInput)),
     h(
@@ -440,6 +562,9 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
     ),
     h("label", null, "Default agent", agentSel),
     profileFields,
+    h("h3", null, "Read aloud fallback"),
+    speedHint,
+    h("label", null, "Speed ", speedValue, speed),
     errEl,
     h(
       "div",
@@ -451,7 +576,13 @@ export function openJarvisSettings(onRouteChanged?: (route: VoiceAudioRoute) => 
 
   const close = openSheet(form);
   void close.done.then(() => {
-    offModels();
+    testingService = false;
+    offMsg();
+    offTestStatus();
+    offLockPreview();
+    document.removeEventListener("visibilitychange", onHide);
+    stopPcm16Preview();
     completion.stop();
+    onClosed?.();
   });
 }

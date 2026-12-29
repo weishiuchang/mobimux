@@ -385,7 +385,7 @@ pub struct JarvisStartProfile {
     pub labels: Vec<String>,
 }
 
-/// Server-wide settings for always-listening Jarvis mode (`#/jarvis`).
+/// Server-wide settings for always-listening Jarvis mode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JarvisSettings {
     #[serde(default = "default_jarvis_wake_phrases")]
@@ -559,7 +559,7 @@ pub struct Settings {
     /// Defaults for opt-in idle re-prompting.
     #[serde(default)]
     pub idle_defaults: crate::idle::Defaults,
-    /// Preferred global speaker voice for the local hands-free voice daemon.
+    /// Preferred global speaker voice for the local Jarvis voice daemon (shared with Read aloud).
     #[serde(default = "default_voice")]
     pub voice: String,
     /// Server-wide settings for always-listening Jarvis mode.
@@ -1219,7 +1219,7 @@ impl Store {
         })
     }
 
-    /// Saves the global hands-free speaker voice name used by the optional local voice daemon.
+    /// Saves the global speaker voice name used by the optional local voice daemon.
     pub fn set_voice(&self, voice: &str) -> Result<()> {
         let clean = voice.trim();
         if clean.is_empty() || clean.chars().count() > 64 || clean.chars().any(|c| c.is_control()) {

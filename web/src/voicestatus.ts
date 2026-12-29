@@ -1,4 +1,4 @@
-// Pure status and summary helpers for Settings -> Voice.
+// Pure status and speaker-voice helpers for Settings -> Jarvis.
 
 export type VoiceKind = "local" | "hosted";
 
@@ -10,7 +10,6 @@ export interface VoiceInfoLike {
 }
 
 export interface VoiceStatusView {
-  kind: VoiceKind;
   healthy: boolean;
   source: "Local" | "Hosted";
   label: string;
@@ -41,7 +40,6 @@ export function voiceStatus(voice: VoiceInfoLike | undefined): VoiceStatusView |
   const healthy = Boolean(voice.ready && voice.voices.length);
   if (kind === "hosted") {
     return {
-      kind,
       healthy,
       source: "Hosted",
       label: healthy ? "Hosted voice · Healthy" : "Hosted voice · Offline",
@@ -49,27 +47,9 @@ export function voiceStatus(voice: VoiceInfoLike | undefined): VoiceStatusView |
     };
   }
   return {
-    kind,
     healthy,
     source: "Local",
     label: healthy ? "Local voice models · Healthy" : "Local voice models · Offline",
     fallbackHint: healthy ? null : "Local voice models are offline — using browser speech.",
   };
-}
-
-export function voiceRowSummary(
-  voice: VoiceInfoLike | undefined,
-  savedVoice: string | undefined,
-  browserAvailable: boolean,
-  rate: number,
-): string {
-  const status = voiceStatus(voice);
-  if (status) {
-    if (status.healthy) {
-      const picked = activeServiceVoice(voice, savedVoice);
-      return picked ? `${status.source} · ${formatVoiceName(picked)}` : `${status.source} · Healthy`;
-    }
-    return `${status.source} · Offline`;
-  }
-  return browserAvailable ? `Speed ${rate.toFixed(1)}×` : "Not available in this browser";
 }

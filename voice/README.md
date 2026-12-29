@@ -1,14 +1,15 @@
 # mobimux local voice concierge (optional)
 
-Optional companion service for mobimux's hands-free mode and always-listening Jarvis mode, on an
+Optional companion service for mobimux's Jarvis voice assistant and local Read aloud, on an
 Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs four local voice models (voice
 detection, speech recognition, a small concierge model and speech synthesis) kept warm on the same
-machine as mobimux, so hands-free mode answers sooner, Jarvis mode can listen for a wake word
-with zero GPU work in Standby, you can talk over it to interrupt, and replies and questions are
-summarized for your ears. Your voice goes to that machine only, never to a cloud speech service.
+machine as mobimux, so Jarvis can listen for a wake word with zero GPU work in Standby, you can
+talk over it to interrupt, and replies and questions are summarized for your ears. Your voice goes
+to that machine only, never to a cloud speech service.
 
-`mobimux` does not require it: without `--voice-url`, hands-free mode uses the browser's own speech
-as usual. If the service stops, mobimux falls back to the browser's speech until it is back.
+`mobimux` does not require it: without `--voice-url`, per-reply Read aloud uses the browser's own
+speech and composer dictation works as usual. If the service stops, Read aloud falls back to the
+browser's speech until it is back.
 
 ## Install on macOS (Apple Silicon)
 
@@ -65,8 +66,9 @@ Limitations you may notice:
   tool names (it may hear "tmux" as something else). The concierge copes, but transcripts look rough.
 - If the GPU runs short of memory, the service speaks on the processor instead. That is about
   half as fast, still well ahead of real time.
-- Very long agent updates are shortened in the middle before the concierge reads them, so it
-  sees their beginning and end.
+- Agent updates are capped to their first 3,000 characters. On Linux (llama.cpp), when a prompt
+  exceeds the model's context, older history is dropped first, then the middle of the agent context
+  or user speech is elided where possible.
 
 To uninstall:
 

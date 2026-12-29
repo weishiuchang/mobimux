@@ -9,15 +9,18 @@ import {
 import { VoiceAudioTransport } from "./voiceaudio.ts";
 import {
   activeJarvisSettings,
-  armJarvisLaunch,
-  consumeJarvisLaunch,
-  jarvisBannerText,
-  jarvisSettingsSearchText,
-  jarvisSettingsSummary,
+  clampOrbPos,
   DEFAULT_JARVIS_SETTINGS,
+  defaultOrbPos,
+  findLiveAgentPane,
+  formatWakeButtonLabel,
+  isViewingPane,
+  jarvisBannerText,
+  jarvisRowSummary,
+  jarvisSettingsSearchItems,
   nextJarvisModeOnMuteToggle,
   nextJarvisModeOnTeardown,
-  resolveRememberedPane,
+  switchSessionPromptLabel,
 } from "./jarvisstate.ts";
 import type { Tree } from "./types.ts";
 
@@ -71,8 +74,8 @@ function fakeAudioContext() {
 }
 
 describe("jarvisstate helpers", () => {
-  it("formats banners for unstarted, muted, standby, and engaged sub-phases", () => {
-    assert.equal(jarvisBannerText("unstarted", "listening", "computer"), "Paused · Tap Start listening");
+  it("formats banners for paused, muted, standby, and engaged sub-phases", () => {
+    assert.equal(jarvisBannerText("paused", "listening", "computer"), "Paused · Tap Resume");
     assert.equal(jarvisBannerText("muted", "listening", "computer"), "Mic muted · Tap to unmute");
     assert.equal(jarvisBannerText("standby", "listening", "computer"), 'Standby · Say "computer"');
     assert.equal(jarvisBannerText("engaged", "hearing", "computer"), "Hearing…");
@@ -81,23 +84,34 @@ describe("jarvisstate helpers", () => {
     assert.equal(jarvisBannerText("engaged", "speaking", "computer", true), "Speaking · Standby next");
   });
 
-  it("enforces tap-only mute toggle and unconditional lock/hide/leave teardown", () => {
+  it("formats dynamic wake-button labels from the configured activation word", () => {
+    assert.equal(formatWakeButtonLabel("computer"), "Computer");
+    assert.equal(formatWakeButtonLabel("jarvis"), "Jarvis");
+    assert.equal(formatWakeButtonLabel("Hey Jarvis"), "Hey Jarvis");
+    assert.equal(formatWakeButtonLabel("   "), "Computer");
+    assert.equal(switchSessionPromptLabel("cooking"), "Switch to cooking?");
+    assert.equal(switchSessionPromptLabel("  api-docs  "), "Switch to api-docs?");
+    assert.equal(switchSessionPromptLabel(""), "Switch to this session?");
+  });
+
+  it("enforces tap-only mute toggle and unconditional lock/hide teardown", () => {
     assert.equal(nextJarvisModeOnMuteToggle("standby"), "mute");
     assert.equal(nextJarvisModeOnMuteToggle("engaged"), "mute");
     assert.equal(nextJarvisModeOnMuteToggle("muted"), "unmute");
-    assert.equal(nextJarvisModeOnMuteToggle("unstarted"), "unmute");
+    assert.equal(nextJarvisModeOnMuteToggle("paused"), "unmute");
 
-    assert.equal(nextJarvisModeOnTeardown("locked"), "unstarted");
-    assert.equal(nextJarvisModeOnTeardown("hidden"), "unstarted");
-    assert.equal(nextJarvisModeOnTeardown("left"), "unstarted");
+    assert.equal(nextJarvisModeOnTeardown(), "paused");
   });
 
-  it("fills defaults and summarizes Jarvis settings cleanly", () => {
+  it("fills defaults and summarizes merged Settings -> Jarvis row for configured and browser-only setups", () => {
     assert.deepEqual(activeJarvisSettings(null), DEFAULT_JARVIS_SETTINGS);
-    assert.equal(jarvisSettingsSummary(null), 'Wake: "computer" · Check-in 45s');
+    assert.equal(jarvisRowSummary(null, true, 1.1), "Read aloud · 1.1×");
+    assert.equal(jarvisRowSummary(null, false, 1.0), "Not available in this browser");
 
     const tree = {
+      voice: { kind: "local", ready: true, voices: ["eponine", "alba"], default_voice: "eponine" },
       settings: {
+        voice: "alba",
         jarvis: {
           wake_phrases: ["jarvis"],
           sleep_phrases: ["done"],
@@ -107,14 +121,35 @@ describe("jarvisstate helpers", () => {
         },
       },
     } as unknown as Tree;
-    assert.equal(jarvisSettingsSummary(tree), 'Wake: "jarvis" · No check-in');
-    assert.match(jarvisSettingsSearchText(tree), /jarvis/);
-    assert.match(jarvisSettingsSearchText(tree), /Star Trek/);
+    assert.equal(jarvisRowSummary(tree, true, 1.0), 'Local · Alba · Wake: "jarvis"');
+    const items = jarvisSettingsSearchItems(tree, 1.0);
+    const allText = items.map((i) => i.text).join(" ");
+    assert.match(allText, /jarvis/);
+    assert.match(allText, /Star Trek/);
+    assert.match(allText, /read aloud/i);
+
+    const offlineTree = {
+      voice: { kind: "local", ready: false, voices: [], default_voice: "eponine" },
+      settings: { voice: "eponine" },
+    } as unknown as Tree;
+    assert.equal(jarvisRowSummary(offlineTree, true, 1.0), 'Local · Offline · Wake: "computer"');
   });
 
-  it("defers remembered-pane resolution while tree is null and restores once the snapshot arrives", () => {
-    assert.deepEqual(resolveRememberedPane(null, null), { status: "none" });
-    assert.deepEqual(resolveRememberedPane(null, "default:%7"), { status: "defer", paneKey: "default:%7" });
+  it("computes centered above-composer default orb position and clamps dragged coordinates", () => {
+    // Viewport 400x800, 68px orb, composer starts at y=730 -> centered x=166, y=730-68-16=646.
+    assert.deepEqual(defaultOrbPos(400, 800, 68, 730), { x: 166, y: 646 });
+    // Without a composer, falls back to lower-center above safe area.
+    assert.deepEqual(defaultOrbPos(400, 800, 68, null, 0, 20), { x: 166, y: 624 });
+    // Dragging past viewport edges clamps inside margins.
+    assert.deepEqual(clampOrbPos({ x: -50, y: -10 }, 400, 800, 68, 24, 16), { x: 12, y: 36 });
+    assert.deepEqual(clampOrbPos({ x: 999, y: 999 }, 400, 800, 68, 24, 16), { x: 320, y: 704 });
+  });
+
+  it("detects when the current hash route is viewing the attached pane and finds live agent targets", () => {
+    assert.equal(isViewingPane("#/chat/default%3A%257", "default:%7"), true);
+    assert.equal(isViewingPane("#/chat/default%3A%257/sub1", "default:%7"), false);
+    assert.equal(isViewingPane("#/chat/default%3A%258", "default:%7"), false);
+    assert.equal(isViewingPane("#/", "default:%7"), false);
 
     const tree = {
       servers: [
@@ -138,28 +173,27 @@ describe("jarvisstate helpers", () => {
                 },
               ],
             },
+            {
+              name: "aside-thread",
+              archived: false,
+              aside: { parent: "default:%7", question: "why" },
+              windows: [
+                {
+                  panes: [{ key: "default:%10", agent: { name: "pi", state: "idle" } }],
+                },
+              ],
+            },
           ],
         },
       ],
     } as unknown as Tree;
 
-    const found = resolveRememberedPane(tree, "default:%7");
-    assert.equal(found.status, "found");
-    if (found.status === "found") {
-      assert.equal(found.target.session.name, "cooking");
-      assert.equal(found.target.pane.key, "default:%7");
-    }
-    assert.deepEqual(resolveRememberedPane(tree, "default:%9"), { status: "gone" });
-    assert.deepEqual(resolveRememberedPane(tree, "default:%99"), { status: "gone" });
-  });
-
-  it("arms and consumes one-shot Jarvis launch handoff with TTL expiry", () => {
-    armJarvisLaunch("default:%5", true, 1_000);
-    assert.deepEqual(consumeJarvisLaunch(2_000), { pane: "default:%5", autoStart: true, at: 1_000 });
-    assert.equal(consumeJarvisLaunch(2_001), null);
-
-    armJarvisLaunch("default:%6", true, 1_000);
-    assert.equal(consumeJarvisLaunch(15_000), null);
+    const found = findLiveAgentPane(tree, "default:%7");
+    assert.ok(found);
+    assert.equal(found.session.name, "cooking");
+    assert.equal(findLiveAgentPane(tree, "default:%9"), null);
+    assert.equal(findLiveAgentPane(tree, "default:%10"), null);
+    assert.equal(findLiveAgentPane(tree, "default:%99"), null);
   });
 });
 

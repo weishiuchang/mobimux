@@ -5,7 +5,6 @@
 
 import { conn } from "./conn";
 import { clearable, h } from "./dom";
-import { micIcon } from "./icons";
 import { installItem } from "./install";
 import { openSheet } from "./sheet";
 import { connectionDot } from "./statusdot";
@@ -65,7 +64,6 @@ export function openDrawer(changed: () => void) {
   const labels = t?.labels ?? [];
   const all = sessions();
   const chosen = chosenLabel(labels);
-  const inJarvis = location.hash === "#/jarvis";
   const status = connectionDot();
   const devicesBadge = h("span", { class: "drawer-badge", title: "Connected now" }, "—");
   const item = (label: string, count: number) =>
@@ -95,24 +93,6 @@ export function openDrawer(changed: () => void) {
       h("span", { class: "drawer-name" }, "Create/edit labels"),
       h("span", { class: "drawer-badge", title: "Labels" }, String(labels.length)),
     ),
-    t?.voice
-      ? h(
-          "button",
-          {
-            type: "button",
-            class: `drawer-item${inJarvis ? " on" : ""}`,
-            "aria-pressed": String(inJarvis),
-            onclick: () => {
-              void close().then(() => {
-                location.hash = inJarvis ? "#/" : "#/jarvis";
-              });
-            },
-          },
-          h("span", { class: "drawer-icon" }, micIcon()),
-          h("span", { class: "drawer-name" }, "Jarvis"),
-          inJarvis ? h("span", { class: "drawer-badge" }, "On") : null,
-        )
-      : null,
     h("div", { class: "drawer-rule" }),
     h(
       "a",

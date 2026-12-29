@@ -1,7 +1,8 @@
 // The settings page (theme, text size, what chats show, suggestions, saved prompts,
 // notifications, passkey lock, and about mobimux) and the servers sheet shown when the app's name is tapped.
 
-import { jarvisSettingsSearchText, jarvisSettingsSummary, openJarvisSettings } from "./jarvissettings";
+import { openJarvisSettings } from "./jarvissettings";
+import { jarvisRowSummary, jarvisSettingsSearchItems } from "./jarvisstate";
 import { conn } from "./conn";
 import { shortKey } from "./devices";
 import { clearable, copyField, h, onLongPress, switchRow, toast } from "./dom";
@@ -19,9 +20,9 @@ import { currentTheme, cycleHoliday, setTheme } from "./theme";
 import { currentTree } from "./tree";
 import { lockIcon, searchIcon, unlockIcon } from "./icons";
 import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
-import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
-import { isAndroidDevice, playPcm16Preview, setVoiceAudioRoute, stopPcm16Preview, unlockPreviewAudio, voiceAudioRoute } from "./voiceaudio";
-import { activeServiceVoice, formatVoiceName, voiceRowSummary, voiceStatus } from "./voicestatus";
+import { canSpeak, voiceRate } from "./speak";
+import { stopPcm16Preview } from "./voiceaudio";
+import { voiceStatus } from "./voicestatus";
 import { settingsRow, type SettingsRowStatus } from "./settingsrow";
 import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
 import type { AutoFix, LockRule, PasskeyInfo, PushPrefs, ServerMsg, Theme } from "./types";
@@ -715,187 +716,9 @@ export function settingsView(root: HTMLElement): () => void {
     conn.send({ t: "voice_probe" });
   }
 
-  function showVoiceSettings() {
-    probeVoiceHealth();
-    let chosenVoice = activeServiceVoice(currentTree()?.voice, currentTree()?.settings.voice);
-    let pendingVoice: string | null = null;
-    let renderedVoicesKey = "";
-
-    const statusDot = h("span", { class: "dot", "aria-hidden": "true" });
-    const statusText = h("span", { class: "voice-status-text" });
-    const statusBox = h("div", { class: "voice-status", role: "status", hidden: true }, statusDot, statusText);
-    const fallbackNote = h("p", { class: "hint", hidden: true });
-    const voiceHint = h("p", { class: "hint", hidden: true }, "Shared voice for hands-free, Jarvis mode, and Read aloud across every session.");
-    const voiceSelect = h("select", { "aria-label": "Voice" }) as HTMLSelectElement;
-    const voiceLabel = h("label", { hidden: true }, "Voice", voiceSelect);
-    voiceSelect.addEventListener("change", () => {
-      chosenVoice = voiceSelect.value;
-      pendingVoice = chosenVoice;
-      conn.send({ t: "voice_set", voice: chosenVoice });
-      renderVoice();
-    });
-
-    const speedHint = h("p", { class: "hint" });
-    const speedValue = h("span", null, `${voiceRate().toFixed(1)}×`);
-    const speed = h("input", { type: "range", min: "0.6", max: "1.6", step: "0.1", value: String(voiceRate()), "aria-label": "Speed" });
-    speed.addEventListener("input", () => {
-      const value = Number(speed.value);
-      setVoiceRate(value);
-      speedValue.textContent = `${value.toFixed(1)}×`;
-      renderVoice();
-    });
-
-    const testBtn = h("button", null, "Test voice") as HTMLButtonElement;
-    let testingService = false;
-    const isServiceReady = () => Boolean(voiceStatus(currentTree()?.voice)?.healthy);
-    const syncTestBtn = () => {
-      if (testingService) {
-        testBtn.disabled = true;
-        testBtn.textContent = "Testing…";
-      } else {
-        testBtn.disabled = !isServiceReady() && !canSpeak();
-        testBtn.textContent = "Test voice";
-      }
-    };
-    const syncSheet = () => {
-      const tree = currentTree();
-      const info = tree?.voice;
-      const st = voiceStatus(info);
-      if (st) {
-        statusBox.hidden = false;
-        statusDot.classList.toggle("online", st.healthy);
-        statusText.textContent = st.label;
-      } else {
-        statusBox.hidden = true;
-      }
-      if (st?.fallbackHint) {
-        fallbackNote.hidden = false;
-        fallbackNote.textContent = st.fallbackHint;
-      } else {
-        fallbackNote.hidden = true;
-      }
-      const ready = Boolean(st?.healthy && info);
-      voiceHint.hidden = !ready;
-      voiceLabel.hidden = !ready;
-      if (ready && info) {
-        const nextKey = info.voices.join("\0");
-        const active = activeServiceVoice(info, tree?.settings.voice);
-        if (pendingVoice && active === pendingVoice) pendingVoice = null;
-        if (nextKey !== renderedVoicesKey) {
-          renderedVoicesKey = nextKey;
-          chosenVoice = info.voices.includes(chosenVoice) ? chosenVoice : active;
-          voiceSelect.replaceChildren(
-            ...info.voices.map((v) => h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v))),
-          );
-          voiceSelect.value = chosenVoice;
-        } else if (active && !pendingVoice && document.activeElement !== voiceSelect) {
-          chosenVoice = active;
-          voiceSelect.value = chosenVoice;
-        }
-      }
-      speedHint.textContent = ready
-        ? "Browser speech speed (used when voice service is unavailable)."
-        : "For this browser only. Used by hands-free and Read aloud. Voice comes from your device's text-to-speech settings.";
-      syncTestBtn();
-    };
-    syncSheet();
-
-    const resetTestBtn = () => {
-      testingService = false;
-      syncTestBtn();
-    };
-    const offTestStatus = conn.onStatus((online) => {
-      if (!online && testingService) {
-        resetTestBtn();
-        toast("Connection lost during voice test", "error");
-      }
-    });
-    const offSheet = conn.on((m: ServerMsg) => {
-      if (m.t === "tree") syncSheet();
-      if (!testingService) return;
-      if (m.t === "voice.test_audio") {
-        resetTestBtn();
-        void playPcm16Preview(m.pcm16, m.sample_rate).catch((e) =>
-          toast(e instanceof Error ? e.message : "Could not play voice preview", "error"),
-        );
-      } else if (m.t === "voice.test_error") {
-        resetTestBtn();
-        toast(m.text, "error");
-        probeVoiceHealth();
-      }
-    });
-    testBtn.addEventListener("click", () => {
-      if (isServiceReady() && chosenVoice) {
-        if (!conn.online) {
-          toast("Offline — cannot test voice service", "error");
-          return;
-        }
-        unlockPreviewAudio();
-        testingService = true;
-        syncTestBtn();
-        conn.send({ t: "voice_test", voice: chosenVoice });
-      } else {
-        speak("This is your voice preview. Pull request forty two is ready.", (problem) => problem && toast(problem, "error"));
-      }
-    });
-
-    const onHide = () => {
-      if (document.visibilityState !== "visible") stopPcm16Preview();
-    };
-    document.addEventListener("visibilitychange", onHide);
-    const offLockPreview = conn.onLocked(() => stopPcm16Preview());
-
-    let androidRouteField: HTMLElement | null = null;
-    if (isAndroidDevice()) {
-      const routeSel = h(
-        "select",
-        { "aria-label": "Android audio route" },
-        h("option", { value: "earpiece", selected: voiceAudioRoute() === "earpiece" }, "Echo-cancelled (full-duplex)"),
-        h("option", { value: "speaker", selected: voiceAudioRoute() === "speaker" }, "Loud speaker (half-duplex)"),
-      ) as HTMLSelectElement;
-      routeSel.addEventListener("change", () => {
-        setVoiceAudioRoute(routeSel.value === "speaker" ? "speaker" : "earpiece");
-      });
-      androidRouteField = h(
-        "label",
-        null,
-        "Audio route (this Android device)",
-        routeSel,
-        h(
-          "span",
-          { class: "hint" },
-          "Echo-cancelled enables voice Stop barge-in (Android uses call volume); Loud speaker keeps phone loudspeaker & media volume.",
-        ),
-      );
-    }
-
-    const close = openSheet(
-      h("h2", null, "Voice"),
-      statusBox,
-      fallbackNote,
-      voiceHint,
-      voiceLabel,
-      androidRouteField,
-      speedHint,
-      h("label", null, "Speed ", speedValue, speed),
-      h("div", { class: "sheet-actions" }, testBtn, h("button", { class: "primary", onclick: () => close() }, "Done")),
-    );
-    void close.done.then(() => {
-      testingService = false;
-      offSheet();
-      offTestStatus();
-      offLockPreview();
-      document.removeEventListener("visibilitychange", onHide);
-      stopPcm16Preview();
-      renderVoice();
-    });
-  }
-
-  function renderVoice() {
+  function renderJarvis() {
     const hasVoice = Boolean(currentTree()?.voice);
-    voicePopup.row.el.disabled = !hasVoice && !canSpeak();
-    voicePopup.update();
-    jarvisPopup.row.el.hidden = !hasVoice;
+    jarvisPopup.row.el.disabled = !hasVoice && !canSpeak();
     jarvisPopup.update();
   }
 
@@ -903,45 +726,17 @@ export function settingsView(root: HTMLElement): () => void {
     const own = sessionViews().size;
     return `${viewSummary(viewDefaults())}${own ? ` · ${own} session${own === 1 ? "" : "s"} with their own` : ""}`;
   });
-  const voicePopup = mountPopup(
-    chatGroup,
-    "Voice",
-    null,
-    () => {
-      const tree = currentTree();
-      return voiceRowSummary(tree?.voice, tree?.settings.voice, canSpeak(), voiceRate());
-    },
-    showVoiceSettings,
-    () => {
-      const voice = currentTree()?.voice;
-      const st = voiceStatus(voice);
-      const voices = voice?.voices ?? [];
-      return [
-        ...(st
-          ? [{ label: "Service status", text: `Voice hands-free read aloud ${st.label} ${st.source} status health llm models` }]
-          : []),
-        ...(voices.length
-          ? [{ label: "Voice", text: `Voice hands-free read aloud concierge speaker ${voices.join(" ")}` }]
-          : []),
-        { label: "Speed", text: `Voice hands-free read aloud Speed rate ${voiceRate().toFixed(1)} slider 0.6 1.6` },
-        { label: "Test voice", text: "Voice hands-free read aloud Test voice per browser only device text-to-speech" },
-      ];
-    },
-    () => {
-      const st = voiceStatus(currentTree()?.voice);
-      return st ? (st.healthy ? "ok" : "bad") : null;
-    },
-  );
   const jarvisPopup = mountPopup(
     chatGroup,
     "Jarvis",
     null,
-    () => jarvisSettingsSummary(currentTree()),
-    () => openJarvisSettings(),
-    () =>
-      currentTree()?.voice
-        ? [{ label: "Jarvis", text: jarvisSettingsSearchText(currentTree()) }]
-        : [],
+    () => jarvisRowSummary(currentTree(), canSpeak(), voiceRate()),
+    () => openJarvisSettings(renderJarvis),
+    () => jarvisSettingsSearchItems(currentTree(), voiceRate()),
+    () => {
+      const st = voiceStatus(currentTree()?.voice);
+      return st ? (st.healthy ? "ok" : "bad") : null;
+    },
   );
   const promptsPopup = mountPopup(chatGroup, "Saved prompts", promptsCard, () => {
     const tree = currentTree();
@@ -1020,7 +815,7 @@ export function settingsView(root: HTMLElement): () => void {
   const aboutPopup = mountPopup(systemGroup, "About", aboutCard, () => `mobimux ${conn.version ?? "—"} · ${AUTHOR}`);
   renderThemes();
   renderView();
-  renderVoice();
+  renderJarvis();
   renderLock();
   renderPrompts();
   renderSuggest();
@@ -1037,7 +832,7 @@ export function settingsView(root: HTMLElement): () => void {
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
       if (!voiceProbed && currentTree()?.voice) probeVoiceHealth();
-      renderVoice();
+      renderJarvis();
       renderPrompts();
       renderSuggest();
       renderStuck();

@@ -38,6 +38,7 @@ import "./theme";
 import { offerFolder, rememberModel, treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
 import { consumeJarvisCreate } from "./jarvissettings";
+import { notifyJarvisRouteChanged } from "./jarvisoverlay";
 import type { ServerMsg } from "./types";
 
 const app = document.getElementById("app")!;
@@ -90,19 +91,6 @@ function route() {
       left = true;
       stop?.();
     };
-  } else if (mode === "jarvis") {
-    app.className = "view-jarvis";
-    let stop: (() => void) | null = null;
-    let left = false;
-    import("./jarvis")
-      .then(({ jarvisView }) => {
-        if (!left) stop = jarvisView(app);
-      })
-      .catch(() => toast("Could not load Jarvis mode. Reload mobimux and try again.", "error"));
-    cleanup = () => {
-      left = true;
-      stop?.();
-    };
   } else if (mode === "share") {
     app.className = "view-page";
     cleanup = shareView(app);
@@ -122,6 +110,7 @@ function route() {
     app.className = "view-tree";
     cleanup = treeView(app);
   }
+  notifyJarvisRouteChanged();
 }
 
 // Errors in the page show on screen and go to the server's log: a phone has no console to read.

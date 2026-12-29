@@ -40,7 +40,8 @@ view of agents running outside of tmuxes.
   at your phone's size, scripts and all; nothing is kept. Needs Chrome or Chromium on the server.
 - **Asides**: ask about any reply in a read-only copy of the conversation, without steering the
   agent.
-- **Hands-free**: replies are read aloud, and you answer by voice.
+- **Jarvis voice assistant** (optional, local): a floating microphone orb lets you talk to your
+  agents while reading or navigating any chat, with wake words and full-duplex speech.
 - **Labels with instructions**: a label's instructions go to every agent started with it.
 - **Locked with a passkey** (fingerprint or screen lock), with a page of connected devices from
   which a suspect passkey can be revoked.

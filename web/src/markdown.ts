@@ -9,7 +9,6 @@ import { disposeZoomBox, zoomBox } from "./zoom";
 const md = new MarkdownIt({ html: false, linkify: true, breaks: false });
 md.use(mathPlugin);
 
-const pendingMath = new WeakMap<HTMLElement, Promise<void>>();
 const sanitize = (html: string) => DOMPurify.sanitize(html);
 
 let mathStyleText = "";
@@ -49,11 +48,6 @@ export function mathExportCss(): string {
 
 export { hasLoadedMath };
 
-/** Resolves once lazy-loaded math inside `el` has hydrated, or null when already ready. */
-export function whenMathReady(el: HTMLElement): Promise<void> | null {
-  return pendingMath.get(el) ?? null;
-}
-
 /** The sanitized rendered Markdown, with the chat's links and images, in `div`. */
 function renderBody(div: HTMLElement, text: string) {
   div.innerHTML = sanitize(md.render(text));
@@ -84,12 +78,7 @@ function renderBody(div: HTMLElement, text: string) {
     }
   }
   if (!hasLoadedMath() && div.querySelector(".math-pending")) {
-    const done = Promise.all([hydrateMath(div, sanitize, disposeZoomBox), loadMathStyle()])
-      .then(() => {})
-      .finally(() => {
-        if (pendingMath.get(div) === done) pendingMath.delete(div);
-      });
-    pendingMath.set(div, done);
+    void Promise.all([hydrateMath(div, sanitize, disposeZoomBox), loadMathStyle()]);
   } else if (hasLoadedMath() && !mathStyleText && div.querySelector("math")) {
     void loadMathStyle();
   }

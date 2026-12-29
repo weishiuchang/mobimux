@@ -1,31 +1,50 @@
-// Always-listening Jarvis mode (#/jarvis): kitchen-counter display with wake/sleep words,
-// session switching, local Q&A card pinned above the attached session's full Markdown reply,
-// local Web Audio chimes, WakeLock, and strict teardown on lock/hide/leave/Mute.
+// Floating Jarvis overlay: draggable double-heart-beating mic orb + user-driven hoverover sheet.
+// Mounted once on document.body so Jarvis stays live and attached across all routes.
 
-import { playStandbyTone, playWakeChime } from "./jarvischime";
-import {
-  activeJarvisSettings,
-  armJarvisCreate,
-  consumeJarvisLaunch,
-  jarvisBannerText,
-  nextJarvisModeOnMuteToggle,
-  nextJarvisModeOnTeardown,
-  openJarvisSettings,
-  type JarvisViewMode,
-} from "./jarvissettings";
-import { findLiveAgentPane, type LiveAgentTarget, resolveRememberedPane } from "./jarvisstate";
 import { conn } from "./conn";
 import { dialogView, openDialog } from "./dialog";
 import { h, toast } from "./dom";
-import { chatIcon, earpieceIcon, gearIcon, micIcon, micOffIcon, plusIcon, speakerIcon } from "./icons";
-import { openDrawer } from "./labels";
+import {
+  chatIcon,
+  earpieceIcon,
+  gearIcon,
+  micIcon,
+  micOffIcon,
+  minimizeIcon,
+  plusIcon,
+  powerIcon,
+  speakerIcon,
+  stopIcon,
+} from "./icons";
+import { playStandbyTone, playWakeChime } from "./jarvischime";
+import {
+  ORB_POS_STORAGE_KEY,
+  publishJarvisState,
+  stopActiveReadAloud,
+  type JarvisOverlayController,
+} from "./jarvisoverlay";
+import { armJarvisCreate, openJarvisSettings } from "./jarvissettings";
+import {
+  activeJarvisSettings,
+  clampOrbPos,
+  defaultOrbPos,
+  findLiveAgentPane,
+  formatWakeButtonLabel,
+  isViewingPane,
+  jarvisBannerText,
+  nextJarvisModeOnMuteToggle,
+  nextJarvisModeOnTeardown,
+  switchSessionPromptLabel,
+  type JarvisViewMode,
+  type LiveAgentTarget,
+  type OrbPos,
+} from "./jarvisstate";
 import { renderMarkdown } from "./markdown";
-import { disposeZoomBoxes } from "./zoom";
 import { openSheet } from "./sheet";
-import { connectionDot } from "./statusdot";
 import { agentIcon, currentTree, openStartSessionSheet } from "./tree";
 import type { Dialog, ServerMsg, Tree } from "./types";
 import {
+  createUnlockedAudioContext,
   isAndroidDevice,
   listAudioOutputs,
   setVoiceAudioRoute,
@@ -35,22 +54,33 @@ import {
   voiceAudioRoute,
   voiceOutputDeviceId,
 } from "./voiceaudio";
+import { disposeZoomBoxes } from "./zoom";
 
-const LAST_PANE_KEY = "mobimux.jarvis.pane";
+const ORB_SIZE = 68;
+const DRAG_THRESHOLD_PX = 10;
 
-function readRememberedPane(): string | null {
-  try {
-    const v = localStorage.getItem(LAST_PANE_KEY)?.trim();
-    return v || null;
-  } catch {
-    return null;
-  }
+function closeCtx(ctx: AudioContext | null | undefined) {
+  if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
 }
 
-function saveRememberedPane(pane: string | null) {
+function readStoredOrbPos(): OrbPos | null {
   try {
-    if (pane) localStorage.setItem(LAST_PANE_KEY, pane);
-    else localStorage.removeItem(LAST_PANE_KEY);
+    const raw = sessionStorage.getItem(ORB_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<OrbPos>;
+    if (typeof parsed.x === "number" && typeof parsed.y === "number" && Number.isFinite(parsed.x) && Number.isFinite(parsed.y)) {
+      return { x: parsed.x, y: parsed.y };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function saveStoredOrbPos(pos: OrbPos | null) {
+  try {
+    if (pos) sessionStorage.setItem(ORB_POS_STORAGE_KEY, JSON.stringify(pos));
+    else sessionStorage.removeItem(ORB_POS_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
@@ -61,7 +91,7 @@ function liveAgentTargets(tree: Tree | null): LiveAgentTarget[] {
   const out: LiveAgentTarget[] = [];
   for (const srv of tree.servers) {
     for (const s of srv.sessions) {
-      if (s.archived || s.aside) continue;
+      if (s.archived || s.aside || s.reviewer) continue;
       for (const w of s.windows) {
         const agentPane = w.panes.find((p) => p.agent);
         if (agentPane?.agent) {
@@ -74,12 +104,32 @@ function liveAgentTargets(tree: Tree | null): LiveAgentTarget[] {
   return out;
 }
 
-export function jarvisView(root: HTMLElement): () => void {
-  root.replaceChildren();
+function measureComposerTop(): number | null {
+  let top: number | null = null;
+  for (const sel of [".composer", ".quick-prompts", ".attachments", ".edit-bar"]) {
+    const el = document.querySelector<HTMLElement>(sel);
+    if (!el || el.hidden) continue;
+    const r = el.getBoundingClientRect();
+    if (r.height > 0 && r.top > 0) top = top === null ? r.top : Math.min(top, r.top);
+  }
+  return top;
+}
 
-  let disposed = false;
+function viewportMetrics(): { vw: number; vh: number; safeTop: number; safeBottom: number } {
+  const vv = window.visualViewport;
+  const vw = Math.round(vv?.width ?? window.innerWidth);
+  const vh = Math.round(vv?.height ?? window.innerHeight);
+  const probe = getComputedStyle(document.documentElement);
+  const safeTop = Number.parseFloat(probe.getPropertyValue("--sat")) || 0;
+  const safeBottom = Number.parseFloat(probe.getPropertyValue("--sab")) || 0;
+  return { vw, vh, safeTop, safeBottom };
+}
+
+export function createJarvisOverlay(): JarvisOverlayController {
   let tree: Tree | null = currentTree();
-  let mode: JarvisViewMode = "unstarted";
+  let active = false;
+  let expanded = false;
+  let mode: JarvisViewMode = "paused";
   let phase = "listening";
   let awaitingSleep = false;
   let wantListening = false;
@@ -96,46 +146,43 @@ export function jarvisView(root: HTMLElement): () => void {
   let wasVoiceReady = Boolean(tree?.voice?.ready);
   let lastError = "";
 
-  // Attached session state & counter display content.
   let attachedPane: string | null = null;
   let attachedName: string | null = null;
-  let attachedReply: string | null = null;
   let attachedDialog: Dialog | null = null;
+  let pendingSwitch: { pane: string; name: string } | null = null;
   let justCreatedUntil = 0;
   let localReply: string | null = null;
   let heardText = "";
   let spokenText = "";
 
-  // Restore last attached pane (or one-shot launch pane from swipe-right Jarvis) if still live;
-  // defer while `tree` hasn't arrived yet on reload.
-  const launch = consumeJarvisLaunch();
-  let pendingRemembered: string | null = null;
-  const initialPaneKey = launch?.pane ?? readRememberedPane();
-  if (launch?.pane) saveRememberedPane(launch.pane);
-  const initialRemembered = resolveRememberedPane(tree, initialPaneKey);
-  if (initialRemembered.status === "found") {
-    attachedPane = initialRemembered.target.pane.key;
-    attachedName = initialRemembered.target.session.name;
-    attachedReply = initialRemembered.target.agent.preview ?? null;
-    attachedDialog = openDialog(initialRemembered.target.pane.key, initialRemembered.target.agent.dialog);
-  } else if (initialRemembered.status === "defer") {
-    pendingRemembered = initialRemembered.paneKey;
-  } else if (initialRemembered.status === "gone") {
-    saveRememberedPane(null);
-  }
+  let orbPos: OrbPos | null = null;
+  let userDragged = false;
 
-  // --- Header ---
-  const drawerBtn = h(
+  // --- Floating Orb ---
+  const orbIconWrap = h("span", { class: "jv-orb-ico", "aria-hidden": "true" }, micIcon());
+  const orb = h(
     "button",
     {
       type: "button",
-      class: "icon-btn",
-      "aria-label": "Navigation and labels",
-      onclick: () => openDrawer(() => {
-        if (location.hash === "#/jarvis") location.hash = "#/";
-      }),
+      class: "jv-orb",
+      hidden: true,
+      "aria-label": "Jarvis — tap to open controls, drag to move",
+      "aria-expanded": "false",
     },
-    "☰",
+    orbIconWrap,
+  ) as HTMLButtonElement;
+
+  // --- Expanded Hoverover Sheet ---
+  const minimizeBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "jv-icon-btn jv-minimize-btn",
+      title: "Minimize to orb",
+      "aria-label": "Minimize Jarvis",
+      onclick: () => setExpanded(false),
+    },
+    minimizeIcon(),
   );
 
   const sessionPillIcon = h("span", { class: "jv-pill-icon" });
@@ -146,7 +193,7 @@ export function jarvisView(root: HTMLElement): () => void {
     {
       type: "button",
       class: "jv-session-pill",
-      "aria-label": "Choose or switch session",
+      "aria-label": "Choose attached session",
       onclick: () => openSessionPicker(),
     },
     sessionPillIcon,
@@ -154,37 +201,30 @@ export function jarvisView(root: HTMLElement): () => void {
     sessionPillState,
   );
 
-  const dot = connectionDot();
   const gearBtn = h(
     "button",
     {
       type: "button",
-      class: "icon-btn",
+      class: "jv-icon-btn",
+      title: "Jarvis settings",
       "aria-label": "Jarvis settings",
-      onclick: () => openJarvisSettings(() => {
-        // Hot-restart audio transport if Android route changed while actively listening.
-        if (wantListening && mode !== "muted" && mode !== "unstarted") {
-          void restartSession();
-        }
-      }),
+      onclick: () => openJarvisSettings(),
     },
     gearIcon(),
   );
 
-  const header = h(
-    "header",
-    { class: "jv-header" },
-    drawerBtn,
-    sessionPillBtn,
-    h("div", { class: "jv-header-right" }, dot.el, gearBtn),
-  );
+  const sheetHeader = h("div", { class: "jv-sheet-head" }, minimizeBtn, sessionPillBtn, gearBtn);
 
-  // --- State Banner ---
   const bannerDot = h("span", { class: "jv-banner-dot", "aria-hidden": "true" });
   const bannerText = h("span", { class: "jv-banner-text" });
   const bannerBar = h("div", { class: "jv-banner", role: "status", "aria-live": "polite" }, bannerDot, bannerText);
+  const switchBannerBtn = h("button", {
+    type: "button",
+    class: "jv-banner jv-banner-switch",
+    hidden: true,
+    onclick: () => confirmPendingSwitch(),
+  }) as HTMLButtonElement;
 
-  // --- Counter Reading Area ---
   const localCardBody = h("div", { class: "jv-local-body md" });
   const localCard = h(
     "aside",
@@ -201,7 +241,7 @@ export function jarvisView(root: HTMLElement): () => void {
           "aria-label": "Dismiss quick answer",
           onclick: () => {
             localReply = null;
-            renderReading();
+            renderSheetBody();
           },
         },
         "×",
@@ -210,31 +250,15 @@ export function jarvisView(root: HTMLElement): () => void {
     localCardBody,
   );
 
-  const startCardBtn = h(
-    "button",
-    {
-      type: "button",
-      class: "primary jv-hero-start",
-      onclick: () => void startListening(),
-    },
-    micIcon(),
-    h("span", null, "Start listening"),
-  ) as HTMLButtonElement;
-
-  const startCardHint = h("p", { class: "jv-start-hint" });
-  const startCard = h("div", { class: "jv-start-card" }, startCardBtn, startCardHint);
-
   const dialogBox = h("div", { class: "jv-dialog-box", hidden: true });
-  const mainCardBody = h("div", { class: "jv-main-body" });
-  const mainCard = h("article", { class: "jv-reading-card" }, dialogBox, mainCardBody);
 
   const captionHeard = h("p", { class: "jv-caption-heard", hidden: true });
   const captionSpoken = h("p", { class: "jv-caption-spoken", hidden: true });
   const captionBar = h("div", { class: "jv-caption", hidden: true, "aria-live": "polite" }, captionHeard, captionSpoken);
 
-  const reading = h("main", { class: "jv-reading" }, startCard, localCard, mainCard, captionBar);
+  const emptyHint = h("p", { class: "jv-empty" });
+  const sheetBody = h("div", { class: "jv-sheet-body" }, localCard, dialogBox, captionBar, emptyHint);
 
-  // --- Bottom Control Bar ---
   const muteBtn = h(
     "button",
     {
@@ -243,7 +267,7 @@ export function jarvisView(root: HTMLElement): () => void {
       onclick: () => onMuteTap(),
     },
     micIcon(),
-    h("span", null, "Start"),
+    h("span", null, "Mute"),
   ) as HTMLButtonElement;
 
   const wakeStandbyBtn = h(
@@ -254,7 +278,7 @@ export function jarvisView(root: HTMLElement): () => void {
       disabled: true,
       onclick: () => onWakeOrStandbyTap(),
     },
-    h("span", null, "Talk"),
+    h("span", null, "Computer"),
   ) as HTMLButtonElement;
 
   const stopBtn = h(
@@ -265,6 +289,7 @@ export function jarvisView(root: HTMLElement): () => void {
       hidden: true,
       onclick: () => onStopTap(),
     },
+    stopIcon(),
     h("span", null, "Stop"),
   ) as HTMLButtonElement;
 
@@ -277,7 +302,7 @@ export function jarvisView(root: HTMLElement): () => void {
       onclick: () => void openOutputPicker(),
     },
     speakerIcon(),
-    h("span", null, "Speaker"),
+    h("span", null, "Audio"),
   ) as HTMLButtonElement;
 
   const openChatBtn = h(
@@ -287,25 +312,190 @@ export function jarvisView(root: HTMLElement): () => void {
       class: "jv-ctrl jv-ctrl-chat",
       hidden: true,
       onclick: () => {
-        if (attachedPane) location.hash = `#/chat/${encodeURIComponent(attachedPane)}`;
+        if (!attachedPane) return;
+        setExpanded(false);
+        location.hash = `#/chat/${encodeURIComponent(attachedPane)}`;
       },
     },
     chatIcon(),
-    h("span", null, "Open chat"),
+    h("span", null, "Chat"),
   ) as HTMLButtonElement;
 
-  const controls = h("footer", { class: "jv-controls" }, muteBtn, wakeStandbyBtn, stopBtn, outputBtn, openChatBtn);
+  const endBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "jv-ctrl jv-ctrl-end",
+      onclick: () => endJarvis(),
+    },
+    powerIcon(),
+    h("span", null, "End"),
+  ) as HTMLButtonElement;
 
-  const shell = h("div", { class: "jv-shell", "data-jarvis-mode": mode }, header, bannerBar, reading, controls);
-  root.append(shell);
+  const controls = h("div", { class: "jv-controls" }, muteBtn, wakeStandbyBtn, stopBtn, outputBtn, openChatBtn, endBtn);
+
+  const sheetCard = h(
+    "section",
+    { class: "jv-sheet", role: "dialog", "aria-label": "Jarvis controls", "data-jarvis-mode": mode },
+    sheetHeader,
+    bannerBar,
+    switchBannerBtn,
+    sheetBody,
+    controls,
+  );
+  const sheetBackdrop = h("div", { class: "jv-sheet-backdrop", hidden: true }, sheetCard);
+  let expandedAt = 0;
+  sheetBackdrop.addEventListener("click", (e) => {
+    if (e.target === sheetBackdrop && Date.now() - expandedAt > 250) setExpanded(false);
+  });
+
+  document.body.append(orb, sheetBackdrop);
+
+  // --- Orb Positioning & Dragging ---
+  function applyOrbPos(pos: OrbPos) {
+    if (orbPos && orbPos.x === pos.x && orbPos.y === pos.y) return;
+    orbPos = pos;
+    orb.style.transform = `translate3d(${pos.x}px, ${pos.y}px, 0)`;
+  }
+
+  function placeOrbInitial() {
+    const stored = readStoredOrbPos();
+    const { vw, vh, safeTop, safeBottom } = viewportMetrics();
+    if (stored) {
+      userDragged = true;
+      applyOrbPos(clampOrbPos(stored, vw, vh, ORB_SIZE, safeTop, safeBottom));
+      return;
+    }
+    userDragged = false;
+    applyOrbPos(defaultOrbPos(vw, vh, ORB_SIZE, measureComposerTop(), safeTop, safeBottom));
+  }
+
+  function keepOrbInViewport() {
+    if (!active) return;
+    const { vw, vh, safeTop, safeBottom } = viewportMetrics();
+    if (orbPos && userDragged) {
+      const prev = orbPos;
+      const clamped = clampOrbPos(orbPos, vw, vh, ORB_SIZE, safeTop, safeBottom);
+      applyOrbPos(clamped);
+      if (clamped.x !== prev.x || clamped.y !== prev.y) saveStoredOrbPos(clamped);
+    } else {
+      applyOrbPos(defaultOrbPos(vw, vh, ORB_SIZE, measureComposerTop(), safeTop, safeBottom));
+    }
+  }
+
+  let drag: {
+    id: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+    metrics: ReturnType<typeof viewportMetrics>;
+    pendingPos: OrbPos | null;
+  } | null = null;
+  let dragRaf: number | null = null;
+  let suppressClick = false;
+
+  function flushDragPos() {
+    if (dragRaf !== null) {
+      window.cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+    if (drag?.pendingPos) {
+      const next = drag.pendingPos;
+      drag.pendingPos = null;
+      applyOrbPos(next);
+    }
+  }
+
+  orb.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || !active) return;
+    if (!orbPos) placeOrbInitial();
+    drag = {
+      id: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: orbPos!.x,
+      origY: orbPos!.y,
+      moved: false,
+      metrics: viewportMetrics(),
+      pendingPos: null,
+    };
+  });
+
+  orb.addEventListener("pointermove", (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+      drag.moved = true;
+      orb.classList.add("is-dragging");
+      try {
+        orb.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if pointer is no longer active
+      }
+    }
+    if (!drag.moved) return;
+    const { vw, vh, safeTop, safeBottom } = drag.metrics;
+    drag.pendingPos = clampOrbPos({ x: drag.origX + dx, y: drag.origY + dy }, vw, vh, ORB_SIZE, safeTop, safeBottom);
+    if (dragRaf === null) {
+      dragRaf = window.requestAnimationFrame(() => {
+        dragRaf = null;
+        if (!drag?.pendingPos) return;
+        const next = drag.pendingPos;
+        drag.pendingPos = null;
+        applyOrbPos(next);
+      });
+    }
+  });
+
+  const finishDrag = (e: PointerEvent) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    flushDragPos();
+    const wasMoved = drag.moved;
+    drag = null;
+    orb.classList.remove("is-dragging");
+    try {
+      if (orb.hasPointerCapture(e.pointerId)) orb.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore release errors
+    }
+    if (wasMoved && orbPos) {
+      userDragged = true;
+      saveStoredOrbPos(orbPos);
+      suppressClick = true;
+      window.setTimeout(() => {
+        suppressClick = false;
+      }, 300);
+    }
+  };
+
+  orb.addEventListener("pointerup", (e) => finishDrag(e));
+  orb.addEventListener("pointercancel", (e) => finishDrag(e));
+  orb.addEventListener("click", () => {
+    if (suppressClick) {
+      suppressClick = false;
+      return;
+    }
+    if (active) setExpanded(true);
+  });
+
+  window.addEventListener("resize", keepOrbInViewport);
+  window.visualViewport?.addEventListener("resize", keepOrbInViewport);
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && active && expanded && !document.querySelector(".sheet-backdrop")) {
+      setExpanded(false);
+    }
+  });
 
   // --- Wake Lock ---
   async function acquireWakeLock() {
-    if (disposed || wakeLock || document.hidden) return;
+    if (!active || wakeLock || document.hidden || conn.locked) return;
     if (!("wakeLock" in navigator) || !navigator.wakeLock?.request) return;
     try {
       const sentinel = await navigator.wakeLock.request("screen");
-      if (disposed || !wantListening || mode === "muted" || mode === "unstarted") {
+      if (!active || !wantListening || mode === "muted" || mode === "paused" || document.hidden || conn.locked) {
         void sentinel.release().catch(() => {});
         return;
       }
@@ -324,16 +514,62 @@ export function jarvisView(root: HTMLElement): () => void {
     if (wl) void wl.release().catch(() => {});
   }
 
-  // --- Rendering ---
+  // --- Helpers & Rendering ---
+  function publish() {
+    publishJarvisState({
+      active,
+      pane: active ? attachedPane : null,
+      mode: active ? mode : null,
+    });
+  }
+
+  function setExpanded(next: boolean) {
+    if (!active) next = false;
+    if (!next) pendingSwitch = null;
+    if (expanded === next) return;
+    expanded = next;
+    if (expanded) expandedAt = Date.now();
+    renderVisibility();
+    if (expanded) renderAll();
+    publish();
+  }
+
   function firstWakePhrase(): string {
-    return activeJarvisSettings(tree).wake_phrases[0] ?? "Computer";
+    return activeJarvisSettings(tree).wake_phrases[0] ?? "computer";
   }
 
   function attachedTarget(): LiveAgentTarget | null {
     return findLiveAgentPane(tree, attachedPane);
   }
 
+  function renderVisibility() {
+    orb.hidden = !active || expanded;
+    orb.setAttribute("aria-expanded", String(active && expanded));
+    sheetBackdrop.hidden = !active || !expanded;
+  }
+
+  let lastOrbIconKey = "";
+  function renderOrb() {
+    orb.dataset.jarvisMode = mode;
+    const iconKey = mode === "muted" ? "off" : "on";
+    if (iconKey !== lastOrbIconKey) {
+      lastOrbIconKey = iconKey;
+      orbIconWrap.replaceChildren(mode === "muted" ? micOffIcon() : micIcon());
+    }
+    const label =
+      mode === "muted"
+        ? "Jarvis muted — tap to open controls"
+        : mode === "paused"
+          ? "Jarvis paused — tap to open controls"
+          : mode === "engaged"
+            ? `Jarvis ${phase === "speaking" ? "speaking" : "listening"} — tap to open controls`
+            : `Jarvis standby — say "${firstWakePhrase()}" or tap to open controls`;
+    orb.setAttribute("aria-label", label);
+    orb.title = label;
+  }
+
   function renderHeader() {
+    if (!expanded) return;
     const target = attachedTarget();
     sessionPillIcon.replaceChildren();
     if (attachedPane && (target || attachedName)) {
@@ -353,113 +589,98 @@ export function jarvisView(root: HTMLElement): () => void {
     }
   }
 
-  let lastStartBtnKey = "";
   let lastMuteBtnKey = "";
   let lastModeBtnKey = "";
 
   function renderBannerAndControls() {
-    shell.dataset.jarvisMode = mode;
-    shell.dataset.jarvisPhase = phase;
+    renderOrb();
+    if (!expanded) return;
+    const voiceReady = Boolean(tree?.voice?.ready);
+    const wakePhrase = firstWakePhrase();
+    const wakeLabel = formatWakeButtonLabel(wakePhrase);
+    sheetCard.dataset.jarvisMode = mode;
 
-    const voiceCfg = tree?.voice;
-    if (!voiceCfg) {
-      bannerText.textContent = "Voice service not configured on this server";
-      startCardBtn.disabled = true;
-      startCardHint.textContent = "Start mobimux with --voice-url to enable always-listening Jarvis mode.";
-      startCard.hidden = false;
-      muteBtn.disabled = true;
-      wakeStandbyBtn.disabled = true;
-      stopBtn.hidden = true;
-      openChatBtn.hidden = !attachedPane;
-      return;
-    }
-
-    if (!voiceCfg.ready) {
-      bannerText.textContent = wantListening
-        ? "Voice service unavailable — reconnecting…"
-        : "Voice service unavailable";
-    } else if (lastError) {
+    if (!voiceReady) {
+      bannerText.textContent = lastError || "Voice service offline";
+    } else if (starting) {
+      bannerText.textContent = "Connecting…";
+    } else if (lastError && mode === "paused") {
       bannerText.textContent = lastError;
     } else {
-      bannerText.textContent = jarvisBannerText(mode, phase, firstWakePhrase(), awaitingSleep);
+      bannerText.textContent = jarvisBannerText(mode, phase, wakePhrase, awaitingSleep);
     }
 
-    startCard.hidden = mode !== "unstarted";
-    startCardBtn.disabled = starting || !voiceCfg.ready;
-    const startKey = starting ? "starting" : "ready";
-    if (startKey !== lastStartBtnKey) {
-      lastStartBtnKey = startKey;
-      startCardBtn.replaceChildren(micIcon(), h("span", null, starting ? "Starting…" : "Start listening"));
+    const showSwitch = Boolean(pendingSwitch && pendingSwitch.pane !== attachedPane);
+    bannerBar.hidden = showSwitch;
+    switchBannerBtn.hidden = !showSwitch;
+    if (showSwitch && pendingSwitch) {
+      const prompt = switchSessionPromptLabel(pendingSwitch.name);
+      switchBannerBtn.textContent = prompt;
+      switchBannerBtn.setAttribute("aria-label", prompt);
     }
-    startCardHint.textContent = attachedPane
-      ? `Tap once to enable microphone and wake on "${firstWakePhrase()}".`
-      : `Tap once to listen for "${firstWakePhrase()}", answer quick questions, or switch between agent sessions.`;
 
-    muteBtn.disabled = starting || (!voiceCfg.ready && mode === "unstarted");
-    muteBtn.classList.toggle("is-muted", mode === "muted");
-    const muteKey = mode === "unstarted" ? "start" : mode === "muted" ? "unmute" : "mute";
+    const isMutedOrPaused = mode === "muted" || mode === "paused";
+    const muteLabel = mode === "muted" ? "Unmute" : mode === "paused" ? "Resume" : "Mute";
+    const muteKey = `${mode}:${starting}:${voiceReady}`;
     if (muteKey !== lastMuteBtnKey) {
       lastMuteBtnKey = muteKey;
-      if (muteKey === "start") {
-        muteBtn.replaceChildren(micIcon(), h("span", null, "Start"));
-      } else if (muteKey === "unmute") {
-        muteBtn.replaceChildren(micOffIcon(), h("span", null, "Unmute"));
-      } else {
-        muteBtn.replaceChildren(micOffIcon(), h("span", null, "Mute"));
-      }
+      muteBtn.replaceChildren(mode === "muted" ? micOffIcon() : micIcon(), h("span", null, muteLabel));
     }
+    muteBtn.classList.toggle("is-muted", mode === "muted");
+    muteBtn.classList.toggle("is-resume", mode === "paused");
+    muteBtn.disabled = starting || !voiceReady;
 
-    const active = mode === "standby" || mode === "engaged";
-    wakeStandbyBtn.disabled = !active || !voiceCfg.ready;
-    const modeKey = mode === "engaged" ? "standby" : "talk";
-    if (modeKey !== lastModeBtnKey) {
-      lastModeBtnKey = modeKey;
-      wakeStandbyBtn.replaceChildren(h("span", null, modeKey === "standby" ? "Stand by" : "Talk"));
+    const modeLabel = mode === "engaged" ? "Stand by" : wakeLabel;
+    if (modeLabel !== lastModeBtnKey) {
+      lastModeBtnKey = modeLabel;
+      wakeStandbyBtn.replaceChildren(h("span", null, modeLabel));
     }
+    wakeStandbyBtn.disabled = isMutedOrPaused || starting || !voiceReady;
     wakeStandbyBtn.classList.toggle("is-engaged", mode === "engaged");
 
-    const agentWorking = attachedTarget()?.agent.state === "working";
-    const canStop =
-      audioPlaying ||
-      (mode === "engaged" && (phase === "speaking" || phase === "thinking" || phase === "waiting_agent" || agentWorking));
-    stopBtn.hidden = !canStop;
+    const agentWorking = Boolean(attachedTarget()?.agent.state === "working");
+    stopBtn.hidden = !(audioPlaying || (mode === "engaged" && agentWorking));
 
-    openChatBtn.hidden = !attachedPane;
+    const viewingAttached = isViewingPane(location.hash, attachedPane);
+    openChatBtn.hidden = !attachedPane || viewingAttached;
   }
 
   let renderedLocalText: string | null = null;
   let renderedDialogKey = "";
-  let renderedMainPane: string | null | undefined = undefined;
-  let renderedMainReply: string | null | undefined = undefined;
-  let renderedMainWorking: boolean | undefined = undefined;
-  let renderedMainWake = "";
 
   function renderCaptions() {
-    const showCaptions = mode === "engaged" && Boolean(heardText || spokenText);
+    const dupLocal = Boolean(localReply && spokenText && spokenText.trim() === localReply.trim());
+    const shownSpoken = dupLocal ? "" : spokenText;
+    const showCaptions = Boolean(heardText || shownSpoken);
     captionBar.hidden = !showCaptions;
     captionHeard.hidden = !heardText;
     captionHeard.textContent = heardText ? `You: ${heardText}` : "";
-    captionSpoken.hidden = !spokenText;
-    captionSpoken.textContent = spokenText ? `Jarvis: ${spokenText}` : "";
+    captionSpoken.hidden = !shownSpoken;
+    captionSpoken.textContent = shownSpoken ? `Jarvis: ${shownSpoken}` : "";
   }
 
-  function renderReading() {
-    // 1. Compact dismissible local Q&A card above the pinned reply when a session IS attached.
-    if (attachedPane && localReply) {
+  function renderSheetBody() {
+    if (!expanded) return;
+    // 1. Dismissible quick local answer card (timeless Q&A never sent to an agent chat).
+    if (localReply) {
       localCard.hidden = false;
       if (renderedLocalText !== localReply) {
         renderedLocalText = localReply;
         disposeZoomBoxes(localCardBody);
-        localCardBody.replaceChildren(renderMarkdown(localReply, () => reading));
+        localCardBody.replaceChildren(renderMarkdown(localReply, () => sheetBody));
       }
     } else {
+      if (renderedLocalText !== null) {
+        disposeZoomBoxes(localCardBody);
+        localCardBody.replaceChildren();
+      }
       localCard.hidden = true;
       renderedLocalText = null;
     }
 
-    // 2. Live interactive dialog card — cached by pane + dialog signature so streaming captions
-    //    never tear down an open free-text input or leak its completion listener.
-    const activeDlg = attachedPane ? openDialog(attachedPane, attachedDialog) : null;
+    // 2. Open interactive dialog from the attached session ONLY when viewing a different page.
+    const viewingAttached = isViewingPane(location.hash, attachedPane);
+    const activeDlg = attachedPane && !viewingAttached ? openDialog(attachedPane, attachedDialog) : null;
     const dialogKey = attachedPane && activeDlg ? `${attachedPane}::${activeDlg.sig}` : "";
     if (dialogKey !== renderedDialogKey) {
       renderedDialogKey = dialogKey;
@@ -472,7 +693,7 @@ export function jarvisView(root: HTMLElement): () => void {
             () => {
               attachedDialog = null;
               renderedDialogKey = "";
-              renderReading();
+              renderSheetBody();
             },
             false,
           ),
@@ -483,54 +704,38 @@ export function jarvisView(root: HTMLElement): () => void {
       }
     }
 
-    // 3. Main reading card: pinned attached reply, or unattached local Q&A, or calm guidance.
-    const displayText = attachedPane ? attachedReply : localReply;
-    const isWorking = attachedTarget()?.agent.state === "working";
-    const wake = firstWakePhrase();
-    if (
-      renderedMainPane !== attachedPane ||
-      renderedMainReply !== displayText ||
-      (!displayText && (renderedMainWorking !== isWorking || renderedMainWake !== wake))
-    ) {
-      renderedMainPane = attachedPane;
-      renderedMainReply = displayText;
-      renderedMainWorking = isWorking;
-      renderedMainWake = wake;
-      disposeZoomBoxes(mainCardBody);
-      mainCardBody.replaceChildren();
-      if (displayText) {
-        mainCardBody.append(renderMarkdown(displayText, () => reading));
+    renderCaptions();
+
+    const hasContent = !localCard.hidden || !dialogBox.hidden || !captionBar.hidden;
+    emptyHint.hidden = hasContent;
+    if (!hasContent) {
+      const wake = firstWakePhrase();
+      const wakeBtn = formatWakeButtonLabel(wake);
+      if (mode === "paused") {
+        emptyHint.textContent = "Jarvis paused when mobimux hid or locked. Tap Resume to listen again.";
+      } else if (mode === "muted") {
+        emptyHint.textContent = "Microphone is muted. Tap Unmute when ready.";
       } else if (attachedPane) {
-        const msg = isWorking
-          ? `${attachedName ?? "Session"} is working…`
-          : `Attached to ${attachedName ?? "session"}. Say "${wake}" to ask a question or send instructions.`;
-        mainCardBody.append(h("p", { class: "jv-empty" }, msg));
+        const name = attachedTarget()?.session.name ?? attachedName ?? "this session";
+        emptyHint.textContent =
+          mode === "engaged"
+            ? `Listening for ${name}. Agent replies appear in its chat.`
+            : `Attached to ${name}. Say "${wake}" or tap ${wakeBtn} to speak.`;
       } else {
-        mainCardBody.append(
-          h(
-            "div",
-            { class: "jv-welcome" },
-            h("p", { class: "jv-empty" }, `Say "${wake}" for a quick answer, or attach a session.`),
-            h(
-              "ul",
-              { class: "jv-examples" },
-              h("li", null, `"${wake}, how many grams in a cup of flour?"`),
-              h("li", null, `"${wake}, switch to cooking"`),
-              h("li", null, `"${wake}, start new research session"`),
-              h("li", null, `"Thank you" or "That's all" to return to Standby`),
-            ),
-          ),
-        );
+        emptyHint.textContent = `No session attached. Say "${wake}" for a quick answer, or pick a session above.`;
       }
     }
-
-    renderCaptions();
   }
 
   function renderAll() {
-    renderHeader();
-    renderBannerAndControls();
-    renderReading();
+    renderVisibility();
+    renderOrb();
+    if (expanded) {
+      renderHeader();
+      renderBannerAndControls();
+      renderSheetBody();
+    }
+    publish();
   }
 
   // --- Audio & Session Lifecycle ---
@@ -543,6 +748,7 @@ export function jarvisView(root: HTMLElement): () => void {
 
   function stopAudioAndBackend(sendStop: boolean) {
     startEpoch++;
+    starting = false;
     clearReconnectTimer();
     const activeSid = sid;
     sid = 0;
@@ -559,35 +765,63 @@ export function jarvisView(root: HTMLElement): () => void {
     }
   }
 
-  let preUnlockedCtx: AudioContext | null = launch?.audioCtx ?? null;
+  let requestedEngaged = true;
 
-  async function startListening() {
-    if (disposed || starting) return;
-    if (!tree?.voice?.ready) {
-      toast("Voice service is not ready yet", "error");
+  async function startListening(
+    engaged: boolean,
+    preCtx: AudioContext | null = null,
+    opts?: { supersede?: boolean },
+  ) {
+    if (!active || document.hidden || conn.locked) {
+      closeCtx(preCtx);
       return;
     }
+    if (starting && !opts?.supersede) {
+      closeCtx(preCtx);
+      return;
+    }
+    requestedEngaged = engaged;
+    if (!conn.online) {
+      closeCtx(preCtx);
+      stopAudioAndBackend(false);
+      wantListening = true;
+      mode = "paused";
+      phase = "paused";
+      lastError = "Disconnected — waiting to reconnect…";
+      renderAll();
+      return;
+    }
+    if (!tree?.voice?.ready) {
+      closeCtx(preCtx);
+      stopAudioAndBackend(false);
+      mode = "paused";
+      phase = "paused";
+      lastError = "Voice service is not ready yet";
+      toast("Voice service is not ready yet", "error");
+      renderAll();
+      return;
+    }
+
+    stopAudioAndBackend(Boolean(sid));
     starting = true;
     lastError = "";
-    renderBannerAndControls();
+    stopActiveReadAloud();
+    renderAll();
 
-    stopAudioAndBackend(false);
     const myEpoch = ++startEpoch;
-    const nextSid = Date.now() & 0x7fffffff || 1;
+    const nextSid = (Date.now() & 0x7fffffff) || 1;
     const transport = new VoiceAudioTransport();
-    const initialCtx = preUnlockedCtx;
-    preUnlockedCtx = null;
     pendingAudio = transport;
     let ok = true;
     try {
       await transport.start(
         (b64) => {
-          if (disposed || audio !== transport || sid !== nextSid) return;
-          conn.send({ t: "voice_audio", sid: nextSid, pcm16: b64 });
+          if (!active || audio !== transport || sid !== nextSid || conn.locked || document.hidden) return;
+          conn.send({ t: "voice_audio", pcm16: b64 });
         },
-        initialCtx,
+        preCtx,
         (playing) => {
-          if (disposed || audio !== transport) return;
+          if (!active || audio !== transport) return;
           audioPlaying = playing;
           renderBannerAndControls();
         },
@@ -602,46 +836,114 @@ export function jarvisView(root: HTMLElement): () => void {
     }
 
     if (pendingAudio === transport) pendingAudio = null;
-    if (myEpoch !== startEpoch || !ok || disposed || document.hidden) {
+    if (myEpoch !== startEpoch) {
       transport.stop();
-      if (myEpoch === startEpoch) {
-        starting = false;
-        wantListening = false;
-        mode = "unstarted";
-        renderAll();
-      }
+      return;
+    }
+    if (!ok || !active || document.hidden || conn.locked) {
+      transport.stop();
+      starting = false;
+      wantListening = false;
+      mode = "paused";
+      phase = "paused";
+      renderAll();
+      return;
+    }
+    if (!conn.online || !tree?.voice?.ready) {
+      transport.stop();
+      starting = false;
+      wantListening = true;
+      mode = "paused";
+      phase = "paused";
+      lastError = !conn.online ? "Disconnected — waiting to reconnect…" : "Voice service offline";
+      renderAll();
+      scheduleReconnect();
       return;
     }
 
-    starting = false;
     audio = transport;
     sid = nextSid;
+    starting = false;
     wantListening = true;
-    mode = "standby";
-    phase = "listening";
+    reconnectAttempts = 0;
+    mode = engaged ? "engaged" : "standby";
+    phase = engaged ? "listening" : "standby";
     awaitingSleep = false;
-    heardText = "";
-    spokenText = "";
-    conn.send({ t: "jarvis_start", pane: attachedPane, sid: nextSid });
+    // Send jarvis_start synchronously before requesting wake lock so any subsequent End/lock/hide
+    // teardown always orders jarvis_stop after jarvis_start with no async race window.
+    conn.send({ t: "jarvis_start", pane: attachedPane, sid: nextSid, engaged });
     void acquireWakeLock();
     renderAll();
   }
 
-  async function restartSession() {
-    if (disposed || !wantListening || mode === "muted" || document.hidden || !tree?.voice?.ready) return;
-    await startListening();
+  async function restartSession(engaged: boolean) {
+    if (!active) return;
+    await startListening(engaged, null, { supersede: true });
+  }
+
+  function scheduleReconnect() {
+    clearReconnectTimer();
+    if (!active || !wantListening || mode === "muted") return;
+    if (document.hidden || conn.locked || !conn.online || !tree?.voice?.ready) return;
+    const delay = Math.min(8000, 1200 * 2 ** reconnectAttempts);
+    reconnectAttempts = Math.min(reconnectAttempts + 1, 4);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (!active || !wantListening || mode === "muted") return;
+      if (document.hidden || conn.locked || !conn.online || !tree?.voice?.ready) return;
+      // Auto-reconnect after a brief drop resumes calmly in Standby.
+      void startListening(false);
+    }, delay);
   }
 
   function teardownTo(nextMode: JarvisViewMode, sendStop: boolean) {
     wantListening = false;
     starting = false;
+    stopAudioAndBackend(sendStop);
     mode = nextMode;
-    phase = "listening";
+    phase = nextMode === "muted" ? "muted" : "paused";
     awaitingSleep = false;
     heardText = "";
     spokenText = "";
-    stopAudioAndBackend(sendStop);
     renderAll();
+  }
+
+  function endJarvis() {
+    if (dragRaf !== null) {
+      window.cancelAnimationFrame(dragRaf);
+      dragRaf = null;
+    }
+    drag = null;
+    orb.classList.remove("is-dragging");
+    disarmCreate?.();
+    disarmCreate = null;
+    wantListening = false;
+    starting = false;
+    stopAudioAndBackend(true);
+    active = false;
+    expanded = false;
+    mode = "paused";
+    phase = "listening";
+    awaitingSleep = false;
+    lastError = "";
+    attachedPane = null;
+    attachedName = null;
+    attachedDialog = null;
+    pendingSwitch = null;
+    justCreatedUntil = 0;
+    localReply = null;
+    heardText = "";
+    spokenText = "";
+    renderedLocalText = null;
+    renderedDialogKey = "";
+    disposeZoomBoxes(localCardBody);
+    localCardBody.replaceChildren();
+    dialogBox.replaceChildren();
+    orbPos = null;
+    userDragged = false;
+    saveStoredOrbPos(null);
+    renderVisibility();
+    publish();
   }
 
   // --- Controls ---
@@ -650,146 +952,120 @@ export function jarvisView(root: HTMLElement): () => void {
     if (action === "mute") {
       teardownTo("muted", true);
     } else {
-      void startListening();
+      void startListening(false);
     }
   }
 
   function onWakeOrStandbyTap() {
-    if (!sid) return;
-    if (mode === "standby") {
-      conn.send({ t: "jarvis_wake", sid });
-    } else if (mode === "engaged") {
-      audio?.interruptPlayback();
-      conn.send({ t: "jarvis_standby", sid });
+    if (mode === "engaged") {
+      conn.send({ t: "jarvis_standby" });
+    } else if (mode === "standby") {
+      conn.send({ t: "jarvis_wake" });
     }
   }
 
   function onStopTap() {
     audio?.interruptPlayback();
-    if (sid) conn.send({ t: "jarvis_interrupt", sid });
-    if (attachedPane && attachedTarget()?.agent.state === "working") {
+    audioPlaying = false;
+    conn.send({ t: "jarvis_interrupt" });
+    const target = attachedTarget();
+    if (attachedPane && target?.agent.state === "working") {
       conn.send({ t: "interrupt", pane: attachedPane });
     }
+    renderBannerAndControls();
   }
 
-  function attachPane(pane: string | null, freshlyCreated = false) {
-    pendingRemembered = null;
-    justCreatedUntil = freshlyCreated && pane ? Date.now() + 8000 : 0;
-    if (pane) {
-      const target = findLiveAgentPane(tree, pane);
-      const samePane = attachedPane === pane;
-      attachedPane = pane;
-      attachedName = target?.session.name ?? (samePane ? attachedName : "Starting…");
-      attachedReply = target?.agent.preview ?? null;
-      attachedDialog = openDialog(pane, target?.agent.dialog);
-    } else {
-      attachedPane = null;
-      attachedName = null;
-      attachedReply = null;
-      attachedDialog = null;
-    }
-    localReply = null;
-    saveRememberedPane(pane);
-    if (sid && (mode === "standby" || mode === "engaged")) {
-      conn.send({ t: "jarvis_attach", pane, sid });
-    }
-    renderAll();
-  }
-
-  // --- Audio Output Picker Sheet ---
   async function openOutputPicker() {
     const android = isAndroidDevice();
     const canPickSink = supportsAudioOutputSelection();
-    const outputs = canPickSink ? await listAudioOutputs() : [];
+    const devices = canPickSink ? await listAudioOutputs() : [];
     const currentSink = voiceOutputDeviceId();
     const currentRoute = voiceAudioRoute();
-    let closeSheet: () => Promise<void> = () => Promise.resolve();
-
-    const makeRow = (
-      iconEl: Node,
-      title: string,
-      subtitle: string,
-      selected: boolean,
-      onClick: () => void,
-    ) =>
-      h(
-        "button",
-        {
-          type: "button",
-          class: `jv-pick-row${selected ? " is-selected" : ""}`,
-          onclick: () => {
-            onClick();
-            void closeSheet();
-          },
-        },
-        h("span", { class: "jv-pick-icon" }, iconEl),
-        h(
-          "span",
-          { class: "jv-pick-text" },
-          h("span", { class: "jv-pick-name" }, title),
-          subtitle ? h("span", { class: "jv-pick-sub" }, subtitle) : null,
-        ),
-        selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
-      );
-
-    const list = h("div", { class: "jv-pick-list" });
+    const items: HTMLElement[] = [];
 
     if (android) {
-      const switchRoute = (next: "speaker" | "earpiece") => {
-        if (voiceAudioRoute() === next) return;
-        setVoiceAudioRoute(next);
-        if (wantListening && mode !== "muted" && mode !== "unstarted") {
-          void restartSession();
-        }
-      };
-      list.append(
-        makeRow(
-          earpieceIcon(),
-          "Echo-cancelled (full-duplex)",
-          "Hardware AEC for voice Stop barge-in (uses call volume on Android)",
-          currentRoute === "earpiece",
-          () => switchRoute("earpiece"),
-        ),
-        makeRow(
-          speakerIcon(),
-          "Loud speaker (half-duplex)",
-          "Full-volume loudspeaker & media volume on phones",
-          currentRoute === "speaker",
-          () => switchRoute("speaker"),
-        ),
-      );
+      items.push(h("div", { class: "jv-pick-section" }, "Android audio mode"));
+      const routeRows: Array<{ id: "earpiece" | "speaker"; label: string; sub: string; icon: () => SVGSVGElement }> = [
+        {
+          id: "earpiece",
+          label: "Echo-cancelled (full-duplex)",
+          sub: "Voice Stop barge-in · uses Android call volume",
+          icon: earpieceIcon,
+        },
+        {
+          id: "speaker",
+          label: "Loud speaker (half-duplex)",
+          sub: "Full loudspeaker & media volume · tap Stop to cut in",
+          icon: speakerIcon,
+        },
+      ];
+      for (const r of routeRows) {
+        const selected = currentRoute === r.id;
+        items.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: `jv-pick-row${selected ? " is-selected" : ""}`,
+              onclick: () => {
+                setVoiceAudioRoute(r.id);
+                void close();
+                renderBannerAndControls();
+                if (wantListening && mode !== "muted" && mode !== "paused") {
+                  void restartSession(mode === "engaged");
+                }
+              },
+            },
+            h("span", { class: "jv-pick-icon" }, r.icon()),
+            h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, r.label), h("span", { class: "jv-pick-sub" }, r.sub)),
+            selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
+          ),
+        );
+      }
     }
 
     if (canPickSink) {
-      if (android && outputs.length > 1) {
-        list.append(h("div", { class: "jv-pick-section" }, "Output devices"));
+      if (android) items.push(h("div", { class: "jv-pick-section" }, "Output device"));
+      const list: Array<{ id: string; label: string; sub?: string }> = [
+        { id: "", label: "System default", sub: "Follows your OS or Bluetooth default output" },
+      ];
+      for (const d of devices) {
+        if (!d.id || d.id === "default") continue;
+        list.push({ id: d.id, label: d.label });
       }
-      const activeSink =
-        outputs.length > 1 && !outputs.some((o) => o.id === currentSink) ? "" : currentSink;
-      for (const opt of outputs) {
-        const selected = activeSink === opt.id;
-        const sub = opt.subtitle || (opt.id ? "" : "Follows OS default output");
-        list.append(
-          makeRow(speakerIcon(), opt.label, sub, selected, () => {
-            setVoiceOutputDeviceId(opt.id);
-            if (audio) {
-              void audio.setOutputDevice(opt.id).then((applied) => {
-                if (applied) toast(`Output: ${opt.label}`);
-                else if (opt.id) toast("Could not switch to that speaker; using system default", "error");
-              });
-            } else {
-              toast(`Output: ${opt.label}`);
-            }
-          }),
+      for (const dev of list) {
+        const selected = (currentSink || "") === dev.id;
+        items.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: `jv-pick-row${selected ? " is-selected" : ""}`,
+              onclick: async () => {
+                setVoiceOutputDeviceId(dev.id);
+                void close();
+                if (audio) {
+                  const ok = await audio.setOutputDevice(dev.id);
+                  if (ok) toast(`Output: ${dev.label}`);
+                  else if (dev.id) toast("Could not switch to that speaker; using system default", "error");
+                }
+                renderBannerAndControls();
+              },
+            },
+            h("span", { class: "jv-pick-icon" }, speakerIcon()),
+            h(
+              "span",
+              { class: "jv-pick-text" },
+              h("span", { class: "jv-pick-name" }, dev.label),
+              dev.sub ? h("span", { class: "jv-pick-sub" }, dev.sub) : null,
+            ),
+            selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
+          ),
         );
       }
-
-      // Let browsers with selectAudioOutput() expose additional outputs before mic permission.
-      const md = navigator.mediaDevices as MediaDevices & {
-        selectAudioOutput?: () => Promise<MediaDeviceInfo>;
-      };
+      const md = navigator.mediaDevices as MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
       if (typeof md?.selectAudioOutput === "function") {
-        list.append(
+        items.push(
           h(
             "button",
             {
@@ -802,84 +1078,132 @@ export function jarvisView(root: HTMLElement): () => void {
                     setVoiceOutputDeviceId(chosen.deviceId);
                     if (audio) await audio.setOutputDevice(chosen.deviceId);
                     toast(`Output: ${chosen.label || "Selected speaker"}`);
+                    void close();
+                    renderBannerAndControls();
                   }
                 } catch {
-                  // User cancelled browser output picker.
+                  // user cancelled picker
                 }
-                void closeSheet();
               },
             },
             h("span", { class: "jv-pick-icon" }, plusIcon()),
-            h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, "Choose another output…")),
+            h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, "Choose another speaker…")),
           ),
         );
       }
+      if (list.length === 1 && !audio) {
+        items.push(
+          h(
+            "p",
+            { class: "hint" },
+            "Allow microphone access to list every speaker connected to this computer.",
+          ),
+        );
+      }
+    } else if (!android) {
+      items.push(
+        h(
+          "p",
+          { class: "hint" },
+          "This browser follows your system or Bluetooth speaker output. Switch outputs from your device's audio menu.",
+        ),
+      );
     }
 
-    const hintText = !android && !canPickSink
-      ? "This browser routes audio through your device's system output settings."
-      : canPickSink && outputs.length <= 1
-        ? "Tap Start listening and allow microphone access to list every speaker connected to this computer."
-        : "";
-
-    const sheet = h(
-      "div",
-      { class: "jv-pick-sheet" },
-      h("h2", null, "Audio output"),
-      list,
-      hintText ? h("p", { class: "hint" }, hintText) : null,
-    );
-    closeSheet = openSheet(sheet);
+    const sheet = h("div", { class: "jv-pick-sheet" }, h("h2", null, "Audio output"), h("div", { class: "jv-pick-list" }, ...items));
+    const close = openSheet(sheet);
   }
 
-  // --- Session Picker & Start New Session Sheets ---
+  function attachPane(pane: string | null) {
+    const prev = attachedPane;
+    pendingSwitch = null;
+    attachedPane = pane;
+    localReply = null;
+    heardText = "";
+    spokenText = "";
+    if (pane) {
+      const target = findLiveAgentPane(tree, pane);
+      attachedName = target?.session.name ?? attachedName ?? null;
+      attachedDialog = target ? openDialog(pane, target.agent.dialog) : null;
+    } else {
+      attachedName = null;
+      attachedDialog = null;
+    }
+    if (sid && prev !== pane) {
+      conn.send({ t: "jarvis_attach", pane });
+    }
+    renderAll();
+  }
+
+  function confirmPendingSwitch() {
+    const req = pendingSwitch;
+    pendingSwitch = null;
+    if (!req || req.pane === attachedPane) {
+      renderBannerAndControls();
+      return;
+    }
+    if (sid && !starting && mode !== "muted" && mode !== "paused") {
+      attachPane(req.pane);
+      return;
+    }
+    const preCtx = createUnlockedAudioContext(isAndroidDevice() && voiceAudioRoute() === "speaker");
+    stopActiveReadAloud();
+    attachedPane = req.pane;
+    const target = findLiveAgentPane(tree, req.pane);
+    attachedName = target?.session.name ?? req.name;
+    attachedDialog = target ? openDialog(req.pane, target.agent.dialog) : null;
+    localReply = null;
+    heardText = "";
+    spokenText = "";
+    renderAll();
+    void startListening(false, preCtx, { supersede: true });
+  }
+
   function openSessionPicker() {
     const targets = liveAgentTargets(tree);
-    let closeSheet: () => Promise<void> = () => Promise.resolve();
+    const list = h("div", { class: "jv-pick-list" });
 
-    const pickRow = (
-      iconEl: HTMLElement | null,
-      title: string,
-      subtitle: string,
-      selected: boolean,
-      onClick: () => void,
-    ) =>
-      h(
-        "button",
-        {
-          type: "button",
-          class: `jv-pick-row${selected ? " is-selected" : ""}`,
-          onclick: () => {
-            onClick();
-            void closeSheet();
-          },
+    const noneRow = h(
+      "button",
+      {
+        type: "button",
+        class: `jv-pick-row${attachedPane === null ? " is-selected" : ""}`,
+        onclick: () => {
+          void close();
+          attachPane(null);
         },
-        iconEl ? h("span", { class: "jv-pick-icon" }, iconEl) : h("span", { class: "jv-pick-icon" }),
-        h(
-          "span",
-          { class: "jv-pick-text" },
-          h("span", { class: "jv-pick-name" }, title),
-          subtitle ? h("span", { class: "jv-pick-sub" }, subtitle) : null,
-        ),
-        selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
-      );
-
-    const list = h(
-      "div",
-      { class: "jv-pick-list" },
-      pickRow(null, "No session", "Quick local answers only", attachedPane === null, () => attachPane(null)),
-      ...targets.map(({ pane, session, agent }) => {
-        const st = agent.state;
-        const sub = st === "idle" ? agent.kind : `${agent.kind} · ${st}`;
-        return pickRow(
-          agentIcon(agent.kind),
-          session.name,
-          sub,
-          attachedPane === pane.key,
-          () => attachPane(pane.key),
-        );
-      }),
+      },
+      h("span", { class: "jv-pick-icon" }, "○"),
+      h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, "No session"), h("span", { class: "jv-pick-sub" }, "Quick local answers only")),
+      attachedPane === null ? h("span", { class: "jv-pick-check" }, "✓") : null,
     );
+    list.append(noneRow);
+
+    for (const t of targets) {
+      const selected = t.pane.key === attachedPane;
+      const st = t.agent.state === "idle" ? "idle" : t.agent.state;
+      list.append(
+        h(
+          "button",
+          {
+            type: "button",
+            class: `jv-pick-row${selected ? " is-selected" : ""}`,
+            onclick: () => {
+              void close();
+              attachPane(t.pane.key);
+            },
+          },
+          h("span", { class: "jv-pick-icon" }, agentIcon(t.agent.kind)),
+          h(
+            "span",
+            { class: "jv-pick-text" },
+            h("span", { class: "jv-pick-name" }, t.session.name),
+            h("span", { class: "jv-pick-sub" }, `${t.agent.kind} · ${st}`),
+          ),
+          selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
+        ),
+      );
+    }
 
     const startNewBtn = h(
       "button",
@@ -887,261 +1211,304 @@ export function jarvisView(root: HTMLElement): () => void {
         type: "button",
         class: "primary jv-pick-start",
         onclick: () => {
-          void closeSheet().then(() =>
+          void close().then(() => {
             openStartSessionSheet({
               agentOnly: true,
               onStart: () => {
                 disarmCreate?.();
                 disarmCreate = armJarvisCreate((pane) => {
-                  if (!disposed) attachPane(pane, true);
+                  disarmCreate = null;
+                  justCreatedUntil = Date.now() + 8000;
+                  attachPane(pane);
+                  setExpanded(false);
+                  location.hash = `#/chat/${encodeURIComponent(pane)}`;
                 });
               },
-            }),
-          );
+            });
+          });
         },
       },
       plusIcon(),
-      h("span", null, "Start new session…"),
+      h("span", null, "Start new…"),
     );
 
     const sheet = h("div", { class: "jv-pick-sheet" }, h("h2", null, "Jarvis session"), list, startNewBtn);
-    closeSheet = openSheet(sheet);
+    const close = openSheet(sheet);
   }
 
-  // --- Server & Lifecycle Subscriptions ---
-  const offMsg = conn.on((m: ServerMsg) => {
-    if (disposed) return;
-
+  // --- Server & Lifecycle Events ---
+  conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
       tree = m;
-
-      // Resolve a remembered pane deferred during initial page load before clearing storage.
-      if (pendingRemembered && !attachedPane) {
-        const res = resolveRememberedPane(m, pendingRemembered);
-        pendingRemembered = null;
-        if (res.status === "found") {
-          attachedPane = res.target.pane.key;
-          attachedName = res.target.session.name;
-          attachedReply = res.target.agent.preview ?? null;
-          attachedDialog = openDialog(res.target.pane.key, res.target.agent.dialog);
-          if (sid && (mode === "standby" || mode === "engaged")) {
-            conn.send({ t: "jarvis_attach", pane: attachedPane, sid });
-          }
-        } else if (res.status === "gone") {
-          saveRememberedPane(null);
-        }
-      }
-
       const nowReady = Boolean(m.voice?.ready);
-      if (!wasVoiceReady && nowReady && wantListening && mode === "unstarted" && !document.hidden) {
-        void startListening();
-      }
+      const becameReady = !wasVoiceReady && nowReady;
       wasVoiceReady = nowReady;
 
-      // Sync attached session metadata/dialog even while unstarted or muted.
+      if (!active) return;
+
       if (attachedPane) {
-        const target = findLiveAgentPane(m, attachedPane);
-        if (!target) {
-          if (!sid && Date.now() >= justCreatedUntil) {
-            attachedPane = null;
-            attachedName = null;
-            attachedReply = null;
-            attachedDialog = null;
-            justCreatedUntil = 0;
-            saveRememberedPane(null);
-          }
-        } else {
+        const target = findLiveAgentPane(tree, attachedPane);
+        if (target) {
           justCreatedUntil = 0;
           attachedName = target.session.name;
-          if (!sid && target.agent.preview && !attachedReply) attachedReply = target.agent.preview;
-          attachedDialog = openDialog(target.pane.key, target.agent.dialog);
+          attachedDialog = openDialog(attachedPane, target.agent.dialog);
+        } else if (Date.now() >= justCreatedUntil) {
+          attachedPane = null;
+          attachedName = null;
+          attachedDialog = null;
         }
+      }
+      if (pendingSwitch) {
+        const sw = findLiveAgentPane(tree, pendingSwitch.pane);
+        if (sw) pendingSwitch = { pane: pendingSwitch.pane, name: sw.session.name };
+        else pendingSwitch = null;
+      }
+
+      if (!nowReady && sid) {
+        stopAudioAndBackend(false);
+        mode = "paused";
+        lastError = "Voice service went offline";
+      } else if (becameReady && wantListening && mode !== "muted" && !sid && !starting) {
+        scheduleReconnect();
       }
       renderAll();
       return;
     }
 
-    if (m.t === "jarvis.state") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      if (mode === "muted" || mode === "unstarted") return;
-      reconnectAttempts = 0;
-      const nextMode: JarvisViewMode = m.mode === "engaged" ? "engaged" : "standby";
-      const nextPhase = m.phase || "listening";
-      const nextAwaitingSleep = Boolean(m.awaiting_sleep);
-      const bannerChanged =
-        mode !== nextMode || phase !== nextPhase || awaitingSleep !== nextAwaitingSleep || lastError !== "";
-      mode = nextMode;
-      phase = nextPhase;
-      awaitingSleep = nextAwaitingSleep;
-      let headerChanged = false;
-      if (m.pane !== undefined) {
-        const nextName = m.session_name ?? (m.pane ? findLiveAgentPane(tree, m.pane)?.session.name ?? null : null);
-        if (attachedPane !== m.pane || attachedName !== nextName) headerChanged = true;
-        if (attachedPane !== m.pane) {
-          pendingRemembered = null;
-          saveRememberedPane(m.pane);
-        }
-        attachedPane = m.pane;
-        attachedName = nextName;
-      }
-      if (mode === "standby") {
-        heardText = "";
-        spokenText = "";
-      } else {
-        if (m.heard !== undefined) heardText = m.heard ?? "";
-        if (m.spoken !== undefined) spokenText = m.spoken ?? "";
-      }
-      lastError = "";
-      if (headerChanged) renderHeader();
-      if (bannerChanged || headerChanged) renderBannerAndControls();
-      renderCaptions();
-      return;
-    }
+    if (!active) return;
 
-    if (m.t === "jarvis.wake") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      if (mode === "muted" || mode === "unstarted") return;
-      mode = "engaged";
+    if (m.t === "voice.ready") {
+      if (m.sid && m.sid !== sid) return;
       lastError = "";
-      void playWakeChime(audio?.audioContext);
       renderBannerAndControls();
-      return;
-    }
-
-    if (m.t === "jarvis.sleep") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      if (mode === "muted" || mode === "unstarted") return;
-      mode = "standby";
-      phase = "listening";
-      awaitingSleep = false;
-      heardText = "";
-      spokenText = "";
-      playStandbyTone(audio?.audioContext);
-      renderAll();
-      return;
-    }
-
-    if (m.t === "jarvis.attached") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      const paneChanged = attachedPane !== m.pane;
-      pendingRemembered = null;
-      attachedPane = m.pane;
-      attachedName = m.session_name ?? (m.pane ? findLiveAgentPane(tree, m.pane)?.session.name ?? null : null);
-      attachedReply = m.reply ?? null;
-      attachedDialog = m.pane ? openDialog(m.pane, m.dialog) : null;
-      if (paneChanged) localReply = null;
-      saveRememberedPane(m.pane);
-      renderAll();
-      return;
-    }
-
-    if (m.t === "jarvis.reply") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      if (m.source === "local") {
-        localReply = m.text;
-      } else if (!m.pane || m.pane === attachedPane) {
-        attachedReply = m.text;
-      }
-      renderReading();
       return;
     }
 
     if (m.t === "voice.audio") {
       if (m.sid !== undefined && m.sid !== sid) return;
-      if (mode === "muted" || mode === "unstarted") return;
+      if (mode === "muted" || mode === "paused") return;
+      stopActiveReadAloud();
       audio?.enqueuePcm16(m.pcm16, m.sample_rate);
       return;
     }
 
     if (m.t === "voice.audio_end") {
       if (m.sid !== undefined && m.sid !== sid) return;
-      if (mode === "muted" || mode === "unstarted") return;
       audio?.markUtteranceEnd();
       return;
     }
 
     if (m.t === "voice.interrupt_audio") {
-      if (m.sid !== undefined && m.sid !== sid) return;
+      if (m.sid && m.sid !== sid) return;
       audio?.interruptPlayback();
       return;
     }
 
     if (m.t === "voice.error") {
-      if (m.sid !== undefined && m.sid !== sid) return;
+      if (m.sid && m.sid !== sid) return;
       lastError = m.text;
-      toast(m.text, "error");
-      renderBannerAndControls();
+      if (expanded) toast(m.text, "error");
+      stopAudioAndBackend(false);
+      mode = "paused";
+      renderAll();
+      scheduleReconnect();
       return;
     }
 
     if (m.t === "voice.exit") {
-      if (m.sid !== undefined && m.sid !== sid) return;
-      if (wantListening && mode !== "muted") {
-        // Daemon dropped while active; preserve `wantListening` so brief reconnect auto-resumes Standby.
-        const readyNow = Boolean(tree?.voice?.ready);
-        stopAudioAndBackend(false);
-        mode = "unstarted";
-        if (readyNow && !document.hidden && reconnectAttempts < 3) {
-          const delayMs = [1200, 2500, 5000][reconnectAttempts++] ?? 5000;
-          reconnectTimer = window.setTimeout(() => {
-            reconnectTimer = null;
-            if (!disposed && wantListening && !document.hidden && tree?.voice?.ready && mode === "unstarted") {
-              void startListening();
-            }
-          }, delayMs);
-        }
-        renderAll();
-      }
-    }
-  });
-
-  const offStatus = conn.onStatus((connected) => {
-    if (disposed) return;
-    if (!connected) {
-      // Stop playback immediately on disconnect, preserve `wantListening` for auto-resume on reconnect.
-      audio?.interruptPlayback();
+      if (m.sid && m.sid !== sid) return;
+      stopAudioAndBackend(false);
+      mode = "paused";
+      renderAll();
+      scheduleReconnect();
       return;
     }
-    if (wantListening && !document.hidden && tree?.voice?.ready && mode !== "muted") {
-      void restartSession();
+
+    if (m.t === "jarvis.state") {
+      if (m.sid && m.sid !== sid) return;
+      const nextMode: JarvisViewMode = m.mode === "engaged" ? "engaged" : "standby";
+      mode = nextMode;
+      phase = m.phase || (nextMode === "engaged" ? "listening" : "standby");
+      awaitingSleep = Boolean(m.awaiting_sleep);
+      if (m.heard !== undefined && m.heard !== null) heardText = m.heard;
+      if (m.spoken !== undefined && m.spoken !== null) spokenText = m.spoken;
+      if (nextMode === "standby") {
+        heardText = "";
+        spokenText = "";
+      }
+      renderBannerAndControls();
+      renderSheetBody();
+      publish();
+      return;
+    }
+
+    if (m.t === "jarvis.wake") {
+      if (m.sid !== undefined && m.sid !== sid) return;
+      if (mode === "muted" || mode === "paused") return;
+      mode = "engaged";
+      phase = "hearing";
+      awaitingSleep = false;
+      void playWakeChime(audio?.audioContext);
+      renderBannerAndControls();
+      publish();
+      return;
+    }
+
+    if (m.t === "jarvis.sleep") {
+      if (m.sid !== undefined && m.sid !== sid) return;
+      if (mode === "muted" || mode === "paused") return;
+      mode = "standby";
+      phase = "standby";
+      awaitingSleep = false;
+      heardText = "";
+      spokenText = "";
+      playStandbyTone(audio?.audioContext);
+      renderBannerAndControls();
+      renderSheetBody();
+      publish();
+      return;
+    }
+
+    if (m.t === "jarvis.attached") {
+      if (m.sid && m.sid !== sid) return;
+      const switched = attachedPane !== (m.pane ?? null);
+      attachedPane = m.pane ?? null;
+      attachedName = m.session_name ?? null;
+      attachedDialog = attachedPane ? openDialog(attachedPane, m.dialog ?? null) : null;
+      if (pendingSwitch && pendingSwitch.pane === attachedPane) pendingSwitch = null;
+      if (switched) {
+        localReply = null;
+        heardText = "";
+        spokenText = "";
+      }
+      renderAll();
+      return;
+    }
+
+    if (m.t === "jarvis.reply") {
+      if (m.sid && m.sid !== sid) return;
+      localReply = m.text;
+      renderSheetBody();
+      return;
     }
   });
 
-  const offLocked = conn.onLocked(() => {
-    if (disposed) return;
-    teardownTo(nextJarvisModeOnTeardown("locked"), true);
+  conn.onStatus((online) => {
+    if (!active) return;
+    if (!online) {
+      if (sid || starting) {
+        const wasWanting = wantListening || starting;
+        stopAudioAndBackend(false);
+        wantListening = wasWanting;
+        mode = "paused";
+        phase = "paused";
+        lastError = "Disconnected — waiting to reconnect…";
+        renderAll();
+      }
+    } else if (wantListening && mode !== "muted" && !sid && !starting) {
+      scheduleReconnect();
+    }
   });
 
-  const onVisibility = () => {
-    if (disposed) return;
-    if (document.hidden && (wantListening || starting || pendingAudio || sid || audio)) {
-      teardownTo(nextJarvisModeOnTeardown("hidden"), true);
-    }
-  };
-  document.addEventListener("visibilitychange", onVisibility);
+  conn.onLocked(() => {
+    if (!active) return;
+    teardownTo(nextJarvisModeOnTeardown(), true);
+  });
 
-  renderAll();
-  if (launch?.autoStart && !document.hidden) {
-    wantListening = true;
-    if (tree?.voice?.ready) {
-      void startListening();
+  document.addEventListener("visibilitychange", () => {
+    if (!active) return;
+    if (document.hidden) {
+      teardownTo(nextJarvisModeOnTeardown(), true);
     }
-  }
+  });
 
-  return () => {
-    disposed = true;
-    if (preUnlockedCtx && preUnlockedCtx.state !== "closed") {
-      void preUnlockedCtx.close().catch(() => {});
-    }
-    preUnlockedCtx = null;
-    disarmCreate?.();
-    disarmCreate = null;
-    document.removeEventListener("visibilitychange", onVisibility);
-    offMsg();
-    offStatus();
-    offLocked();
-    dot.stop();
-    disposeZoomBoxes(root);
-    teardownTo(nextJarvisModeOnTeardown("left"), true);
+  // --- Controller API ---
+  return {
+    activateForPane(pane: string, preCtx: AudioContext | null) {
+      if (conn.locked || document.hidden) {
+        closeCtx(preCtx);
+        return;
+      }
+      tree = currentTree();
+      if (!tree?.voice) {
+        closeCtx(preCtx);
+        toast("Configure --voice-url to enable Jarvis mode", "error");
+        return;
+      }
+
+      // Already active on this exact pane -> open the hoverover sheet.
+      if (active && attachedPane === pane) {
+        pendingSwitch = null;
+        closeCtx(preCtx);
+        if (expanded) renderAll();
+        else setExpanded(true);
+        return;
+      }
+
+      // Active on a different pane -> open the sheet with a warning button asking to confirm switch.
+      if (active && attachedPane !== pane) {
+        closeCtx(preCtx);
+        const target = findLiveAgentPane(tree, pane);
+        pendingSwitch = { pane, name: target?.session.name ?? pane };
+        if (expanded) renderAll();
+        else setExpanded(true);
+        return;
+      }
+
+      // Fresh entry into Jarvis mode: mount collapsed orb at default center-above-composer position
+      // in Standby, waiting for the configured activation word.
+      if (!tree.voice.ready) {
+        closeCtx(preCtx);
+        toast("Voice service is not ready yet", "error");
+        return;
+      }
+      active = true;
+      expanded = false;
+      pendingSwitch = null;
+      orbPos = null;
+      userDragged = false;
+      saveStoredOrbPos(null);
+      attachedPane = pane;
+      const target = findLiveAgentPane(tree, pane);
+      attachedName = target?.session.name ?? null;
+      attachedDialog = target ? openDialog(pane, target.agent.dialog) : null;
+      localReply = null;
+      heardText = "";
+      spokenText = "";
+      lastError = "";
+      placeOrbInitial();
+      renderAll();
+      void startListening(false, preCtx, { supersede: true });
+    },
+
+    routeChanged() {
+      if (!active) return;
+      if (pendingSwitch && !isViewingPane(location.hash, pendingSwitch.pane)) {
+        pendingSwitch = null;
+      }
+      if (!userDragged) keepOrbInViewport();
+      if (expanded) {
+        renderBannerAndControls();
+        renderSheetBody();
+      }
+    },
+
+    interruptForReadAloud() {
+      if (!active) return;
+      if (audioPlaying) {
+        audio?.interruptPlayback();
+        audioPlaying = false;
+        renderBannerAndControls();
+      }
+      if (sid) conn.send({ t: "jarvis_interrupt" });
+    },
+
+    audioRouteChanged() {
+      if (!active) return;
+      renderBannerAndControls();
+      if ((wantListening || starting) && mode !== "muted" && mode !== "paused") {
+        void restartSession(starting ? requestedEngaged : mode === "engaged");
+      }
+    },
   };
 }

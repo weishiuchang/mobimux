@@ -140,10 +140,6 @@ export interface SpeechQueue {
   /** Appends text to the playback queue without interrupting speech already playing. Returns false
    * if the text had nothing speakable. */
   push(text: string): boolean;
-  /** Whether this queue is currently speaking or scheduled to speak. */
-  readonly active: boolean;
-  /** Cancels playback immediately and discards any queued pieces. */
-  cancel(): void;
 }
 
 /** Incremental speech queue: speaks sentence-sized pieces one at a time and lets callers append
@@ -151,8 +147,6 @@ export interface SpeechQueue {
  * slot with `speak()` so only one reader runs at a time. */
 export function speechQueue(
   opts: {
-    onStart?: () => void;
-    onPiece?: (piece: string) => void;
     onDone?: (problem: string | null, wasCancelled: boolean) => void;
   } = {},
 ): SpeechQueue {
@@ -185,15 +179,11 @@ export function speechQueue(
       if (document.visibilityState !== "visible") return finish(null, true);
       if (index >= queue.length) return finish(null, false);
       const piece = queue[index];
-      opts.onPiece?.(piece);
       const u = new SpeechSynthesisUtterance(piece);
       u.lang = navigator.language || document.documentElement.lang;
       u.rate = voiceRate();
       u.onstart = () => {
-        if (!started) {
-          started = true;
-          opts.onStart?.();
-        }
+        started = true;
       };
       u.onend = () => {
         if (current !== finish || !playing) return;
@@ -226,7 +216,7 @@ export function speechQueue(
       const more = pieces(pronounce(text));
       if (!more.length) return false;
       if (playing && current === finish) {
-        // Drop already-finished pieces before capping so long hands-free sessions stay bounded.
+        // Drop already-finished pieces before capping so long readings stay bounded.
         if (index > 0) {
           queue = queue.slice(index);
           index = 0;
@@ -246,13 +236,6 @@ export function speechQueue(
       else pause = window.setTimeout(() => start(1), delay);
       return true;
     },
-    get active(): boolean {
-      return playing && current === finish;
-    },
-    cancel() {
-      if (current === finish) stopSpeaking();
-      else if (playing) finish(null, true);
-    },
   };
 }
 
@@ -260,9 +243,8 @@ export function speechQueue(
 export function speak(
   text: string,
   ended: (problem: string | null, wasCancelled?: boolean) => void,
-  opts: { onStart?: () => void; onPiece?: (piece: string) => void } = {},
 ) {
-  const q = speechQueue({ ...opts, onDone: ended });
+  const q = speechQueue({ onDone: ended });
   if (!q.push(text)) ended(null, false);
 }
 

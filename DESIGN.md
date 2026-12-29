@@ -1780,21 +1780,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   opaque ids, symbols and numbers, and rendered code blocks, tables and images named instead. Pieces
   of about 220 characters go one at a time with a 20 ms pause; the selected per-device rate
   applies on every utterance using the device's text-to-speech voice. One reader runs at a time and
-  only a visible tab speaks. `speechQueue` shares the same single-reader slot so hands-free can
-  append newly arrived reply blocks without cancelling active playback (capped at 200 queued
+  only a visible tab speaks. `speechQueue` shares the same single-reader slot (capped at 200 queued
   pieces). `stopSpeaking()` cancels only when speech is actually active or pending so idle calls
   never arm the 250 ms cancel cooldown (`AFTER_CANCEL_MS`, kept only after real cancellations),
   resumes a paused engine, and retries speech with neither a start event nor `speaking` within 3 s
-  once. Settings' **Voice** popup changes
-  `mobimux.voiceRate` and offers Test voice. `voiceinput.ts` matches yes/always/no/deny, ordinals,
-  labels, exact hands-free exit phrases (`isStopHandsFree`), and echo/negation-guarded barge-in
-  commands (`bargeInAction`), and shortens permission questions. `speak.ts` accepts optional
-  `onStart` and `onPiece` hooks so hands-free tracks the current and previous spoken pieces for
-  echo guarding; `speech.ts` supplies both the full transcript and the active `resultIndex`
-  segment (`latest`) so continuous barge-in never re-evaluates older finalized words.
-  Read aloud shows a problem as a toast, hands-free in its panel with Talk. Tapping the Hands-free
-  microphone button on the session page prompts for confirmation; confirming **Start** enables
-  hands-free inside the tap gesture and closes the session page back to the chat.
+  once. Settings' **Jarvis** popup changes `mobimux.voiceRate` and offers Test voice (using the
+  local voice service when healthy, or browser speech otherwise). Starting Read aloud interrupts
+  active Jarvis speech, and Jarvis audio stops any active Read aloud. Read aloud shows a problem
+  as a toast. `speech.ts` runs continuous Web Speech recognition strictly for composer dictation,
+  handing live segments to `dictation.ts`.
 - **Swipes** (`chat.ts`): touch listeners on the scroller start a swipe for one finger not within
   24 px of the screen's side, not on a `.zbox` that overflows or is zoomed (its own pan handles
   it), and with no text selected. Past 12 px it is sideways when 1.5 × more across than down; then
@@ -1898,73 +1892,31 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   anchor unless the view was following the end. The map is per page load, not saved to disk, and
   only the browser changes: the server already sends the hosted conversation's `next` marker, so
   the last page can be told from the ones before it.
-- **Hands-free** (`handsfree.ts`): per-session state in `mobimux.handsfree.<pane>` restores the
-  panel without starting speech until the first tap after reload. The panel hides the ordinary
-  composer (whose tap-to-dictate mic weaves live `SpeechRecognition` segments with inline composer
-  edits via `dictation.ts`—committing finalized segments once, shifting the live interim span on
-  edits outside it, freezing edited interim speech so only newly spoken words append, preserving
-  the user's caret, and deferring DOM writes while an IME composition is active—and `grow()` skips
-  measuring while hidden and refits when shown again) and shows status, heard/spoken text, Say
-  again, Stop/Cancel, Off and Talk. The controller listens in continuous mode with a short end-of-speech silence timer
-  (`silenceMs: 900` after finalized speech, `1250` after interim-only changes, ignoring duplicate
-  unchanged interim echoes), rearms automatically after silence (`no-speech`) timeouts via
-  `ListenRearm` (stopping only on explicit pause/stop, errors, or three consecutive rapid empty
-  ends), and prefixes outgoing voice prompts via `asHandsFreePrompt` so the agent answers briefly
-  (stripped cleanly in chat bubbles via `splitHandsFreePrompt`). Short single-line tmux prompts use
-  a 40 ms paste-to-Enter pause (`actions::prompt_tmux`, keeping 150 ms for longer or multi-line
-  pastes). Speaking and mic re-opening are decoupled: `chat.append` hands each new assistant reply
-  directly to `hands.onReply` (speaking immediately via `speechQueue` without waiting for `idle`,
-  tracked monotonically by event index via `syncCursor` so history is never re-read), while `idle`
-  (with no pending tool calls) opens the microphone immediately once playback finishes. Asking
-  dialogs and already-spoken `idle` transitions advance at 0 ms via `handsfreechanges.ts`, keeping a
-  250 ms fallback grace only when `idle` arrives without an earlier reply (e.g. screen-mode chats).
-  Visibility changes suspend speech/listening and return only to the current question or latest
-  unread reply; Conn status produces delayed, rate-limited loss/restoration cues. Free-text options
-  use the spoken text, and forms advance while a step remains undone. New dialog signatures notify
-  the controller even while state remains `asking`; renderDialog's signature check suppresses
-  redraws. While reading aloud (started from `speechQueue`/`speak`'s `onStart`) or while
-  `state === "working"`, `handsfree.ts` runs best-effort continuous `SpeechRecognition` barge-in
-  (`watchBargeIn`) matching `bargeInAction` against `latest` and the sliding two-piece spoken
-  window: `"stop"` cancels TTS (and interrupts the agent too if it is still working or has pending
-  tool calls, with `suppressNextRead`) and hands off to `hear()` after a short release pause
-  (`BARGE_HANDOFF_MS` / `AFTER_BARGE_MS`) so Android Chrome's recognizer releases cleanly; `"exit"`
-  closes hands-free; and mic errors or repeated fast-ends during playback degrade silently without
-  disturbing TTS.
-  `conn.onLocked` suspends hands-free cleanly (cancelling speech, recognition, and timers without
-  forgetting the session preference) so the microphone never stays active behind the lock screen.
+- **Composer dictation & local voice service** (`dictation.ts`, `speech.ts`, `voiceaudio.ts`,
+  `voicestatus.ts`, `src/voice.rs`, `voice/mobimux_voice/`): the composer's tap-to-dictate mic
+  weaves live `SpeechRecognition` segments with inline composer edits via `dictation.ts`—committing
+  finalized segments once, shifting the live interim span on edits outside it, freezing edited
+  interim speech so only newly spoken words append, preserving the user's caret, and deferring DOM
+  writes while an IME composition is active. Short single-line tmux prompts use a 40 ms
+  paste-to-Enter pause (`actions::prompt_tmux`, keeping 150 ms for longer or multi-line pastes).
   When mobimux is started with `--voice-url` (a strictly optional loopback HTTP URL, off by default
   so servers without local ML hardware run zero extra tasks or allocations, with optional
   `--voice-token-file` bearer authentication and redirects disabled), `voice.rs` probes `/health`
   (periodically and on demand via rate-limited `voice_probe`) and publishes `tree.voice` (including
-  its `kind`: `"local"` or `"hosted"`); `settings.ts`, `settingsrow.ts`, and `voicestatus.ts` show
-  a live green/red status indicator on the **Voice** row and inside the **Voice** popup when a
-  local or hosted voice service is configured (omitting it entirely when neither is configured),
-  along with the global voice selector (stored in
-  `Settings.voice`, defaulting to `eponine`, and resolved against the daemon's `voices`, falling back
-  to its `default_voice`) and daemon-backed preview (`voice_test`); per-reply
-  **Read aloud** in `chat.ts` streams the same local voice over `voice_read` / `voice_read_stop` →
-  `POST /speak` (raw 24 kHz int16 PCM chunks framed into bounded base64 `voice.read_audio` messages
-  with TCP backpressure and instant cancellation on stop/lock/disconnect, played through the
-  continuous real-time audio-thread `mobimux-pcm-playback` `AudioWorklet` in `voice-worklet.js`
-  with `latencyHint: "playback"`, sample-accurate continuous resampling across chunks, a 120 ms
-  initial jitter buffer, and automatic browser fallback); while
-  `handsfree.ts` and `voiceaudio.ts` stream 16 kHz mic PCM16 over mobimux's existing encrypted
-  WebSocket (`voice_start` / `voice_audio` / `voice_stop` / `voice_replay`,
-  with WebSocket buffer high-water shedding and dedicated reliable control messages), play 24 kHz
-  streaming PCM16 chunks (gain-boosted and C1 soft-limited by the daemon's engines) gaplessly within a
-  bounded playback-ahead window with instant `voice.interrupt_audio` cutoff, and fall back
-  automatically to browser speech if the daemon is offline or disconnects.   On Android Chrome, the hands-free panel adds a per-device **Speaker** / **Earpiece** toggle
-  (`mobimux.voice.route`, defaulting to `"earpiece"`, full-duplex AEC): `"earpiece"` enables
-  hardware AEC (`MODE_IN_COMMUNICATION`, using Android call volume) for full-duplex barge-in, while
-  `"speaker"` opens `getUserMedia` without voice-communication effects so Android stays in normal
-  media mode (loudspeaker and media volume) and gates outbound mic frames through playback plus a
-  brief acoustic tail.
-  Switching routes closes the previous mic track and `AudioContext` before reopening the transport
-  so Android releases the audio mode cleanly without dropping the daemon WebSocket session; desktop
-  browsers omit the toggle and keep hardware AEC. While active/listening, the hands-free microphone
-  control switches to a stop icon. The companion daemon lives under `voice/` (`voice/mobimux_voice/`,
-  self-contained under `~/.local/share/mobimux-voice/`): one server and concierge over two engine
-  backends picked by platform (the `VoiceEngines` protocol and `load_engines` in `engines.py`).
+  its `kind`: `"local"` or `"hosted"`); `settings.ts`, `settingsrow.ts`, `jarvissettings.ts`, and
+  `voicestatus.ts` show a live green/red status indicator on the unified **Jarvis** row and inside
+  its popup when a local or hosted voice service is configured (omitting it entirely when neither is
+  configured), along with the global voice selector (stored in `Settings.voice`, defaulting to
+  `eponine`, and resolved against the daemon's `voices`, falling back to its `default_voice`) and
+  daemon-backed preview (`voice_test`); per-reply **Read aloud** in `chat.ts` streams the same local
+  voice over `voice_read` / `voice_read_stop` → `POST /speak` (raw 24 kHz int16 PCM chunks framed
+  into bounded base64 `voice.read_audio` messages with TCP backpressure and instant cancellation on
+  stop/lock/disconnect, played through the continuous real-time audio-thread `mobimux-pcm-playback`
+  `AudioWorklet` in `voice-worklet.js` with `latencyHint: "playback"`, sample-accurate continuous
+  resampling across chunks, a 120 ms initial jitter buffer, and automatic browser fallback). The
+  companion daemon lives under `voice/` (`voice/mobimux_voice/`, self-contained under
+  `~/.local/share/mobimux-voice/`): one Jarvis server and concierge over two engine backends picked
+  by platform (the `VoiceEngines` protocol and `load_engines` in `engines.py`).
   On Apple silicon (`mlx_engines.py`, `voice/install-macos.sh`, a LaunchAgent) it runs Silero VAD,
   Nemotron 0.6B streaming STT, Qwen3-4B-Instruct and Kyutai Pocket-TTS on MLX, serializing all MLX
   operations one frame/token/chunk at a time on one dedicated GPU worker thread so Metal streams
@@ -1974,7 +1926,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
   Runtime and sherpa-onnx's streaming NeMo FastConformer 80 ms transducer on the CPU,
   Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
-  on ONNX Runtime CUDA,   each container with its own CUDA kernel cache. Per-host model overrides work on both platforms
+  on ONNX Runtime CUDA, each container with its own CUDA kernel cache. Per-host model overrides work on both platforms
   without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,LLM,TTS}_MODEL`,
   and `install-linux.sh` reads `MOBIMUX_VOICE_LLM_MODEL` (local GGUF or paired with
   `MOBIMUX_VOICE_LLM_URL` + `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, and
@@ -2023,20 +1975,47 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   concierge action against the user's spoken words, narrates a finished reply from one copy of it
   (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
   polls write nothing to disk.
-  A wake lock is held only while active and every timer/listener is removed when the chat closes.
-- **Always-listening Jarvis mode** (`#/jarvis`, lazy-loaded via `jarvis.ts`, backed by
-  `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `src/voice.rs`, `src/store.rs`,
-  and `voice/mobimux_voice/{concierge,server}.py`): reuses the encrypted WebSocket, `voiceaudio.ts`
-  AudioWorklet pipeline, the shared Start-session sheet (`openStartSessionSheet` in `tree.ts`),
-  and the local voice daemon `/session` endpoint with `mode: "jarvis"`.
+- **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
+  `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `voiceaudio.ts`,
+  `src/voice.rs`, `src/store.rs`, and `voice/mobimux_voice/{concierge,server}.py`): mounts directly
+  on `document.body` so it floats above every route without unmounting across hash navigation,
+  reusing the encrypted WebSocket, `voiceaudio.ts` AudioWorklet pipeline (16 kHz mic PCM16 with
+  WebSocket buffer high-water shedding, gapless 24 kHz PCM16 playback within a bounded look-ahead
+  window, and instant `voice.interrupt_audio` cutoff), the shared Start-session sheet
+  (`openStartSessionSheet` in `tree.ts`), and the local voice daemon `/session` endpoint.
+  - Chat headers replace the Terminal button (moved into the Session page's **Actions**) with a
+    **Jarvis** microphone button (hidden when `--voice-url` is absent) calling
+    `openJarvisFromChat(pane)` (which lazy-loads `jarvis.ts` and delegates to
+    `controller.activateForPane(pane, preCtx)`): if inactive, it attaches to `pane` and
+    sends `jarvis_start { pane, engaged: false }` so the daemon starts in `Standby`
+    (`initial_mode: "standby"`, waiting for the wake phrase); if active on a different pane, it
+    sets `pendingSwitch` and expands the hoverover sheet with a warning confirmation button
+    (`.jv-banner-switch`, `"Switch to <name>?"`) in place of `.jv-banner`—retargeting via
+    `jarvis_attach` only when tapped (and clearing `pendingSwitch` on minimize, route change, or
+    attach); if already attached to `pane`, it expands the hoverover sheet directly. (`engaged: true` /
+    `initial_mode: "engaged"` is reserved for seamless audio-route restarts while already Engaged.) Navigating to other routes notifies `notifyJarvisRouteChanged()` so the sheet shows or
+    hides its mirrored interactive dialog without changing the attached pane.
+  - The floating orb (`button.jv-orb`) starts horizontally centered just above `.composer` (clamped
+    inside the viewport by `defaultOrbPos` / `clampOrbPos`), uses GPU-composited CSS double-heartbeat
+    keyframes (`jv-ring-standby`, `jv-ring-engaged`, `jv-icon-standby`, `jv-icon-engaged`), drags
+    freely via pointer capture and `requestAnimationFrame`-coalesced `translate3d` transforms with
+    client-only persistence in `sessionStorage` (`mobimux.jarvis.pos`, cleared on **End**
+    and on full page reload), and opens the hoverover sheet strictly on explicit user tap (never
+    auto-expanding/collapsing on speech or replies). The sheet header includes a top-left
+    **Minimize** button, live status banner, session selector pill, and **⚙**; its body renders
+    only Jarvis's heard/spoken text (never duplicating agent chat replies) plus the attached
+    session's open dialog when viewing another route; its action bar provides dynamic
+    `<ActivationWord> / Stand by` (`formatWakeButtonLabel`), tap-only **Mute / Unmute / Resume**,
+    **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android Echo-cancelled
+    full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
     0 GPU compute on Linux CUDA; models remain resident), keeps a 300 ms PCM16 pre-roll ring buffer (9,600 bytes) so initial consonants of wake
     words are never clipped, rotates STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`),
     matches wake prefixes on word boundaries on streaming partials (emitting `wake` immediately for
     a zero-gating local Web Audio chime straight to `ctx.destination`), and suppresses TTS on
-    unsolicited agent replies while Rust still updates the counter display silently.
-  - In `Engaged`, `JARVIS_USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
-    emitting `local_reply` for the dismissible card above any pinned agent reply), filters room
+    unsolicited agent replies.
+  - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
+    emitting `local_reply` for Jarvis's spoken card), filters room
     chatter (`ACTION: ignore`, never appended to `snapshot.history` so llama.cpp's `--cache-reuse`
     prefix cache stays warm), handles standalone and trailing one-shot sleep phrases (`awaiting_sleep`
     draining in-flight agent turns, dialogs, live user speech, and client audio playback before
@@ -2061,19 +2040,17 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `jarvis.attached`, propagates cross-device Jarvis and speaker-voice edits live via
     `set_config` (and `VoiceCtrl::UpdateVoice` on `voice_set`), and handles
     `jarvis_start` / `jarvis_attach` / `jarvis_stop` / `jarvis_wake` / `jarvis_standby` /
-    `jarvis_interrupt` / `jarvis_settings_set` in `src/server.rs`.
-  - Per-device preferences (`mobimux.jarvis.pane`, `mobimux.jarvis.wakeSound`,
-    `mobimux.jarvis.sleepSound`, `mobimux.voice.route`, `mobimux.voice.outputDevice`, and
-    IndexedDB custom wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser storage; server-wide settings
-    live in `Store.settings.jarvis` with label rename/delete propagation on `start.labels`.
-    Jarvis's bottom **Speaker** button opens a per-device output picker (`AudioContext.setSinkId`
-    live switching across enumerated `audiooutput` devices with fallback to system default when a
-    saved device disappears, plus Android Echo-cancelled full-duplex / Loud speaker half-duplex
-    switching), the navigation drawer's **Jarvis** button toggles between `#/jarvis` and `#/`, and
-    each live agent session's swipe-right **Jarvis** action calls `launchJarvisForPane` (saving the
-    pane and arming a 10 s one-shot auto-start handoff) so `#/jarvis` attaches and begins
-    listening immediately. Locking, hiding the tab, leaving the route, or tapping Mute immediately
-    closes mic capture and releases Screen Wake Lock.
+    `jarvis_interrupt` / `jarvis_settings_set` in `src/server.rs` (keeping Jarvis alive across
+    `In::Chat` / `In::Term` / `In::Unview` view switches and interrupting Jarvis speech on
+    `In::VoiceRead`).
+  - Per-device preferences (`mobimux.jarvis.wakeSound`, `mobimux.jarvis.sleepSound`,
+    `mobimux.voice.route`, `mobimux.voice.outputDevice`, `mobimux.voiceRate`, and IndexedDB custom
+    wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser storage; server-wide settings live in
+    `Store.settings.jarvis` with label rename/delete propagation on `start.labels`. Locking or
+    hiding the tab immediately closes mic capture and releases Screen Wake Lock while entering
+    **Paused** state (keeping the attached pane and orb position until tapped to resume); tapping
+    **Mute** closes the mic track while staying attached; tapping **End** or reloading tears down
+    the session and resets the orb position.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
   it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
@@ -2103,8 +2080,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   viewer's ⋯ menu flips it, and `mobimux.syntaxColors` remembers per-file overrides (200 at most,
   forgetting one that matches the size default). Markdown keeps its rendered view and has no
   switch. Adding a viewer is a case in `openFile`.
-- **Speech to text** (`speech.ts`, `speech.test.ts`): the browser's `SpeechRecognition` (continuous
-  unless `once`, interim results, the page's language); the composer shows the button only where it
+- **Speech to text** (`speech.ts`, `speech.test.ts`): the browser's `SpeechRecognition` (continuous,
+  interim results, the page's language); the composer shows the button only where it
   exists. Stopping via the mic button calls `stop()`, while sending a prompt calls `cancel()`
   (clearing handlers and invoking `abort()`) so a late final `onresult` cannot rewrite the cleared
   composer. A blocked microphone's message names the phone's or the computer's Chrome settings (by
@@ -2149,9 +2126,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   page is remembered until a tree shows the pane's session under the new name; then its own view
   moves to the new key (`tree.ts`).
 - **Session controls and actions** (`chat.ts`, `sessionpage.ts`): `quickControls` builds the
-  always-visible text-size and hands-free controls once per opening; `viewControls` refreshes and
+  always-visible text-size control once per opening; `viewControls` refreshes and
   supplies the What to show popup's switches. Those switches redraw themselves on each change,
-  for their "≠ default" marks. `chat.meta.commands {clear, reload}`
+  for their "≠ default" marks. **Terminal** sits in Actions (right after **Find in the
+  conversation**) for live tmux agents; the chat header places the **Jarvis** button in its spot
+  when a voice service is configured. `chat.meta.commands {clear, reload}`
   comes from the plugin (`clear_command`, `reload_command`); the session page types clear with the
   ordinary prompt path and queues reload. **Find** walks the
   loaded list's text nodes whose element is rendered (`checkVisibility`), and marks matches with the
@@ -2229,8 +2208,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   variables, identifiers, code spans, and multi-line spans, and invalid or untrusted formulas fall
   back to literal text. Pending math hydrates in place once `temml` loads (every hydrated fragment
   is sanitized by `DOMPurify`, failed parse-error blocks dispose their `Zoomer` before unwrapping,
-  connected roots survive transient load failures and hydrate on a later retry, hands-free narration
-  captures the exact reply elements and reset generation while waiting, and sharing awaits math
+  connected roots survive transient load failures and hydrate on a later retry, and sharing awaits math
   loading only when a shared reply still has pending placeholders). File linking (`files.ts`) skips
   `<math>` and `.math-pending` so expressions like `$a/b$` are never queried or linked as files.
   Tables, code blocks and standalone display equations (`.math-block`) go into zoom boxes, while
@@ -2473,16 +2451,16 @@ web/                 frontend (Vite)
                      notifydefaults.ts (default push prefs and auto-enable policy, with
                      notifydefaults.test.ts), passkey.ts, attach.ts (attachment upload), imagemeta.ts (image/GIF
                      recognition and canvas stripping, with imagemeta.test.ts), files.ts, pathcomplete.ts,
-                     speech.ts (speech to text, with speech.test.ts), dictation.ts (weaving live
+                     speech.ts (composer speech to text, with speech.test.ts), dictation.ts (weaving live
                      speech recognition with inline composer edits, with dictation.test.ts),
-                     speak.ts (reading aloud), voiceinput.ts (voice
-                     matching and voiceinput.test.ts), voiceaudio.ts (Web Audio AEC mic capture and streaming PCM16
-                     playback, with voiceaudio.test.ts), voicestatus.ts (Voice settings health status and
-                     summary helpers, with voicestatus.test.ts), handsfree.ts, handsfreechanges.ts (delayed
-                     controller advances and its test), jarvis.ts (lazy-loaded #/jarvis counter
-                     view), jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
-                     jarvissettings.ts (Jarvis settings sheet and session-create handoff),
-                     jarvisstate.ts (pure Jarvis banner/state helpers, with jarvis.test.ts),
+                     speak.ts (reading aloud, with speak.test.ts), voiceaudio.ts (Web Audio AEC mic
+                     capture and streaming PCM16 playback, with voiceaudio.test.ts), voicestatus.ts
+                     (Jarvis/voice health status and summary helpers, with voicestatus.test.ts),
+                     jarvisoverlay.ts (main-bundle persistent floating Jarvis overlay host),
+                     jarvis.ts (lazy-loaded floating draggable orb and hoverover sheet),
+                     jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
+                     jarvissettings.ts (unified Settings → Jarvis sheet and session-create handoff),
+                     jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
                      asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,

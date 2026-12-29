@@ -330,8 +330,6 @@ export interface TreeVoice {
   ready: boolean;
   voices: string[];
   default_voice: string;
-  sample_rate_in: number;
-  sample_rate_out: number;
 }
 
 export interface Tree {
@@ -805,15 +803,14 @@ export type ServerMsg =
   | { t: "process_info"; pane: string; pid: number; info?: ProcessInfo; error?: string }
   /** Which paths asked about with `look` are files (null: not a file, or not readable). */
   | { t: "found"; pane: string; files: Record<string, FileInfo | null> }
-  /** Optional local voice concierge stream messages. */
-  | { t: "voice.ready"; pane: string; sid?: number; voice: string; sample_rate_in: number; sample_rate_out: number }
-  | { t: "voice.audio"; pane: string; sid?: number; sample_rate: number; pcm16: string }
-  | { t: "voice.audio_end"; pane: string; sid?: number }
-  | { t: "voice.interrupt_audio"; pane: string; sid?: number }
-  | { t: "voice.status"; pane: string; sid?: number; phase: string; heard?: string | null; spoken?: string | null }
-  | { t: "voice.exit"; pane: string; sid?: number }
-  | { t: "voice.error"; pane: string; sid?: number; text: string }
-  | { t: "voice.test_audio"; sample_rate: number; voice: string; pcm16: string }
+  /** Optional local Jarvis voice stream messages. */
+  | { t: "voice.ready"; sid?: number }
+  | { t: "voice.audio"; sid?: number; sample_rate: number; pcm16: string }
+  | { t: "voice.audio_end"; sid?: number }
+  | { t: "voice.interrupt_audio"; sid?: number }
+  | { t: "voice.exit"; sid?: number }
+  | { t: "voice.error"; sid?: number; text: string }
+  | { t: "voice.test_audio"; sample_rate: number; pcm16: string }
   | { t: "voice.test_error"; text: string }
   | { t: "voice.read_audio"; id: number; sample_rate: number; pcm16: string }
   | { t: "voice.read_end"; id: number }
@@ -824,23 +821,20 @@ export type ServerMsg =
       sid?: number;
       mode: "standby" | "engaged";
       phase: string;
-      pane: string | null;
-      session_name: string | null;
       heard?: string | null;
       spoken?: string | null;
       awaiting_sleep?: boolean;
     }
-  | { t: "jarvis.wake"; sid?: number; phrase: string }
-  | { t: "jarvis.sleep"; sid?: number; reason: "phrase" | "timeout" | "manual" | "chatter_cap" | string }
+  | { t: "jarvis.wake"; sid?: number }
+  | { t: "jarvis.sleep"; sid?: number }
   | {
       t: "jarvis.attached";
       sid?: number;
       pane: string | null;
       session_name: string | null;
-      reply?: string | null;
       dialog?: Dialog | null;
     }
-  | { t: "jarvis.reply"; sid?: number; pane: string | null; source: "local" | "agent"; text: string };
+  | { t: "jarvis.reply"; sid?: number; text: string };
 
 /** A file on the server: its kind, read from its content, and its size in bytes. */
 export interface FileInfo {

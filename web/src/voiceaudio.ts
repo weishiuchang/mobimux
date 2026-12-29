@@ -13,14 +13,13 @@ const HALF_DUPLEX_TAIL_S = 0.35;
 const ROUTE_STORAGE_KEY = "mobimux.voice.route";
 const OUTPUT_DEVICE_STORAGE_KEY = "mobimux.voice.outputDevice";
 
-/** Android hands-free output route: loud media speaker (half-duplex) or private earpiece (AEC). */
+/** Android voice output route: loud media speaker (half-duplex) or private earpiece (AEC). */
 export type VoiceAudioRoute = "speaker" | "earpiece";
 
 /** An audio output destination selectable via `AudioContext.setSinkId`. */
 export interface AudioOutputOption {
   id: string;
   label: string;
-  subtitle?: string;
 }
 
 type SinkAudioContext = AudioContext & { setSinkId?: (sinkId: string) => Promise<void> };
@@ -68,11 +67,7 @@ export async function listAudioOutputs(): Promise<AudioOutputOption[]> {
       if (d.kind !== "audiooutput") continue;
       const id = (d.deviceId || "").trim();
       const rawLabel = (d.label || "").trim();
-      if (id === "default") {
-        const clean = rawLabel.replace(/^Default\s*[-–—]\s*/i, "").trim();
-        if (clean && !/^default$/i.test(clean)) defaultOpt.subtitle = clean;
-        continue;
-      }
+      if (id === "default") continue;
       if (!id || seen.has(id)) continue;
       seen.add(id);
       const label = rawLabel || `Speaker ${++unnamed}`;
@@ -193,12 +188,6 @@ export function canPlayVoiceAudio(): boolean {
   return "AudioContext" in window || "webkitAudioContext" in window;
 }
 
-/** Whether this browser can capture mic audio and play Web Audio PCM streams. */
-export function canStreamVoiceAudio(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return canPlayVoiceAudio() && Boolean(navigator.mediaDevices?.getUserMedia);
-}
-
 /** Downsamples mono float32 audio from `fromRate` to 16 kHz signed 16-bit PCM. */
 export function downsampleTo16kPcm16(input: Float32Array, fromRate: number): Int16Array {
   if (!input.length) return new Int16Array(0);
@@ -264,7 +253,7 @@ function makeAudioContext(latencyHint: AudioContextLatencyCategory = "playback")
 }
 
 /** Creates and begins resuming an AudioContext synchronously inside a user tap gesture so a
- * subsequent lazy-loaded view (such as swipe-right Jarvis) never stalls on browser autoplay rules. */
+ * subsequent lazy-loaded Jarvis overlay never stalls on browser autoplay rules. */
 export function createUnlockedAudioContext(halfDuplex: boolean): AudioContext | null {
   if (typeof window === "undefined") return null;
   try {
@@ -283,7 +272,7 @@ async function resumeAudioContext(ctx: AudioContext): Promise<void> {
     await Promise.race([
       ctx.resume(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Tap Start listening to enable audio")), 1500);
+        timer = setTimeout(() => reject(new Error("Tap Resume to enable audio")), 1500);
       }),
     ]);
   } finally {
@@ -295,7 +284,6 @@ const WORKLET_PATH = "/voice-worklet.js";
 
 /** Browser audio transport for one active local voice concierge session. */
 export class VoiceAudioTransport {
-  readonly route: VoiceAudioRoute;
   readonly halfDuplex: boolean;
   private readonly audioConstraints: MediaTrackConstraints;
   private ctx: AudioContext | null = null;
@@ -315,7 +303,6 @@ export class VoiceAudioTransport {
   private closed = false;
 
   constructor(route: VoiceAudioRoute = voiceAudioRoute()) {
-    this.route = route;
     const cfg = audioConstraintsForRoute(isAndroidDevice(), route);
     this.audioConstraints = cfg.constraints;
     this.halfDuplex = cfg.halfDuplex;

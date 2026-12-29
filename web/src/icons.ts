@@ -171,6 +171,10 @@ export const micOffIcon = () =>
   icon(["M12 3a3 3 0 0 0 -3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0 -3 -3z", "M5.5 11a6.5 6.5 0 0 0 13 0", "M12 17.5V21", "M8.5 21h7", "M4 4l16 16"]);
 /** A speech bubble: open the attached session's chat. */
 export const chatIcon = () => icon(["M4 5.5a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2H9l-4.5 3.5v-3.5H6a2 2 0 0 1 -2 -2z"]);
+/** A horizontal minimize bar: collapse the Jarvis sheet back down to the floating orb. */
+export const minimizeIcon = () => icon(["M5 12h14"]);
+/** A terminal frame with prompt chevron and cursor: open the terminal view. */
+export const terminalIcon = () => icon(["M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5H4A1.5 1.5 0 0 1 2.5 17V7A1.5 1.5 0 0 1 4 5.5z", "M7.5 10l2.8 2.2-2.8 2.2", "M12.5 14.4h4"]);
 /** Two overlapping sheets: copy to the clipboard. */
 export const copyIcon = () =>
   icon([
