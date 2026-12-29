@@ -31,6 +31,7 @@ from mobimux_voice.concierge import (
     match_explicit_agent_stop,
     match_fast_stop,
     match_sleep_phrase,
+    match_tail_wake_barge,
     match_wake_prefix,
     parse_action_line,
     promises_agent_delegation,
@@ -1952,7 +1953,11 @@ class _LongPlaybackConciergeEngines(_ConciergeFakeEngines):
 def test_ws_whisper_vad_routes_prompt_and_preserves_stop_echo_guards() -> None:
     class _WhisperVad:
         def feed_pcm16(self, pcm16: bytes) -> list[float]:
-            return [0.18] if pcm16[:1] == b"\x12" else [0.05]
+            if pcm16[:1] == b"\x12":
+                return [0.18]
+            if pcm16[:1] == b"\x2d":
+                return [0.45]
+            return [0.05]
 
     class _WhisperEngines(_LongPlaybackConciergeEngines):
         def new_vad(self) -> _WhisperVad:
@@ -1972,6 +1977,7 @@ def test_ws_whisper_vad_routes_prompt_and_preserves_stop_echo_guards() -> None:
     )
     app = create_app(cfg=VoiceConfig(token="tok-whisper-vad"), engines_factory=lambda _c: engines)
     whisper_pcm = base64.b64encode(bytes([18, 0] * 512)).decode("ascii")
+    playback_pcm = base64.b64encode(bytes([45, 0] * 512)).decode("ascii")
     silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
 
     with TestClient(app, base_url="http://127.0.0.1:7878") as client:
@@ -2007,7 +2013,7 @@ def test_ws_whisper_vad_routes_prompt_and_preserves_stop_echo_guards() -> None:
             assert engines.stt_created == 1
 
             # This "stop" is echo of the active reply and must not cut playback.
-            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            ws.send_json({"t": "audio", "pcm16": playback_pcm})
             time.sleep(0.75)
             ws.send_json({"t": "audio", "pcm16": silence_pcm})
             echo_frames = []
@@ -2027,7 +2033,7 @@ def test_ws_whisper_vad_routes_prompt_and_preserves_stop_echo_guards() -> None:
 
             # This fresh "stop" is not echoed and interrupts before the utterance finalizes.
             tts_before_stop = len(engines.tts_calls)
-            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            ws.send_json({"t": "audio", "pcm16": playback_pcm})
             stop_frames = []
             for _ in range(10):
                 msg = ws.receive_json()
@@ -2793,6 +2799,219 @@ def test_barge_stop_handles_aec_fragments_onset_artifacts_and_explicit_agent_sto
     assert match_explicit_agent_stop("when should it stop working") is False
     assert match_explicit_agent_stop("stop the server") is False
     assert match_explicit_agent_stop("stop") is False
+
+
+def test_barge_stop_tolerates_garbled_aec_echo_prefixes() -> None:
+    spoken = "Your timer is now twenty three minutes."
+    assert match_barge_stop("twenty the minute stop", last_spoken=spoken) is True
+    assert match_fast_stop("twenty the minute stop", was_speaking=True, last_spoken=spoken) is True
+    assert match_barge_stop("rain is expected to stop", last_spoken="Rain is expected this afternoon.") is False
+    assert match_barge_stop("find the bus stop", last_spoken=spoken) is False
+
+
+def test_stop_negation_scope_allows_leaked_echo_negations() -> None:
+    assert match_barge_stop("it is not in the file stop", last_spoken="It is not in the file.") is True
+    assert match_barge_stop("not in the file be quiet", last_spoken="It is not in the file.") is True
+    assert match_barge_stop("please don't change the repo stop", last_spoken="Please don't change the repo.") is True
+    assert match_explicit_agent_stop("not in the repo stop working", last_spoken="It is not in the repo.") is True
+    assert match_barge_stop("I don't want you to be quiet") is False
+    assert match_barge_stop("please don't stop") is False
+    assert match_explicit_agent_stop("I don't want you to stop working") is False
+    # Partial echo overlap on an early fragment must never waive novel user negation.
+    assert match_barge_stop("I don't want to be quiet", last_spoken="I don't enjoy this") is False
+    assert match_explicit_agent_stop(
+        "I don't think he said stop working",
+        last_spoken="I don't think you said that",
+    ) is False
+    assert match_barge_stop("I do not like total silence", last_spoken="I do not know the answer") is False
+    assert match_fast_stop(
+        "I do not like total silence",
+        was_speaking=True,
+        last_spoken="I do not know the answer",
+    ) is False
+
+
+def test_match_tail_wake_barge_rejects_midsentence_and_echoed_wake() -> None:
+    spoken = "Your timer is twenty minutes."
+    assert match_tail_wake_barge("twenty minutes computer", last_spoken=spoken) is True
+    assert match_tail_wake_barge("twenty minutes computer stop", last_spoken=spoken) is True
+    assert match_tail_wake_barge("twenty minutes computer be quiet", last_spoken=spoken) is True
+    assert match_tail_wake_barge("my computer crashed", last_spoken=spoken) is False
+    assert match_tail_wake_barge("I don't like my computer", last_spoken=spoken) is False
+    assert match_tail_wake_barge("computer", last_spoken="Your computer is ready.") is False
+    assert match_tail_wake_barge("unrelated computer cancel", last_spoken=spoken, trailing_stop_only=True) is True
+    assert match_tail_wake_barge("unrelated computer", last_spoken=spoken, trailing_stop_only=True) is False
+
+
+def test_whisper_vad_triggers_during_silent_llm_thinking_before_playback() -> None:
+    """When an LLM generation is running with no speaker audio yet, whisper-level 0.18 VAD
+    must still trigger STT so quiet barge-in stop commands work before playback begins."""
+    entered_llm = threading.Event()
+    release_llm = threading.Event()
+
+    class _SlowThinkingEngines(_ConciergeFakeEngines):
+        def new_vad(self) -> Any:
+            class _WhisperVad:
+                def feed_pcm16(self, pcm16: bytes) -> list[float]:
+                    return [0.18] if pcm16[:1] == b"\x12" else [0.05]
+
+            return _WhisperVad()
+
+        def stream_llm(self, messages, cancel, max_tokens=160):
+            self.llm_calls.append(messages)
+            entered_llm.set()
+            while not cancel.is_set() and not release_llm.is_set():
+                time.sleep(0.01)
+            if cancel.is_set():
+                return
+            yield "ACTION: none\nSAY: Done."
+
+    engines = _SlowThinkingEngines(
+        partial_sequences=[
+            ["check the deployment status"],
+            ["stop"],
+        ],
+        llm_replies=[],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-preplay"), engines_factory=lambda _c: engines)
+    whisper_pcm = base64.b64encode(bytes([0x12, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+            with client.websocket_connect(
+                "/session",
+                headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-preplay"},
+            ) as ws:
+                ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "dev", "state": "idle", "voice": "serena"})
+                assert ws.receive_json()["t"] == "ready"
+                assert ws.receive_json()["t"] == "state"
+
+                # 1. Start a slow silent LLM thinking turn at whisper VAD 0.18.
+                ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+                time.sleep(0.70)
+                ws.send_json({"t": "audio", "pcm16": silence_pcm})
+                assert entered_llm.wait(timeout=3.0)
+
+                # 2. While LLM is thinking silently (zero speaker audio), another 0.18 whisper "stop"
+                #    must still open STT and immediately emit interrupt_audio.
+                ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+                saw_interrupt = False
+                for _ in range(30):
+                    m = ws.receive_json()
+                    if m.get("t") == "interrupt_audio":
+                        saw_interrupt = True
+                        break
+                assert saw_interrupt
+    finally:
+        release_llm.set()
+
+
+def test_whisper_vad_triggers_prompt_and_full_duplex_stop_with_echo_rejection() -> None:
+    class _PlaybackVad:
+        def feed_pcm16(self, pcm16: bytes) -> list[float]:
+            if pcm16[:1] == b"\x12":
+                return [0.18]
+            if pcm16[:1] == b"\x16":
+                return [0.22]
+            if pcm16[:1] == b"\x2d":
+                return [0.45]
+            return [0.05]
+
+    class _PlaybackEngines(_LongPlaybackConciergeEngines):
+        def new_vad(self) -> _PlaybackVad:
+            return _PlaybackVad()
+
+    engines = _PlaybackEngines(
+        partial_sequences=[
+            ["run the whisper checks"],
+            ["stop"],
+            ["stop"],
+        ],
+        llm_replies=[
+            "ACTION: send_prompt\nSAY: Please stop by the status page later.",
+            "The report is ready for your review.",
+        ],
+        audio_secs=8.0,
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-playback-vad"), engines_factory=lambda _c: engines)
+    whisper_pcm = base64.b64encode(bytes([18, 0] * 512)).decode("ascii")
+    residual_pcm = base64.b64encode(bytes([22, 0] * 512)).decode("ascii")
+    stop_pcm = base64.b64encode(bytes([45, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-playback-vad"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "repo",
+                    "voice": "serena",
+                    "state": "idle",
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_prompt = False
+            for _ in range(30):
+                msg = ws.receive_json()
+                if msg.get("t") == "action" and msg.get("op") == "send_prompt":
+                    assert msg.get("text") == "run the whisper checks"
+                    saw_prompt = True
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert saw_prompt
+            assert engines.stt_created == 1
+
+            for _ in range(3):
+                ws.send_json({"t": "audio", "pcm16": residual_pcm})
+                time.sleep(0.05)
+            assert engines.stt_created == 1
+
+            ws.send_json({"t": "audio", "pcm16": stop_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            echo_frames = []
+            for _ in range(20):
+                msg = ws.receive_json()
+                echo_frames.append(msg)
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert not any(msg.get("t") == "interrupt_audio" for msg in echo_frames)
+            assert len(engines.llm_calls) == 1
+
+            ws.send_json({"t": "event", "kind": "reply", "text": "A different report is ready."})
+            for _ in range(20):
+                msg = ws.receive_json()
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+
+            tts_before_stop = len(engines.tts_calls)
+            ws.send_json({"t": "audio", "pcm16": stop_pcm})
+            stop_frames = []
+            for _ in range(10):
+                msg = ws.receive_json()
+                stop_frames.append(msg)
+                if msg.get("t") == "interrupt_audio":
+                    break
+            assert any(msg.get("t") == "interrupt_audio" for msg in stop_frames)
+
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            for _ in range(10):
+                msg = ws.receive_json()
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert len(engines.tts_calls) == tts_before_stop
 
 
 def test_unchanged_partial_does_not_reinvoke_stop_matching(monkeypatch) -> None:

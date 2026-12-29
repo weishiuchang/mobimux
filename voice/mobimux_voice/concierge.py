@@ -456,6 +456,43 @@ _BARGE_STOP_PHRASES: tuple[tuple[str, ...], ...] = (
 )
 _BARGE_STOP_WORDS = frozenset({"stop", "cancel", "quiet", "silence", "abort", "halt", "hush"})
 _STOP_NEGATIONS = frozenset({"don't", "dont", "not", "never", "won't", "wont"})
+_STOP_GRAMMAR_PREV = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "my",
+        "our",
+        "your",
+        "his",
+        "her",
+        "their",
+        "this",
+        "that",
+        "every",
+        "each",
+        "will",
+        "would",
+        "could",
+        "can",
+        "should",
+        "may",
+        "might",
+        "must",
+        "did",
+        "does",
+        "do",
+        "to",
+        "gonna",
+        "going",
+        "about",
+        "before",
+        "after",
+        "until",
+        "when",
+        "if",
+    }
+)
 _STOP_NOUN_MODIFIERS = frozenset(
     {
         "bus",
@@ -574,12 +611,34 @@ def _is_ordered_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bo
     return all(w in it for w in needle)
 
 
-def _is_echo_or_artifact_prefix(prefix: tuple[str, ...], spoken: tuple[str, ...]) -> bool:
-    """True when `prefix` ahead of a stop word is an ordered TTS echo fragment or a single-word
-    STT onset artifact (e.g. 'to stop', 'no stop'), excluding negations and compound nouns."""
-    if not prefix:
+def _fuzzy_echo_token(word: str) -> str:
+    return word[:-1] if len(word) >= 4 and word.endswith("s") else word
+
+
+def _is_fuzzy_echo_tokens(prefix: tuple[str, ...], spoken: tuple[str, ...]) -> bool:
+    if not prefix or not spoken:
         return False
-    if any(w in _STOP_NEGATIONS for w in prefix):
+    if _is_ordered_subseq(spoken, prefix):
+        return True
+    spoken_tokens = {_fuzzy_echo_token(word) for word in spoken}
+    overlap = sum(_fuzzy_echo_token(word) in spoken_tokens for word in prefix)
+    return overlap * 2 >= len(prefix)
+
+
+def _stop_prefix_is_negated(prefix: tuple[str, ...], spoken: tuple[str, ...]) -> bool:
+    if any(w in _STOP_NEGATIONS for w in prefix[-2:]):
+        return True
+    earlier = prefix[:-2]
+    if not any(w in _STOP_NEGATIONS for w in earlier):
+        return False
+    # Disregard an earlier negation only when the entire prefix before the command is TTS echo.
+    return not (spoken and _is_ordered_subseq(spoken, prefix))
+
+
+def _is_echo_or_artifact_prefix(prefix: tuple[str, ...], spoken: tuple[str, ...]) -> bool:
+    """True when `prefix` ahead of a stop word is a TTS echo fragment or a single-word STT onset
+    artifact (e.g. 'to stop', 'no stop'), excluding negations and compound nouns."""
+    if not prefix or _stop_prefix_is_negated(prefix, spoken):
         return False
     prev = prefix[-1]
     if prev in _STOP_NOUN_MODIFIERS:
@@ -588,6 +647,8 @@ def _is_echo_or_artifact_prefix(prefix: tuple[str, ...], spoken: tuple[str, ...]
         return True
     if not spoken:
         return False
+    if prev not in _STOP_GRAMMAR_PREV:
+        return _is_fuzzy_echo_tokens(prefix, spoken)
     return _is_ordered_subseq(spoken, prefix)
 
 
@@ -598,7 +659,7 @@ def _match_tail_stop(heard: tuple[str, ...], spoken: tuple[str, ...], *, allow_e
             if len(heard) < plen or heard[-plen:] != phrase:
                 continue
             start = len(heard) - plen
-            if start > 0 and any(w in _STOP_NEGATIONS for w in heard[:start]):
+            if start > 0 and _stop_prefix_is_negated(heard[:start], spoken):
                 return False
             if not (spoken and _is_ordered_subseq(spoken, phrase)):
                 return True
@@ -615,6 +676,70 @@ def _match_tail_stop(heard: tuple[str, ...], spoken: tuple[str, ...], *, allow_e
         elif len(prefix) == 1 and prefix[0] in _STOP_ONSET_ARTIFACTS:
             return True
     return False
+
+
+_MAX_TAIL_STOP_WORDS = 6
+
+
+def classify_tail_wake_barge(
+    text: str,
+    wake_phrases: tuple[str, ...] | list[str] = DEFAULT_WAKE_PHRASES,
+    *,
+    last_spoken: str = "",
+    spoken_words: tuple[str, ...] | None = None,
+) -> tuple[bool, bool]:
+    """Single-pass tail wake check returning `(matched_barge, matched_trailing_stop)`.
+
+    Rejects echoed wake phrases and negated user prefixes (such as "I don't like my computer")
+    while catching novel wake words at the tail of an echo-polluted partial, optionally followed
+    by a bounded standalone stop command.
+    """
+    cleaned = re.sub(r"[.!?,;:\-—–]+$", "", text.strip()).strip()
+    if not cleaned:
+        return False, False
+    heard = tokenize_words(cleaned)
+    if not heard:
+        return False, False
+    spoken = _spoken_tokens(last_spoken, spoken_words)
+    matched_wake = False
+    for raw_phrase in wake_phrases:
+        pw = tuple(_norm_phrase_words(raw_phrase))
+        if not pw or (spoken and _is_ordered_subseq(spoken, pw)):
+            continue
+        plen = len(pw)
+        min_start = max(0, len(heard) - plen - _MAX_TAIL_STOP_WORDS)
+        for start in range(min_start, len(heard) - plen + 1):
+            if heard[start : start + plen] != pw:
+                continue
+            prefix = heard[:start]
+            if prefix and _stop_prefix_is_negated(prefix, spoken):
+                continue
+            tail_words = heard[start + plen :]
+            if not tail_words:
+                matched_wake = True
+                continue
+            if _FAST_STOP_RE.match(" ".join(tail_words)):
+                return True, True
+    return matched_wake, False
+
+
+def match_tail_wake_barge(
+    text: str,
+    wake_phrases: tuple[str, ...] | list[str] = DEFAULT_WAKE_PHRASES,
+    *,
+    last_spoken: str = "",
+    spoken_words: tuple[str, ...] | None = None,
+    trailing_stop_only: bool = False,
+) -> bool:
+    """Matches a novel wake phrase at the end of an echo-polluted partial, optionally requiring
+    a trailing standalone stop command (`trailing_stop_only=True`)."""
+    matched_wake, matched_stop = classify_tail_wake_barge(
+        text,
+        wake_phrases,
+        last_spoken=last_spoken,
+        spoken_words=spoken_words,
+    )
+    return matched_stop if trailing_stop_only else matched_wake
 
 
 def match_explicit_agent_stop(
@@ -640,7 +765,7 @@ def match_explicit_agent_stop(
             continue
         start = len(heard) - plen
         prefix = heard[:start]
-        if prefix and any(w in _STOP_NEGATIONS for w in prefix):
+        if prefix and _stop_prefix_is_negated(prefix, spoken):
             return False
         if spoken and _is_ordered_subseq(spoken, phrase):
             return False

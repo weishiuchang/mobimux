@@ -148,6 +148,69 @@ describe("voiceaudio PCM helpers", () => {
     assert.ok(boosted[boosted.length - 1] >= 6450 && boosted[boosted.length - 1] <= 6650);
   });
 
+  it("holds unity gain during playback without learning echo as noise, then resumes whisper boost", () => {
+    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
+    const makeSine = (rms: number) => {
+      const samples = new Float32Array(512);
+      for (let i = 0; i < samples.length; i++) {
+        samples[i] = rms * Math.SQRT2 * Math.sin((i * 2 * Math.PI) / 16);
+      }
+      return samples;
+    };
+    const whisper = makeSine(10 ** (-56 / 20));
+    for (let i = 0; i < 8; i++) agc.step(whisper);
+    assert.ok(agc.currentGain > 9);
+
+    const gainBeforePlayback = agc.currentGain;
+    const noiseRms = () => (agc as unknown as { noiseRms: number }).noiseRms;
+    const noiseBeforePlayback = noiseRms();
+    const residual = makeSine(10 ** (-40 / 20));
+    const entry = agc.step(residual, true);
+    assert.equal(entry.fromGain, gainBeforePlayback);
+    assert.equal(entry.toGain, 1);
+    assert.equal(agc.currentGain, 1);
+    assert.ok(Math.abs(entry.level - 1 / 3) < 1e-6);
+    assert.equal(noiseRms(), noiseBeforePlayback);
+
+    const steady = agc.step(residual, true);
+    assert.equal(steady.fromGain, 1);
+    assert.equal(steady.toGain, 1);
+    for (let i = 0; i < 3; i++) agc.step(residual, true);
+    agc.step(new Float32Array(512).fill(0.0004), true);
+    assert.equal(noiseRms(), noiseBeforePlayback);
+
+    let resumed = agc.step(whisper, false);
+    assert.equal(resumed.fromGain, 1);
+    assert.ok(resumed.toGain > 1 && resumed.toGain < 10);
+    for (let i = 0; i < 7; i++) resumed = agc.step(whisper, false);
+    assert.ok(resumed.toGain > 9);
+    assert.equal(noiseRms(), noiseBeforePlayback);
+  });
+
+  it("clamps the attack ramp entry to peakCap after high whisper gain", () => {
+    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
+    const whisper = new Float32Array(512);
+    for (let i = 0; i < whisper.length; i++) {
+      whisper[i] = 10 ** (-56 / 20) * Math.SQRT2 * Math.sin((i * 2 * Math.PI) / 16);
+    }
+    for (let i = 0; i < 8; i++) agc.step(whisper);
+    const whisperGain = agc.currentGain;
+    assert.ok(whisperGain > 9);
+
+    const peak = 0.8;
+    const shout = new Float32Array(512);
+    for (let i = 0; i < shout.length; i++) shout[i] = peak * Math.sin((i * 2 * Math.PI) / 16);
+    const attack = agc.step(shout);
+    const storedPeak = shout.reduce((max, sample) => Math.max(max, Math.abs(sample)), 0);
+    assert.ok(Math.abs(attack.fromGain - 0.85 / storedPeak) < 1e-12);
+    assert.ok(attack.fromGain < whisperGain);
+    assert.ok(attack.toGain < whisperGain);
+    assert.ok(softLimitSample(storedPeak * attack.fromGain) < 0.85);
+
+    const fullScale = agc.step(new Float32Array(512).fill(1));
+    assert.equal(fullScale.fromGain, 1);
+  });
+
   it("returns bounded post-AGC meter levels that rise with speech", () => {
     const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
     const empty = agc.step(new Float32Array(0));

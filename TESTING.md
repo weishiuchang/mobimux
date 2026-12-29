@@ -565,7 +565,7 @@ the old one.
     `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
     Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
     raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, `initial_mode`
-    (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.15` / `0.10`), streaming partial
+    (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.15` / `0.10` when silent; `0.35` / `0.20` during active playback), streaming partial
     wake-prefix detection (start-of-utterance, optional filler, word-boundary stability, mid-sentence
     rejection, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
     (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
@@ -588,7 +588,10 @@ the old one.
     level calculations and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
     with echo rejection, full-duplex stop-word barge-in across
     the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /
-    `match_explicit_agent_stop` variants, ordered AEC-fragmented echo prefixes, STT onset
+    `match_explicit_agent_stop` / `match_tail_wake_barge` variants, ordered and fuzzy AEC-fragmented
+    echo prefixes, echo-scoped negations vs. user negations, tail wake phrases after leaked echo,
+    playback-only VAD threshold rejecting `0.22` AEC residual while cutting on `0.45` stop speech,
+    STT onset
     artifacts like `"to stop"`, compound-noun/embedded-negation and contiguous/gap-fragmented
     speaker-echo guards, cached partial stop-matching across unchanged PCM chunks, immediate
     `interrupt_audio` emitted before slow TTS worker teardown, immediate partial-STT agent
@@ -623,7 +626,8 @@ the old one.
     verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
     `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling (including smooth gain ramps),
     `MicAutoGain` adaptive whisper (`-56 dBFS`) boost, room-noise idle hold, loud-transient
-    backoff, bounded `[0, 1]` post-AGC meter level, and soft clipping guard, base64 little-endian
+    backoff and attack-chunk `peakCap` clamping, unity `1.0×` playback hold without corrupting
+    `noiseRms`, bounded `[0, 1]` post-AGC meter level, and soft clipping guard, base64 little-endian
     round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
     end-of-stream completion, Android Speaker vs. Earpiece and desktop `getUserMedia` constraints
     (with `noiseSuppression: false`, `voiceIsolation: false`, and full-duplex `echoCancellation: true`

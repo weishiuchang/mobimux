@@ -36,6 +36,7 @@ from .concierge import (
     SentenceBuffer,
     build_event_messages,
     build_user_messages,
+    classify_tail_wake_barge,
     clean_for_speech,
     extract_start_session,
     extract_switch_session,
@@ -54,6 +55,7 @@ from .concierge import (
     match_explicit_agent_stop,
     match_fast_stop,
     match_sleep_phrase,
+    match_tail_wake_barge,
     match_wake_prefix,
     promises_agent_delegation,
     strip_wake_prefix,
@@ -72,6 +74,9 @@ MAX_SPEAK_STREAM_PCM_BYTES = 24 * 1024 * 1024  # ~8.7 min @ 24 kHz int16 read-al
 AUDIO_QUEUE_MAX = 16  # ~0.5-1.0 s of buffered mic chunks; drop oldest when overloaded
 VAD_START_PROB = 0.15
 VAD_END_PROB = 0.10
+PLAYBACK_VAD_START_PROB = 0.35
+PLAYBACK_VAD_END_PROB = 0.20
+PLAYBACK_VAD_TAIL_S = 0.25  # matches browser PLAYBACK_AGC_HOLD_S room-reverb tail
 VAD_END_SILENCE_MS = 650
 STOP_END_SILENCE_MS = 260
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
@@ -848,8 +853,12 @@ class _SessionRuntime:
             return
         now = time.monotonic()
         max_prob = max(probs)
+        tts_playing = self._is_tts_playing()
+        in_playback_tail = self._playback_until > 0.0 and now < (self._playback_until + PLAYBACK_VAD_TAIL_S)
+        vad_start_prob = PLAYBACK_VAD_START_PROB if (tts_playing or in_playback_tail) else VAD_START_PROB
+        vad_end_prob = PLAYBACK_VAD_END_PROB if tts_playing else VAD_END_PROB
 
-        if max_prob >= VAD_START_PROB:
+        if max_prob >= vad_start_prob:
             self._last_speech_at = now
             if not self._in_speech:
                 self._in_speech = True
@@ -869,7 +878,7 @@ class _SessionRuntime:
                     await asyncio.to_thread(self._stt.feed_pcm16, pre)
                 if self._jarvis_mode == "engaged" and not self._thinking_active:
                     await self._emit_state("hearing", heard="")
-        elif self._in_speech and max_prob >= VAD_END_PROB:
+        elif self._in_speech and max_prob >= vad_end_prob:
             self._last_speech_at = now
         elif not self._in_speech:
             self._pre_roll.push(pcm)
@@ -929,23 +938,45 @@ class _SessionRuntime:
                 if wake_hit is not None:
                     display = wake_hit[1]
                 audio_or_grace = self._is_audio_active() or now < self._recent_speech_until
+                tail_wake_stop = False
                 if audio_or_grace:
                     wake_barge = (
                         wake_hit is not None
                         and not self._wake_triggered_in_utterance
                         and not is_tts_echo(wake_hit[0], self._last_spoken_words)
                     )
-                    if wake_barge or match_barge_stop(display, spoken_words=self._last_spoken_words):
+                    reason = "wake" if wake_barge else ""
+                    if not reason:
+                        tail_wake_barge, tail_wake_stop = classify_tail_wake_barge(
+                            partial,
+                            self._wake_phrases,
+                            spoken_words=self._last_spoken_words,
+                        )
+                        if tail_wake_barge:
+                            reason = "tail_wake"
+                        elif match_barge_stop(display, spoken_words=self._last_spoken_words):
+                            reason = "stop"
+                    if reason:
                         await self.cancel_speech(
                             notify_client=True,
                             mark_barge=True,
                             force_interrupt_audio=True,
                             wait=False,
                         )
-                self._partial_is_fast_stop = bool(display) and match_fast_stop(
-                    display,
-                    was_speaking=audio_or_grace or self._barged_speech,
-                    spoken_words=self._last_spoken_words,
+                        log.info(
+                            "Jarvis barge-in: reason=%s words=%d rms_db=%.1f peak_vad=%.2f",
+                            reason,
+                            len(tokenize_words(partial)),
+                            self._utt_peak_rms_db,
+                            self._utt_peak_vad,
+                        )
+                self._partial_is_fast_stop = tail_wake_stop or (
+                    bool(display)
+                    and match_fast_stop(
+                        display,
+                        was_speaking=audio_or_grace or self._barged_speech,
+                        spoken_words=self._last_spoken_words,
+                    )
                 )
                 agent_busy_now = (
                     self.snapshot.attached
@@ -1137,7 +1168,15 @@ class _SessionRuntime:
             self._sleep_after_reply = False
             self._start_generation(self._speak_plain_text("Stopping the agent."))
             return
-        if cleaned and match_fast_stop(cleaned, was_speaking=stop_echo_window, spoken_words=self._last_spoken_words):
+        tail_wake_stop = stop_echo_window and match_tail_wake_barge(
+            final_text,
+            self._wake_phrases,
+            spoken_words=self._last_spoken_words,
+        )
+        if cleaned and (
+            tail_wake_stop
+            or match_fast_stop(cleaned, was_speaking=stop_echo_window, spoken_words=self._last_spoken_words)
+        ):
             if not (has_dialog and self.snapshot.can_answer and _DIALOG_CANCEL_WORD_RE.match(cleaned)):
                 self._touch_activity()
                 self._sleep_after_reply = False

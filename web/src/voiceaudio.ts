@@ -10,6 +10,7 @@ const MIN_SAMPLE_RATE = 8000;
 const MAX_SAMPLE_RATE = 96000;
 /** Acoustic echo tail after loudspeaker playback ends before reopening mic streaming on Android. */
 const HALF_DUPLEX_TAIL_S = 0.2;
+const PLAYBACK_AGC_HOLD_S = 0.25;
 const ROUTE_STORAGE_KEY = "mobimux.voice.route";
 const OUTPUT_DEVICE_STORAGE_KEY = "mobimux.voice.outputDevice";
 
@@ -233,10 +234,14 @@ export class MicAutoGain {
 
   /** Computes the previous and next gain for one float32 mic chunk (~32 ms) so resampling can
    * ramp smoothly across the chunk with zero boundary clicks. */
-  step(samples: Float32Array): { fromGain: number; toGain: number; level: number } {
+  step(samples: Float32Array, playbackActive = false): { fromGain: number; toGain: number; level: number } {
     const prev = this.gain;
     const n = samples.length;
-    if (!n) return { fromGain: prev, toGain: prev, level: 0 };
+    if (!n) {
+      const gain = playbackActive ? 1 : prev;
+      this.gain = gain;
+      return { fromGain: gain, toGain: gain, level: 0 };
+    }
     let sumSq = 0;
     let peak = 0;
     for (let i = 0; i < n; i++) {
@@ -247,12 +252,23 @@ export class MicAutoGain {
     }
     const rms = Math.sqrt(sumSq / n);
 
+    if (playbackActive) {
+      const peakCap = peak > 1e-6 ? 0.85 / peak : prev;
+      const fromGain = Math.max(1, Math.min(prev, peakCap));
+      this.gain = 1;
+      const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
+      const level = Math.max(0, Math.min(1, (dbfs + 55) / 45));
+      return { fromGain, toGain: 1, level };
+    }
+
+    let fromGain = prev;
     const speechThreshold = Math.max(0.0012, this.noiseRms * 1.4);
     const peakCap = peak > 1e-6 ? 0.85 / peak : this.maxGain;
 
     if (rms > speechThreshold) {
       // Speech-active frames must never raise `noiseRms`, or sustained quiet speech fades out.
       const desired = Math.max(1, Math.min(this.maxGain, this.targetRms / rms, peakCap));
+      if (desired < prev) fromGain = Math.max(1, Math.min(prev, peakCap));
       const alpha = desired < this.gain ? 0.75 : 0.35;
       this.gain += (desired - this.gain) * alpha;
     } else {
@@ -270,7 +286,7 @@ export class MicAutoGain {
     this.gain = Math.max(1, Math.min(this.maxGain, this.gain));
     const dbfs = 20 * Math.log10(Math.max(rms * this.gain, 1e-6));
     const level = Math.max(0, Math.min(1, (dbfs + 55) / 45));
-    return { fromGain: prev, toGain: this.gain, level };
+    return { fromGain, toGain: this.gain, level };
   }
 }
 
@@ -403,6 +419,7 @@ export class VoiceAudioTransport {
   private lastMicLevelEmitMs = -Infinity;
   private nextPlayAt = 0;
   private playbackMuteUntil = 0;
+  private playbackAgcHoldUntil = 0;
   private pending: Int16Array[] = [];
   private pendingSamples = 0;
   private closed = false;
@@ -514,7 +531,8 @@ export class VoiceAudioTransport {
         emitMicLevel(0);
         return;
       }
-      const { fromGain, toGain, level } = this.micAgc.step(samples);
+      const playbackActive = activeCount > 0 || ctx.currentTime < this.playbackAgcHoldUntil;
+      const { fromGain, toGain, level } = this.micAgc.step(samples, playbackActive);
       emitMicLevel(level);
       const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate, fromGain, toGain);
       if (!pcm.length) return;
@@ -560,14 +578,20 @@ export class VoiceAudioTransport {
           if (this.closed) return;
           if (ev.data?.t === "state") {
             const nowPlaying = Boolean(ev.data.playing);
-            if (!nowPlaying && this.workletPlaying && this.halfDuplex && this.ctx) {
-              this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+            if (!nowPlaying && this.workletPlaying && this.ctx) {
+              this.playbackAgcHoldUntil = Math.max(this.playbackAgcHoldUntil, this.ctx.currentTime + PLAYBACK_AGC_HOLD_S);
+              if (this.halfDuplex) {
+                this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+              }
             }
             this.workletPlaying = nowPlaying;
             this.notifyPlaying(nowPlaying);
           } else if (ev.data?.t === "ended" && this.workletPlaying) {
-            if (this.halfDuplex && this.ctx) {
-              this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+            if (this.ctx) {
+              this.playbackAgcHoldUntil = Math.max(this.playbackAgcHoldUntil, this.ctx.currentTime + PLAYBACK_AGC_HOLD_S);
+              if (this.halfDuplex) {
+                this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+              }
             }
             this.workletPlaying = false;
             this.notifyPlaying(false);
@@ -642,7 +666,12 @@ export class VoiceAudioTransport {
     node.onended = () => {
       this.activeSources.delete(node);
       node.disconnect();
-      if (this.activeSources.size === 0) this.notifyPlaying(false);
+      if (this.activeSources.size === 0) {
+        if (this.ctx) {
+          this.playbackAgcHoldUntil = Math.max(this.playbackAgcHoldUntil, this.ctx.currentTime + PLAYBACK_AGC_HOLD_S);
+        }
+        this.notifyPlaying(false);
+      }
     };
     node.start(startAt);
   }
@@ -675,6 +704,7 @@ export class VoiceAudioTransport {
     this.activeSources.clear();
     this.nextPlayAt = 0;
     this.playbackMuteUntil = 0;
+    this.playbackAgcHoldUntil = 0;
     this.notifyPlaying(false);
   }
 
@@ -682,6 +712,7 @@ export class VoiceAudioTransport {
   stop(): Promise<void> {
     this.closed = true;
     this.interruptPlayback();
+    this.playbackAgcHoldUntil = 0;
     this.micAgc.reset();
     this.onPlayingChange = null;
     const onMicLevel = this.onMicLevel;

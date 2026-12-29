@@ -2011,7 +2011,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
     0 GPU compute on Linux CUDA; models remain resident), uses sensitive Silero VAD thresholds
-    (`VAD_START_PROB = 0.15`, `VAD_END_PROB = 0.10`) with a 400 ms PCM16 pre-roll ring buffer
+    (`VAD_START_PROB = 0.15`, `VAD_END_PROB = 0.10` when silent; raised to
+    `PLAYBACK_VAD_START_PROB = 0.35`, `PLAYBACK_VAD_END_PROB = 0.20` only while speaker playback is
+    active so low-level AEC residual does not hold STT open) with a 400 ms PCM16 pre-roll ring buffer
     (12,800 bytes) so soft starts and initial consonants of wake words are never clipped, rotates
     STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`), matches wake prefixes on word
     boundaries on streaming partials (emitting `wake` immediately for a zero-gating local Web Audio
@@ -2021,7 +2023,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     full-duplex stop/barge-in stays instant while OS/WebRTC close-talk gates do not drop
     arm's-length speech), and `MicAutoGain` applies noise-floor-aware adaptive software gain
     (+8 to +20 dB full-duplex; +12 to +24 dB on Android Loud speaker where OS AGC is disabled,
-    targeting −16 dBFS) with per-chunk linear gain ramping, a C1-smooth soft limiter, and a
+    targeting −16 dBFS) with per-chunk linear gain ramping, attack-chunk `peakCap` clamping, unity
+    `1.0×` hold during full-duplex playback (plus a 250 ms `PLAYBACK_AGC_HOLD_S` tail so software
+    AGC never re-amplifies WebRTC AEC speaker residual), a C1-smooth soft limiter, and a
     throttled `[0..1]` post-AGC meter level driving a 3 px GPU-composited bar along the bottom of
     the expanded Jarvis sheet banner (zeroed and skipped while collapsed, muted, or paused). When
     Jarvis transitions into `thinking` with non-empty heard speech, `playHeardPip` emits a
@@ -2055,10 +2059,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     after a question are never dropped) covering network, relay, and Bluetooth output latency.
     During active playback or that grace tail, Jarvis avoids false room-noise/echo cutoffs by
     running streaming partial stop-word and wake-prefix detection (`match_barge_stop` /
-    `match_fast_stop` / `match_explicit_agent_stop` in `concierge.py`,
-    tolerating ordered AEC-fragmented echo prefixes and single-word STT onset artifacts while
-    preserving negation, compound-noun, and contiguous/gap-fragmented `last_spoken` echo guards,
-    plus Engaged wake-prefix stripping and `_pending_agent_turn` coverage). `cancel_speech` marks
+    `match_fast_stop` / `match_explicit_agent_stop` / `match_tail_wake_barge` in `concierge.py`,
+    tolerating ordered or fuzzy AEC-fragmented echo prefixes, leaked echo negations outside the
+    immediate 2-word stop window, tail wake phrases after leaked echo, and single-word STT onset
+    artifacts while preserving user negation, compound-noun, grammatical-connector, and
+    contiguous/gap-fragmented `last_spoken` echo guards, plus Engaged wake-prefix stripping and
+    `_pending_agent_turn` coverage, logging privacy-safe `Jarvis barge-in:` telemetry at `INFO`). `cancel_speech` marks
     the generation cancelled and cancels its task, then emits `interrupt_audio` immediately before
     optionally awaiting worker teardown (passing `wait=False` on live barge-in so `_audio_worker`
     never stalls); unambiguous multi-word agent-stop phrases (`stop working`, `stop the agent`,
