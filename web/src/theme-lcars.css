@@ -175,3 +175,24 @@
   border-color: var(--lcars-lilac);
 }
 :root[data-theme="lcars"] .composer textarea:focus { border-color: var(--lcars-orange); outline: none; }
+
+/* Jarvis counter display in LCARS: orange engaged rail, uppercase pills. */
+:root[data-theme="lcars"] .jv-shell[data-jarvis-mode="engaged"] {
+  border-color: var(--lcars-orange);
+}
+:root[data-theme="lcars"] .jv-banner {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+:root[data-theme="lcars"] .jv-reading-card {
+  border-left: 4px solid var(--lcars-orange);
+}
+:root[data-theme="lcars"] .jv-local-card {
+  border-left: 4px solid var(--lcars-blue);
+}
+:root[data-theme="lcars"] :is(.jv-hero-start, .jv-ctrl-mode.is-engaged) {
+  color: var(--on-accent);
+}
+:root[data-theme="lcars"] .jv-ctrl-mute.is-muted {
+  color: var(--on-bad);
+}

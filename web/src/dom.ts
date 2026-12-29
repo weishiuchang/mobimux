@@ -226,7 +226,7 @@ export function onLongPress(el: HTMLElement, fn: () => void) {
 }
 
 /** Copies text to the clipboard and says so. */
-export async function copyText(text: string, what = "Copied") {
+export async function copyText(text: string, what = "Copied"): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
@@ -238,10 +238,11 @@ export async function copyText(text: string, what = "Copied") {
     area.remove();
     if (!ok) {
       toast("Could not copy", "error");
-      return;
+      return false;
     }
   }
   toast(what);
+  return true;
 }
 
 /** Opens the phone's share sheet for `text`, as a file when it is long; copies it where sharing
@@ -271,7 +272,7 @@ export interface RenderedShare {
 
 /** Copies rendered content: its formatting where the clipboard takes HTML, the plain text
  * elsewhere. */
-export async function copyRendered(content: RenderedShare, what = "Copied") {
+export async function copyRendered(content: RenderedShare, what = "Copied"): Promise<boolean> {
   if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
     try {
       await navigator.clipboard.write([
@@ -281,12 +282,12 @@ export async function copyRendered(content: RenderedShare, what = "Copied") {
         }),
       ]);
       toast(what);
-      return;
+      return true;
     } catch {
       // A browser may refuse HTML on the clipboard: the rendered words still copy below.
     }
   }
-  await copyText(content.text, what);
+  return copyText(content.text, what);
 }
 
 /** A whole HTML document, so a long shared reply opens as it was rendered. */

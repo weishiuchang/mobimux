@@ -1033,10 +1033,11 @@ and ⌨ to the terminal (for agents in tmux).
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Two opposing highlights travel slowly around the bubble's border, whether it
   shows the dots or what the agent is doing; less motion leaves the border still. A tap on the dots
-  expands the same bubble to what the agent is doing: the newest of its thinking, its messages (the
-  first paragraph, shortened) and its tool calls (the tool and its one-line summary) in the current
-  turn, updating as newer ones arrive; another tap collapses it back to the dots. Agents often
-  share no text of their thinking, so the others stand in for it. Nothing of an earlier turn is
+  expands the same bubble to what the agent is doing: the current step's thinking block whenever
+  the agent shared non-empty thinking text, updating as newer thinking arrives, and falling back to
+  its tool calls (the tool and its one-line summary) or interim messages (the first paragraph,
+  shortened) only when a step has no thinking text (such as an empty or hidden thinking block);
+  another tap collapses it back to the dots. Nothing of an earlier turn is
   ever shown, and it says so when the current turn has nothing to show yet. When the page has no
   connection to the mobimux backend, the bubble stops animating, hides the stop button, and turns
   into a **Not connected** button that opens **Connection status** (returning to the chat on Back);
@@ -1058,13 +1059,21 @@ unreadable size by default.
 
 - Tables, code blocks, standalone display equations, tool input and output, diffs, and screens sit in their own box at full text
   size (inline display equations inside a paragraph scroll sideways when wide). A thin coloured bar at the box's edge shows there is more to the side; it covers no text.
+- **Copy**: each box has a **Copy** button in its top-right corner beside its expand button. A tap
+  copies the box's contents straight to the clipboard (fenced code blocks and diffs as plain text
+  without their synthetic trailing newline; raw tool output and screens verbatim; tables as
+  formatted HTML where supported plus tab-separated plain text; display equations as their LaTeX
+  source) and briefly shows a checkmark and confirmation toast.
 - **One finger dragged sideways pans the box**; dragged up or down it keeps scrolling the
-  conversation.
+  conversation. Active text selections inside a box are left alone rather than hijacked by pan or
+  double-tap zoom.
 - **Two fingers inside a box pinch to zoom it and pan around it**, keeping the content between the
   fingers under them, independently of the rest of the conversation, down to its whole width. A
   double tap switches between full text size and the whole width.
 - A tap on the box's expand button opens it full screen, where one finger pans and two fingers zoom.
-  The phone's back gesture closes it.
+  Its top bar offers **Copy** (and a **Wrap** toggle for preformatted text blocks to read and select
+  long single-line text vertically). While full screen is open, **Select all** selects only the
+  full-screen content, never the chat transcript behind it. The phone's back gesture closes it.
 - **A swipe right on the conversation goes to the home page** (from an aside's or subagent's chat
   too); **a swipe left opens the session page**. The chat follows the finger, fading a little, and
   springs back when let go short of 80 px or turned into a scroll. Left alone: a swipe starting at
@@ -1417,22 +1426,89 @@ An aside asks about one reply without steering the main conversation.
       staying on the step until you say **next** or **submit**), and form navigation (**next**,
       **submit**, **back**, **cancel**), while rejecting conditional/unmatched selection attempts
       without speaking a false confirmation. On desktop browsers with hardware echo cancellation you can also talk over active
-      speech. On Android phones, the hands-free panel adds a **Speaker** / **Earpiece** control
-      (remembered per device, defaulting to **Speaker**) so you can switch live without ending the
-      conversation: **Speaker** keeps the phone in normal media mode for full-volume loudspeaker
-      playback (muting mic capture while the concierge speaks; tap **Stop** to interrupt), while
-      **Earpiece** uses call mode for private receiver playback with hardware echo cancellation and
-      full-duplex voice barge-in.
+      speech.       On Android devices, the hands-free panel adds a **Speaker** / **Earpiece** control
+      (remembered per device, defaulting to full-duplex **Echo-cancelled / Earpiece**) so you can
+      switch live without ending the conversation: **Echo-cancelled (full-duplex)** uses hardware
+      echo cancellation (`MODE_IN_COMMUNICATION`, which Android pairs with call volume) for
+      full-duplex voice barge-in, while **Loud speaker (half-duplex)** keeps normal media mode for
+      full-volume phone loudspeaker playback and media volume (muting mic capture while speaking;
+      tap **Stop** to interrupt).
     - Settings → **Voice** shows a green/red health indicator on the row and inside the popup
       identifying whether the configured local voice models or hosted voice service is healthy or
       offline, adds a global **Voice** selector (defaulting to the service's own default voice,
       such as **Eponine**; a saved voice the service no longer offers falls back to it) shared across every
-      session (used by both hands-free and per-reply **Read aloud**), and provides a **Test voice**
+      session (used by hands-free, Jarvis mode—including live updates without restarting—and
+      per-reply **Read aloud**), and provides a **Test voice**
       button that previews the selected voice; the browser **Speed** slider remains available for
       browser speech fallback. When neither local nor hosted voice is configured, no health
       indicator is shown.
     - If the local voice service is not configured, goes offline, or fails mid-session, hands-free
       falls back automatically to browser speech.
+- **Jarvis mode** (optional; available whenever a local voice service is configured): an
+  always-listening, counter-friendly full-screen page toggled from **Jarvis** in the navigation
+  drawer (tapping it while in Jarvis mode leaves back to the home view; also reachable directly at
+  `#/jarvis`, or from any live agent session's swipe-right **Jarvis** action / row menu, which
+  attaches to that session and starts listening automatically), built for a tablet or phone resting
+  on a stand across the room.
+  - **Lifecycle and controls**: opening Jarvis mode directly shows a single **Start listening** tap to
+    enable the microphone and keep the screen awake (launching from a session's swipe-right
+    **Jarvis** action starts listening automatically). Once running, it switches between **Standby**
+    (waiting calmly for a wake phrase), **Engaged** (actively conversing, with a high-contrast
+    border and live sub-phase banner), and **Muted** (tap-only; closes the microphone track and
+    shows an unmistakable muted banner). Tapping **Talk** wakes it manually from Standby, tapping
+    **Stand by** returns to Standby, tapping **Stop** cuts active speech (staying visible for the
+    full duration audio is playing) or interrupts a working agent,
+    and tapping **Speaker** opens an output picker for this device (choosing among available audio
+    output devices live where the browser supports it, and switching between **Echo-cancelled
+    (full-duplex)**—the default—and **Loud speaker (half-duplex)** on Android). Leaving the page,
+    hiding the tab, or locking mobimux always tears down the microphone and wake lock immediately;
+    brief disconnects while the page stays open, unlocked, visible, and unmuted resume into Standby
+    automatically.
+  - **Wake, sleep, and full-duplex stop phrases**: in Standby, saying a configured wake phrase at
+    the start of an utterance (default **Computer**, optionally preceded by a short filler such as
+    **Hey**) plays a short local chime and enters Engaged immediately without cutting off the words
+    that follow; saying the wake word mid-sentence does not trigger. While Engaged in full-duplex,
+    saying a stop phrase (such as **stop**, **be quiet**, **cancel**, **hold on**, **shut up**,
+    **abort**, **stop talking**, **stop reading**, or **\<wake phrase\>, stop**) cuts audio
+    playback immediately without waiting for the spoken reply to finish—and returns quietly to
+    listening, or interrupts the attached agent too if it is working (including a prompt just
+    sent)—while background room chatter, negated phrases like **don't stop**, and echoed words from
+    Jarvis's own speech do not cut playback off (and echoed TTS narration is ignored so Jarvis
+    never answers its own permission prompts or dismisses itself). Saying a configured sleep phrase
+    (defaults include **thank you**, **thanks**, **that's all**, **stand by**, and **never mind**)
+    alone cuts active speech and returns to Standby once any open question or working agent turn
+    finishes; appending one to the end of a one-shot request returns to Standby after its reply
+    finishes playing (with **never mind** first cancelling an open question or working turn—cutting
+    speech too if reading the question aloud—while staying Engaged, and returning to Standby only
+    when idle).
+  - **Room chatter and check-in**: while Engaged, background room speech not directed at Jarvis is
+    ignored silently without cluttering conversation memory. After a configurable quiet pause
+    (default 45 s, or disabled at 0) while idle, Jarvis checks in once (*"Anything else I can help
+    with?"*) and returns to Standby after 12 s of silence or a decline; a configurable idle-chatter
+    ceiling (default 240 s) returns to Standby automatically if continuous background chatter
+    prevents a quiet check-in.
+  - **Local answers, attached sessions, and display**: quick timeless questions (conversions,
+    substitutions, short facts) are answered locally without waiting on a coding agent, while
+    live, personal, tool-backed, or detailed requests (recipes, schedules, code, lookups) route to
+    the attached agent session. When a session is attached, its latest full Markdown reply stays
+    pinned in large counter-readable typography across Standby, interactive dialogs render right
+    inside the reading card (answerable by tap or voice), and quick local answers appear in a
+    compact dismissible card above the pinned reply so recipes and schedules stay visible. When no
+    session is attached, quick local answers fill the main card. In Standby, agent replies update
+    the screen silently without speaking aloud.
+  - **Switching and starting sessions**: tap the header session pill to pick any live agent
+    session, detach to **No session**, or start a new one (reusing the standard Start-session sheet
+    and attaching automatically to the newly created session in Jarvis mode), or say **switch to
+    \<name\>** (with an optional prompt in the same sentence) or **start new \<name\> session**.
+    Switching clears Jarvis conversation memory so context never bleeds across sessions;
+    voice-created sessions require an explicit opt-in default profile (agent, optional model,
+    folder, and labels) in Jarvis settings. Each device remembers its last attached session
+    client-side across reloads.
+  - **Chimes and audio route**: each device keeps its own wake chime (**Star Trek chirp**, **Soft
+    bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored on-device, or **Off**) and
+    optional standby tone; chimes never gate the microphone. On Android devices, Voice and Jarvis
+    settings offer a per-device **Audio route** choice (**Loud speaker (half-duplex)** or
+    **Echo-cancelled (full-duplex)**) so tablets without an earpiece can use full-duplex barge-in.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
   holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
@@ -1618,7 +1694,13 @@ has a current one-line summary and **›**.
   service (**Local voice models** or **Hosted voice**); while healthy, the popup also shows a
   global **Voice** selector shared across every session (defaulting to the service's own default
   voice) and **Test
-  voice** previews that voice.
+  voice** previews that voice. On Android devices, the popup also shows the per-device **Audio
+  route** selector (**Loud speaker (half-duplex)** vs **Echo-cancelled (full-duplex)**).
+- **Jarvis** (shown when a local voice service is configured; also reachable from ⚙ on
+  `#/jarvis`): configures the shared speaker voice, server-wide wake phrases, sleep phrases, quiet
+  check-in delay, idle chatter cap, and the opt-in default start profile for voice-created
+  sessions, plus this device's wake chime (with **Test chime** and custom clip upload), standby
+  tone toggle, and Android audio route.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,

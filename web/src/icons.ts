@@ -166,3 +166,16 @@ export const reloadIcon = () => icon(["M20 4v5h-5", "M4 20v-5h5", "M5.6 9a7 7 0 
 export const bellIcon = () => icon(["M6 16V11a6 6 0 0 1 12 0v5l2 2H4z", "M10 20a2 2 0 0 0 4 0"]);
 /** A bell struck through: notifications paused or off on this device. */
 export const bellOffIcon = () => icon(["M6 16V11a6 6 0 0 1 12 0v5l2 2H4z", "M10 20a2 2 0 0 0 4 0", "M4 4l16 16"]);
+/** A microphone struck through: microphone muted. */
+export const micOffIcon = () =>
+  icon(["M12 3a3 3 0 0 0 -3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0 -3 -3z", "M5.5 11a6.5 6.5 0 0 0 13 0", "M12 17.5V21", "M8.5 21h7", "M4 4l16 16"]);
+/** A speech bubble: open the attached session's chat. */
+export const chatIcon = () => icon(["M4 5.5a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2H9l-4.5 3.5v-3.5H6a2 2 0 0 1 -2 -2z"]);
+/** Two overlapping sheets: copy to the clipboard. */
+export const copyIcon = () =>
+  icon([
+    "M9 9a1.5 1.5 0 0 1 1.5-1.5h8A1.5 1.5 0 0 1 20 9v10a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 9 19z",
+    "M6 15.5h-.5A1.5 1.5 0 0 1 4 14V5a1.5 1.5 0 0 1 1.5-1.5h9A1.5 1.5 0 0 1 16 5v.5",
+  ]);
+/** A checkmark: copied confirmation. */
+export const checkIcon = () => icon(["M5 13l4.5 4.5L19 7"]);

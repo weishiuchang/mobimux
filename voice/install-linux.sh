@@ -34,20 +34,63 @@ USER_ID="$(id -u)"
 GROUP_ID="$(id -g)"
 
 # Model files, from their publishers' releases, with the checksums those publishers list.
+# Override per host with MOBIMUX_VOICE_LLM_MODEL (+ optional MOBIMUX_VOICE_LLM_URL and
+# MOBIMUX_VOICE_LLM_SHA256, or place the GGUF in $VOICE_ROOT/models/llm/), MOBIMUX_VOICE_LLM_CTX_SIZE,
+# MOBIMUX_VOICE_VAD_MODEL, MOBIMUX_VOICE_STT_MODEL, and MOBIMUX_VOICE_TTS_MODEL.
+DEFAULT_VAD_NAME="silero_vad_v5.onnx"
+VAD_NAME="${MOBIMUX_VOICE_VAD_MODEL:-$DEFAULT_VAD_NAME}"
 VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx"
 VAD_SHA256="6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"
-STT_NAME="sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8"
-STT_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$STT_NAME.tar.bz2"
+DEFAULT_STT_NAME="sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8"
+STT_NAME="${MOBIMUX_VOICE_STT_MODEL:-$DEFAULT_STT_NAME}"
+STT_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$DEFAULT_STT_NAME.tar.bz2"
 STT_SHA256="7bd33a914e93370a1ba9c2066d9e841bdcad8613fa2a00537c1ae15d851a14d8"
 STT_ENCODER_SHA256="8b982c67b45e3b735d3fee49a4fea525b3149b450ba437f4c8a933f4aa6744c0"
-LLM_NAME="Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
-LLM_URL="https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/$LLM_NAME"
-LLM_SHA256="3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597"
+DEFAULT_LLM_NAME="Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+LLM_NAME="${MOBIMUX_VOICE_LLM_MODEL:-$DEFAULT_LLM_NAME}"
+LLM_URL="${MOBIMUX_VOICE_LLM_URL:-}"
+LLM_SHA256="${MOBIMUX_VOICE_LLM_SHA256:-}"
+if [ "$LLM_NAME" = "$DEFAULT_LLM_NAME" ] && [ -z "$LLM_URL" ]; then
+  LLM_URL="https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/$DEFAULT_LLM_NAME"
+  LLM_SHA256="3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597"
+fi
+LLM_CTX_SIZE="${MOBIMUX_VOICE_LLM_CTX_SIZE:-2048}"
 # kokoro-onnx's v1.1 export of Kokoro v1.0, which also reports when each phoneme is spoken.
+DEFAULT_TTS_NAME="kokoro-v1.0.onnx"
+TTS_NAME="${MOBIMUX_VOICE_TTS_MODEL:-$DEFAULT_TTS_NAME}"
 TTS_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
 TTS_SHA256="beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a"
 VOICES_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
 VOICES_SHA256="bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
+
+safe_model_name() {  # safe_model_name <var_name> <value>
+  if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "$1 must be a plain file or folder name under models/ (got: $2)" >&2
+    exit 1
+  fi
+}
+safe_model_name MOBIMUX_VOICE_VAD_MODEL "$VAD_NAME"
+safe_model_name MOBIMUX_VOICE_STT_MODEL "$STT_NAME"
+safe_model_name MOBIMUX_VOICE_LLM_MODEL "$LLM_NAME"
+safe_model_name MOBIMUX_VOICE_TTS_MODEL "$TTS_NAME"
+safe_model_name MOBIMUX_VOICE_DEFAULT_VOICE "$DEFAULT_VOICE"
+if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  echo "MOBIMUX_VOICE_PORT must be an integer from 1 to 65535 (got: $PORT)" >&2
+  exit 1
+fi
+if [[ ! "$LLM_CTX_SIZE" =~ ^[0-9]+$ ]] || [ "$LLM_CTX_SIZE" -lt 1024 ] || [ "$LLM_CTX_SIZE" -gt 65536 ]; then
+  echo "MOBIMUX_VOICE_LLM_CTX_SIZE must be an integer from 1024 to 65536 (got: $LLM_CTX_SIZE)" >&2
+  exit 1
+fi
+for p in "$VOICE_ROOT" "$SCRIPT_DIR"; do
+  if [[ "$p" == *$'\n'* || "$p" == *$'\r'* ]]; then
+    echo "Install path cannot contain newline characters." >&2
+    exit 1
+  fi
+done
+yaml_quote() {  # JSON string literals are valid YAML 1.2 double-quoted scalars.
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+}
 
 for tool in docker curl sha256sum python3 tar; do
   if ! command -v "$tool" >/dev/null; then
@@ -100,21 +143,47 @@ for secret in "$TOKEN_FILE" "$LLM_KEY_FILE"; do
 done
 
 echo "==> Downloading the 4 models into $VOICE_ROOT/models"
-fetch "$VAD_URL" "$VOICE_ROOT/models/vad/silero_vad_v5.onnx" "$VAD_SHA256"
-if has_sha256 "$VOICE_ROOT/models/stt/$STT_NAME/encoder.int8.onnx" "$STT_ENCODER_SHA256"; then
-  echo "  -> $STT_NAME (already present)"
-else
-  fetch "$STT_URL" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" "$STT_SHA256"
-  # Unpacked beside the model and moved into place whole, so a cut-short unpack is redone.
-  unpack="$(mktemp -d "$VOICE_ROOT/models/stt/.unpack.XXXXXX")"
-  tar -xjf "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" -C "$unpack"
-  rm -rf "${VOICE_ROOT:?}/models/stt/$STT_NAME"
-  mv "$unpack/$STT_NAME" "$VOICE_ROOT/models/stt/$STT_NAME"
-  rm -rf "$unpack" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2"
+if [ "$VAD_NAME" = "$DEFAULT_VAD_NAME" ]; then
+  fetch "$VAD_URL" "$VOICE_ROOT/models/vad/$VAD_NAME" "$VAD_SHA256"
+elif [ ! -f "$VOICE_ROOT/models/vad/$VAD_NAME" ]; then
+  echo "Custom VAD model not found at $VOICE_ROOT/models/vad/$VAD_NAME" >&2
+  exit 1
 fi
-fetch "$LLM_URL" "$VOICE_ROOT/models/llm/$LLM_NAME" "$LLM_SHA256"
-fetch "$TTS_URL" "$VOICE_ROOT/models/tts/kokoro-v1.0.onnx" "$TTS_SHA256"
-fetch "$VOICES_URL" "$VOICE_ROOT/models/tts/voices-v1.0.bin" "$VOICES_SHA256"
+if [ "$STT_NAME" = "$DEFAULT_STT_NAME" ]; then
+  if has_sha256 "$VOICE_ROOT/models/stt/$STT_NAME/encoder.int8.onnx" "$STT_ENCODER_SHA256"; then
+    echo "  -> $STT_NAME (already present)"
+  else
+    fetch "$STT_URL" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" "$STT_SHA256"
+    # Unpacked beside the model and moved into place whole, so a cut-short unpack is redone.
+    unpack="$(mktemp -d "$VOICE_ROOT/models/stt/.unpack.XXXXXX")"
+    tar -xjf "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" -C "$unpack"
+    rm -rf "${VOICE_ROOT:?}/models/stt/$STT_NAME"
+    mv "$unpack/$STT_NAME" "$VOICE_ROOT/models/stt/$STT_NAME"
+    rm -rf "$unpack" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2"
+  fi
+elif [ ! -d "$VOICE_ROOT/models/stt/$STT_NAME" ]; then
+  echo "Custom STT model folder not found at $VOICE_ROOT/models/stt/$STT_NAME" >&2
+  exit 1
+fi
+if [ -n "$LLM_URL" ]; then
+  if [ -z "$LLM_SHA256" ]; then
+    echo "MOBIMUX_VOICE_LLM_SHA256 is required when MOBIMUX_VOICE_LLM_URL is set." >&2
+    exit 1
+  fi
+  fetch "$LLM_URL" "$VOICE_ROOT/models/llm/$LLM_NAME" "$LLM_SHA256"
+elif [ ! -f "$VOICE_ROOT/models/llm/$LLM_NAME" ]; then
+  echo "Custom LLM GGUF not found at $VOICE_ROOT/models/llm/$LLM_NAME (place it there or set MOBIMUX_VOICE_LLM_URL + MOBIMUX_VOICE_LLM_SHA256)." >&2
+  exit 1
+else
+  echo "  -> $LLM_NAME (custom local file)"
+fi
+if [ "$TTS_NAME" = "$DEFAULT_TTS_NAME" ]; then
+  fetch "$TTS_URL" "$VOICE_ROOT/models/tts/$TTS_NAME" "$TTS_SHA256"
+  fetch "$VOICES_URL" "$VOICE_ROOT/models/tts/voices-v1.0.bin" "$VOICES_SHA256"
+elif [ ! -f "$VOICE_ROOT/models/tts/$TTS_NAME" ]; then
+  echo "Custom TTS model not found at $VOICE_ROOT/models/tts/$TTS_NAME" >&2
+  exit 1
+fi
 
 echo "==> Installing mobimux-voice into $VOICE_ROOT/venv (inside $PYTHON_IMAGE)"
 # The venv is built from uv.lock in the image the daemon runs in, at the paths it runs from: the
@@ -136,6 +205,12 @@ docker run --rm --user "$USER_ID:$GROUP_ID" -e HOME=/tmp -e UV_CACHE_DIR=/tmp/uv
   --python /usr/local/bin/python3
 
 echo "==> Writing $COMPOSE_FILE"
+Q_LLM_MODELS="$(yaml_quote "$VOICE_ROOT/models/llm")"
+Q_LLM_KEY="$(yaml_quote "$LLM_KEY_FILE")"
+Q_LLM_CACHE="$(yaml_quote "$VOICE_ROOT/cuda-cache/llm")"
+Q_VOICE_ROOT="$(yaml_quote "$VOICE_ROOT")"
+Q_SCRIPT_DIR="$(yaml_quote "$SCRIPT_DIR")"
+Q_VOICE_CACHE="$(yaml_quote "$VOICE_ROOT/cuda-cache/voice")"
 cat > "$COMPOSE_FILE" <<COMPOSE
 # Written by mobimux's voice/install-linux.sh; run it again rather than editing this file.
 name: mobimux-voice
@@ -153,9 +228,17 @@ services:
       - CUDA_CACHE_PATH=/cuda-cache
       - CUDA_CACHE_MAXSIZE=2147483648
     volumes:
-      - $VOICE_ROOT/models/llm:/models:ro
-      - $LLM_KEY_FILE:/llm-key:ro
-      - $VOICE_ROOT/cuda-cache/llm:/cuda-cache
+      - type: bind
+        source: $Q_LLM_MODELS
+        target: /models
+        read_only: true
+      - type: bind
+        source: $Q_LLM_KEY
+        target: /llm-key
+        read_only: true
+      - type: bind
+        source: $Q_LLM_CACHE
+        target: /cuda-cache
     # No published port, but the host and other containers can still reach its bridge address, so
     # it answers only requests with the daemon's key, and offers no chat page or slot list. Cache
     # reuse keeps the conversation it has already read when the oldest turn drops off the front.
@@ -166,7 +249,7 @@ services:
       [
         "--model", "/models/$LLM_NAME", "--host", "0.0.0.0", "--port", "8080",
         "--api-key-file", "/llm-key", "--no-webui", "--no-slots", "--cache-reuse", "256",
-        "--n-gpu-layers", "99", "--ctx-size", "2048", "--batch-size", "512",
+        "--n-gpu-layers", "99", "--ctx-size", "$LLM_CTX_SIZE", "--batch-size", "512",
         "--ubatch-size", "256", "--flash-attn", "on", "--cache-type-k", "q8_0",
         "--cache-type-v", "q8_0", "--fit", "off", "--parallel", "1"
       ]
@@ -200,14 +283,25 @@ services:
       - MOBIMUX_VOICE_ALLOW_CONTAINER_BIND=1
       - MOBIMUX_VOICE_PORT=7878
       - MOBIMUX_VOICE_MODELS_DIR=/app/models
+      - "MOBIMUX_VOICE_VAD_MODEL=$VAD_NAME"
+      - "MOBIMUX_VOICE_STT_MODEL=$STT_NAME"
+      - "MOBIMUX_VOICE_TTS_MODEL=$TTS_NAME"
       - MOBIMUX_VOICE_LLM_URL=http://mobimux-llm:8080
       - MOBIMUX_VOICE_LLM_KEY_FILE=/app/llm-key
-      - MOBIMUX_VOICE_DEFAULT_VOICE=$DEFAULT_VOICE
+      - "MOBIMUX_VOICE_DEFAULT_VOICE=$DEFAULT_VOICE"
       - MOBIMUX_VOICE_TOKEN_FILE=/app/token
     volumes:
-      - $VOICE_ROOT:/app:ro
-      - $SCRIPT_DIR:/src:ro
-      - $VOICE_ROOT/cuda-cache/voice:/cuda-cache
+      - type: bind
+        source: $Q_VOICE_ROOT
+        target: /app
+        read_only: true
+      - type: bind
+        source: $Q_SCRIPT_DIR
+        target: /src
+        read_only: true
+      - type: bind
+        source: $Q_VOICE_CACHE
+        target: /cuda-cache
     command: ["/app/venv/bin/mobimux-voice"]
     deploy:
       resources:

@@ -624,6 +624,47 @@ the old one.
   On a Linux install, the live check is `/health`'s `engine` (`tts_device` `"cuda"`,
   `tts_gpu_failures` 0) after a long reply is read aloud, and `docker logs mobimux-voice` free of
   `Kokoro failed` and HTTP 400 lines.
+- Always-listening Jarvis mode:
+  - Python (`voice/tests/test_concierge.py`): verifies 300 ms PCM pre-roll ring buffer, streaming
+    partial wake-prefix detection (start-of-utterance, optional filler, word-boundary stability,
+    mid-sentence rejection, wake-only pause without LLM call), standalone and trailing one-shot
+    sleep phrases (including `"never mind"` cancelling an open dialog while staying Engaged and
+    returning to Standby when idle, plus standalone sleep draining cleanly when an open dialog
+    closes), Standby silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION:
+    ignore` history exclusion, `set_session` history/offer wipe and in-flight generation isolation
+    across hot A→B switches, deterministic prompt-injection grounding blocking untrusted
+    `switch_session`/`start_session`, `action_result` outcomes (`ok`, `ambiguous` disambiguation,
+    `not_found` start offer, `exists` switch offer, `no_profile`), single quiet check-in with 12 s
+    response window, `chatter_cap_secs` ceiling (even under continuous VAD speech after check-in),
+    full-duplex stop-word barge-in across the entire client playback horizon after fast TTS
+    synthesis finishes (`match_fast_stop` / `match_barge_stop` variants, speaker-echo and negation
+    guards, room-chatter resilience during playback, Engaged wake-prefixed stop interrupting both
+    working and newly dispatched `_pending_agent_turn` turns, and deferred one-shot sleep waiting
+    for playback and speech to finish).
+  - Rust (`cargo test`): `store::tests::jarvis_settings_validate_persist_and_follow_labels`
+    verifies `JarvisSettings` defaults, validation bounds, persistence, and label rename/delete
+    propagation; `voice::tests::jarvis_session_name_resolution_and_sanitization`,
+    `jarvis_start_session_requires_profile_and_detects_existing_name`, and
+    `jarvis_hot_retarget_and_pane_exit_detach` verify deterministic session matching, spoken
+    name sanitization, locked-session mutation refusal, explicit start-profile requirement,
+    duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit, and
+    attaching a freshly spawned pane before `app.tree` scans its agent.
+  - Frontend (`cd web && npm test`): `jarvis.test.ts` verifies banner/phase formatting, tap-only
+    Mute toggle, unconditional lock/hide/leave teardown, deferred client-side remembered-pane
+    restoration across reloads before `tree` arrives, one-shot swipe-right launch handoff and TTL
+    expiry, pending `VoiceAudioTransport.start()` cancellation on early `stop()`, settings
+    summaries, local Web Audio wake chimes (zero mic gating) and standby tone, and custom clip >
+    256 KiB rejection; `voiceaudio.test.ts` also verifies full-duplex Android route default,
+    `listAudioOutputs` deduplication/default ordering, and `applyAudioOutput` fallback when a saved
+    sink disappears.
+  - Manual Playwright & hardware check: verify `#/jarvis` in tablet landscape (1280 × 800) and
+    phone portrait (390 × 844) across dark, light, LCARS, and 8-bit themes, compact dismissible
+    quick-answer card above pinned Markdown reply, drawer **Jarvis** toggle (hidden when
+    `--voice-url` is absent; toggles back to `#/` when active), swipe-right **Jarvis** action on a
+    session row attaching and auto-starting listening, bottom **Speaker** output picker, session
+    picker + shared Start-session sheet (auto-attaching the newly created named session), Jarvis
+    settings popup (including live Voice selector), client-side last-session persistence across
+    reload, and immediate teardown on lock/hide/leave/Mute.
   Manual Playwright phone check (ad-hoc against a private tmux socket and local server): verify
   Settings → Voice green/red health status (local healthy, local offline, hosted healthy/offline,
   and omitted when neither is configured), global selector (defaulting to the daemon's default
@@ -667,11 +708,12 @@ the old one.
 - Typing dots, by touch: the dots expand the same bubble to what the agent is doing and a second
   tap collapses them back to dots. Two opposing highlights rotate slowly around the bubble's border
   in both states and are still under `prefers-reduced-motion`. The open bubble follows a transcript
-  as it grows, showing the newest of thinking with text, messages and tool calls: thinking without
-  text (Claude Code's) leaves the tool call before it, and results change nothing. Live streaming
-  excerpts show, but never over a newer tool call; starting a new turn or answering a dialog clears
-  it, and with nothing in the current turn it says so (`activity.test.ts`, and `monitor.rs` for the
-  excerpt). Checked with a stand-in Claude Code and a stand-in pi. The stop button
+  as it grows, showing each step's non-empty thinking block over following tool calls and interim
+  messages in the same step, and falling back to tool calls or interim messages only when a step
+  has an empty or absent thinking block (including across `prepend` chunk boundaries). Live streaming
+  excerpts show, and a stale earlier thinking excerpt never overwrites a newer fallback step's tool
+  call; starting a new turn or answering a dialog clears it, and with nothing in the current turn it
+  says so (`activity.test.ts`, and `monitor.rs` for the excerpt). Checked with a stand-in Claude Code and a stand-in pi. The stop button
   beside it still interrupts rather than toggling the bubble. When the connection to the mobimux
   backend drops while the bubble is shown, the border stops spinning, the stop button hides, and
   the bubble turns into a **Not connected** button that opens `#/status` (where Back returns to the
@@ -709,6 +751,12 @@ the old one.
   process found by its command. Unit tests (`claude/tasks.rs`): a shell and a watch start,
   report and end; a call run in the foreground is no task; expired, stopped and timed-out
   watches; reading goes on from where it stopped and waits for whole lines; the process match.
+  `boxcopy.test.ts` verifies fenced code/diff trailing-newline trimming, raw tool-output newline
+  preservation, table TSV + HTML extraction, and display-math LaTeX source copying; Playwright
+  phone-profile checks verify inline **Copy** on a long single-line code block copies cleanly with
+  checkmark feedback, full-screen **Copy** and **Wrap** toggle work without overflow, **Select all**
+  inside full screen selects only the box's text without including the chat transcript behind it,
+  and locking over an open fullscreen view makes the fullscreen layer inert and blocks Ctrl/Cmd+A.
 - Share a reply, a turn up to a reply, and a whole conversation; copy from the mobimux sheet. A
   reply or turn is shared as rendered, not Markdown source: no `**`, backticks, code fences or
   zoom buttons in the text, and pasted into a rich-text target it keeps headings, lists, code and

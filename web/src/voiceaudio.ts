@@ -11,9 +11,99 @@ const MAX_SAMPLE_RATE = 96000;
 /** Acoustic echo tail after loudspeaker playback ends before reopening mic streaming on Android. */
 const HALF_DUPLEX_TAIL_S = 0.35;
 const ROUTE_STORAGE_KEY = "mobimux.voice.route";
+const OUTPUT_DEVICE_STORAGE_KEY = "mobimux.voice.outputDevice";
 
 /** Android hands-free output route: loud media speaker (half-duplex) or private earpiece (AEC). */
 export type VoiceAudioRoute = "speaker" | "earpiece";
+
+/** An audio output destination selectable via `AudioContext.setSinkId`. */
+export interface AudioOutputOption {
+  id: string;
+  label: string;
+  subtitle?: string;
+}
+
+type SinkAudioContext = AudioContext & { setSinkId?: (sinkId: string) => Promise<void> };
+
+/** Reads this device's saved audio output device ID (`""` means System default). */
+export function voiceOutputDeviceId(): string {
+  try {
+    return localStorage.getItem(OUTPUT_DEVICE_STORAGE_KEY)?.trim() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Saves this device's audio output device ID (`""` resets to System default). */
+export function setVoiceOutputDeviceId(id: string): string {
+  const clean = id.trim();
+  try {
+    if (clean) localStorage.setItem(OUTPUT_DEVICE_STORAGE_KEY, clean);
+    else localStorage.removeItem(OUTPUT_DEVICE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  return clean;
+}
+
+/** True when this browser supports routing Web Audio playback to a chosen output device. */
+export function supportsAudioOutputSelection(): boolean {
+  if (typeof window === "undefined") return false;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  return Boolean(Ctor && typeof (Ctor.prototype as unknown as { setSinkId?: unknown }).setSinkId === "function");
+}
+
+/** Lists selectable audio output devices with System default first. */
+export async function listAudioOutputs(): Promise<AudioOutputOption[]> {
+  const defaultOpt: AudioOutputOption = { id: "", label: "System default" };
+  const out: AudioOutputOption[] = [defaultOpt];
+  if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return out;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const seen = new Set<string>([""]);
+    let unnamed = 0;
+    for (const d of devices) {
+      if (d.kind !== "audiooutput") continue;
+      const id = (d.deviceId || "").trim();
+      const rawLabel = (d.label || "").trim();
+      if (id === "default") {
+        const clean = rawLabel.replace(/^Default\s*[-–—]\s*/i, "").trim();
+        if (clean && !/^default$/i.test(clean)) defaultOpt.subtitle = clean;
+        continue;
+      }
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label = rawLabel || `Speaker ${++unnamed}`;
+      out.push({ id, label });
+    }
+  } catch {
+    // ignore enumeration failures
+  }
+  return out;
+}
+
+/** Routes `ctx` to `deviceId` (`""` for system default), falling back silently to default if a
+ * previously saved device was unplugged. Returns true if the requested sink was applied. */
+export async function applyAudioOutput(ctx: AudioContext | null, deviceId: string): Promise<boolean> {
+  const sinkCtx = ctx as SinkAudioContext | null;
+  if (!sinkCtx || sinkCtx.state === "closed" || typeof sinkCtx.setSinkId !== "function") return false;
+  const target = deviceId.trim();
+  try {
+    await sinkCtx.setSinkId(target);
+    return true;
+  } catch {
+    if (target) {
+      try {
+        await sinkCtx.setSinkId("");
+      } catch {
+        // ignore fallback failure
+      }
+    }
+    return false;
+  }
+}
 
 /** Detects Android Chrome, where voice-communication getUserMedia routes audio to the earpiece. */
 export function isAndroidDevice(ua?: string): boolean {
@@ -21,12 +111,12 @@ export function isAndroidDevice(ua?: string): boolean {
   return /\bAndroid\b/i.test(s);
 }
 
-/** Reads this device's saved Android audio route preference (defaults to `"speaker"`). */
+/** Reads this device's saved Android audio route preference (defaults to `"earpiece"`, full-duplex AEC). */
 export function voiceAudioRoute(): VoiceAudioRoute {
   try {
-    return localStorage.getItem(ROUTE_STORAGE_KEY) === "earpiece" ? "earpiece" : "speaker";
+    return localStorage.getItem(ROUTE_STORAGE_KEY) === "speaker" ? "speaker" : "earpiece";
   } catch {
-    return "speaker";
+    return "earpiece";
   }
 }
 
@@ -173,6 +263,34 @@ function makeAudioContext(latencyHint: AudioContextLatencyCategory = "playback")
   }
 }
 
+/** Creates and begins resuming an AudioContext synchronously inside a user tap gesture so a
+ * subsequent lazy-loaded view (such as swipe-right Jarvis) never stalls on browser autoplay rules. */
+export function createUnlockedAudioContext(halfDuplex: boolean): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const ctx = makeAudioContext(halfDuplex ? "playback" : "interactive");
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+async function resumeAudioContext(ctx: AudioContext): Promise<void> {
+  if (ctx.state !== "suspended") return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Tap Start listening to enable audio")), 1500);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 const WORKLET_PATH = "/voice-worklet.js";
 
 /** Browser audio transport for one active local voice concierge session. */
@@ -188,6 +306,8 @@ export class VoiceAudioTransport {
   private muteGain: GainNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private workletPlaying = false;
+  private reportedPlaying = false;
+  private onPlayingChange: ((playing: boolean) => void) | null = null;
   private nextPlayAt = 0;
   private playbackMuteUntil = 0;
   private pending: Int16Array[] = [];
@@ -201,24 +321,78 @@ export class VoiceAudioTransport {
     this.halfDuplex = cfg.halfDuplex;
   }
 
-  /** Unlocks audio and begins streaming 16 kHz mic chunks to `onChunk`. */
-  async start(onChunk: (pcm16B64: string) => void): Promise<void> {
-    this.closed = false;
-    // Use "playback" latencyHint on Android Speaker mode so Android AAudio allocates a larger
-    // media output FIFO that stays glitch-free even after touch-boost CPU scaling drops.
-    const ctx = makeAudioContext(this.halfDuplex ? "playback" : "interactive");
-    this.ctx = ctx;
-    if (ctx.state === "suspended") await ctx.resume();
+  /** Shared unlocked AudioContext for zero-gating local chimes (null once stopped). */
+  get audioContext(): AudioContext | null {
+    return this.closed ? null : this.ctx;
+  }
 
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: this.audioConstraints });
+  /** Switches Web Audio playback output live on the active AudioContext without reconnecting. */
+  async setOutputDevice(deviceId: string): Promise<boolean> {
+    setVoiceOutputDeviceId(deviceId);
+    if (this.closed || !this.ctx) return false;
+    return applyAudioOutput(this.ctx, deviceId);
+  }
+
+  /** Unlocks audio and begins streaming 16 kHz mic chunks to `onChunk`.
+   * If `stop()` is called before or during startup, aborts immediately without leaking tracks. */
+  async start(
+    onChunk: (pcm16B64: string) => void,
+    preUnlockedCtx?: AudioContext | null,
+    onPlayingChange?: (playing: boolean) => void,
+  ): Promise<void> {
+    this.onPlayingChange = onPlayingChange ?? null;
     if (this.closed) {
-      for (const t of stream.getTracks()) t.stop();
+      if (preUnlockedCtx && preUnlockedCtx.state !== "closed") void preUnlockedCtx.close().catch(() => {});
       return;
     }
-    if (ctx.state === "suspended") await ctx.resume();
+    // Use "playback" latencyHint on Android Speaker mode so Android AAudio allocates a larger
+    // media output FIFO that stays glitch-free even after touch-boost CPU scaling drops.
+    const ctx =
+      preUnlockedCtx && preUnlockedCtx.state !== "closed"
+        ? preUnlockedCtx
+        : makeAudioContext(this.halfDuplex ? "playback" : "interactive");
+    this.ctx = ctx;
+    const savedSink = voiceOutputDeviceId();
+    if (savedSink) {
+      await applyAudioOutput(ctx, savedSink);
+      if (this.closed) {
+        this.ctx = null;
+        void ctx.close().catch(() => {});
+        return;
+      }
+    }
+    if (ctx.state === "suspended") {
+      try {
+        await resumeAudioContext(ctx);
+      } catch (e) {
+        this.stop();
+        throw e;
+      }
+    }
+    if (this.closed) {
+      this.stop();
+      return;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: this.audioConstraints });
     this.stream = stream;
-    const src = ctx.createMediaStreamSource(stream);
-    this.source = src;
+    if (this.closed) {
+      this.stop();
+      return;
+    }
+    try {
+      if (ctx.state === "suspended") await resumeAudioContext(ctx);
+      if (this.closed) {
+        this.stop();
+        return;
+      }
+      const src = ctx.createMediaStreamSource(stream);
+      this.source = src;
+    } catch (e) {
+      this.stop();
+      throw e;
+    }
+    const src = this.source!;
 
     const pushFloat = (samples: Float32Array) => {
       if (this.closed) return;
@@ -276,6 +450,7 @@ export class VoiceAudioTransport {
               this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
             }
             this.workletPlaying = nowPlaying;
+            this.notifyPlaying(nowPlaying);
           }
         };
         player.connect(ctx.destination);
@@ -317,6 +492,7 @@ export class VoiceAudioTransport {
         this.pending = [];
         this.pendingSamples = 0;
       }
+      this.notifyPlaying(true);
       this.playbackNode.port.postMessage({ t: "chunk", pcm, rate: sampleRate }, [pcm.buffer]);
       return;
     }
@@ -342,11 +518,19 @@ export class VoiceAudioTransport {
       this.pendingSamples = 0;
     }
     this.activeSources.add(node);
+    this.notifyPlaying(true);
     node.onended = () => {
       this.activeSources.delete(node);
       node.disconnect();
+      if (this.activeSources.size === 0) this.notifyPlaying(false);
     };
     node.start(startAt);
+  }
+
+  private notifyPlaying(playing: boolean) {
+    if (this.reportedPlaying === playing) return;
+    this.reportedPlaying = playing;
+    this.onPlayingChange?.(playing);
   }
 
   /** Flushes any short final utterance waiting in the worklet prebuffer. */
@@ -371,12 +555,14 @@ export class VoiceAudioTransport {
     this.activeSources.clear();
     this.nextPlayAt = 0;
     this.playbackMuteUntil = 0;
+    this.notifyPlaying(false);
   }
 
   /** Stops microphone capture, cuts playback, and releases every Web Audio resource. */
   stop(): Promise<void> {
     this.closed = true;
     this.interruptPlayback();
+    this.onPlayingChange = null;
     this.pending = [];
     this.pendingSamples = 0;
     try {

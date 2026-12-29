@@ -3,10 +3,12 @@
 //! When `--voice-url` is not configured, this module does nothing: no background poller runs,
 //! `Tree.voice` is omitted, and hands-free uses browser speech as before.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
@@ -21,10 +23,13 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 
+use crate::agents::Ev;
 use crate::app::App;
+use crate::connector::Session;
 use crate::monitor::State;
 use crate::screen::{Dialog, DialogInput};
-use crate::views::Out;
+use crate::store::JarvisSettings;
+use crate::views::{Follower, Out};
 
 /// Health poll interval while the local voice daemon is reachable and warm.
 const HEALTH_POLL_READY: Duration = Duration::from_secs(60);
@@ -142,6 +147,12 @@ pub struct SpeakTestAudio {
 #[derive(Debug)]
 pub enum VoiceCtrl {
     Replay,
+    Attach(Option<String>),
+    Wake,
+    Standby,
+    Interrupt,
+    UpdateConfig(JarvisSettings),
+    UpdateVoice(String),
 }
 
 /// Live agent session events tapped from `views::chat` into the active voice concierge.
@@ -225,6 +236,7 @@ pub struct VoiceClient {
 impl VoiceClient {
     pub fn new(raw_url: &str, token: Option<String>) -> Result<Self> {
         let url = parse_loopback_url(raw_url)?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         // Never follow HTTP redirects: prevents a loopback endpoint from redirecting to a
         // non-loopback or internal host.
         let http = reqwest::Client::builder()
@@ -585,7 +597,7 @@ impl ActiveVoice {
     }
 }
 
-/// Starts one per-connection voice concierge bridge for `pane`.
+/// Starts one per-connection voice concierge bridge for `pane` (per-chat hands-free mode).
 pub fn start_session(
     app: Arc<App>,
     client: Arc<VoiceClient>,
@@ -630,6 +642,56 @@ pub fn start_session(
     }
 }
 
+/// Starts one per-connection always-listening Jarvis bridge (`#/jarvis`), decoupled from
+/// any open chat view and hot-retargetable across sessions.
+pub fn start_jarvis_session(
+    app: Arc<App>,
+    client: Arc<VoiceClient>,
+    initial_pane: Option<String>,
+    sid: u64,
+    out: Out,
+    is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> ActiveVoice {
+    let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAP);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
+    let (event_tx, _event_rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        if let Err(e) = run_jarvis_session(
+            app,
+            client,
+            initial_pane,
+            sid,
+            out.clone(),
+            is_open.clone(),
+            audio_rx,
+            ctrl_rx,
+        )
+        .await
+        {
+            tracing::warn!("local Jarvis session ended: {e:#}");
+            let _ = send_guarded(
+                &out,
+                &*is_open,
+                json!({"t": "voice.error", "pane": "", "sid": sid, "text": e.to_string()})
+                    .to_string(),
+            )
+            .await;
+            let _ = send_guarded(
+                &out,
+                &*is_open,
+                json!({"t": "voice.exit", "pane": "", "sid": sid}).to_string(),
+            )
+            .await;
+        }
+    });
+    ActiveVoice {
+        audio_tx,
+        ctrl_tx,
+        event_tx,
+        task,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "t")]
 enum DaemonMsg {
@@ -653,11 +715,42 @@ enum DaemonMsg {
         #[serde(default)]
         spoken: Option<String>,
     },
+    #[serde(rename = "state")]
+    State {
+        mode: String,
+        phase: String,
+        #[serde(default)]
+        heard: Option<String>,
+        #[serde(default)]
+        spoken: Option<String>,
+        #[serde(default)]
+        awaiting_sleep: bool,
+    },
+    #[serde(rename = "wake")]
+    Wake {
+        #[serde(default)]
+        phrase: String,
+    },
+    #[serde(rename = "sleep")]
+    Sleep {
+        #[serde(default)]
+        reason: String,
+    },
+    #[serde(rename = "local_reply")]
+    LocalReply { text: String },
     #[serde(rename = "action")]
     Action {
+        #[serde(default)]
+        id: Option<u64>,
         op: String,
         #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
         text: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        prompt: String,
         #[serde(default)]
         option: Option<u32>,
         #[serde(default)]
@@ -774,6 +867,7 @@ async fn run_session(
 
     let res = loop {
         if !is_open() {
+            actions.abort_all();
             let _ = sink
                 .send(Message::Text(json!({"t": "stop"}).to_string().into()))
                 .await;
@@ -791,6 +885,11 @@ async fn run_session(
                 };
                 let frame = match cmd {
                     VoiceCtrl::Replay => json!({"t": "replay"}).to_string(),
+                    VoiceCtrl::UpdateVoice(voice) => {
+                        let resolved = client.resolve_voice(&voice);
+                        json!({"t": "set_config", "voice": resolved}).to_string()
+                    }
+                    _ => continue,
                 };
                 if let Err(e) = sink.send(Message::Text(frame.into())).await {
                     break Err(anyhow!("voice daemon closed: {e}"));
@@ -896,7 +995,7 @@ async fn run_session(
                                     "spoken": spoken,
                                 }).to_string()).await;
                             }
-                            DaemonMsg::Action { op, text, option, options, sig } => {
+                            DaemonMsg::Action { op, text, option, options, sig, .. } => {
                                 if actions.len() >= MAX_CONCURRENT_ACTIONS {
                                     tracing::warn!(pane = %pane, op = %op, "dropping concierge action: too many in flight");
                                     continue;
@@ -906,12 +1005,16 @@ async fn run_session(
                                 let out_c = out.clone();
                                 let open_c = is_open.clone();
                                 actions.spawn(async move {
+                                    if !open_c() {
+                                        return;
+                                    }
                                     if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
                                         tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
                                         let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
                                     }
                                 });
                             }
+                            DaemonMsg::State { .. } | DaemonMsg::Wake { .. } | DaemonMsg::Sleep { .. } | DaemonMsg::LocalReply { .. } => {}
                             DaemonMsg::Exit => {
                                 let _ = send_guarded(&out, &*is_open, json!({"t": "voice.exit", "pane": pane, "sid": sid}).to_string()).await;
                                 break Ok(());
@@ -1110,6 +1213,1364 @@ async fn execute_concierge_action(
         }
         _ => Ok(()),
     }
+}
+
+/// Grace period for a newly created pane to appear in the monitor before auto-detaching.
+const JARVIS_NEW_PANE_GRACE: Duration = Duration::from_secs(6);
+/// Fallback poll cadence for an attached Jarvis pane when OS file watching is unavailable.
+const JARVIS_POLL_INTERVAL: Duration = Duration::from_millis(800);
+
+/// Returns one primary pane per live, non-auxiliary, prompt-capable agent session, ordered
+/// deterministically by session name then pane key.
+fn eligible_jarvis_sessions(app: &App) -> Vec<Session> {
+    let sessions = app.sessions();
+    // Deduplicate multi-pane sessions by labels_key (server/session), preferring the lowest
+    // (window_index, pane_index) primary agent pane so one session never looks ambiguous.
+    let mut by_session: BTreeMap<String, ((u32, u32, String), Session)> = BTreeMap::new();
+    for rec in sessions.values() {
+        if rec.agent.is_none()
+            || !rec.caps().prompt
+            || rec.info.aside.is_some()
+            || rec.info.followup.is_some()
+        {
+            continue;
+        }
+        let order = match rec.tmux() {
+            Some(t) => (t.pane.window_index, t.pane.pane_index, rec.key.clone()),
+            None => (u32::MAX, u32::MAX, rec.key.clone()),
+        };
+        let group_key = if !rec.info.labels_key.is_empty() {
+            rec.info.labels_key.clone()
+        } else {
+            rec.key.clone()
+        };
+        match by_session.get(&group_key) {
+            Some((cur_order, _)) if *cur_order <= order => {}
+            _ => {
+                by_session.insert(group_key, (order, rec.clone()));
+            }
+        }
+    }
+    let mut list: Vec<Session> = by_session.into_values().map(|(_, s)| s).collect();
+    list.sort_by(|a, b| {
+        a.info
+            .name
+            .to_lowercase()
+            .cmp(&b.info.name.to_lowercase())
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    list
+}
+
+/// Normalizes a session name or spoken query into `(spaced_words, compact_no_spaces)`.
+fn normalize_session_name(raw: &str) -> (String, String) {
+    let mut words: Vec<String> = raw
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    if words.len() > 1 && words.last().is_some_and(|w| w == "session") {
+        words.pop();
+    }
+    let spaced = words.join(" ");
+    let compact = words.concat();
+    (spaced, compact)
+}
+
+/// Computes Levenshtein edit distance between two short strings (bounded for session names).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+fn contains_word_subseq(haystack: &str, needle: &str) -> bool {
+    let h: Vec<&str> = haystack.split_whitespace().collect();
+    let n: Vec<&str> = needle.split_whitespace().collect();
+    if n.is_empty() || n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w == n.as_slice())
+}
+
+enum SessionMatch {
+    Unique(Box<Session>),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
+/// Deterministically resolves a spoken session query against eligible live agent sessions.
+fn resolve_session_name(query: &str, sessions: &[Session]) -> SessionMatch {
+    let (q_spaced, q_compact) = normalize_session_name(query);
+    if q_compact.is_empty() {
+        return SessionMatch::NotFound;
+    }
+    let indexed: Vec<(&Session, String, String)> = sessions
+        .iter()
+        .map(|s| {
+            let (sp, cp) = normalize_session_name(&s.info.name);
+            (s, sp, cp)
+        })
+        .collect();
+
+    let finish = |hits: Vec<&Session>| -> SessionMatch {
+        match hits.len() {
+            0 => SessionMatch::NotFound,
+            1 => SessionMatch::Unique(Box::new(hits[0].clone())),
+            _ => {
+                let mut names: Vec<String> = Vec::new();
+                for h in hits {
+                    if !names.contains(&h.info.name) {
+                        names.push(h.info.name.clone());
+                        if names.len() >= 4 {
+                            break;
+                        }
+                    }
+                }
+                SessionMatch::Ambiguous(names)
+            }
+        }
+    };
+
+    // 1. Exact normalized or space-stripped match ("mobi mux" == "mobimux").
+    let exact: Vec<&Session> = indexed
+        .iter()
+        .filter(|(_, sp, cp)| sp == &q_spaced || cp == &q_compact)
+        .map(|(s, _, _)| *s)
+        .collect();
+    if !exact.is_empty() {
+        return finish(exact);
+    }
+
+    // 2. Prefix match.
+    let prefix: Vec<&Session> = indexed
+        .iter()
+        .filter(|(_, sp, cp)| sp.starts_with(&q_spaced) || cp.starts_with(&q_compact))
+        .map(|(s, _, _)| *s)
+        .collect();
+    if !prefix.is_empty() {
+        return finish(prefix);
+    }
+
+    // 3. Whole-word substring match, or Levenshtein <= 1 for names >= 5 chars.
+    let fuzzy: Vec<&Session> = indexed
+        .iter()
+        .filter(|(_, sp, cp)| {
+            contains_word_subseq(sp, &q_spaced)
+                || (cp.chars().count() >= 5
+                    && q_compact.chars().count() >= 4
+                    && levenshtein(cp, &q_compact) <= 1)
+        })
+        .map(|(s, _, _)| *s)
+        .collect();
+    finish(fuzzy)
+}
+
+/// Sanitizes a spoken session name into lowercase kebab-case safe for tmux (no `:`, `.`, or
+/// control chars).
+fn sanitize_spoken_session_name(raw: &str) -> Result<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(ch, ' ' | '-' | '_' | '/') && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = out.trim_matches('-');
+    let truncated: String = clean.chars().take(40).collect();
+    let final_name = truncated.trim_end_matches('-').to_string();
+    if final_name.is_empty() {
+        bail!("That session name was empty or invalid");
+    }
+    Ok(final_name)
+}
+
+fn latest_assistant_reply(events: &[Ev]) -> Option<String> {
+    events.iter().rev().find_map(|ev| match ev {
+        Ev::Assistant { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn session_wire_list(sessions: &[Session]) -> Vec<(String, String)> {
+    sessions
+        .iter()
+        .map(|s| (s.key.clone(), s.info.name.clone()))
+        .collect()
+}
+
+fn sessions_json(list: &[(String, String)]) -> serde_json::Value {
+    serde_json::Value::Array(
+        list.iter()
+            .map(|(pane, name)| json!({"pane": pane, "name": name}))
+            .collect(),
+    )
+}
+
+/// Snapshot of an attached Jarvis pane built during hot retargeting.
+struct AttachSnapshot {
+    pane: Option<String>,
+    session_name: Option<String>,
+    state: State,
+    can_prompt: bool,
+    can_answer: bool,
+    can_interrupt: bool,
+    dialog: Option<Dialog>,
+    full_reply: Option<String>,
+    follower: Option<Follower>,
+    seen_events: usize,
+    epoch: u64,
+    transcript_watch: Option<(PathBuf, crate::fswatch::FileWatch)>,
+    status_watch: Option<(PathBuf, crate::fswatch::FileWatch)>,
+    status_proc: Option<(String, u32, u64)>,
+    seen_live: bool,
+}
+
+async fn build_attach_snapshot(
+    app: &Arc<App>,
+    pane: Option<String>,
+    fallback_name: Option<String>,
+) -> AttachSnapshot {
+    let Some(pane_key) = pane else {
+        return AttachSnapshot {
+            pane: None,
+            session_name: None,
+            state: State::Idle,
+            can_prompt: false,
+            can_answer: false,
+            can_interrupt: false,
+            dialog: None,
+            full_reply: None,
+            follower: None,
+            seen_events: 0,
+            epoch: u64::MAX,
+            transcript_watch: None,
+            status_watch: None,
+            status_proc: None,
+            seen_live: false,
+        };
+    };
+
+    let rec = app.session(&pane_key);
+    let Some(rec) = rec else {
+        return AttachSnapshot {
+            pane: Some(pane_key),
+            session_name: fallback_name,
+            state: State::Idle,
+            can_prompt: true,
+            can_answer: true,
+            can_interrupt: true,
+            dialog: None,
+            full_reply: None,
+            follower: None,
+            seen_events: 0,
+            epoch: u64::MAX,
+            transcript_watch: None,
+            status_watch: None,
+            status_proc: None,
+            seen_live: false,
+        };
+    };
+
+    let caps = rec.caps();
+    let agent = rec.agent.as_ref();
+    let state = agent.map_or(State::Idle, |a| a.state);
+    let dialog = agent.and_then(|a| a.dialog.clone());
+    let mut full_reply = agent.and_then(|a| a.reply.clone().filter(|s| !s.trim().is_empty()));
+
+    let mut follower = None;
+    let mut seen_events = 0usize;
+    let mut epoch = u64::MAX;
+    let mut transcript_watch = None;
+    let mut status_watch = None;
+    let mut status_proc = None;
+
+    if let Some(a) = agent {
+        if let (Some(path), Some(plugin)) = (a.transcript(), a.plugin.as_ref()) {
+            let p = path.to_path_buf();
+            let parser = plugin.transcript();
+            if let Ok(f) = tokio::task::spawn_blocking(move || {
+                let mut f = Follower::new(p, parser);
+                f.poll();
+                f
+            })
+            .await
+            {
+                seen_events = f.events().len();
+                epoch = f.epoch();
+                if let Some(r) = latest_assistant_reply(f.events()) {
+                    full_reply = Some(r);
+                }
+                transcript_watch =
+                    crate::fswatch::FileWatch::file(f.path()).map(|w| (f.path().to_path_buf(), w));
+                follower = Some(f);
+            }
+        }
+        if let (Some((pid, start)), Some(plugin)) = (a.process(), a.plugin.as_ref()) {
+            status_proc = Some((a.harness.clone(), pid, start));
+            if let Some(sp) = plugin.status_file(pid) {
+                status_watch = crate::fswatch::FileWatch::atomic_file(&sp).map(|w| (sp, w));
+            }
+        }
+    }
+
+    AttachSnapshot {
+        pane: Some(pane_key),
+        session_name: Some(rec.info.name.clone()),
+        state,
+        can_prompt: caps.prompt,
+        can_answer: caps.answer,
+        can_interrupt: caps.interrupt,
+        dialog,
+        full_reply,
+        follower,
+        seen_events,
+        epoch,
+        transcript_watch,
+        status_watch,
+        status_proc,
+        seen_live: agent.is_some(),
+    }
+}
+
+/// Outcome of an asynchronous `start_session` background task returned into `run_jarvis_session`.
+struct StartSessionDone {
+    action_id: Option<u64>,
+    requested_epoch: u64,
+    result: StartSessionOutcome,
+}
+
+enum StartSessionOutcome {
+    Created {
+        pane: String,
+        session_name: String,
+        has_prompt: bool,
+    },
+    Exists {
+        pane: String,
+        session_name: String,
+    },
+    NoProfile,
+    Error(String),
+}
+
+/// Runs `start_session` against the explicit `JarvisSettings.start` profile.
+async fn run_start_session(
+    app: Arc<App>,
+    spoken_name: String,
+    compound_prompt: String,
+    is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> StartSessionOutcome {
+    if !is_open() {
+        return StartSessionOutcome::Error("Session is locked".into());
+    }
+    let profile = match app.store.settings().jarvis.start {
+        Some(p) if !p.agent.trim().is_empty() && !p.dir.trim().is_empty() => p,
+        _ => return StartSessionOutcome::NoProfile,
+    };
+    let clean_name = match sanitize_spoken_session_name(&spoken_name) {
+        Ok(n) => n,
+        Err(e) => return StartSessionOutcome::Error(e.to_string()),
+    };
+
+    // Refuse duplicates against live non-auxiliary agent sessions.
+    let live = eligible_jarvis_sessions(&app);
+    let (norm_sp, norm_cp) = normalize_session_name(&clean_name);
+    if let Some(existing) = live.iter().find(|s| {
+        let (sp, cp) = normalize_session_name(&s.info.name);
+        sp == norm_sp || cp == norm_cp
+    }) {
+        return StartSessionOutcome::Exists {
+            pane: existing.key.clone(),
+            session_name: existing.info.name.clone(),
+        };
+    }
+
+    if !is_open() {
+        return StartSessionOutcome::Error("Session is locked".into());
+    }
+
+    let server = crate::tmux::Server {
+        socket: crate::tmux::socket_dir(app.uid).join("default"),
+    };
+    let req = crate::actions::Start {
+        agent: &profile.agent,
+        dir: &profile.dir,
+        name: &clean_name,
+        labels: &profile.labels,
+        prompt: &compound_prompt,
+        model: &profile.model,
+    };
+    match crate::actions::create_on(&app, &server, &req, &[]).await {
+        Ok(created) => StartSessionOutcome::Created {
+            pane: created.pane,
+            session_name: clean_name,
+            has_prompt: !compound_prompt.trim().is_empty(),
+        },
+        Err(e) => StartSessionOutcome::Error(e.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_jarvis_session(
+    app: Arc<App>,
+    client: Arc<VoiceClient>,
+    initial_pane: Option<String>,
+    sid: u64,
+    out: Out,
+    is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    mut audio_rx: mpsc::Receiver<String>,
+    mut ctrl_rx: mpsc::Receiver<VoiceCtrl>,
+) -> Result<()> {
+    let ws = client.connect_ws().await?;
+    let (mut sink, mut stream) = ws.split();
+
+    // Keep initial_pane unless it is already known to be an aside or follow-up pane; a freshly
+    // created pane may not appear in `app.session()` until the next monitor scan completes.
+    let start_pane = initial_pane.filter(|p| {
+        !app.session(p)
+            .is_some_and(|r| r.info.aside.is_some() || r.info.followup.is_some())
+    });
+
+    let mut snap = build_attach_snapshot(&app, start_pane, None).await;
+    let mut last_state = snap.seen_live.then_some(snap.state);
+    let mut last_dialog_sig = snap.dialog.as_ref().map(|d| d.sig.clone());
+    let mut last_session_name = snap.session_name.clone().unwrap_or_default();
+    let mut last_fallback_reply = snap.full_reply.clone().unwrap_or_default();
+    let mut missing_since: Option<Instant> =
+        (!snap.seen_live && snap.pane.is_some()).then(Instant::now);
+    let mut daemon_mode = "standby".to_string();
+    let mut attach_epoch: u64 = 0;
+
+    let eligible = eligible_jarvis_sessions(&app);
+    let mut last_sessions = session_wire_list(&eligible);
+    let settings = app.store.settings();
+    let chosen_voice = client.resolve_voice(&settings.voice);
+    let mut last_voice = chosen_voice.clone();
+    let mut last_cfg = settings.jarvis;
+
+    let start_frame = json!({
+        "t": "start",
+        "mode": "jarvis",
+        "pane": snap.pane,
+        "session_name": snap.session_name,
+        "voice": chosen_voice,
+        "state": snap.state,
+        "can_prompt": snap.can_prompt,
+        "can_answer": snap.can_answer,
+        "can_interrupt": snap.can_interrupt,
+        "dialog": snap.dialog.as_ref().map(dialog_json),
+        "last_reply": snap.full_reply.as_deref().map(truncate_reply).unwrap_or_default(),
+        "wake_phrases": last_cfg.wake_phrases,
+        "sleep_phrases": last_cfg.sleep_phrases,
+        "checkin_secs": last_cfg.checkin_secs,
+        "chatter_cap_secs": last_cfg.chatter_cap_secs,
+        "sessions": sessions_json(&last_sessions),
+    });
+    sink.send(Message::Text(start_frame.to_string().into()))
+        .await
+        .context("failed to initialize Jarvis voice session")?;
+
+    // Sync the initial attachment + pinned reply/dialog to the browser immediately.
+    let _ = send_guarded(
+        &out,
+        &*is_open,
+        json!({
+            "t": "jarvis.attached",
+            "sid": sid,
+            "pane": snap.pane,
+            "session_name": snap.session_name,
+            "reply": snap.full_reply,
+            "dialog": snap.dialog,
+        })
+        .to_string(),
+    )
+    .await;
+
+    let mut tree_rx = app.tree.subscribe();
+    let mut chat_rx = app.chat_notify.subscribe();
+    let (start_done_tx, mut start_done_rx) = mpsc::channel::<StartSessionDone>(8);
+    let mut actions = JoinSet::new();
+
+    // Helper closure-style macro-free async block via inline helper function below.
+    let res = loop {
+        if !is_open() {
+            actions.abort_all();
+            let _ = sink
+                .send(Message::Text(json!({"t": "stop"}).to_string().into()))
+                .await;
+            break Ok(());
+        }
+
+        let wait_transcript = async {
+            match &snap.transcript_watch {
+                Some((_, w)) => w.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        let wait_status = async {
+            match &snap.status_watch {
+                Some((_, w)) => w.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        // Only run the 800 ms fallback timer when attached and lacking healthy OS file watches,
+        // waiting on a new pane's grace window, or waiting for a brand-new working transcript.
+        let need_fallback_poll = snap.pane.is_some()
+            && (missing_since.is_some()
+                || (snap.follower.is_some()
+                    && snap
+                        .transcript_watch
+                        .as_ref()
+                        .is_none_or(|(_, w)| w.needs_rebind()))
+                || (snap.status_proc.is_some()
+                    && snap
+                        .status_watch
+                        .as_ref()
+                        .is_none_or(|(_, w)| w.needs_rebind()))
+                || (snap.follower.is_none() && snap.state == State::Working));
+        let wait_poll = async {
+            if need_fallback_poll {
+                tokio::time::sleep(JARVIS_POLL_INTERVAL).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+
+        let mut poll_attached = false;
+
+        tokio::select! {
+            biased;
+            Some(_) = actions.join_next(), if !actions.is_empty() => {}
+            Some(done) = start_done_rx.recv() => {
+                if done.requested_epoch != attach_epoch {
+                    // User switched sessions while start_session was running; do not hijack attachment.
+                    if let StartSessionOutcome::Created { session_name, .. } = done.result {
+                        let res_frame = json!({
+                            "t": "action_result",
+                            "id": done.action_id,
+                            "op": "start_session",
+                            "status": "error",
+                            "detail": format!("Started {session_name} in the background while you switched sessions."),
+                        });
+                        if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    continue;
+                }
+                match done.result {
+                    StartSessionOutcome::Created { pane, session_name, has_prompt } => {
+                        attach_epoch = attach_epoch.wrapping_add(1);
+                        snap = build_attach_snapshot(&app, Some(pane.clone()), Some(session_name.clone())).await;
+                        last_state = snap.seen_live.then_some(snap.state);
+                        last_dialog_sig = snap.dialog.as_ref().map(|d| d.sig.clone());
+                        last_session_name = snap.session_name.clone().unwrap_or_else(|| session_name.clone());
+                        last_fallback_reply = snap.full_reply.clone().unwrap_or_default();
+                        missing_since = (!snap.seen_live).then(Instant::now);
+
+                        let set_frame = json!({
+                            "t": "set_session",
+                            "correlated": true,
+                            "pane": snap.pane,
+                            "session_name": last_session_name,
+                            "state": snap.state,
+                            "can_prompt": snap.can_prompt,
+                            "can_answer": snap.can_answer,
+                            "can_interrupt": snap.can_interrupt,
+                            "dialog": snap.dialog.as_ref().map(dialog_json),
+                            "last_reply": snap.full_reply.as_deref().map(truncate_reply).unwrap_or_default(),
+                            "keep_sleep_after_reply": has_prompt,
+                        });
+                        if let Err(e) = sink.send(Message::Text(set_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                        let _ = send_guarded(&out, &*is_open, json!({
+                            "t": "jarvis.attached",
+                            "sid": sid,
+                            "pane": snap.pane,
+                            "session_name": last_session_name,
+                            "reply": snap.full_reply,
+                            "dialog": snap.dialog,
+                        }).to_string()).await;
+                        let res_frame = json!({
+                            "t": "action_result",
+                            "id": done.action_id,
+                            "op": "start_session",
+                            "status": "ok",
+                            "pane": pane,
+                            "session_name": session_name,
+                        });
+                        if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    StartSessionOutcome::Exists { pane, session_name } => {
+                        let res_frame = json!({
+                            "t": "action_result",
+                            "id": done.action_id,
+                            "op": "start_session",
+                            "status": "exists",
+                            "pane": pane,
+                            "session_name": session_name,
+                        });
+                        if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    StartSessionOutcome::NoProfile => {
+                        let res_frame = json!({
+                            "t": "action_result",
+                            "id": done.action_id,
+                            "op": "start_session",
+                            "status": "no_profile",
+                        });
+                        if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    StartSessionOutcome::Error(detail) => {
+                        let res_frame = json!({
+                            "t": "action_result",
+                            "id": done.action_id,
+                            "op": "start_session",
+                            "status": "error",
+                            "detail": detail,
+                        });
+                        if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                }
+            }
+            ctrl = ctrl_rx.recv() => {
+                let Some(cmd) = ctrl else {
+                    let _ = sink.send(Message::Text(json!({"t": "stop"}).to_string().into())).await;
+                    break Ok(());
+                };
+                match cmd {
+                    VoiceCtrl::Replay => {
+                        if let Err(e) = sink.send(Message::Text(json!({"t": "replay"}).to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    VoiceCtrl::Wake => {
+                        if let Err(e) = sink.send(Message::Text(json!({"t": "manual_wake"}).to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    VoiceCtrl::Standby => {
+                        if let Err(e) = sink.send(Message::Text(json!({"t": "manual_standby"}).to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    VoiceCtrl::Interrupt => {
+                        if let Err(e) = sink.send(Message::Text(json!({"t": "interrupt"}).to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    VoiceCtrl::UpdateConfig(cfg) => {
+                        let frame = json!({
+                            "t": "set_config",
+                            "wake_phrases": cfg.wake_phrases,
+                            "sleep_phrases": cfg.sleep_phrases,
+                            "checkin_secs": cfg.checkin_secs,
+                            "chatter_cap_secs": cfg.chatter_cap_secs,
+                        });
+                        last_cfg = cfg;
+                        if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                    }
+                    VoiceCtrl::UpdateVoice(voice) => {
+                        let resolved = client.resolve_voice(&voice);
+                        if resolved != last_voice {
+                            let frame = json!({"t": "set_config", "voice": resolved});
+                            last_voice = resolved;
+                            if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                                break Err(anyhow!("voice daemon closed: {e}"));
+                            }
+                        }
+                    }
+                    VoiceCtrl::Attach(target) => {
+                        attach_epoch = attach_epoch.wrapping_add(1);
+                        let next_pane = target.filter(|p| {
+                            !app.session(p)
+                                .is_some_and(|r| r.info.aside.is_some() || r.info.followup.is_some())
+                        });
+                        snap = build_attach_snapshot(&app, next_pane, None).await;
+                        last_state = snap.seen_live.then_some(snap.state);
+                        last_dialog_sig = snap.dialog.as_ref().map(|d| d.sig.clone());
+                        last_session_name = snap.session_name.clone().unwrap_or_default();
+                        last_fallback_reply = snap.full_reply.clone().unwrap_or_default();
+                        missing_since = (!snap.seen_live && snap.pane.is_some()).then(Instant::now);
+
+                        let set_frame = json!({
+                            "t": "set_session",
+                            "correlated": false,
+                            "pane": snap.pane,
+                            "session_name": snap.session_name,
+                            "state": snap.state,
+                            "can_prompt": snap.can_prompt,
+                            "can_answer": snap.can_answer,
+                            "can_interrupt": snap.can_interrupt,
+                            "dialog": snap.dialog.as_ref().map(dialog_json),
+                            "last_reply": snap.full_reply.as_deref().map(truncate_reply).unwrap_or_default(),
+                            "keep_sleep_after_reply": false,
+                        });
+                        if let Err(e) = sink.send(Message::Text(set_frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
+                        }
+                        let _ = send_guarded(&out, &*is_open, json!({
+                            "t": "jarvis.attached",
+                            "sid": sid,
+                            "pane": snap.pane,
+                            "session_name": snap.session_name,
+                            "reply": snap.full_reply,
+                            "dialog": snap.dialog,
+                        }).to_string()).await;
+                    }
+                }
+            }
+            audio = audio_rx.recv() => {
+                let Some(pcm16) = audio else {
+                    let _ = sink.send(Message::Text(json!({"t": "stop"}).to_string().into())).await;
+                    break Ok(());
+                };
+                if pcm16.len() > MAX_AUDIO_B64_LEN {
+                    continue;
+                }
+                let frame = json!({"t": "audio", "pcm16": pcm16}).to_string();
+                if let Err(e) = sink.send(Message::Text(frame.into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+            }
+            inbound = stream.next() => {
+                let Some(msg) = inbound else {
+                    break Err(anyhow!("voice daemon disconnected"));
+                };
+                match msg {
+                    Ok(Message::Text(txt)) => {
+                        let Ok(parsed) = serde_json::from_str::<DaemonMsg>(txt.as_str()) else {
+                            continue;
+                        };
+                        match parsed {
+                            DaemonMsg::Ready { voice, sample_rate_in, sample_rate_out } => {
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "voice.ready",
+                                    "pane": "",
+                                    "sid": sid,
+                                    "voice": voice,
+                                    "sample_rate_in": sample_rate_in,
+                                    "sample_rate_out": sample_rate_out,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::Audio { sample_rate, pcm16 } => {
+                                if is_open() {
+                                    let _ = out.try_send(json!({
+                                        "t": "voice.audio",
+                                        "pane": "",
+                                        "sid": sid,
+                                        "sample_rate": sample_rate,
+                                        "pcm16": pcm16,
+                                    }).to_string());
+                                }
+                            }
+                            DaemonMsg::AudioEnd => {
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.audio_end", "pane": "", "sid": sid}).to_string()).await;
+                            }
+                            DaemonMsg::InterruptAudio => {
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "pane": "", "sid": sid}).to_string()).await;
+                            }
+                            DaemonMsg::Wake { phrase } => {
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "jarvis.wake",
+                                    "sid": sid,
+                                    "phrase": phrase,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::Sleep { reason } => {
+                                daemon_mode = "standby".to_string();
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "jarvis.sleep",
+                                    "sid": sid,
+                                    "reason": reason,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::State { mode, phase, heard, spoken, awaiting_sleep } => {
+                                daemon_mode = mode.clone();
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "jarvis.state",
+                                    "sid": sid,
+                                    "mode": mode,
+                                    "phase": phase,
+                                    "pane": snap.pane,
+                                    "session_name": snap.session_name,
+                                    "heard": heard,
+                                    "spoken": spoken,
+                                    "awaiting_sleep": awaiting_sleep,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::LocalReply { text } => {
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "jarvis.reply",
+                                    "sid": sid,
+                                    "pane": snap.pane,
+                                    "source": "local",
+                                    "text": text,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::Action { id, op, pane: action_pane, text, name, prompt, option, options, sig } => {
+                                if !is_open() {
+                                    continue;
+                                }
+                                if op == "switch_session" {
+                                    let eligible = eligible_jarvis_sessions(&app);
+                                    match resolve_session_name(&name, &eligible) {
+                                        SessionMatch::Unique(target) => {
+                                            attach_epoch = attach_epoch.wrapping_add(1);
+                                            let target_pane = target.key.clone();
+                                            let target_name = target.info.name.clone();
+                                            let has_prompt = !prompt.trim().is_empty();
+                                            snap = build_attach_snapshot(&app, Some(target_pane.clone()), Some(target_name.clone())).await;
+                                            last_state = snap.seen_live.then_some(snap.state);
+                                            last_dialog_sig = snap.dialog.as_ref().map(|d| d.sig.clone());
+                                            last_session_name = target_name.clone();
+                                            last_fallback_reply = snap.full_reply.clone().unwrap_or_default();
+                                            missing_since = None;
+
+                                            let set_frame = json!({
+                                                "t": "set_session",
+                                                "correlated": true,
+                                                "pane": snap.pane,
+                                                "session_name": target_name,
+                                                "state": snap.state,
+                                                "can_prompt": snap.can_prompt,
+                                                "can_answer": snap.can_answer,
+                                                "can_interrupt": snap.can_interrupt,
+                                                "dialog": snap.dialog.as_ref().map(dialog_json),
+                                                "last_reply": snap.full_reply.as_deref().map(truncate_reply).unwrap_or_default(),
+                                                "keep_sleep_after_reply": has_prompt,
+                                            });
+                                            if let Err(e) = sink.send(Message::Text(set_frame.to_string().into())).await {
+                                                break Err(anyhow!("voice daemon closed: {e}"));
+                                            }
+                                            let _ = send_guarded(&out, &*is_open, json!({
+                                                "t": "jarvis.attached",
+                                                "sid": sid,
+                                                "pane": snap.pane,
+                                                "session_name": target_name,
+                                                "reply": snap.full_reply,
+                                                "dialog": snap.dialog,
+                                            }).to_string()).await;
+                                            let mut prompt_err: Option<String> = None;
+                                            if has_prompt {
+                                                if !is_open() {
+                                                    prompt_err = Some("Session is locked".into());
+                                                } else if let Err(e) = execute_concierge_action(&app, &target_pane, "send_prompt", prompt.trim(), None, &[], "").await {
+                                                    tracing::warn!(pane = %target_pane, "compound switch prompt failed: {e:#}");
+                                                    let _ = send_guarded(&out, &*is_open, json!({"t": "error", "text": e.to_string()}).to_string()).await;
+                                                    prompt_err = Some(e.to_string());
+                                                }
+                                            }
+                                            let res_frame = if let Some(err) = prompt_err {
+                                                json!({
+                                                    "t": "action_result",
+                                                    "id": id,
+                                                    "op": "switch_session",
+                                                    "status": "error",
+                                                    "pane": target_pane,
+                                                    "session_name": target_name,
+                                                    "detail": format!("Switched to {target_name}, but could not send your request: {err}"),
+                                                })
+                                            } else {
+                                                json!({
+                                                    "t": "action_result",
+                                                    "id": id,
+                                                    "op": "switch_session",
+                                                    "status": "ok",
+                                                    "pane": target_pane,
+                                                    "session_name": target_name,
+                                                })
+                                            };
+                                            if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                                                break Err(anyhow!("voice daemon closed: {e}"));
+                                            }
+                                        }
+                                        SessionMatch::Ambiguous(candidates) => {
+                                            let res_frame = json!({
+                                                "t": "action_result",
+                                                "id": id,
+                                                "op": "switch_session",
+                                                "status": "ambiguous",
+                                                "candidates": candidates,
+                                            });
+                                            if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                                                break Err(anyhow!("voice daemon closed: {e}"));
+                                            }
+                                        }
+                                        SessionMatch::NotFound => {
+                                            let clean = sanitize_spoken_session_name(&name).unwrap_or_else(|_| name.clone());
+                                            let res_frame = json!({
+                                                "t": "action_result",
+                                                "id": id,
+                                                "op": "switch_session",
+                                                "status": "not_found",
+                                                "session_name": clean,
+                                            });
+                                            if let Err(e) = sink.send(Message::Text(res_frame.to_string().into())).await {
+                                                break Err(anyhow!("voice daemon closed: {e}"));
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if op == "start_session" {
+                                    if actions.len() >= MAX_CONCURRENT_ACTIONS {
+                                        let _ = sink.send(Message::Text(json!({
+                                            "t": "action_result",
+                                            "id": id,
+                                            "op": "start_session",
+                                            "status": "error",
+                                            "detail": "Too many actions in flight",
+                                        }).to_string().into())).await;
+                                        continue;
+                                    }
+                                    let app_c = app.clone();
+                                    let tx_c = start_done_tx.clone();
+                                    let open_c = is_open.clone();
+                                    let req_epoch = attach_epoch;
+                                    actions.spawn(async move {
+                                        let result = run_start_session(app_c, name, prompt, open_c).await;
+                                        let _ = tx_c.send(StartSessionDone { action_id: id, requested_epoch: req_epoch, result }).await;
+                                    });
+                                    continue;
+                                }
+                                let Some(pane_c) = snap.pane.clone() else {
+                                    continue;
+                                };
+                                // Reject stale actions generated for a previously attached session.
+                                if let Some(origin) = action_pane.as_deref()
+                                    && origin != pane_c
+                                {
+                                    tracing::debug!(origin = %origin, current = %pane_c, op = %op, "dropping stale concierge action after retarget");
+                                    continue;
+                                }
+                                if actions.len() >= MAX_CONCURRENT_ACTIONS {
+                                    tracing::warn!(pane = %pane_c, op = %op, "dropping concierge action: too many in flight");
+                                    continue;
+                                }
+                                let app_c = app.clone();
+                                let out_c = out.clone();
+                                let open_c = is_open.clone();
+                                actions.spawn(async move {
+                                    if !open_c() {
+                                        return;
+                                    }
+                                    if let Err(e) = execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
+                                        tracing::warn!(pane = %pane_c, op = %op, "concierge action failed: {e:#}");
+                                        let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
+                                    }
+                                });
+                            }
+                            DaemonMsg::Status { .. } => {}
+                            DaemonMsg::Exit => {
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.exit", "pane": "", "sid": sid}).to_string()).await;
+                                break Ok(());
+                            }
+                            DaemonMsg::Error { text } => {
+                                break Err(anyhow!("{text}"));
+                            }
+                        }
+                    }
+                    Ok(Message::Ping(p)) => {
+                        let _ = sink.send(Message::Pong(p)).await;
+                    }
+                    Ok(Message::Close(_)) => {
+                        break Err(anyhow!("voice daemon closed connection"));
+                    }
+                    Ok(_) => {}
+                    Err(e) => break Err(anyhow!("voice stream error: {e}")),
+                }
+            }
+            changed = tree_rx.changed() => {
+                if changed.is_err() {
+                    break Ok(());
+                }
+                let cur_sessions = session_wire_list(&eligible_jarvis_sessions(&app));
+                if cur_sessions != last_sessions {
+                    last_sessions = cur_sessions;
+                    let frame = json!({"t": "set_sessions", "sessions": sessions_json(&last_sessions)});
+                    if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                        break Err(anyhow!("voice daemon closed: {e}"));
+                    }
+                }
+                let live_settings = app.store.settings();
+                let live_cfg = live_settings.jarvis;
+                let live_voice = client.resolve_voice(&live_settings.voice);
+                let cfg_changed = live_cfg.wake_phrases != last_cfg.wake_phrases
+                    || live_cfg.sleep_phrases != last_cfg.sleep_phrases
+                    || live_cfg.checkin_secs != last_cfg.checkin_secs
+                    || live_cfg.chatter_cap_secs != last_cfg.chatter_cap_secs;
+                let voice_changed = live_voice != last_voice;
+                if cfg_changed || voice_changed {
+                    let frame = json!({
+                        "t": "set_config",
+                        "voice": live_voice,
+                        "wake_phrases": live_cfg.wake_phrases,
+                        "sleep_phrases": live_cfg.sleep_phrases,
+                        "checkin_secs": live_cfg.checkin_secs,
+                        "chatter_cap_secs": live_cfg.chatter_cap_secs,
+                    });
+                    last_cfg = live_cfg;
+                    last_voice = live_voice;
+                    if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                        break Err(anyhow!("voice daemon closed: {e}"));
+                    }
+                }
+                poll_attached = true;
+            }
+            _ = wait_transcript => {
+                poll_attached = true;
+            }
+            _ = wait_status => {
+                app.refresh.notify_one();
+                poll_attached = true;
+            }
+            notified = chat_rx.recv() => {
+                if let Ok(changed_key) = notified
+                    && snap.pane.as_deref() == Some(changed_key.as_str())
+                {
+                    poll_attached = true;
+                }
+            }
+            _ = wait_poll => {
+                poll_attached = true;
+            }
+        }
+
+        if !poll_attached {
+            continue;
+        }
+        let Some(attached_pane) = snap.pane.clone() else {
+            continue;
+        };
+
+        let Some(rec) = app.session(&attached_pane).filter(|r| r.agent.is_some()) else {
+            let gone = if snap.seen_live {
+                true
+            } else {
+                missing_since.is_some_and(|t| t.elapsed() >= JARVIS_NEW_PANE_GRACE)
+            };
+            if gone {
+                attach_epoch = attach_epoch.wrapping_add(1);
+                snap = build_attach_snapshot(&app, None, None).await;
+                last_state = None;
+                last_dialog_sig = None;
+                last_session_name.clear();
+                last_fallback_reply.clear();
+                missing_since = None;
+                let set_frame = json!({
+                    "t": "set_session",
+                    "correlated": false,
+                    "pane": null,
+                    "session_name": null,
+                    "state": "idle",
+                    "can_prompt": false,
+                    "can_answer": false,
+                    "can_interrupt": false,
+                    "dialog": null,
+                    "last_reply": "",
+                    "keep_sleep_after_reply": false,
+                });
+                if let Err(e) = sink.send(Message::Text(set_frame.to_string().into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+                let _ = send_guarded(
+                    &out,
+                    &*is_open,
+                    json!({
+                        "t": "jarvis.attached",
+                        "sid": sid,
+                        "pane": null,
+                        "session_name": null,
+                        "reply": null,
+                        "dialog": null,
+                    })
+                    .to_string(),
+                )
+                .await;
+            }
+            continue;
+        };
+
+        snap.seen_live = true;
+        missing_since = None;
+        let caps = rec.caps();
+        let agent = rec.agent.as_ref();
+
+        // Bind or poll transcript follower for full untruncated replies and tool notes.
+        let transcript_path = agent.and_then(|a| a.transcript().map(PathBuf::from));
+        if let (Some(path), Some(plugin)) = (
+            transcript_path.clone(),
+            agent.and_then(|a| a.plugin.as_ref()),
+        ) {
+            let need_new = snap
+                .follower
+                .as_ref()
+                .is_none_or(|f| f.path() != path.as_path());
+            let mut f = if need_new {
+                snap.epoch = u64::MAX;
+                snap.seen_events = 0;
+                Follower::new(path.clone(), plugin.transcript())
+            } else {
+                snap.follower.take().unwrap()
+            };
+            f = match tokio::task::spawn_blocking(move || {
+                f.poll();
+                f
+            })
+            .await
+            {
+                Ok(f) => f,
+                Err(_) => break Ok(()),
+            };
+            let events = f.events();
+            if f.epoch() != snap.epoch {
+                snap.epoch = f.epoch();
+                snap.seen_events = events.len();
+                if let Some(reply) = latest_assistant_reply(events)
+                    && snap.full_reply.as_deref() != Some(reply.as_str())
+                {
+                    snap.full_reply = Some(reply.clone());
+                    let _ = send_guarded(
+                        &out,
+                        &*is_open,
+                        json!({
+                            "t": "jarvis.reply",
+                            "sid": sid,
+                            "pane": attached_pane,
+                            "source": "agent",
+                            "text": reply,
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                }
+            } else if events.len() > snap.seen_events {
+                let appended = &events[snap.seen_events..];
+                snap.seen_events = events.len();
+                let mut newest_reply: Option<String> = None;
+                let mut send_err: Option<anyhow::Error> = None;
+                for ev in appended {
+                    match ev {
+                        Ev::Tool { name, .. } => {
+                            let frame = json!({"t": "event", "kind": "tool", "name": name});
+                            if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await
+                            {
+                                send_err = Some(anyhow!("voice daemon closed: {e}"));
+                                break;
+                            }
+                        }
+                        Ev::Assistant { text, .. } if !text.trim().is_empty() => {
+                            newest_reply = Some(text.clone());
+                            let frame = json!({
+                                "t": "event",
+                                "kind": "reply",
+                                "text": truncate_reply(text),
+                            });
+                            if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await
+                            {
+                                send_err = Some(anyhow!("voice daemon closed: {e}"));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(err) = send_err {
+                    break Err(err);
+                }
+                if let Some(full) = newest_reply {
+                    snap.full_reply = Some(full.clone());
+                    let _ = send_guarded(
+                        &out,
+                        &*is_open,
+                        json!({
+                            "t": "jarvis.reply",
+                            "sid": sid,
+                            "pane": attached_pane,
+                            "source": "agent",
+                            "text": full,
+                        })
+                        .to_string(),
+                    )
+                    .await;
+                    if daemon_mode == "engaged"
+                        && let Some(a) = agent
+                        && let Some(mark) = crate::monitor::reply_mark(a)
+                    {
+                        let _ = app.store.set_seen(&path.to_string_lossy(), &mark);
+                    }
+                }
+            }
+            let keep_watch = snap
+                .transcript_watch
+                .as_ref()
+                .is_some_and(|(cur, w)| cur == &path && !w.needs_rebind());
+            if !keep_watch {
+                snap.transcript_watch = crate::fswatch::FileWatch::file(&path).map(|w| (path, w));
+            }
+            snap.follower = Some(f);
+        } else {
+            snap.follower = None;
+            snap.transcript_watch = None;
+            // Fallback for agents without a local transcript file yet.
+            if let Some(reply) = agent
+                .and_then(|a| a.reply.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                && reply != last_fallback_reply
+            {
+                last_fallback_reply = reply.to_string();
+                snap.full_reply = Some(last_fallback_reply.clone());
+                let frame = json!({
+                    "t": "event",
+                    "kind": "reply",
+                    "text": truncate_reply(reply),
+                });
+                if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+                let _ = send_guarded(
+                    &out,
+                    &*is_open,
+                    json!({
+                        "t": "jarvis.reply",
+                        "sid": sid,
+                        "pane": attached_pane,
+                        "source": "agent",
+                        "text": reply,
+                    })
+                    .to_string(),
+                )
+                .await;
+            }
+        }
+
+        // Refresh OS watch on the plugin status receipt if process changed.
+        let cur_proc = agent.and_then(|a| {
+            a.process()
+                .map(|(pid, start)| (a.harness.clone(), pid, start))
+        });
+        if cur_proc != snap.status_proc {
+            snap.status_proc = cur_proc.clone();
+            snap.status_watch = cur_proc
+                .as_ref()
+                .and_then(|(_, pid, _)| {
+                    agent
+                        .and_then(|a| a.plugin.as_ref())
+                        .and_then(|p| p.status_file(*pid))
+                })
+                .and_then(|sp| crate::fswatch::FileWatch::atomic_file(&sp).map(|w| (sp, w)));
+        } else if let Some((sp, w)) = &snap.status_watch
+            && w.needs_rebind()
+        {
+            let sp_c = sp.clone();
+            snap.status_watch = crate::fswatch::FileWatch::atomic_file(&sp_c).map(|w| (sp_c, w));
+        }
+
+        // Forward state, rename, and dialog updates.
+        let cur_state = agent.map_or(State::Idle, |a| a.state);
+        let cur_dialog = agent.and_then(|a| a.dialog.clone());
+        let cur_sig = cur_dialog.as_ref().map(|d| d.sig.clone());
+        let cur_name = rec.info.name.clone();
+        let renamed = cur_name != last_session_name;
+        let dialog_changed = cur_sig != last_dialog_sig;
+        let state_changed = last_state != Some(cur_state);
+
+        if state_changed || dialog_changed || renamed {
+            snap.state = cur_state;
+            snap.dialog = cur_dialog.clone();
+            snap.session_name = Some(cur_name.clone());
+            snap.can_prompt = caps.prompt;
+            snap.can_answer = caps.answer;
+            snap.can_interrupt = caps.interrupt;
+
+            let meta_frame = json!({
+                "t": "event",
+                "kind": "meta",
+                "session_name": cur_name,
+                "state": cur_state,
+                "can_prompt": caps.prompt,
+                "can_answer": caps.answer,
+                "can_interrupt": caps.interrupt,
+                "dialog": cur_dialog.as_ref().map(dialog_json),
+            });
+            if let Err(e) = sink
+                .send(Message::Text(meta_frame.to_string().into()))
+                .await
+            {
+                break Err(anyhow!("voice daemon closed: {e}"));
+            }
+            if let Some(d) = &cur_dialog
+                && dialog_changed
+            {
+                let dlg_frame = json!({
+                    "t": "event",
+                    "kind": "dialog",
+                    "dialog": dialog_json(d),
+                });
+                if let Err(e) = sink.send(Message::Text(dlg_frame.to_string().into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+            }
+            if dialog_changed || renamed {
+                let _ = send_guarded(
+                    &out,
+                    &*is_open,
+                    json!({
+                        "t": "jarvis.attached",
+                        "sid": sid,
+                        "pane": attached_pane,
+                        "session_name": cur_name,
+                        "reply": snap.full_reply,
+                        "dialog": cur_dialog,
+                    })
+                    .to_string(),
+                )
+                .await;
+            }
+            last_state = Some(cur_state);
+            last_dialog_sig = cur_sig;
+            last_session_name = cur_name;
+        }
+    };
+
+    actions.abort_all();
+    res
 }
 
 #[cfg(test)]
@@ -1544,5 +3005,479 @@ mod tests {
         assert!(!client.probe_fresh().await);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         srv.abort();
+    }
+
+    #[test]
+    fn jarvis_session_name_resolution_and_sanitization() {
+        use crate::connector::tmux::Tmux;
+        use crate::connector::{Capabilities, Location, SessionInfo};
+
+        let conn: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let make_session = |key: &str, name: &str| Session {
+            key: key.into(),
+            connector: conn.clone(),
+            info: SessionInfo {
+                id: key.into(),
+                name: name.into(),
+                labels_key: format!("default/{name}"),
+                created: 0,
+                owned: true,
+                archived: false,
+                cwd: Some(PathBuf::from("/tmp")),
+                caps: Capabilities::tmux(),
+                followups: Default::default(),
+                idle: Default::default(),
+                aside: None,
+                followup: None,
+            },
+            location: Location::Process,
+            agent: None,
+        };
+
+        let list = vec![
+            make_session("default:0", "mobimux"),
+            make_session("default:1", "cooking-dinner"),
+            make_session("default:2", "cooking-baking"),
+            make_session("default:3", "api-refactor"),
+        ];
+
+        // Exact & space-stripped match ("mobi mux" -> "mobimux").
+        match resolve_session_name("mobi mux session", &list) {
+            SessionMatch::Unique(s) => assert_eq!(s.info.name, "mobimux"),
+            _ => panic!("expected unique mobimux"),
+        }
+
+        // Prefix ambiguity returns candidates.
+        match resolve_session_name("cooking", &list) {
+            SessionMatch::Ambiguous(cands) => {
+                assert_eq!(cands, vec!["cooking-dinner", "cooking-baking"]);
+            }
+            _ => panic!("expected ambiguous cooking"),
+        }
+
+        // Whole-word substring resolves uniquely.
+        match resolve_session_name("baking", &list) {
+            SessionMatch::Unique(s) => assert_eq!(s.info.name, "cooking-baking"),
+            _ => panic!("expected unique cooking-baking"),
+        }
+
+        // Levenshtein distance <= 1 for names >= 5 chars.
+        match resolve_session_name("mobimax", &list) {
+            SessionMatch::Unique(s) => assert_eq!(s.info.name, "mobimux"),
+            _ => panic!("expected fuzzy mobimux"),
+        }
+
+        // Miss returns NotFound.
+        assert!(matches!(
+            resolve_session_name("taxes", &list),
+            SessionMatch::NotFound
+        ));
+
+        // Spoken session name sanitization produces safe kebab-case tmux names.
+        assert_eq!(
+            sanitize_spoken_session_name("  My Research: Notes.2026! ").unwrap(),
+            "my-research-notes2026"
+        );
+        assert!(sanitize_spoken_session_name("!!!").is_err());
+    }
+
+    #[tokio::test]
+    async fn jarvis_start_session_requires_profile_and_detects_existing_name() {
+        use crate::connector::{
+            Agent, AgentIdentity, Capabilities, ConversationRef, Location, SessionInfo,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-voice-start-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: crate::secure::Identity::open(&dir).unwrap(),
+            },
+            crate::store::Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&dir)),
+            crate::devices::Devices::open(&dir),
+        );
+
+        // Locked guard blocks start_session before any connector mutation.
+        let locked = run_start_session(
+            app.clone(),
+            "research".into(),
+            String::new(),
+            Arc::new(|| false),
+        )
+        .await;
+        assert!(matches!(locked, StartSessionOutcome::Error(_)));
+
+        // Unconfigured start profile returns NoProfile cleanly.
+        let out = run_start_session(
+            app.clone(),
+            "research".into(),
+            String::new(),
+            Arc::new(|| true),
+        )
+        .await;
+        assert!(matches!(out, StartSessionOutcome::NoProfile));
+
+        // Configure explicit profile and insert a live session named "cooking".
+        let first_agent = app.plugins[0].id().to_string();
+        let valid: Vec<&str> = app.plugins.iter().map(|p| p.id()).collect();
+        let mut cfg = app.store.settings().jarvis;
+        cfg.start = Some(crate::store::JarvisStartProfile {
+            agent: first_agent.clone(),
+            model: String::new(),
+            dir: dir.to_string_lossy().into_owned(),
+            labels: vec![],
+        });
+        app.store.set_jarvis(&cfg, &valid).unwrap();
+
+        let conn = app.connector("tmux").unwrap();
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert(
+            "default:0".to_string(),
+            Session {
+                key: "default:0".into(),
+                connector: conn,
+                info: SessionInfo {
+                    id: "default:0".into(),
+                    name: "cooking".into(),
+                    labels_key: "default/cooking".into(),
+                    created: 1,
+                    owned: true,
+                    archived: false,
+                    cwd: Some(dir.clone()),
+                    caps: Capabilities::tmux(),
+                    followups: Default::default(),
+                    idle: Default::default(),
+                    aside: None,
+                    followup: None,
+                },
+                location: Location::Remote,
+                agent: Some(Agent {
+                    plugin: None,
+                    harness: first_agent,
+                    can_rename: false,
+                    identity: AgentIdentity::Remote {
+                        connector: "tmux".into(),
+                        session: "default:0".into(),
+                        id: "a1".into(),
+                    },
+                    conversation: ConversationRef::None,
+                    title: None,
+                    subagents: vec![],
+                    tasks: vec![],
+                    state: State::Idle,
+                    dialog: None,
+                    preview: None,
+                    thinking: None,
+                    reply: Some("Cookie recipe ready.".into()),
+                    failed: None,
+                    usage_limit: None,
+                    turn_tools: 0,
+                    user_prompt: None,
+                    footer: vec![],
+                    panel: None,
+                    cwd: Some(dir.clone()),
+                    context: None,
+                    model: None,
+                    provider: None,
+                    since: 1,
+                    active_since: 1,
+                    unread: false,
+                    progress: 0,
+                    looped: None,
+                    alert: None,
+                }),
+            },
+        );
+        app.set_sessions(sessions);
+
+        // Collision with existing live session returns Exists instead of spawning a duplicate.
+        let dup = run_start_session(
+            app.clone(),
+            "Cooking".into(),
+            String::new(),
+            Arc::new(|| true),
+        )
+        .await;
+        match dup {
+            StartSessionOutcome::Exists { pane, session_name } => {
+                assert_eq!(pane, "default:0");
+                assert_eq!(session_name, "cooking");
+            }
+            _ => panic!("expected Exists for duplicate name"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jarvis_hot_retarget_and_pane_exit_detach() {
+        use crate::connector::{
+            Agent, AgentIdentity, Capabilities, ConversationRef, Location, SessionInfo,
+        };
+        use axum::Router;
+        use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
+        use axum::routing::get;
+
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-voice-retarget-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: crate::secure::Identity::open(&dir).unwrap(),
+            },
+            crate::store::Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&dir)),
+            crate::devices::Devices::open(&dir),
+        );
+
+        let conn = app.connector("tmux").unwrap();
+        let make_agent_session = |key: &str, name: &str, reply: &str| Session {
+            key: key.into(),
+            connector: conn.clone(),
+            info: SessionInfo {
+                id: key.into(),
+                name: name.into(),
+                labels_key: format!("default/{name}"),
+                created: 1,
+                owned: true,
+                archived: false,
+                cwd: Some(dir.clone()),
+                caps: Capabilities::tmux(),
+                followups: Default::default(),
+                idle: Default::default(),
+                aside: None,
+                followup: None,
+            },
+            location: Location::Remote,
+            agent: Some(Agent {
+                plugin: None,
+                harness: app.plugins[0].id().to_string(),
+                can_rename: false,
+                identity: AgentIdentity::Remote {
+                    connector: "tmux".into(),
+                    session: key.into(),
+                    id: key.into(),
+                },
+                conversation: ConversationRef::None,
+                title: None,
+                subagents: vec![],
+                tasks: vec![],
+                state: State::Idle,
+                dialog: None,
+                preview: None,
+                thinking: None,
+                reply: Some(reply.into()),
+                failed: None,
+                usage_limit: None,
+                turn_tools: 0,
+                user_prompt: None,
+                footer: vec![],
+                panel: None,
+                cwd: Some(dir.clone()),
+                context: None,
+                model: None,
+                provider: None,
+                since: 1,
+                active_since: 1,
+                unread: false,
+                progress: 0,
+                looped: None,
+                alert: None,
+            }),
+        };
+
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert(
+            "default:0".into(),
+            make_agent_session("default:0", "alpha", "Alpha reply"),
+        );
+        sessions.insert(
+            "default:1".into(),
+            make_agent_session("default:1", "beta", "Beta reply"),
+        );
+        app.set_sessions(sessions);
+
+        // Mock local voice daemon capturing incoming WS frames from Rust.
+        let (daemon_tx, mut daemon_rx) = mpsc::channel::<serde_json::Value>(32);
+        let router = Router::new().route(
+            "/session",
+            get(move |ws: WebSocketUpgrade| {
+                let tx = daemon_tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut sock: WebSocket| async move {
+                        let _ = sock
+                            .send(WsMsg::Text(
+                                json!({
+                                    "t": "ready",
+                                    "voice": "serena",
+                                    "sample_rate_in": 16000,
+                                    "sample_rate_out": 24000,
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                        while let Some(Ok(WsMsg::Text(txt))) = sock.recv().await {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                let _ = tx.send(v).await;
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = Arc::new(VoiceClient::new(&format!("http://{addr}"), None).unwrap());
+        let (browser_tx, mut browser_rx) = mpsc::channel::<String>(32);
+        let active = start_jarvis_session(
+            app.clone(),
+            client,
+            Some("default:0".into()),
+            42,
+            browser_tx,
+            Arc::new(|| true),
+        );
+
+        // 1. Daemon receives start frame with mode=jarvis attached to alpha.
+        let start_msg = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(start_msg["t"], "start");
+        assert_eq!(start_msg["mode"], "jarvis");
+        assert_eq!(start_msg["pane"], "default:0");
+        assert_eq!(start_msg["session_name"], "alpha");
+
+        // Browser receives initial jarvis.attached for alpha.
+        let attached_a: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(3), browser_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attached_a["t"], "jarvis.attached");
+        assert_eq!(attached_a["pane"], "default:0");
+        assert_eq!(attached_a["reply"], "Alpha reply");
+
+        // 2. Hot-retarget to beta via VoiceCtrl::Attach.
+        active
+            .ctrl_tx
+            .send(VoiceCtrl::Attach(Some("default:1".into())))
+            .await
+            .unwrap();
+        let set_b = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(set_b["t"], "set_session");
+        assert_eq!(set_b["pane"], "default:1");
+        assert_eq!(set_b["session_name"], "beta");
+
+        let mut saw_attached_b = false;
+        for _ in 0..10 {
+            let raw = tokio::time::timeout(Duration::from_secs(3), browser_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "jarvis.attached" && v["pane"] == "default:1" {
+                assert_eq!(v["reply"], "Beta reply");
+                saw_attached_b = true;
+                break;
+            }
+        }
+        assert!(saw_attached_b);
+
+        // 3. Remove beta from App sessions + publish a tree tick -> auto-detaches to null.
+        app.remove_session("default:1");
+        let cur_tree = app.tree.borrow().clone();
+        let _ = app.tree.send(cur_tree);
+
+        let mut saw_detach = false;
+        for _ in 0..10 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if msg["t"] == "set_session" && msg["pane"].is_null() {
+                saw_detach = true;
+                break;
+            }
+        }
+        assert!(saw_detach);
+
+        // 4. Attach a freshly created pane before it appears in App sessions: stays attached
+        // during the boot grace window and updates with its real session name once scanned.
+        active
+            .ctrl_tx
+            .send(VoiceCtrl::Attach(Some("default:2".into())))
+            .await
+            .unwrap();
+        let set_pending = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(set_pending["t"], "set_session");
+        assert_eq!(set_pending["pane"], "default:2");
+
+        let mut sessions = std::collections::HashMap::new();
+        sessions.insert(
+            "default:2".into(),
+            make_agent_session("default:2", "gamma", "Gamma ready"),
+        );
+        app.set_sessions(sessions);
+        let cur_tree = app.tree.borrow().clone();
+        let _ = app.tree.send(cur_tree);
+
+        let mut saw_gamma = false;
+        for _ in 0..10 {
+            let raw = tokio::time::timeout(Duration::from_secs(3), browser_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "jarvis.attached"
+                && v["pane"] == "default:2"
+                && v["session_name"] == "gamma"
+            {
+                saw_gamma = true;
+                break;
+            }
+        }
+        assert!(saw_gamma);
+
+        active.abort();
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -37,6 +37,7 @@ import { textSizeGestures } from "./textsize";
 import "./theme";
 import { offerFolder, rememberModel, treeView, watchTree } from "./tree";
 import { watchForUpdate } from "./update";
+import { consumeJarvisCreate } from "./jarvissettings";
 import type { ServerMsg } from "./types";
 
 const app = document.getElementById("app")!;
@@ -85,6 +86,19 @@ function route() {
         if (!left) stop = connectionsView(app);
       })
       .catch(() => toast("Could not load Connections. Reload mobimux and try again.", "error"));
+    cleanup = () => {
+      left = true;
+      stop?.();
+    };
+  } else if (mode === "jarvis") {
+    app.className = "view-jarvis";
+    let stop: (() => void) | null = null;
+    let left = false;
+    import("./jarvis")
+      .then(({ jarvisView }) => {
+        if (!left) stop = jarvisView(app);
+      })
+      .catch(() => toast("Could not load Jarvis mode. Reload mobimux and try again.", "error"));
     cleanup = () => {
       left = true;
       stop?.();
@@ -140,6 +154,7 @@ conn.on((m: ServerMsg) => {
   if (m.t === "no_folder") offerFolder(m.dir, m.create);
   if (m.t === "created") {
     if (m.agent !== "aside") rememberModel(m.agent, m.model ?? "");
+    if (consumeJarvisCreate(m.pane)) return;
     const to = m.agent === "shell" ? `#/term/${m.pane}` : `#/chat/${m.pane}`;
     // A new aside's page gives way to the aside itself, so back returns to the conversation.
     if (m.agent === "aside") location.replace(to);

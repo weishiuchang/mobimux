@@ -1097,6 +1097,30 @@ enum In {
     },
     /// Stops this connection's active local Read aloud TTS stream.
     VoiceReadStop,
+    /// Opens an always-listening Jarvis voice session, optionally attaching to `pane`.
+    JarvisStart {
+        #[serde(default)]
+        pane: Option<String>,
+        #[serde(default)]
+        sid: u64,
+    },
+    /// Hot-switches the active Jarvis session to `pane` (or detaches when `null`).
+    JarvisAttach {
+        #[serde(default)]
+        pane: Option<String>,
+    },
+    /// Closes the active Jarvis voice session.
+    JarvisStop,
+    /// Manually wakes Jarvis from Standby into Engaged.
+    JarvisWake,
+    /// Manually returns Jarvis from Engaged to Standby.
+    JarvisStandby,
+    /// Cancels active Jarvis TTS synthesis (and resets listening state).
+    JarvisInterrupt,
+    /// Validates and persists server-wide Jarvis settings.
+    JarvisSettingsSet {
+        jarvis: crate::store::JarvisSettings,
+    },
 }
 
 struct View {
@@ -1787,7 +1811,14 @@ async fn handle(
             }
         }
         In::VoiceSet { voice } => match app.store.set_voice(&voice) {
-            Ok(()) => app.refresh.notify_one(),
+            Ok(()) => {
+                if let Some(v) = &tasks.voice {
+                    let _ = v
+                        .ctrl_tx
+                        .try_send(crate::voice::VoiceCtrl::UpdateVoice(voice));
+                }
+                app.refresh.notify_one();
+            }
             Err(e) => reply(failed(e)).await,
         },
         In::VoiceTest { voice } => {
@@ -1898,6 +1929,63 @@ async fn handle(
         }
         In::VoiceReadStop => {
             tasks.stop_voice_read();
+        }
+        In::JarvisStart { pane, sid } => {
+            if let Some(aborted_id) = tasks.stop_voice_read() {
+                reply(json!({"t": "voice.read_end", "id": aborted_id})).await;
+            }
+            tasks.stop_voice(view);
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.error", "pane": "", "sid": sid, "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            let guard = tasks.guard();
+            let active = crate::voice::start_jarvis_session(
+                app.clone(),
+                vc,
+                pane,
+                sid,
+                out.clone(),
+                Arc::new(move || guard.is_open()),
+            );
+            tasks.voice = Some(active);
+        }
+        In::JarvisAttach { pane } => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Attach(pane));
+            }
+        }
+        In::JarvisStop => {
+            tasks.stop_voice(view);
+        }
+        In::JarvisWake => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Wake);
+            }
+        }
+        In::JarvisStandby => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Standby);
+            }
+        }
+        In::JarvisInterrupt => {
+            if let Some(v) = &tasks.voice {
+                let _ = v.ctrl_tx.try_send(crate::voice::VoiceCtrl::Interrupt);
+            }
+        }
+        In::JarvisSettingsSet { jarvis } => {
+            let valid_agents: Vec<&str> = app.plugins.iter().map(|p| p.id()).collect();
+            match app.store.set_jarvis(&jarvis, &valid_agents) {
+                Ok(saved) => {
+                    if let Some(v) = &tasks.voice {
+                        let _ = v
+                            .ctrl_tx
+                            .try_send(crate::voice::VoiceCtrl::UpdateConfig(saved));
+                    }
+                    app.refresh.notify_one();
+                }
+                Err(e) => reply(failed(e)).await,
+            }
         }
         In::Ping => {
             let _ = out.send(json!({"t": "pong"}).to_string()).await;

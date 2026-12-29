@@ -1,6 +1,7 @@
 // The settings page (theme, text size, what chats show, suggestions, saved prompts,
 // notifications, passkey lock, and about mobimux) and the servers sheet shown when the app's name is tapped.
 
+import { jarvisSettingsSearchText, jarvisSettingsSummary, openJarvisSettings } from "./jarvissettings";
 import { conn } from "./conn";
 import { shortKey } from "./devices";
 import { clearable, copyField, h, onLongPress, switchRow, toast } from "./dom";
@@ -19,7 +20,7 @@ import { currentTree } from "./tree";
 import { lockIcon, searchIcon, unlockIcon } from "./icons";
 import { filterSettings, indexSettingsPopup, searchGroup, searchItem, searchPopup, type SettingsSearchEntry } from "./settingssearch";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
-import { playPcm16Preview, stopPcm16Preview, unlockPreviewAudio } from "./voiceaudio";
+import { isAndroidDevice, playPcm16Preview, setVoiceAudioRoute, stopPcm16Preview, unlockPreviewAudio, voiceAudioRoute } from "./voiceaudio";
 import { activeServiceVoice, formatVoiceName, voiceRowSummary, voiceStatus } from "./voicestatus";
 import { settingsRow, type SettingsRowStatus } from "./settingsrow";
 import { onZoomLock, setZoomLocked, zoomControl, zoomLocked } from "./zoomlock";
@@ -717,17 +718,19 @@ export function settingsView(root: HTMLElement): () => void {
   function showVoiceSettings() {
     probeVoiceHealth();
     let chosenVoice = activeServiceVoice(currentTree()?.voice, currentTree()?.settings.voice);
+    let pendingVoice: string | null = null;
     let renderedVoicesKey = "";
 
     const statusDot = h("span", { class: "dot", "aria-hidden": "true" });
     const statusText = h("span", { class: "voice-status-text" });
     const statusBox = h("div", { class: "voice-status", role: "status", hidden: true }, statusDot, statusText);
     const fallbackNote = h("p", { class: "hint", hidden: true });
-    const voiceHint = h("p", { class: "hint", hidden: true }, "Shared voice for hands-free and Read aloud across every session.");
+    const voiceHint = h("p", { class: "hint", hidden: true }, "Shared voice for hands-free, Jarvis mode, and Read aloud across every session.");
     const voiceSelect = h("select", { "aria-label": "Voice" }) as HTMLSelectElement;
     const voiceLabel = h("label", { hidden: true }, "Voice", voiceSelect);
     voiceSelect.addEventListener("change", () => {
       chosenVoice = voiceSelect.value;
+      pendingVoice = chosenVoice;
       conn.send({ t: "voice_set", voice: chosenVoice });
       renderVoice();
     });
@@ -777,6 +780,7 @@ export function settingsView(root: HTMLElement): () => void {
       if (ready && info) {
         const nextKey = info.voices.join("\0");
         const active = activeServiceVoice(info, tree?.settings.voice);
+        if (pendingVoice && active === pendingVoice) pendingVoice = null;
         if (nextKey !== renderedVoicesKey) {
           renderedVoicesKey = nextKey;
           chosenVoice = info.voices.includes(chosenVoice) ? chosenVoice : active;
@@ -784,7 +788,7 @@ export function settingsView(root: HTMLElement): () => void {
             ...info.voices.map((v) => h("option", { value: v, selected: v === chosenVoice }, formatVoiceName(v))),
           );
           voiceSelect.value = chosenVoice;
-        } else if (active && document.activeElement !== voiceSelect) {
+        } else if (active && !pendingVoice && document.activeElement !== voiceSelect) {
           chosenVoice = active;
           voiceSelect.value = chosenVoice;
         }
@@ -841,12 +845,37 @@ export function settingsView(root: HTMLElement): () => void {
     document.addEventListener("visibilitychange", onHide);
     const offLockPreview = conn.onLocked(() => stopPcm16Preview());
 
+    let androidRouteField: HTMLElement | null = null;
+    if (isAndroidDevice()) {
+      const routeSel = h(
+        "select",
+        { "aria-label": "Android audio route" },
+        h("option", { value: "earpiece", selected: voiceAudioRoute() === "earpiece" }, "Echo-cancelled (full-duplex)"),
+        h("option", { value: "speaker", selected: voiceAudioRoute() === "speaker" }, "Loud speaker (half-duplex)"),
+      ) as HTMLSelectElement;
+      routeSel.addEventListener("change", () => {
+        setVoiceAudioRoute(routeSel.value === "speaker" ? "speaker" : "earpiece");
+      });
+      androidRouteField = h(
+        "label",
+        null,
+        "Audio route (this Android device)",
+        routeSel,
+        h(
+          "span",
+          { class: "hint" },
+          "Echo-cancelled enables voice Stop barge-in (Android uses call volume); Loud speaker keeps phone loudspeaker & media volume.",
+        ),
+      );
+    }
+
     const close = openSheet(
       h("h2", null, "Voice"),
       statusBox,
       fallbackNote,
       voiceHint,
       voiceLabel,
+      androidRouteField,
       speedHint,
       h("label", null, "Speed ", speedValue, speed),
       h("div", { class: "sheet-actions" }, testBtn, h("button", { class: "primary", onclick: () => close() }, "Done")),
@@ -863,8 +892,11 @@ export function settingsView(root: HTMLElement): () => void {
   }
 
   function renderVoice() {
-    voicePopup.row.el.disabled = !currentTree()?.voice && !canSpeak();
+    const hasVoice = Boolean(currentTree()?.voice);
+    voicePopup.row.el.disabled = !hasVoice && !canSpeak();
     voicePopup.update();
+    jarvisPopup.row.el.hidden = !hasVoice;
+    jarvisPopup.update();
   }
 
   const viewPopup = mountPopup(chatGroup, "What chats show", viewCard, () => {
@@ -899,6 +931,17 @@ export function settingsView(root: HTMLElement): () => void {
       const st = voiceStatus(currentTree()?.voice);
       return st ? (st.healthy ? "ok" : "bad") : null;
     },
+  );
+  const jarvisPopup = mountPopup(
+    chatGroup,
+    "Jarvis",
+    null,
+    () => jarvisSettingsSummary(currentTree()),
+    () => openJarvisSettings(),
+    () =>
+      currentTree()?.voice
+        ? [{ label: "Jarvis", text: jarvisSettingsSearchText(currentTree()) }]
+        : [],
   );
   const promptsPopup = mountPopup(chatGroup, "Saved prompts", promptsCard, () => {
     const tree = currentTree();

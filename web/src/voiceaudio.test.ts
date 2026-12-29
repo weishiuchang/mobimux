@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  applyAudioOutput,
   audioConstraintsForRoute,
   base64ToInt16,
   bytesToBase64,
   canSchedulePlayback,
   downsampleTo16kPcm16,
   isAndroidDevice,
+  listAudioOutputs,
+  setVoiceAudioRoute,
+  setVoiceOutputDeviceId,
   shouldGateMicForPlayback,
+  voiceAudioRoute,
+  voiceOutputDeviceId,
   VoiceReadPlayer,
 } from "./voiceaudio.ts";
 
@@ -134,5 +140,70 @@ describe("voiceaudio PCM helpers", () => {
     for (let i = 2; i < 8; i++) started[i].ended();
     assert.equal(finished, 1);
     assert.equal(closed, true);
+  });
+
+  it("enumerates audio outputs with System default first and falls back when a saved sink disappears", async () => {
+    const store = new Map<string, string>();
+    const origStorage = globalThis.localStorage;
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        mediaDevices: {
+          enumerateDevices: async () => [
+            { kind: "audioinput", deviceId: "mic-1", label: "Built-in Mic" },
+            { kind: "audiooutput", deviceId: "default", label: "Default - MacBook Pro Speakers" },
+            { kind: "audiooutput", deviceId: "spk-1", label: "MacBook Pro Speakers" },
+            { kind: "audiooutput", deviceId: "spk-2", label: "Kitchen HomePod" },
+            { kind: "audiooutput", deviceId: "spk-2", label: "Kitchen HomePod" },
+            { kind: "audiooutput", deviceId: "spk-3", label: "" },
+          ],
+        },
+      },
+    });
+
+    try {
+      assert.equal(voiceAudioRoute(), "earpiece");
+      assert.equal(setVoiceAudioRoute("speaker"), "speaker");
+      assert.equal(voiceAudioRoute(), "speaker");
+      assert.equal(setVoiceAudioRoute("earpiece"), "earpiece");
+
+      assert.equal(voiceOutputDeviceId(), "");
+      assert.equal(setVoiceOutputDeviceId(" spk-2 "), "spk-2");
+      assert.equal(voiceOutputDeviceId(), "spk-2");
+      assert.equal(setVoiceOutputDeviceId(""), "");
+
+      const outputs = await listAudioOutputs();
+      assert.deepEqual(outputs, [
+        { id: "", label: "System default", subtitle: "MacBook Pro Speakers" },
+        { id: "spk-1", label: "MacBook Pro Speakers" },
+        { id: "spk-2", label: "Kitchen HomePod" },
+        { id: "spk-3", label: "Speaker 1" },
+      ]);
+
+      const calls: string[] = [];
+      const ctx = {
+        state: "running",
+        setSinkId: async (id: string) => {
+          calls.push(id);
+          if (id === "missing-bt") throw new Error("NotFoundError");
+        },
+      } as unknown as AudioContext;
+      assert.equal(await applyAudioOutput(ctx, "spk-2"), true);
+      assert.equal(await applyAudioOutput(ctx, "missing-bt"), false);
+      assert.deepEqual(calls, ["spk-2", "missing-bt", ""]);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origStorage });
+      if (origNavigator) Object.defineProperty(globalThis, "navigator", origNavigator);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
   });
 });

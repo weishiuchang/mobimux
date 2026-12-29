@@ -25,14 +25,14 @@ describe("math markdown parsing and Temml rendering", async () => {
 
   it("renders block $$...$$ and \\[...\\] as .math-block display MathML", () => {
     const multi = md.render("Before\n$$\n\\sum_{i=1}^{n} x_i\n$$\nAfter");
-    assert.match(multi, /<p>Before<\/p>\n<div class="math-block"><math display="block"/);
+    assert.match(multi, /<p>Before<\/p>\n<div class="math-block" data-math-tex="\\sum_\{i=1\}\^\{n\} x_i"><math display="block"/);
     assert.match(multi, /<p>After<\/p>/);
 
     const single = md.render("$$E = mc^2$$");
-    assert.match(single, /^<div class="math-block"><math display="block"/);
+    assert.match(single, /^<div class="math-block" data-math-tex="E = mc\^2"><math display="block"/);
 
     const bracket = md.render("\\[\n\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}\n\\]");
-    assert.match(bracket, /<div class="math-block"><math display="block".*<mtable>/);
+    assert.match(bracket, /<div class="math-block" data-math-tex="[^"]+"><math display="block".*<mtable>/);
   });
 
   it("renders inline $$...$$ and \\[...\\] inside a paragraph", () => {
@@ -47,7 +47,7 @@ describe("math markdown parsing and Temml rendering", async () => {
     assert.match(table, /<td><math>.*≈.*137.*<\/math><\/td>/);
 
     const quote = md.render("> $$\n> \\alpha + \\beta\n> $$");
-    assert.match(quote, /<blockquote>\n<div class="math-block"><math display="block"/);
+    assert.match(quote, /<blockquote>\n<div class="math-block" data-math-tex="\\alpha \+ \\beta"><math display="block"/);
 
     const list = md.render("- item with $\\pi$\n- item with \\(\\theta\\)");
     assert.match(list, /<math><mi>π<\/mi><\/math>/);

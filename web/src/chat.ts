@@ -41,7 +41,7 @@ import { handsFree, handsFreeSupported } from "./handsfree";
 import { takeShared } from "./share";
 import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { automationBanner, refreshAutomation } from "./idle";
-import { captureFocal, type FocalAnchor, keepFocal, zoomBox } from "./zoom";
+import { captureFocal, disposeZoomBoxes, type FocalAnchor, keepFocal, zoomBox } from "./zoom";
 import { zoomControl, zoomLocked } from "./zoomlock";
 
 /** How long the stop button rests after a tap at most: mobimux waits 8 seconds for the agent to
@@ -211,7 +211,10 @@ class ToolCard {
   }
 
   private build(rebuild: boolean) {
-    if (rebuild) this.body.replaceChildren();
+    if (rebuild) {
+      disposeZoomBoxes(this.body);
+      this.body.replaceChildren();
+    }
     this.built = true;
     const { ev } = this;
     // The files the call names (its path, or paths in its input), as links.
@@ -1765,6 +1768,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     pendingRestore = null;
     resetGen++;
     activity.onReset(events);
+    disposeZoomBoxes(list);
     list.replaceChildren();
     cards.clear();
     orphanResults.clear();
@@ -1970,6 +1974,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const stick = atBottom();
     if (stick) hasNew = false;
     else if (blocks.length) hasNew = true;
+    disposeZoomBoxes(screenBox);
     screenBox.replaceChildren(
       h("div", { class: "screen-note" }, "Showing the agent's screen: its conversation file could not be identified."),
     );
@@ -2015,7 +2020,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     list.hidden = on;
     earlier.hidden = on || first === 0;
     showEmpty();
-    if (!on) screenBox.replaceChildren();
+    if (!on) {
+      disposeZoomBoxes(screenBox);
+      screenBox.replaceChildren();
+    }
   }
 
   function updateMeta(m: ChatMeta) {
@@ -2259,6 +2267,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     panelBox.hidden = false;
     const body = h("div", { class: "panel-body" });
     body.append(zoomBox(h("pre", { class: "panel-text" }, text), () => body));
+    disposeZoomBoxes(panelBox);
     panelBox.replaceChildren(
       h(
         "div",
@@ -3410,6 +3419,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     cancelDictation();
     completion?.stop();
     hands.close();
+    disposeZoomBoxes(root);
     page.remove();
     stopGlide();
     if (reading || activeReadId) stopReading();

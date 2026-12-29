@@ -1,7 +1,28 @@
 class MobimuxPcmCapture extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    // Batch ~32 ms of mic audio (1536 frames at 48 kHz) on the audio thread so Standby doesn't
+    // post ~375 tiny messages/sec onto the main thread.
+    this.buf = new Float32Array(1536);
+    this.len = 0;
+  }
+
   process(inputs) {
     const ch = inputs[0]?.[0];
-    if (ch && ch.length) this.port.postMessage(new Float32Array(ch));
+    if (!ch || !ch.length) return true;
+    let off = 0;
+    while (off < ch.length) {
+      const take = Math.min(ch.length - off, this.buf.length - this.len);
+      this.buf.set(ch.subarray(off, off + take), this.len);
+      this.len += take;
+      off += take;
+      if (this.len >= this.buf.length) {
+        const out = this.buf;
+        this.buf = new Float32Array(1536);
+        this.len = 0;
+        this.port.postMessage(out, [out.buffer]);
+      }
+    }
     return true;
   }
 }

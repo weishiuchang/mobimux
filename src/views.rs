@@ -39,7 +39,7 @@ pub enum ChatReq {
 }
 
 /// Follows a transcript file from where it last read.
-struct Follower {
+pub(crate) struct Follower {
     path: PathBuf,
     offset: u64,
     partial: Vec<u8>,
@@ -47,7 +47,28 @@ struct Follower {
 }
 
 impl Follower {
-    fn poll(&mut self) {
+    pub(crate) fn new(path: PathBuf, parser: Box<dyn Transcript>) -> Self {
+        Follower {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+            parser,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn events(&self) -> &[Ev] {
+        self.parser.events()
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.parser.epoch()
+    }
+
+    pub(crate) fn poll(&mut self) {
         let Ok(mut file) = File::open(&self.path) else {
             return;
         };

@@ -16,7 +16,7 @@ import { renderMarkdown } from "./markdown";
 import { pathCompletion } from "./pathcomplete";
 import { menuSheet, openSheet } from "./sheet";
 import type { FileInfo, ServerMsg } from "./types";
-import { showFullscreen } from "./zoom";
+import { disposeZoomBoxes, showFullscreen } from "./zoom";
 import { highlightText, setSyntaxEnabled, syntaxEnabled, syntaxLanguage } from "./syntax";
 
 /** The most paths one `look` asks about (the server checks no more). */
@@ -275,6 +275,7 @@ async function viewText(pane: string, path: string, info: FileInfo) {
     const body = markdown
       ? renderMarkdown(text, () => null)
       : (on ? highlightText(text, path) : null) ?? h("pre", { class: "viewer-text" }, text);
+    disposeZoomBoxes(page);
     page.replaceChildren(body);
     const next = viewerBar(pane, path, info, note, language ? { on, toggle } : undefined);
     if (bar) {
@@ -289,7 +290,7 @@ async function viewText(pane: string, path: string, info: FileInfo) {
     draw();
   };
   draw();
-  showFullscreen(page, { zoom: false, bar: bar! });
+  showFullscreen(page, { zoom: false, bar: bar!, onClose: () => disposeZoomBoxes(page) });
 }
 
 const mb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB` : `${Math.ceil(n / 1024)} KB`);

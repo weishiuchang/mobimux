@@ -26,7 +26,7 @@ import numpy as np
 import onnxruntime as ort
 
 from .config import DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT, CudaConfig
-from .engines import SttStream, VadStream
+from .engines import SttStream, VadStream, strip_think_stream
 
 log = logging.getLogger(__name__)
 
@@ -204,55 +204,29 @@ def _resolve_model_path(models_root: Path, subdir: str, name: str) -> Path:
 def _reply_text(lines: Iterator[str], cancel: threading.Event) -> Iterator[str]:
     """Yields the text of a streamed llama.cpp chat completion from its server-sent event lines,
     leaving out any `<think>` section, until the stream ends or `cancel` is set."""
-    in_think = False
-    buf = ""
-    for line in lines:
-        if cancel.is_set():
-            return
-        if not line or not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if data == "[DONE]":
-            break
-        try:
-            chunk = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        choices = chunk.get("choices") or []
-        if not choices:
-            continue
-        delta = choices[0].get("delta") or {}
-        piece = str(delta.get("content") or "")
-        if not piece:
-            continue
-        # Defensively strip any <think>...</think> tags if another model is configured.
-        buf += piece
-        while buf:
-            if in_think:
-                end = buf.find("</think>")
-                if end < 0:
-                    buf = buf[-8:] if len(buf) > 8 else buf
-                    break
-                buf = buf[end + 8 :]
-                in_think = False
-            else:
-                start = buf.find("<think>")
-                if start >= 0:
-                    if start > 0:
-                        yield buf[:start]
-                    buf = buf[start + 7 :]
-                    in_think = True
-                elif "<" in buf and len(buf) - buf.rfind("<") < 7:
-                    cut = buf.rfind("<")
-                    if cut > 0:
-                        yield buf[:cut]
-                        buf = buf[cut:]
-                    break
-                else:
-                    yield buf
-                    buf = ""
-    if not cancel.is_set() and not in_think and buf:
-        yield buf
+
+    def _deltas() -> Iterator[str]:
+        for line in lines:
+            if cancel.is_set():
+                return
+            if not line or not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = chunk.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            piece = str(delta.get("content") or "")
+            if piece:
+                yield piece
+
+    yield from strip_think_stream(_deltas(), cancel)
 
 
 def _llm_client(cfg: CudaConfig) -> httpx.Client:
@@ -695,6 +669,7 @@ class CudaVoiceEngines:
             "temperature": 0.35,
             "top_p": 0.9,
             "repeat_penalty": 1.05,
+            "chat_template_kwargs": {"enable_thinking": False},
             "stream": True,
         }
         sockets: list[socket.socket] = []

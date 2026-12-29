@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator, TypeVar
 import numpy as np
 
 from .config import DEFAULT_SAMPLE_RATE_IN, DEFAULT_SAMPLE_RATE_OUT, MlxConfig
-from .engines import SttStream, VadStream
+from .engines import SttStream, VadStream, strip_think_stream
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -282,11 +282,19 @@ class MlxVoiceEngines:
         max_tokens: int = 180,
     ) -> Iterator[str]:
         def _make_gen() -> Iterator[Any]:
-            prompt = self._tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            try:
+                prompt = self._tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            except TypeError:
+                prompt = self._tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
             return iter(
                 self._stream_generate(
                     self._llm,
@@ -297,12 +305,16 @@ class MlxVoiceEngines:
             )
 
         gen = self._run(_make_gen)
-        while not cancel.is_set():
-            ok, piece = self._run(lambda: self._step_llm(gen))
-            if not ok or cancel.is_set():
-                break
-            if piece:
-                yield piece
+
+        def _raw() -> Iterator[str]:
+            while not cancel.is_set():
+                ok, piece = self._run(lambda: self._step_llm(gen))
+                if not ok or cancel.is_set():
+                    break
+                if piece:
+                    yield piece
+
+        yield from strip_think_stream(_raw(), cancel)
 
     def _make_tts_gen(self, text: str, speaker: str) -> Iterator[Any]:
         if hasattr(self._tts, "generate_custom_voice"):

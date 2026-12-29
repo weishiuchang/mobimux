@@ -72,34 +72,72 @@ describe("ActivityState", () => {
     assert.equal(t.current(), "block 2 streaming...\nfull paragraph");
   });
 
-  it("shows the newest of thinking, messages and tool calls", () => {
+  it("prefers thinking blocks over tool calls in the same step and falls back when a step has empty thinking", () => {
     const t = new ActivityState(false);
     t.onMeta("working", null);
-    // Reasoning the agent keeps to itself has no text.
-    t.onReset([user("ask"), thinking(""), tool("cargo test")]);
+
+    // Step 1: thinking + parallel tool calls keeps showing the thinking block.
+    t.onReset([user("ask"), thinking("Inspecting zoom.ts"), tool("read zoom.ts"), tool("read style.css")]);
+    assert.equal(t.current(), "Inspecting zoom.ts");
+
+    // Tool result keeps showing step 1's thinking while waiting for step 2.
+    t.onAppend([result()]);
+    assert.equal(t.current(), "Inspecting zoom.ts");
+
+    // Step 2: thinking + interim message + tool call still prefers the thinking block.
+    t.onAppend([thinking("Applying the fix"), says("Updating zoom.ts now."), tool("edit zoom.ts")]);
+    assert.equal(t.current(), "Applying the fix");
+
+    // Step 3: after result, an empty thinking block (or omitted thinking) falls back to the tool call.
+    t.onAppend([result(), thinking(""), tool("cargo test")]);
     assert.equal(t.current(), "Bash cargo test");
-    t.onAppend([result(), thinking("")]);
-    assert.equal(t.current(), "Bash cargo test");
-    t.onAppend([says("## Reading the **docs** on `foo`\nnow:\n\nMore below.")]);
+
+    // Step 4: after result, another step without thinking shows its tool call or interim message.
+    t.onAppend([result(), says("## Reading the **docs** on `foo`\nnow:\n\nMore below.")]);
     assert.equal(t.current(), "Reading the docs on foo now:");
-    t.onAppend([thinking("Two causes left")]);
+    t.onAppend([tool("rg foo")]);
+    assert.equal(t.current(), "Bash rg foo");
+
+    // Step 5: a new thinking block takes over again.
+    t.onAppend([result(), thinking("Two causes left"), tool("read bar.ts")]);
     assert.equal(t.current(), "Two causes left");
-    t.onAppend([says("x".repeat(400))]);
+
+    // Long interim message without thinking is truncated cleanly.
+    t.onAppend([result(), says("x".repeat(400))]);
     assert.equal(t.current(), `${"x".repeat(300)}…`);
   });
 
-  it("keeps a newer tool call when the server's excerpt of earlier thinking comes late", () => {
+  it("keeps a fallback step's tool call when the server's excerpt of earlier thinking comes late", () => {
     const t = new ActivityState(false);
     t.onMeta("working", null);
     t.onReset([user("ask")]);
+    // Step 1 has thinking + tool: thinking wins over the same step's tool call.
     t.onAppend([thinking("Checking the limit\nin detail"), tool("grep limit")]);
     t.onMeta("working", "Checking the limit");
-    assert.equal(t.current(), "Bash grep limit");
-    // The excerpt first, then its event with what followed.
+    assert.equal(t.current(), "Checking the limit\nin detail");
+
+    // Step 2 has no thinking block (empty thinking) and runs a tool: tool call shows, and stale
+    // step-1 meta.thinking does not clobber it.
+    t.onAppend([result(), tool("grep fallback")]);
+    t.onMeta("working", "Checking the limit");
+    assert.equal(t.current(), "Bash grep fallback");
+
+    // Step 3 streams new thinking after result, and a same-step tool call arrives before the
+    // finalized thinking event: live thinking stays shown until a later step without thinking.
+    t.onAppend([result()]);
     t.onMeta("working", "Next, the labels");
     assert.equal(t.current(), "Next, the labels");
-    t.onAppend([thinking("Next, the labels"), tool("grep label")]);
-    assert.equal(t.current(), "Bash grep label");
+    t.onAppend([tool("grep label")]);
+    assert.equal(t.current(), "Next, the labels");
+    t.onAppend([result(), tool("after live step")]);
+    assert.equal(t.current(), "Bash after live step");
+
+    // Step 4 streams thinking and then finalizes with thinking + tool: full thinking stays shown.
+    t.onAppend([result()]);
+    t.onMeta("working", "Step 4 thought");
+    assert.equal(t.current(), "Step 4 thought");
+    t.onAppend([thinking("Step 4 thought\nwith details"), tool("read labels.ts")]);
+    assert.equal(t.current(), "Step 4 thought\nwith details");
   });
 
   it("keeps what a new turn did before the server said it is working", () => {
@@ -116,13 +154,29 @@ describe("ActivityState", () => {
     assert.equal(t.current(), null);
   });
 
-  it("reads a long turn's start as it is loaded, without crossing into the turn before", () => {
+  it("reads a long turn's start as it is loaded, upgrading same-step tool calls without pulling earlier steps' thinking", () => {
     const t = new ActivityState(false);
     t.onMeta("working", "long turn thought");
     t.onReset([result(), result()]);
     assert.equal(t.current(), "long turn thought");
-    t.onPrepend([user("start"), thinking("long turn thought\nsecond line"), result()]);
+    t.onPrepend([user("start"), thinking("long turn thought\nsecond line"), tool("grep"), result()]);
     assert.equal(t.current(), "long turn thought\nsecond line");
+
+    // Chunk boundary split between a step's thinking and its tool call upgrades to the thinking.
+    const split = new ActivityState(false);
+    split.onMeta("working", null);
+    split.onReset([tool("same-step tool")]);
+    assert.equal(split.current(), "Bash same-step tool");
+    split.onPrepend([user("start"), thinking("same-step thought")]);
+    assert.equal(split.current(), "same-step thought");
+
+    // A step after a result with no thinking keeps its tool call even when an earlier step had thinking.
+    const fallback = new ActivityState(false);
+    fallback.onMeta("working", null);
+    fallback.onReset([result(), tool("step2 tool")]);
+    assert.equal(fallback.current(), "Bash step2 tool");
+    fallback.onPrepend([user("start"), thinking("step1 thought"), tool("step1 tool")]);
+    assert.equal(fallback.current(), "Bash step2 tool");
 
     const u = new ActivityState(false);
     u.onMeta("working", null);

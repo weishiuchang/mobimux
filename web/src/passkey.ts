@@ -6,6 +6,7 @@
 import { conn } from "./conn";
 import { clearable, h, toast } from "./dom";
 import { lockIcon } from "./icons";
+import { syncModalIsolation } from "./zoom";
 import { pin, pinFromLink } from "./keys";
 import type { ServerMsg } from "./types";
 
@@ -252,6 +253,7 @@ function showLock(ask: boolean) {
     setup,
   );
   document.body.append(screen);
+  syncModalIsolation();
   const known = localStorage.getItem(HAS_PASSKEY) === "1";
   // A device that has never got in this way has no passkey yet: offer the setup instead.
   if (!known || linkedCode) setup.open = true;
@@ -276,6 +278,7 @@ function hideLock() {
   screen = null;
   fillLock = null;
   refreshKeyNote = null;
+  syncModalIsolation();
 }
 
 /** Shows the lock screen's note about mobimux's key afresh, while it is shown. */

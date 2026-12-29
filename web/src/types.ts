@@ -371,6 +371,21 @@ export interface OutsideAgent {
 
 export type Theme = "system" | "dark" | "light" | "contrast" | "lcars" | "8bit";
 
+export interface JarvisStartProfile {
+  agent: string;
+  model: string;
+  dir: string;
+  labels: string[];
+}
+
+export interface JarvisSettings {
+  wake_phrases: string[];
+  sleep_phrases: string[];
+  checkin_secs: number;
+  chatter_cap_secs: number;
+  start: JarvisStartProfile | null;
+}
+
 export interface Settings {
   /** The user's own prompts first, then the default prompts that are switched on. */
   prompts: string[];
@@ -388,6 +403,8 @@ export interface Settings {
   idle_defaults: IdleDefaults;
   /** Global preferred speaker voice for the optional local voice concierge. */
   voice: string;
+  /** Server-wide settings for always-listening Jarvis mode. */
+  jarvis?: JarvisSettings;
 }
 
 /** A stored conversation discovered on disk by an agent plugin. */
@@ -800,7 +817,30 @@ export type ServerMsg =
   | { t: "voice.test_error"; text: string }
   | { t: "voice.read_audio"; id: number; sample_rate: number; pcm16: string }
   | { t: "voice.read_end"; id: number }
-  | { t: "voice.read_error"; id: number; text: string };
+  | { t: "voice.read_error"; id: number; text: string }
+  /** Always-listening Jarvis mode stream messages. */
+  | {
+      t: "jarvis.state";
+      sid?: number;
+      mode: "standby" | "engaged";
+      phase: string;
+      pane: string | null;
+      session_name: string | null;
+      heard?: string | null;
+      spoken?: string | null;
+      awaiting_sleep?: boolean;
+    }
+  | { t: "jarvis.wake"; sid?: number; phrase: string }
+  | { t: "jarvis.sleep"; sid?: number; reason: "phrase" | "timeout" | "manual" | "chatter_cap" | string }
+  | {
+      t: "jarvis.attached";
+      sid?: number;
+      pane: string | null;
+      session_name: string | null;
+      reply?: string | null;
+      dialog?: Dialog | null;
+    }
+  | { t: "jarvis.reply"; sid?: number; pane: string | null; source: "local" | "agent"; text: string };
 
 /** A file on the server: its kind, read from its content, and its size in bytes. */
 export interface FileInfo {

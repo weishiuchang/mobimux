@@ -407,7 +407,7 @@ export function createMathPlugin(getEngine: () => TemmlLike | null): (md: Markdo
       if (engine) {
         const html = renderTex(engine, tex, display);
         if (!html) return kind === "block" ? `<p>${esc(raw)}</p>\n` : esc(raw);
-        if (kind === "block") return `<div class="math-block">${html}</div>\n`;
+        if (kind === "block") return `<div class="math-block" data-math-tex="${esc(tex)}">${html}</div>\n`;
         if (kind === "inline-display") return `<span class="math-display">${html}</span>`;
         return html;
       }
@@ -451,7 +451,7 @@ function applyHydration(root: HTMLElement, engine: TemmlLike, entry: PendingEntr
       const clean = entry.sanitize(html);
       if (el.classList.contains("math-block") || el.classList.contains("math-display")) {
         el.classList.remove("math-pending");
-        delete el.dataset.mathTex;
+        if (!el.classList.contains("math-block")) delete el.dataset.mathTex;
         delete el.dataset.mathDisplay;
         el.innerHTML = clean;
       } else {

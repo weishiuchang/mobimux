@@ -158,7 +158,8 @@
 :root[data-theme="8bit"] .swipe-act.free { background-color: var(--sky) !important; }
 :root[data-theme="8bit"] .swipe-act.end { background-color: #ff8fa6 !important; }
 /* A label that is on (picked in the start sheet, chosen in the chips) is pressed in and blue. */
-:root[data-theme="8bit"] .label-chip.on {
+:root[data-theme="8bit"] .label-chip.on,
+:root[data-theme="8bit"] .fullscreen-btn.on {
   background-color: var(--accent) !important; color: var(--on-accent) !important;
   transform: translate(3px, 3px); box-shadow: inset 3px 3px 0 rgb(0 0 0 / .25) !important;
 }
@@ -438,4 +439,11 @@
   :root[data-theme="8bit"][data-holiday="christmas"] .snow-front::before,
   :root[data-theme="8bit"][data-holiday="christmas"] .snow-front::after,
   :root[data-theme="8bit"][data-holiday="halloween"] .halloween-moon .cloud-front { animation: none; }
+}
+
+:root[data-theme="8bit"] .jv-reading-card,
+:root[data-theme="8bit"] .jv-local-card,
+:root[data-theme="8bit"] .jv-ctrl,
+:root[data-theme="8bit"] .jv-session-pill {
+  border-radius: 4px;
 }

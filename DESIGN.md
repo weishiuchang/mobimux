@@ -1620,12 +1620,15 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   toggles `typingOpen` and swaps the dots for the current turn's activity in the same bubble;
   another tap restores the dots. A registered `--typing-border-angle` custom property drives two
   opposing conic-gradient highlights around the bubble in both states; the animation is 8 s linear,
-  and `prefers-reduced-motion` stops it. `ActivityState` keeps the newest `thinking` (with text),
-  `assistant` or `tool` event from `reset`/`append` (and `prepend`, up to the turn's start),
-  clearing on `user`, `answer`, and `idle → working` (unless the new prompt came first), so a new
-  turn never shows an earlier one's. `chat.meta`'s `agent.thinking` shows at once when it is ahead
-  of its event (a streaming aside); an excerpt of thinking already received is ignored, so it
-  never covers a newer tool call. Subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
+  and `prefers-reduced-motion` stops it. `ActivityState` prefers each step's non-empty `thinking`
+  event over following `tool` and `assistant` events in that same step; once a `result` ends a step
+  (or an explicit empty `thinking` block arrives) and the next step emits a `tool` or `assistant`
+  event with no thinking text, that fallback shows instead (and `prepend` across a chunk boundary
+  upgrades same-step fallback tool calls without pulling earlier steps' thinking). It clears on
+  `user`, `answer`, and `idle → working` (unless the new prompt came first), so a new turn never
+  shows an earlier one's. `chat.meta`'s `agent.thinking` shows at once when it is ahead of its event
+  (a streaming aside); an excerpt of thinking already received is ignored, so it never covers a
+  newer fallback step's tool call. Subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
   whenever `!conn.online` (driven by `conn.onStatus`), stopping the border animation, hiding the
   stop button, showing a red dot with "Not connected · Connection status ›", and routing taps to
   `#/status` (where `main.ts` passes the previous hash to `statusView` so Back returns to the
@@ -1951,10 +1954,11 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   streaming PCM16 chunks (gain-boosted and C1 soft-limited by the daemon's engines) gaplessly within a
   bounded playback-ahead window with instant `voice.interrupt_audio` cutoff, and fall back
   automatically to browser speech if the daemon is offline or disconnects.   On Android Chrome, the hands-free panel adds a per-device **Speaker** / **Earpiece** toggle
-  (`mobimux.voice.route`, defaulting to `"speaker"`): `"speaker"` opens `getUserMedia` without
-  voice-communication effects so Android stays in normal media mode (loudspeaker) and gates
-  outbound mic frames through playback plus a brief acoustic tail, while `"earpiece"` enables
-  hardware AEC (`MODE_IN_COMMUNICATION`) for private receiver playback and full-duplex barge-in.
+  (`mobimux.voice.route`, defaulting to `"earpiece"`, full-duplex AEC): `"earpiece"` enables
+  hardware AEC (`MODE_IN_COMMUNICATION`, using Android call volume) for full-duplex barge-in, while
+  `"speaker"` opens `getUserMedia` without voice-communication effects so Android stays in normal
+  media mode (loudspeaker and media volume) and gates outbound mic frames through playback plus a
+  brief acoustic tail.
   Switching routes closes the previous mic track and `AudioContext` before reopening the transport
   so Android releases the audio mode cleanly without dropping the daemon WebSocket session; desktop
   browsers omit the toggle and keep hardware AEC. While active/listening, the hands-free microphone
@@ -1970,7 +1974,13 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
   Runtime and sherpa-onnx's streaming NeMo FastConformer 80 ms transducer on the CPU,
   Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
-  on ONNX Runtime CUDA, each container with its own CUDA kernel cache. llama.cpp has a 2,048-token
+  on ONNX Runtime CUDA,   each container with its own CUDA kernel cache. Per-host model overrides work on both platforms
+  without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,LLM,TTS}_MODEL`,
+  and `install-linux.sh` reads `MOBIMUX_VOICE_LLM_MODEL` (local GGUF or paired with
+  `MOBIMUX_VOICE_LLM_URL` + `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, and
+  `MOBIMUX_VOICE_{VAD,STT,TTS}_MODEL`. Both `mlx_engines.py` and `cuda_engines.py` disable thinking
+  mode (`enable_thinking=False`) and wrap streamed output in shared `strip_think_stream`
+  (`engines.py`) so thinking and non-thinking models work interchangeably on either host. llama.cpp has a 2,048-token
   context and reuses cached prompt chunks of 256 tokens or more (`--cache-reuse`), so dropping the
   oldest turn does not make it re-read the rest of the conversation (measured: 79 new tokens and
   0.6 s instead of 692 and 4.5 s). It runs flash attention with a `q8_0` KV cache: without flash
@@ -2014,6 +2024,56 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
   polls write nothing to disk.
   A wake lock is held only while active and every timer/listener is removed when the chat closes.
+- **Always-listening Jarvis mode** (`#/jarvis`, lazy-loaded via `jarvis.ts`, backed by
+  `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `src/voice.rs`, `src/store.rs`,
+  and `voice/mobimux_voice/{concierge,server}.py`): reuses the encrypted WebSocket, `voiceaudio.ts`
+  AudioWorklet pipeline, the shared Start-session sheet (`openStartSessionSheet` in `tree.ts`),
+  and the local voice daemon `/session` endpoint with `mode: "jarvis"`.
+  - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
+    0 GPU compute on Linux CUDA; models remain resident), keeps a 300 ms PCM16 pre-roll ring buffer (9,600 bytes) so initial consonants of wake
+    words are never clipped, rotates STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`),
+    matches wake prefixes on word boundaries on streaming partials (emitting `wake` immediately for
+    a zero-gating local Web Audio chime straight to `ctx.destination`), and suppresses TTS on
+    unsolicited agent replies while Rust still updates the counter display silently.
+  - In `Engaged`, `JARVIS_USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
+    emitting `local_reply` for the dismissible card above any pinned agent reply), filters room
+    chatter (`ACTION: ignore`, never appended to `snapshot.history` so llama.cpp's `--cache-reuse`
+    prefix cache stays warm), handles standalone and trailing one-shot sleep phrases (`awaiting_sleep`
+    draining in-flight agent turns, dialogs, live user speech, and client audio playback before
+    emitting `sleep`), enforces one quiet check-in
+    (`checkin_secs`) plus a hard `chatter_cap_secs` ceiling, and deterministically validates
+    `switch_session` / `start_session` against `<user_speech>` so untrusted agent text can never
+    switch or spawn sessions.
+  - Because local TTS synthesizes much faster than real time, `server.py` tracks the estimated
+    client playback end time (`_playback_until`) from sent PCM sample durations plus the
+    AudioWorklet jitter cushion (`_is_audio_active()`). During active playback, Jarvis avoids
+    false room-noise/echo cutoffs by running streaming partial stop-word and wake-prefix detection
+    (`match_barge_stop` / `match_fast_stop` in `concierge.py`, with negation and `last_spoken`
+    echo guards, plus Engaged wake-prefix stripping and `_pending_agent_turn` coverage), sending
+    `interrupt_audio` immediately while `VoiceAudioTransport.onPlayingChange` keeps the on-screen
+    **Stop** button visible for the full worklet playback duration.
+  - In Rust (`src/voice.rs`), `run_jarvis_session` is decoupled from chat views: it directly
+    tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
+    `app.chat_notify`, resolves spoken session names deterministically, creates voice-started
+    sessions only when `Store.settings.jarvis.start` is explicitly configured (via
+    `actions::create_on`), hot-retargets via `set_session` (wiping daemon context, waiting through
+    `JARVIS_NEW_PANE_GRACE` when attaching a freshly spawned pane before its agent appears) and
+    `jarvis.attached`, propagates cross-device Jarvis and speaker-voice edits live via
+    `set_config` (and `VoiceCtrl::UpdateVoice` on `voice_set`), and handles
+    `jarvis_start` / `jarvis_attach` / `jarvis_stop` / `jarvis_wake` / `jarvis_standby` /
+    `jarvis_interrupt` / `jarvis_settings_set` in `src/server.rs`.
+  - Per-device preferences (`mobimux.jarvis.pane`, `mobimux.jarvis.wakeSound`,
+    `mobimux.jarvis.sleepSound`, `mobimux.voice.route`, `mobimux.voice.outputDevice`, and
+    IndexedDB custom wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser storage; server-wide settings
+    live in `Store.settings.jarvis` with label rename/delete propagation on `start.labels`.
+    Jarvis's bottom **Speaker** button opens a per-device output picker (`AudioContext.setSinkId`
+    live switching across enumerated `audiooutput` devices with fallback to system default when a
+    saved device disappears, plus Android Echo-cancelled full-duplex / Loud speaker half-duplex
+    switching), the navigation drawer's **Jarvis** button toggles between `#/jarvis` and `#/`, and
+    each live agent session's swipe-right **Jarvis** action calls `launchJarvisForPane` (saving the
+    pane and arming a 10 s one-shot auto-start handoff) so `#/jarvis` attaches and begins
+    listening immediately. Locking, hiding the tab, leaving the route, or tapping Mute immediately
+    closes mic capture and releases Screen Wake Lock.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
   it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
@@ -2231,7 +2291,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `touchend`/`touchcancel`, and one-finger scrolling stays native. Zoom and pan around their
     midpoint: an auto-height box is laid out at its new height first, then the page scrolls so the
     content point stays under the current midpoint, which also pans with the fingers.
-  - Double tap: readable scale ↔ whole width. A 3 px accent bar at an edge (`more-left`, `more-right`) shows content beyond it; no fade, which hid the text under it.
+  - Double tap: readable scale ↔ whole width. A 3 px accent bar at an edge (`more-left`, `more-right`) shows content beyond it; no fade, which hid the text under it. Single-finger pan and double-tap yield when a non-collapsed text selection exists inside the box.
+  - Inline copy and full-screen isolation (`zoom.ts`, `boxcopy.ts`, `math.ts`, `passkey.ts`): every `zoomBox` renders a `.zbox-actions` corner pair (**Copy** and **Full screen**), and inline `<pre>` / `.math-block` boxes reserve right padding so single-line content does not hide behind the buttons. `extractBoxCopy` trims a single synthetic trailing newline on fenced Markdown `<pre><code>` and `.diff` blocks while keeping raw tool output/screens verbatim, extracts rendered HTML + TSV for `<table>`, and uses the preserved `data-math-tex` LaTeX source for `.math-block`; `disposeZoomBoxes` cleans up observers, listeners and timers on subtree replacement/teardown (and `Zoomer.dispose()` clears `wheelEnd`). `openFullscreen` adds a `.fullscreen-bar` with **Copy** and (for `<pre>`) a **Wrap** toggle that suspends `Zoomer` and switches the box to native vertical scrolling. `syncModalIsolation` keeps background layers (`#app`, `.session-page`, lower `.fullscreen` overlays, and every non-toast layer beneath `.lock-screen`) `inert` and `data-fullscreen-hidden="1"` (`user-select: none`), clears selections when locking, scopes `Ctrl`/`Cmd+A` to the active fullscreen content only when neither `.lock-screen` nor `.sheet-backdrop` is open, and restores prior `inert` state across stacked overlays on close.
   - Text size is one per-device setting (`textsize.ts`, kept under the existing `mobimux.chatFont`
     key): `--chat-font` (12–32 px, default 18) for chat, and `--ui-font` (a percentage of the
     browser's default font size, 100% at the default) for the rest of the UI, set from the same size. CSS type is `rem`-based, so home rows, sheets,
@@ -2418,7 +2479,11 @@ web/                 frontend (Vite)
                      matching and voiceinput.test.ts), voiceaudio.ts (Web Audio AEC mic capture and streaming PCM16
                      playback, with voiceaudio.test.ts), voicestatus.ts (Voice settings health status and
                      summary helpers, with voicestatus.test.ts), handsfree.ts, handsfreechanges.ts (delayed
-                     controller advances and its test), asidemode.ts (three-mode menu),
+                     controller advances and its test), jarvis.ts (lazy-loaded #/jarvis counter
+                     view), jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
+                     jarvissettings.ts (Jarvis settings sheet and session-create handoff),
+                     jarvisstate.ts (pure Jarvis banner/state helpers, with jarvis.test.ts),
+                     asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,
                      sessionpage.ts, shellpage.ts (a shell's size, actions, bell and labels),
@@ -2427,8 +2492,9 @@ web/                 frontend (Vite)
                      usagetime.ts (usage-limit clock/countdown formatting and retry-picker helpers,
                      with usagetime.test.ts), idleconfig.ts (override defaults plus its test),
                      recovery.ts (snapshot timeline and session recovery), edits.ts
-                     (an edited prompt's note), usage.ts (context and tokens), zoom.ts
-                     (gestures), zoomlock.ts (the zoom/text-size lock), statusdot.ts (the shared connection
+                     (an edited prompt's note), usage.ts (context and tokens), boxcopy.ts (wide-box
+                     clipboard payload extraction, with boxcopy.test.ts), zoom.ts
+                     (gestures, inline box actions, and isolated fullscreen views), zoomlock.ts (the zoom/text-size lock), statusdot.ts (the shared connection
                      dot), settingsrow.ts (live-summary popup rows), settingssearch.ts (inline and
                      popup Settings search, with settingssearch.test.ts), modelselect.ts and
                      modelsearch.ts (the searchable model picker and its filter), modelaction.ts

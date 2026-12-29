@@ -1,10 +1,11 @@
 # mobimux local voice concierge (optional)
 
-Optional companion service for mobimux's hands-free mode, on an Apple Silicon Mac or on a Linux
-machine with an NVIDIA GPU. It runs four local voice models (voice detection, speech recognition,
-a small concierge model and speech synthesis) kept warm on the same machine as mobimux, so
-hands-free mode answers sooner, lets you talk over it to interrupt, and summarizes replies and
-questions for your ears. Your voice goes to that machine only, never to a cloud speech service.
+Optional companion service for mobimux's hands-free mode and always-listening Jarvis mode, on an
+Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs four local voice models (voice
+detection, speech recognition, a small concierge model and speech synthesis) kept warm on the same
+machine as mobimux, so hands-free mode answers sooner, Jarvis mode can listen for a wake word
+with zero GPU work in Standby, you can talk over it to interrupt, and replies and questions are
+summarized for your ears. Your voice goes to that machine only, never to a cloud speech service.
 
 `mobimux` does not require it: without `--voice-url`, hands-free mode uses the browser's own speech
 as usual. If the service stops, mobimux falls back to the browser's speech until it is back.
@@ -49,10 +50,14 @@ version of mobimux, run the installer again to pick it up; it keeps the download
 token.
 
 Models: Silero VAD v5, NVIDIA's streaming FastConformer (English, via sherpa-onnx),
-Qwen3-4B-Instruct-2507 (Q4_K_M) and Kokoro-82M. Speech is English only. The default voice is
-`af_heart`; the others are `af_bella`, `af_sarah`, `af_nicole`, `af_sky`, `bf_emma` and
-`bf_isabella` (female) and `am_michael`, `am_fenrir` and `bm_george` (male). To choose another
-default voice, set `MOBIMUX_VOICE_DEFAULT_VOICE` before running the installer.
+Qwen3-4B-Instruct-2507 (Q4_K_M, served by the official `llama.cpp` CUDA image) and Kokoro-82M.
+Speech is English only. The default voice is `af_heart`; the others are `af_bella`, `af_sarah`,
+`af_nicole`, `af_sky`, `bf_emma` and `bf_isabella` (female) and `am_michael`, `am_fenrir` and
+`bm_george` (male). To use different models or settings on a host, set
+`MOBIMUX_VOICE_DEFAULT_VOICE`, `MOBIMUX_VOICE_LLM_MODEL` (either a GGUF already placed in
+`$MOBIMUX_VOICE_ROOT/models/llm/` or paired with `MOBIMUX_VOICE_LLM_URL` and
+`MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, `MOBIMUX_VOICE_VAD_MODEL`,
+`MOBIMUX_VOICE_STT_MODEL` or `MOBIMUX_VOICE_TTS_MODEL` before running the installer.
 
 Limitations you may notice:
 

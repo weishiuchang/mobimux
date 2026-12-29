@@ -59,6 +59,45 @@ class VoiceEngines(Protocol):
     ) -> Iterator[bytes]: ...
 
 
+def strip_think_stream(chunks: Iterator[str], cancel: threading.Event) -> Iterator[str]:
+    """Yields streamed LLM text with any `<think>...</think>` reasoning blocks stripped,
+    handling tag boundaries split across arbitrary token chunks."""
+    in_think = False
+    buf = ""
+    for piece in chunks:
+        if cancel.is_set():
+            return
+        if not piece:
+            continue
+        buf += piece
+        while buf:
+            if in_think:
+                end = buf.find("</think>")
+                if end < 0:
+                    buf = buf[-8:] if len(buf) > 8 else buf
+                    break
+                buf = buf[end + 8 :]
+                in_think = False
+            else:
+                start = buf.find("<think>")
+                if start >= 0:
+                    if start > 0:
+                        yield buf[:start]
+                    buf = buf[start + 7 :]
+                    in_think = True
+                elif "<" in buf and len(buf) - buf.rfind("<") < 7:
+                    cut = buf.rfind("<")
+                    if cut > 0:
+                        yield buf[:cut]
+                        buf = buf[cut:]
+                    break
+                else:
+                    yield buf
+                    buf = ""
+    if not cancel.is_set() and not in_think and buf:
+        yield buf
+
+
 def load_engines(cfg: VoiceConfig) -> VoiceEngines:
     """Loads and warms this platform's engines, and returns them once ready."""
     if isinstance(cfg.engine, MlxConfig):

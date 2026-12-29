@@ -21,20 +21,41 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from .concierge import (
+    _DIALOG_CANCEL_WORD_RE,
     _NON_SENTENCE_DOT_RE,
+    DEFAULT_SLEEP_PHRASES,
+    DEFAULT_WAKE_PHRASES,
+    PRE_ROLL_BYTES_16K,
     ActionStreamParser,
     AgentSnapshot,
     ConciergeAction,
+    PcmPreRollBuffer,
     SentenceBuffer,
+    build_jarvis_user_messages,
     build_event_messages,
     build_user_messages,
     clean_for_speech,
+    extract_start_session,
+    extract_switch_session,
     fast_path_command,
     fast_path_dialog_answer,
     format_dialog_event,
+    is_affirmative_offer_reply,
+    is_checkin_affirmative_only,
+    is_checkin_decline,
+    is_negative_offer_reply,
     is_question_utterance,
     is_same_checkbox_question,
     is_selection_attempt,
+    is_tts_echo,
+    match_barge_stop,
+    match_disambiguation_choice,
+    match_fast_stop,
+    match_sleep_phrase,
+    match_wake_prefix,
+    strip_wake_prefix,
+    tokenize_words,
+    validate_jarvis_action,
     validate_user_action,
 )
 from .config import VoiceConfig, is_loopback_host_header
@@ -50,7 +71,12 @@ AUDIO_QUEUE_MAX = 16  # ~0.5-1.0 s of buffered mic chunks; drop oldest when over
 VAD_START_PROB = 0.55
 VAD_END_PROB = 0.35
 VAD_END_SILENCE_MS = 650
-BARGE_IN_FRAMES = 3  # ~96 ms of speech while TTS is playing triggers barge-in
+BARGE_IN_FRAMES = 3  # ~96 ms of speech while TTS is playing triggers barge-in (hands-free)
+PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
+MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
+STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
+CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
+ACTION_RESULT_TIMEOUT_SECS = 20.0
 _SENTENCE_END_RE = re.compile(r"([.!?…]+)\s+")
 _HAS_LETTER_RE = re.compile(r"[A-Za-z]")
 
@@ -245,27 +271,83 @@ async def _iter_thread_gen(
 
 
 class _SessionRuntime:
-    """Per-WebSocket duplex voice concierge session."""
+    """Per-WebSocket duplex voice concierge session (hands-free or always-listening Jarvis mode)."""
 
-    def __init__(self, ws: WebSocket, engines: VoiceEngines, voice: str, snapshot: AgentSnapshot) -> None:
+    def __init__(
+        self,
+        ws: WebSocket,
+        engines: VoiceEngines,
+        voice: str,
+        snapshot: AgentSnapshot,
+        *,
+        mode: str = "hands_free",
+        wake_phrases: list[str] | None = None,
+        sleep_phrases: list[str] | None = None,
+        checkin_secs: float = 45.0,
+        chatter_cap_secs: float = 240.0,
+        standby_stt_max_secs: float | None = None,
+        checkin_window_secs: float | None = None,
+    ) -> None:
         self.ws = ws
         self.engines = engines
         self.voice = voice if voice in engines.voices else engines.default_voice
         self.snapshot = snapshot
+        self.is_jarvis = mode == "jarvis"
+        self._wake_phrases = list(wake_phrases) if wake_phrases else list(DEFAULT_WAKE_PHRASES)
+        self._sleep_phrases = list(sleep_phrases) if sleep_phrases is not None else list(DEFAULT_SLEEP_PHRASES)
+        self._checkin_secs = float(checkin_secs)
+        self._chatter_cap_secs = float(chatter_cap_secs)
+        self._standby_stt_max_secs = (
+            float(standby_stt_max_secs) if standby_stt_max_secs is not None else STANDBY_STT_MAX_SECS
+        )
+        self._checkin_window_secs = (
+            float(checkin_window_secs) if checkin_window_secs is not None else CHECKIN_WINDOW_SECS
+        )
+
         self._vad = engines.new_vad()
         self._stt: SttStream | None = None
+        self._pre_roll = PcmPreRollBuffer(PRE_ROLL_BYTES_16K)
         self._in_speech = False
         self._speech_frames = 0
         self._last_speech_at = 0.0
+        self._stt_started_at = 0.0
         self._partial_heard = ""
+        self._standby_partial_norm = ""
+        self._standby_stable_steps = 0
+        self._wake_triggered_in_utterance = False
+
+        self._jarvis_mode = "standby" if self.is_jarvis else "engaged"
+        self._phase = "standby" if self.is_jarvis else "listening"
         self._last_spoken = ""
+        self._last_spoken_words: tuple[str, ...] = ()
         self._speaking = False
+        # Monotonic timestamp through which the client's AudioWorklet still has sent PCM queued,
+        # since local TTS synthesizes much faster than real time.
+        self._playback_until = 0.0
         self._barged_speech = False
+        self._sleep_after_reply = False
+        self._pending_agent_turn = False
+        self._pending_turn_idle_since: float | None = None
+        self._last_real_activity_at = time.monotonic()
+        self._check_in_asked = False
+        self._check_in_deadline: float | None = None
+        self._pending_offer: tuple[str, str] | None = None
+        self._pending_disambiguation: list[str] = []
+        self._pending_disambiguation_prompt = ""
+        self._next_action_id = 0
+        self._attach_epoch = 0
+        self._action_waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
+
+        self._gen_seq = 0
         self._cancel_gen = threading.Event()
         self._gen_task: asyncio.Task[None] | None = None
         self._send_lock = asyncio.Lock()
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=AUDIO_QUEUE_MAX)
         self._audio_task = asyncio.create_task(self._audio_worker())
+        self._engaged_event = asyncio.Event()
+        self._watchdog_task: asyncio.Task[None] | None = (
+            asyncio.create_task(self._jarvis_watchdog()) if self.is_jarvis else None
+        )
         self._closed = False
 
     async def send(self, payload: dict[str, Any]) -> None:
@@ -274,6 +356,78 @@ class _SessionRuntime:
         async with self._send_lock:
             if not self._closed:
                 await self.ws.send_text(json.dumps(payload))
+
+    async def _emit_state(
+        self,
+        phase: str,
+        *,
+        heard: str | None = None,
+        spoken: str | None = None,
+    ) -> None:
+        self._phase = phase
+        if not self.is_jarvis:
+            payload: dict[str, Any] = {"t": "status", "phase": phase}
+            if heard is not None:
+                payload["heard"] = heard
+            if spoken is not None:
+                payload["spoken"] = spoken
+            await self.send(payload)
+            return
+        payload = {
+            "t": "state",
+            "mode": self._jarvis_mode,
+            "phase": phase,
+            "awaiting_sleep": self._sleep_after_reply,
+        }
+        if heard is not None:
+            payload["heard"] = heard
+        if spoken is not None:
+            payload["spoken"] = spoken
+        await self.send(payload)
+
+    def _touch_activity(self) -> None:
+        self._last_real_activity_at = time.monotonic()
+        self._check_in_asked = False
+        self._check_in_deadline = None
+
+    def _idle_engaged_phase(self) -> str:
+        if self.snapshot.attached and self.snapshot.state == "working":
+            return "waiting_agent" if self.is_jarvis else "waiting"
+        return "listening"
+
+    async def _enter_engaged(
+        self,
+        *,
+        phase: str = "listening",
+        heard: str | None = None,
+        wake_phrase: str | None = None,
+    ) -> None:
+        if self._is_audio_active():
+            await self.cancel_speech(notify_client=True, mark_barge=True, force_interrupt_audio=True)
+        self._jarvis_mode = "engaged"
+        self._touch_activity()
+        self._sleep_after_reply = False
+        self._engaged_event.set()
+        if wake_phrase is not None:
+            await self.send({"t": "wake", "phrase": wake_phrase})
+        await self._emit_state(phase, heard=heard)
+
+    async def _enter_standby(self, *, reason: str) -> None:
+        was_engaged = self._jarvis_mode != "standby"
+        self._jarvis_mode = "standby"
+        self._engaged_event.clear()
+        self._sleep_after_reply = False
+        self._pending_agent_turn = False
+        self._pending_turn_idle_since = None
+        self._check_in_asked = False
+        self._check_in_deadline = None
+        self._pending_offer = None
+        self._pending_disambiguation = []
+        self._pending_disambiguation_prompt = ""
+        self._wake_triggered_in_utterance = False
+        if was_engaged:
+            await self.send({"t": "sleep", "reason": reason})
+        await self._emit_state("standby", heard="", spoken="")
 
     def _discard_stt(self) -> None:
         stt = self._stt
@@ -291,16 +445,40 @@ class _SessionRuntime:
     async def close(self) -> None:
         self._closed = True
         self._cancel_gen.set()
+        for fut in self._action_waiters.values():
+            if not fut.done():
+                fut.cancel()
+        self._action_waiters.clear()
         if self._gen_task and not self._gen_task.done():
             self._gen_task.cancel()
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
         self._audio_task.cancel()
         self._drain_audio_queue()
         self._discard_stt()
 
-    async def cancel_speech(self, *, notify_client: bool = True, mark_barge: bool = False) -> None:
-        was_active = self._speaking or (self._gen_task is not None and not self._gen_task.done())
+    def _set_last_spoken(self, text: str) -> None:
+        self._last_spoken = text
+        self._last_spoken_words = tokenize_words(text) if text else ()
+
+    def _is_audio_active(self) -> bool:
+        return (
+            self._speaking
+            or (self._gen_task is not None and not self._gen_task.done())
+            or time.monotonic() < self._playback_until
+        )
+
+    async def cancel_speech(
+        self,
+        *,
+        notify_client: bool = True,
+        mark_barge: bool = False,
+        force_interrupt_audio: bool = False,
+    ) -> None:
+        was_active = self._is_audio_active()
         if mark_barge and was_active:
             self._barged_speech = True
+        self._gen_seq += 1
         self._cancel_gen.set()
         if self._gen_task and not self._gen_task.done():
             self._gen_task.cancel()
@@ -310,18 +488,136 @@ class _SessionRuntime:
                 pass
         self._gen_task = None
         self._speaking = False
-        if notify_client and was_active:
+        self._playback_until = 0.0
+        if notify_client and (was_active or force_interrupt_audio):
             await self.send({"t": "interrupt_audio"})
 
     async def handle_interrupt_cmd(self) -> None:
-        await self.cancel_speech(notify_client=True)
+        await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
         self._in_speech = False
         self._speech_frames = 0
         self._barged_speech = False
         self._partial_heard = ""
         self._drain_audio_queue()
         self._discard_stt()
-        await self.send({"t": "status", "phase": "listening"})
+        await self._emit_state("standby" if self._jarvis_mode == "standby" else "listening")
+
+    async def handle_manual_wake(self) -> None:
+        if not self.is_jarvis:
+            return
+        await self.cancel_speech(notify_client=True)
+        self._in_speech = False
+        self._speech_frames = 0
+        self._partial_heard = ""
+        self._discard_stt()
+        await self._enter_engaged(phase="listening", heard="", wake_phrase="")
+
+    async def handle_manual_standby(self) -> None:
+        if not self.is_jarvis:
+            return
+        await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+        self._in_speech = False
+        self._speech_frames = 0
+        self._partial_heard = ""
+        self._discard_stt()
+        await self._enter_standby(reason="manual")
+
+    def _action_wire(self, action: ConciergeAction, pane: str | None = None) -> dict[str, Any]:
+        wire = action.to_wire()
+        if action.op not in ("switch_session", "start_session", "none", "ignore", "sleep", "check_in"):
+            wire["pane"] = self.snapshot.pane if pane is None else pane
+        return wire
+
+    async def _maybe_drain_sleep(self) -> bool:
+        """Enters Standby once a deferred sleep phrase has no remaining dialog, turn, or speech."""
+        if not (self.is_jarvis and self._jarvis_mode == "engaged" and self._sleep_after_reply):
+            return False
+        if self._pending_agent_turn:
+            return False
+        if self.snapshot.attached and (self.snapshot.state == "working" or self.snapshot.dialog is not None):
+            return False
+        if self._in_speech or self._is_audio_active():
+            return False
+        await self._enter_standby(reason="phrase")
+        return True
+
+    async def handle_set_session(self, msg: dict[str, Any]) -> None:
+        self._attach_epoch += 1
+        correlated = bool(msg.get("correlated", False))
+        if not correlated and not self._action_waiters:
+            await self.cancel_speech(notify_client=True)
+            self._set_last_spoken("")
+        pane = str(msg.get("pane") or "")
+        attached = bool(pane)
+        self.snapshot.pane = pane
+        self.snapshot.attached = attached
+        self.snapshot.session_name = str(msg.get("session_name") or ("agent" if attached else ""))
+        self.snapshot.state = str(msg.get("state") or "idle")
+        self.snapshot.can_prompt = bool(msg.get("can_prompt", attached))
+        self.snapshot.can_answer = bool(msg.get("can_answer", attached))
+        self.snapshot.can_interrupt = bool(msg.get("can_interrupt", attached))
+        # Wipe per-session voice history cleanly so context never bleeds across sessions.
+        self.snapshot.clear_session_context()
+        self.snapshot.dialog = msg.get("dialog") if isinstance(msg.get("dialog"), dict) else None
+        self.snapshot.last_reply = str(msg.get("last_reply") or "")
+        self._pending_offer = None
+        self._pending_disambiguation = []
+        self._pending_disambiguation_prompt = ""
+        self._touch_activity()
+        if not bool(msg.get("keep_sleep_after_reply", False)):
+            self._sleep_after_reply = False
+            self._pending_agent_turn = False
+
+    def handle_set_sessions(self, msg: dict[str, Any]) -> None:
+        raw = msg.get("sessions")
+        if not isinstance(raw, list):
+            return
+        names: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                n = str(item.get("name") or "").strip()
+                if n:
+                    names.append(n)
+            elif isinstance(item, str) and item.strip():
+                names.append(item.strip())
+        self.snapshot.available_sessions = names
+
+    def handle_set_config(self, msg: dict[str, Any]) -> None:
+        voice = msg.get("voice")
+        if isinstance(voice, str):
+            clean_voice = voice.strip().lower()
+            if clean_voice and clean_voice in self.engines.voices:
+                self.voice = clean_voice
+        wp = msg.get("wake_phrases")
+        if isinstance(wp, list):
+            clean = [str(p).strip() for p in wp if str(p).strip()]
+            if clean:
+                self._wake_phrases = clean
+        sp = msg.get("sleep_phrases")
+        if isinstance(sp, list):
+            self._sleep_phrases = [str(p).strip() for p in sp if str(p).strip()]
+        if "checkin_secs" in msg:
+            try:
+                self._checkin_secs = max(0.0, float(msg["checkin_secs"]))
+            except (TypeError, ValueError):
+                pass
+        if "chatter_cap_secs" in msg:
+            try:
+                self._chatter_cap_secs = max(0.2, float(msg["chatter_cap_secs"]))
+            except (TypeError, ValueError):
+                pass
+
+    def handle_action_result(self, msg: dict[str, Any]) -> None:
+        raw_id = msg.get("id")
+        if raw_id is None:
+            return
+        try:
+            aid = int(raw_id)
+        except (TypeError, ValueError):
+            return
+        fut = self._action_waiters.pop(aid, None)
+        if fut is not None and not fut.done():
+            fut.set_result(msg)
 
     async def handle_replay(self) -> None:
         if not self._last_spoken:
@@ -343,6 +639,17 @@ class _SessionRuntime:
                 self.snapshot.can_interrupt = bool(msg["can_interrupt"])
             if "dialog" in msg:
                 self.snapshot.dialog = msg["dialog"] if isinstance(msg["dialog"], dict) else None
+            if await self._maybe_drain_sleep():
+                return
+            if (
+                self.is_jarvis
+                and self._jarvis_mode == "engaged"
+                and not self._in_speech
+                and not self._speaking
+                and (self._gen_task is None or self._gen_task.done())
+                and self._phase != "check_in"
+            ):
+                await self._emit_state(self._idle_engaged_phase())
             return
 
         if kind == "tool":
@@ -354,12 +661,19 @@ class _SessionRuntime:
             prev_dialog = self.snapshot.dialog
             dialog = msg.get("dialog")
             self.snapshot.dialog = dialog if isinstance(dialog, dict) else None
-            if not self.snapshot.dialog or self._in_speech:
+            if not self.snapshot.dialog:
+                await self._maybe_drain_sleep()
+                return
+            # In Concierge Standby, never speak unsolicited dialogs (display updates silently).
+            if self.is_jarvis and self._jarvis_mode == "standby":
+                return
+            if self._in_speech:
                 return
             # Toggling a checkbox updates the dialog signature on the same question; avoid
             # re-reading the entire question aloud after each individual toggle.
             if is_same_checkbox_question(prev_dialog, self.snapshot.dialog):
                 return
+            self._touch_activity()
             desc = format_dialog_event(self.snapshot.dialog)
             await self.cancel_speech(notify_client=True)
             self._start_generation(self._narrate_event(desc))
@@ -371,10 +685,103 @@ class _SessionRuntime:
                 return
             self.snapshot.last_reply = text
             self.snapshot.recent_tools.clear()
+            if self.snapshot.dialog is None and self.snapshot.state != "working":
+                self._pending_agent_turn = False
+                self._pending_turn_idle_since = None
+            # In Concierge Standby, unsolicited replies update the screen silently without TTS.
+            if self.is_jarvis and self._jarvis_mode == "standby":
+                return
             if self._in_speech:
                 return
             await self.cancel_speech(notify_client=True)
             self._start_generation(self._narrate_event(f"Agent finished replying:\n{text}", is_reply=True))
+
+    async def _jarvis_watchdog(self) -> None:
+        """Monitors Engaged quiet check-in, 12 s check-in response window, and hard chatter cap.
+        Sleeps on `_engaged_event` while in Standby so Standby incurs zero timer wakeups."""
+        try:
+            while not self._closed:
+                await self._engaged_event.wait()
+                if self._closed:
+                    break
+                await asyncio.sleep(0.25)
+                if self._closed or self._jarvis_mode != "engaged":
+                    continue
+                now = time.monotonic()
+                audio_active = self._is_audio_active()
+                if self._pending_agent_turn:
+                    if (
+                        self.snapshot.attached
+                        and self.snapshot.state != "working"
+                        and self.snapshot.dialog is None
+                        and not audio_active
+                    ):
+                        if self._pending_turn_idle_since is None:
+                            self._pending_turn_idle_since = now
+                        elif now - self._pending_turn_idle_since >= 4.0:
+                            self._pending_agent_turn = False
+                            self._pending_turn_idle_since = None
+                            if await self._maybe_drain_sleep():
+                                continue
+                    else:
+                        self._pending_turn_idle_since = None
+                agent_busy = (
+                    (self.snapshot.attached and self.snapshot.state == "working")
+                    or self.snapshot.dialog is not None
+                    or self._pending_agent_turn
+                )
+                if agent_busy:
+                    continue
+
+                # Drain any deferred sleep phrase once the dialog, turn, and speech have finished.
+                if await self._maybe_drain_sleep():
+                    continue
+
+                idle_for = now - self._last_real_activity_at
+
+                # 1. Hard idle-chatter ceiling -> silent Standby (checked before the check-in
+                #    window so continuous room noise after check-in cannot bypass the ceiling).
+                if self._chatter_cap_secs > 0 and idle_for >= self._chatter_cap_secs:
+                    if not audio_active:
+                        reason = "timeout" if self._checkin_secs <= 0 else "chatter_cap"
+                        self._in_speech = False
+                        self._speech_frames = 0
+                        self._partial_heard = ""
+                        self._discard_stt()
+                        await self._enter_standby(reason=reason)
+                    continue
+
+                # 2. Check-in 12 s response window expiry -> Standby (timeout).
+                if self._check_in_deadline is not None:
+                    if now >= self._check_in_deadline and not self._in_speech and not audio_active:
+                        await self._enter_standby(reason="timeout")
+                    continue
+
+                # 3. Quiet check-in timer (asks at most once per Engaged session).
+                if (
+                    self._checkin_secs > 0
+                    and not self._check_in_asked
+                    and idle_for >= self._checkin_secs
+                    and not self._in_speech
+                    and not audio_active
+                ):
+                    self._start_generation(self._run_check_in())
+        except asyncio.CancelledError:
+            pass
+
+    async def _run_check_in(self) -> None:
+        if self._check_in_asked or self._jarvis_mode != "engaged":
+            return
+        self._check_in_asked = True
+        cancel = self._cancel_gen
+        await self._emit_state("check_in")
+
+        async def _one() -> AsyncIterator[str]:
+            yield "Anything else I can help with?"
+
+        await self._speak_sentences(_one(), cancel, end_phase="check_in")
+        if not cancel.is_set() and self._jarvis_mode == "engaged":
+            self._check_in_deadline = max(time.monotonic(), self._playback_until) + self._checkin_window_secs
 
     def enqueue_audio_b64(self, pcm16_b64: str) -> None:
         if not pcm16_b64 or len(pcm16_b64) > MAX_PCM_B64_CHARS or self._closed:
@@ -423,29 +830,95 @@ class _SessionRuntime:
         if max_prob >= VAD_START_PROB:
             self._last_speech_at = now
             self._speech_frames += sum(1 for p in probs if p >= VAD_START_PROB)
-            if (self._speaking or (self._gen_task and not self._gen_task.done())) and self._speech_frames >= BARGE_IN_FRAMES:
-                await self.cancel_speech(notify_client=True, mark_barge=True)
+            # In 1-on-1 hands-free mode, raw VAD speech cuts playback immediately across the full
+            # client playback horizon. In room-facing Jarvis mode, keep playback resilient to room
+            # noise and speaker echo by interrupting on streaming stop words or wake phrases below.
+            if (
+                not self.is_jarvis
+                and self._is_audio_active()
+                and self._speech_frames >= BARGE_IN_FRAMES
+            ):
+                await self.cancel_speech(notify_client=True, mark_barge=True, force_interrupt_audio=True)
             if not self._in_speech:
                 self._in_speech = True
+                self._stt_started_at = now
                 self._partial_heard = ""
+                self._standby_partial_norm = ""
+                self._standby_stable_steps = 0
+                self._wake_triggered_in_utterance = False
                 self._discard_stt()
                 self._stt = await asyncio.to_thread(self.engines.new_stt)
-                await self.send({"t": "status", "phase": "hearing", "heard": ""})
+                if self.is_jarvis:
+                    pre = self._pre_roll.take()
+                    if pre and self._stt is not None:
+                        await asyncio.to_thread(self._stt.feed_pcm16, pre)
+                    if self._jarvis_mode == "engaged":
+                        await self._emit_state("hearing", heard="")
+                else:
+                    await self._emit_state("hearing", heard="")
         elif self._in_speech and max_prob >= VAD_END_PROB:
             self._last_speech_at = now
+        elif not self._in_speech and self.is_jarvis:
+            self._pre_roll.push(pcm)
 
         if self._in_speech and self._stt is not None:
-            partial = await asyncio.to_thread(self._stt.feed_pcm16, pcm)
-            if partial and partial != self._partial_heard:
+            feed_chunk = pcm
+            if self.is_jarvis and self._jarvis_mode == "standby":
+                # Keep a rolling 300 ms tail during Standby speech so the 10 s cap rotation
+                # preserves any wake word spoken right at the rotation boundary.
+                self._pre_roll.push(pcm)
+                if (now - self._stt_started_at) >= self._standby_stt_max_secs:
+                    self._discard_stt()
+                    self._stt = await asyncio.to_thread(self.engines.new_stt)
+                    self._stt_started_at = now
+                    self._partial_heard = ""
+                    self._standby_partial_norm = ""
+                    self._standby_stable_steps = 0
+                    # `self._pre_roll` already includes `pcm` as its newest bytes.
+                    feed_chunk = self._pre_roll.peek() or pcm
+
+            partial = await asyncio.to_thread(self._stt.feed_pcm16, feed_chunk)
+            if self.is_jarvis and self._jarvis_mode == "standby":
+                norm = " ".join(partial.lower().split())
+                if norm and norm == self._standby_partial_norm:
+                    self._standby_stable_steps += 1
+                else:
+                    self._standby_partial_norm = norm
+                    self._standby_stable_steps = 1 if norm else 0
+                wake = match_wake_prefix(
+                    partial,
+                    self._wake_phrases,
+                    stable_steps=self._standby_stable_steps,
+                    is_final=False,
+                )
+                if wake is not None:
+                    self._wake_triggered_in_utterance = True
+                    self._partial_heard = partial
+                    after = partial[wake.end_char :].lstrip(" ,.:;!?-—–").strip()
+                    await self._enter_engaged(phase="hearing", heard=after, wake_phrase=wake.phrase)
+            elif partial and partial != self._partial_heard:
                 self._partial_heard = partial
-                await self.send({"t": "status", "phase": "hearing", "heard": partial})
+                display = partial
+                wake_hit = strip_wake_prefix(partial, self._wake_phrases) if self.is_jarvis else None
+                if wake_hit is not None:
+                    display = wake_hit[1]
+                if self._is_audio_active():
+                    wake_barge = (
+                        wake_hit is not None
+                        and not self._wake_triggered_in_utterance
+                        and not is_tts_echo(wake_hit[0], self._last_spoken_words)
+                    )
+                    if wake_barge or match_barge_stop(display, spoken_words=self._last_spoken_words):
+                        await self.cancel_speech(notify_client=True, mark_barge=True, force_interrupt_audio=True)
+                await self._emit_state("hearing", heard=display)
+
             if (now - self._last_speech_at) * 1000.0 >= VAD_END_SILENCE_MS:
                 await self._finish_utterance()
 
     async def _finish_utterance(self) -> None:
         self._in_speech = False
         self._speech_frames = 0
-        was_speaking = self._speaking or self._barged_speech
+        was_speaking = self._is_audio_active() or self._barged_speech
         self._barged_speech = False
         final_text = self._partial_heard
         stt = self._stt
@@ -456,7 +929,16 @@ class _SessionRuntime:
                 final_text = drained
         final_text = final_text.strip()
         self._partial_heard = ""
+        self._pre_roll.clear()
+
+        if self.is_jarvis:
+            await self._finish_jarvis_utterance(final_text, was_speaking=was_speaking)
+            return
+
         if not final_text:
+            await self.send({"t": "status", "phase": "listening"})
+            return
+        if was_speaking and is_tts_echo(final_text, self._last_spoken_words):
             await self.send({"t": "status", "phase": "listening"})
             return
         await self.send({"t": "status", "phase": "thinking", "heard": final_text})
@@ -466,10 +948,12 @@ class _SessionRuntime:
             was_speaking=was_speaking,
             agent_state=self.snapshot.state,
             has_dialog=self.snapshot.dialog is not None,
+            spoken_words=self._last_spoken_words,
         )
         if fast is not None:
             action, reply = fast
             if action.op == "exit":
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
                 if reply:
                     # Use a fresh cancellation event so barging in with "stop hands free" still
                     # speaks the farewell before closing.
@@ -477,6 +961,7 @@ class _SessionRuntime:
                     await self._speak_plain_text(reply)
                 await self.send({"t": "exit"})
                 return
+            await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
             if action.op != "none":
                 await self.send(action.to_wire())
             if reply:
@@ -488,6 +973,7 @@ class _SessionRuntime:
         if self.snapshot.dialog and self.snapshot.can_answer:
             dialog_fast = fast_path_dialog_answer(final_text, self.snapshot.dialog)
             if dialog_fast is not None:
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
                 action, reply = dialog_fast
                 if action.op != "none":
                     await self.send(action.to_wire())
@@ -510,41 +996,252 @@ class _SessionRuntime:
 
         self._start_generation(self._handle_user_turn(final_text))
 
-    def _start_generation(self, coro) -> None:
-        self._cancel_gen = threading.Event()
-        self._gen_task = asyncio.create_task(self._run_guarded(coro))
+    async def _finish_jarvis_utterance(self, final_text: str, *, was_speaking: bool) -> None:
+        # 1. Standby mode: only a start-of-utterance wake phrase wakes Concierge.
+        if self._jarvis_mode == "standby":
+            if not final_text:
+                return
+            stripped = strip_wake_prefix(final_text, self._wake_phrases)
+            if stripped is None:
+                return
+            phrase, remainder = stripped
+            await self._enter_engaged(phase="listening", heard=remainder, wake_phrase=phrase)
+            if not remainder:
+                # Wake + pause ("Computer."): enter Engaged without invoking the LLM.
+                return
+            user_text = remainder
+        else:
+            woke_now = self._wake_triggered_in_utterance
+            self._wake_triggered_in_utterance = False
+            user_text = final_text
+            stripped = strip_wake_prefix(final_text, self._wake_phrases) if final_text else None
+            if stripped is not None:
+                user_text = stripped[1]
+                if not user_text:
+                    if was_speaking:
+                        await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                    await self._emit_state(self._idle_engaged_phase(), heard="")
+                    return
+            elif woke_now and not user_text:
+                await self._emit_state(self._idle_engaged_phase(), heard="")
+                return
+            elif not user_text:
+                if self._phase != "check_in":
+                    await self._emit_state(self._idle_engaged_phase())
+                return
 
-    async def _run_guarded(self, coro) -> None:
+        was_check_in = self._phase == "check_in"
+        prev_checkin_deadline = self._check_in_deadline
+        self._check_in_deadline = None
+
+        # Drop utterances attributable verbatim to Jarvis's own active TTS output before any
+        # sleep, dialog, session, or LLM routing (prevents speaker echo from answering permission
+        # dialogs or self-dismissing Jarvis).
+        if was_speaking and is_tts_echo(user_text, self._last_spoken_words):
+            if was_check_in:
+                self._check_in_deadline = prev_checkin_deadline
+                await self._emit_state("check_in")
+            else:
+                await self._emit_state(self._idle_engaged_phase())
+            return
+
+        # 2. Check-in response window ("Anything else I can help with?").
+        if was_check_in:
+            if is_checkin_decline(user_text):
+                await self._enter_standby(reason="timeout")
+                return
+            if is_checkin_affirmative_only(user_text):
+                self._touch_activity()
+                self._start_generation(self._speak_plain_text("Go ahead."))
+                return
+
+        # 3. Sleep phrase matching (standalone or trailing one-shot).
+        agent_busy_now = self.snapshot.attached and (self.snapshot.state == "working" or self._pending_agent_turn)
+        sleep_hit = match_sleep_phrase(
+            user_text,
+            self._sleep_phrases,
+            has_dialog=self.snapshot.attached and self.snapshot.dialog is not None,
+            agent_state="working" if agent_busy_now else (self.snapshot.state if self.snapshot.attached else "idle"),
+        )
+        if sleep_hit is not None:
+            if sleep_hit.kind == "standalone":
+                if (
+                    self._pending_agent_turn
+                    or (self.snapshot.attached and (self.snapshot.state == "working" or self.snapshot.dialog is not None))
+                ):
+                    self._sleep_after_reply = True
+                    await self._emit_state(self._idle_engaged_phase(), heard=user_text)
+                    return
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                await self._enter_standby(reason="phrase")
+                return
+            self._sleep_after_reply = True
+            user_text = sleep_hit.remainder
+
+        # 4. Pending one-turn disambiguation or start/switch offer.
+        if self._pending_disambiguation:
+            chosen = match_disambiguation_choice(user_text, self._pending_disambiguation)
+            saved_prompt = self._pending_disambiguation_prompt
+            self._pending_disambiguation = []
+            self._pending_disambiguation_prompt = ""
+            if chosen:
+                self._touch_activity()
+                if sleep_hit is None:
+                    self._sleep_after_reply = False
+                await self._emit_state("thinking", heard=user_text)
+                self._start_generation(self._execute_session_action("switch_session", chosen, saved_prompt))
+                return
+
+        if self._pending_offer is not None:
+            offer_kind, offer_target = self._pending_offer
+            self._pending_offer = None
+            if is_affirmative_offer_reply(user_text):
+                self._touch_activity()
+                if sleep_hit is None:
+                    self._sleep_after_reply = False
+                op = "start_session" if offer_kind == "start" else "switch_session"
+                await self._emit_state("thinking", heard=user_text)
+                self._start_generation(self._execute_session_action(op, offer_target, ""))
+                return
+            if is_negative_offer_reply(user_text):
+                self._touch_activity()
+                self._start_generation(self._speak_plain_text("Okay."))
+                return
+
+        # 5. Fast-path stop/cancel (voice never mutes Jarvis).
+        cleaned = re.sub(r"[.!?,]+$", "", user_text.strip())
+        has_dialog = self.snapshot.attached and self.snapshot.dialog is not None
+        if cleaned and match_fast_stop(cleaned, was_speaking=was_speaking, spoken_words=self._last_spoken_words):
+            if not (has_dialog and self.snapshot.can_answer and _DIALOG_CANCEL_WORD_RE.match(cleaned)):
+                self._touch_activity()
+                self._sleep_after_reply = False
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                if agent_busy_now and self.snapshot.can_interrupt and not has_dialog:
+                    self._pending_agent_turn = False
+                    await self.send(self._action_wire(ConciergeAction(op="interrupt")))
+                    self._start_generation(self._speak_plain_text("Stopping the agent."))
+                    return
+                if was_speaking:
+                    await self._emit_state(self._idle_engaged_phase(), heard=user_text)
+                    return
+                self._start_generation(self._speak_plain_text("Listening."))
+                return
+
+        # 6. Fast-path deterministic dialog answer (keeps draining one-shot sleep_after_reply intact).
+        if has_dialog and self.snapshot.can_answer:
+            dialog_fast = fast_path_dialog_answer(user_text, self.snapshot.dialog)
+            if dialog_fast is not None:
+                action, reply = dialog_fast
+                self._touch_activity()
+                await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                if action.op != "none":
+                    await self.send(self._action_wire(action))
+                self.snapshot.append_history("user", user_text)
+                if reply:
+                    self.snapshot.append_history("assistant", reply)
+                    self._start_generation(self._speak_plain_text(reply))
+                else:
+                    await self._emit_state(self._idle_engaged_phase(), heard=user_text)
+                return
+            if is_selection_attempt(user_text):
+                self._touch_activity()
+                reply = "I couldn't match that to an option. Say the option number or name."
+                self.snapshot.append_history("user", user_text)
+                self.snapshot.append_history("assistant", reply)
+                self._start_generation(self._speak_plain_text(reply))
+                return
+
+        # 7. Fast-path deterministic session switch / start (waits for Rust action_result).
+        sw = extract_switch_session(user_text)
+        if sw is not None:
+            self._touch_activity()
+            if sleep_hit is None:
+                self._sleep_after_reply = False
+            await self._emit_state("thinking", heard=user_text)
+            self._start_generation(self._execute_session_action("switch_session", sw[0], sw[1]))
+            return
+
+        st = extract_start_session(user_text)
+        if st is not None:
+            self._touch_activity()
+            if sleep_hit is None:
+                self._sleep_after_reply = False
+            await self._emit_state("thinking", heard=user_text)
+            self._start_generation(self._execute_session_action("start_session", st[0], st[1]))
+            return
+
+        # 8. Concierge LLM turn (room-chatter filtering + local Q&A + agent routing).
+        await self._emit_state("thinking", heard=user_text)
+        self._start_generation(
+            self._handle_jarvis_user_turn(
+                user_text,
+                from_trailing_sleep=(sleep_hit is not None),
+                was_check_in=was_check_in,
+                prev_checkin_deadline=prev_checkin_deadline,
+            )
+        )
+
+    def _start_generation(self, coro) -> None:
+        # Cancel any prior in-flight generation so an overlapping turn can never escape Stop.
+        self._cancel_gen.set()
+        prev = self._gen_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+        self._gen_seq += 1
+        my_seq = self._gen_seq
+        self._cancel_gen = threading.Event()
+        self._gen_task = asyncio.create_task(self._run_guarded(coro, my_seq))
+
+    async def _run_guarded(self, coro, my_seq: int) -> None:
         try:
             await coro
         except asyncio.CancelledError:
             pass
         except Exception as exc:
             log.exception("voice generation failed: %s", exc)
-            await self.send({"t": "error", "text": f"voice error: {exc}"})
+            if my_seq == self._gen_seq:
+                await self.send({"t": "error", "text": f"voice error: {exc}"})
         finally:
-            self._speaking = False
+            if my_seq == self._gen_seq:
+                self._speaking = False
 
-    async def _speak_sentences(self, sentences: AsyncIterator[str], cancel: threading.Event) -> str:
+    async def _speak_sentences(
+        self,
+        sentences: AsyncIterator[str],
+        cancel: threading.Event,
+        *,
+        end_phase: str | None = None,
+    ) -> str:
+        my_seq = self._gen_seq
         spoken_parts: list[str] = []
         sent_any = False
+        utterance_audio_s = 0.0
+        out_rate = max(1, int(self.engines.sample_rate_out))
         async for sentence in sentences:
-            if cancel.is_set():
+            if cancel.is_set() or my_seq != self._gen_seq:
                 break
             cleaned = clean_for_speech(sentence)
             if not cleaned:
                 continue
+            if not sent_any and time.monotonic() < self._playback_until:
+                # Cut off any earlier turn's still-playing audio before starting a fresh reply.
+                self._playback_until = 0.0
+                await self.send({"t": "interrupt_audio"})
             spoken_parts.append(cleaned)
             self._speaking = True
-            self._last_spoken = " ".join(spoken_parts)
-            await self.send({"t": "status", "phase": "speaking", "spoken": self._last_spoken})
+            self._set_last_spoken(" ".join(spoken_parts))
+            await self._emit_state("speaking", spoken=self._last_spoken)
             async for pcm in _iter_thread_gen(
                 lambda c=cleaned: self.engines.stream_tts(c, self.voice, cancel),
                 cancel,
             ):
-                if cancel.is_set():
+                if cancel.is_set() or my_seq != self._gen_seq:
                     break
                 sent_any = True
+                now = time.monotonic()
+                dur_s = (len(pcm) / 2.0) / out_rate
+                utterance_audio_s += dur_s
+                self._playback_until = min(now + MAX_PLAYBACK_HORIZON_S, max(self._playback_until, now) + dur_s)
                 await self.send(
                     {
                         "t": "audio",
@@ -552,12 +1249,19 @@ class _SessionRuntime:
                         "pcm16": base64.b64encode(pcm).decode("ascii"),
                     }
                 )
-        self._speaking = False
-        if sent_any and not cancel.is_set():
+        if my_seq == self._gen_seq:
+            self._speaking = False
+        if sent_any and not cancel.is_set() and my_seq == self._gen_seq:
+            now = time.monotonic()
+            self._playback_until = min(
+                now + MAX_PLAYBACK_HORIZON_S,
+                self._playback_until + min(PLAYBACK_JITTER_CUSHION_S, utterance_audio_s),
+            )
             await self.send({"t": "audio_end"})
-        if not cancel.is_set():
-            phase = "waiting" if self.snapshot.state == "working" else "listening"
-            await self.send({"t": "status", "phase": phase})
+        if not cancel.is_set() and my_seq == self._gen_seq:
+            phase = end_phase if end_phase is not None else self._idle_engaged_phase()
+            if not self.is_jarvis or self._jarvis_mode == "engaged":
+                await self._emit_state(phase)
         return " ".join(spoken_parts)
 
     async def _speak_plain_text(self, text: str) -> None:
@@ -567,6 +1271,230 @@ class _SessionRuntime:
             yield text
 
         await self._speak_sentences(_one(), cancel)
+
+    async def _execute_session_action(self, op: str, name: str, prompt: str) -> None:
+        cancel = self._cancel_gen
+        self._next_action_id += 1
+        aid = self._next_action_id
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._action_waiters[aid] = fut
+        action = ConciergeAction(op=op, name=name, text=prompt, action_id=aid)
+        await self.send(action.to_wire())
+        try:
+            res = await asyncio.wait_for(fut, timeout=ACTION_RESULT_TIMEOUT_SECS)
+        except TimeoutError:
+            self._action_waiters.pop(aid, None)
+            if not cancel.is_set():
+                await self._speak_plain_text("That took too long. Please try again.")
+            return
+        except asyncio.CancelledError:
+            self._action_waiters.pop(aid, None)
+            raise
+        if cancel.is_set():
+            return
+
+        status = str(res.get("status") or "error")
+        sname = str(res.get("session_name") or name).strip() or name
+        if status == "ok":
+            self._touch_activity()
+            if prompt:
+                self._pending_agent_turn = True
+                verb = "Started" if op == "start_session" else "Switched to"
+                await self._speak_plain_text(f"{verb} {sname} and sent your request.")
+            else:
+                verb = "Started" if op == "start_session" else "Switched to"
+                await self._speak_plain_text(f"{verb} {sname}.")
+                if self._sleep_after_reply and not cancel.is_set():
+                    await self._maybe_drain_sleep()
+            return
+
+        if status == "ambiguous":
+            cands = [str(c).strip() for c in (res.get("candidates") or [])[:4] if str(c).strip()]
+            self._pending_disambiguation = cands
+            self._pending_disambiguation_prompt = prompt
+            if len(cands) == 2:
+                q = f"Did you mean {cands[0]} or {cands[1]}?"
+            elif len(cands) > 2:
+                q = f"Did you mean {', '.join(cands[:-1])}, or {cands[-1]}?"
+            else:
+                q = f"More than one session matches {sname}. Which one did you mean?"
+            await self._speak_plain_text(q)
+            return
+
+        if status == "not_found":
+            self._pending_offer = ("start", sname)
+            await self._speak_plain_text(f"No session named {sname} is running. Want me to start one?")
+            return
+
+        if status == "exists":
+            self._pending_offer = ("switch", sname)
+            await self._speak_plain_text(f"A session named {sname} is already running. Want me to switch to it?")
+            return
+
+        if status == "no_profile":
+            await self._speak_plain_text("Set a default Concierge start profile in Settings first.")
+            return
+
+        detail = str(res.get("detail") or "Could not complete that session action.").strip()
+        await self._speak_plain_text(detail)
+
+    async def _handle_jarvis_user_turn(
+        self,
+        user_text: str,
+        *,
+        from_trailing_sleep: bool,
+        was_check_in: bool,
+        prev_checkin_deadline: float | None,
+    ) -> None:
+        cancel = self._cancel_gen
+        turn_epoch = self._attach_epoch
+        source_pane = self.snapshot.pane
+        messages = build_jarvis_user_messages(self.snapshot, user_text)
+        parser = ActionStreamParser()
+        sbuf = SentenceBuffer()
+        emitted_action = False
+        safe_action = ConciergeAction(op="none")
+        stop_early: str | None = None
+        override_msg: str | None = None
+        deferred_session_action: ConciergeAction | None = None
+
+        async def _handle_action(raw_action: ConciergeAction) -> None:
+            nonlocal emitted_action, safe_action, stop_early, override_msg, deferred_session_action
+            if emitted_action or turn_epoch != self._attach_epoch:
+                return
+            emitted_action = True
+            safe = validate_jarvis_action(raw_action, user_text, self.snapshot, sleep_phrases=self._sleep_phrases)
+            safe_action = safe
+
+            if safe.op == "ignore":
+                stop_early = "ignore"
+                return
+            if safe.op == "sleep":
+                stop_early = "sleep"
+                return
+            if safe.op == "check_in":
+                stop_early = "check_in"
+                return
+            if safe.op in ("switch_session", "start_session"):
+                deferred_session_action = safe
+                stop_early = "session"
+                return
+            if raw_action.op in ("send_prompt", "steer") and not self.snapshot.attached:
+                override_msg = "No session is attached. Say switch to, start new, or pick one on screen."
+                return
+            if raw_action.op in ("send_prompt", "steer") and not self.snapshot.can_prompt:
+                override_msg = "That session is read-only. Say switch to, start new, or pick another on screen."
+                return
+            if safe.op in ("send_prompt", "steer"):
+                if not from_trailing_sleep:
+                    self._sleep_after_reply = False
+                self._pending_agent_turn = True
+                self._pending_turn_idle_since = None
+                self._touch_activity()
+                await self.send(self._action_wire(safe, pane=source_pane))
+                return
+            if safe.op != "none":
+                self._touch_activity()
+                await self.send(self._action_wire(safe, pane=source_pane))
+                return
+            if (
+                self.snapshot.attached
+                and self.snapshot.dialog
+                and raw_action.op in ("answer_dialog", "dialog_next", "dialog_back", "dialog_cancel", "send_prompt")
+                and not is_question_utterance(user_text)
+            ):
+                override_msg = "I couldn't match that to an option. Say the option number or name."
+                return
+            # Local answer (`ACTION: none`)
+            if not from_trailing_sleep:
+                self._sleep_after_reply = False
+            self._touch_activity()
+
+        async def _sentences() -> AsyncIterator[str]:
+            async for tok in _iter_thread_gen(
+                lambda: self.engines.stream_llm(messages, cancel, max_tokens=160),
+                cancel,
+            ):
+                if cancel.is_set():
+                    break
+                act, speech_piece = parser.feed(tok)
+                if act is not None and not emitted_action:
+                    await _handle_action(act)
+                    if stop_early is not None or override_msg is not None:
+                        break
+                if speech_piece and stop_early is None and override_msg is None:
+                    for sent in sbuf.push(speech_piece):
+                        yield sent
+            if stop_early is not None:
+                return
+            if override_msg is not None and not cancel.is_set():
+                yield override_msg
+                return
+            if not cancel.is_set():
+                act, tail = parser.flush()
+                if act is not None and not emitted_action:
+                    await _handle_action(act)
+                    if stop_early is not None:
+                        return
+                    if override_msg is not None:
+                        yield override_msg
+                        return
+                if tail:
+                    for sent in sbuf.push(tail):
+                        yield sent
+                last = sbuf.flush()
+                if last:
+                    yield last
+
+        spoken = await self._speak_sentences(_sentences(), cancel)
+        if cancel.is_set() or turn_epoch != self._attach_epoch:
+            return
+
+        if stop_early == "ignore":
+            # Never append ignored room chatter to snapshot.history (protects llama.cpp prefix cache).
+            if was_check_in:
+                self._check_in_deadline = prev_checkin_deadline or (time.monotonic() + self._checkin_window_secs)
+                await self._emit_state("check_in")
+            else:
+                await self._emit_state(self._idle_engaged_phase())
+            return
+
+        if stop_early == "sleep":
+            if (
+                self._pending_agent_turn
+                or (self.snapshot.attached and (self.snapshot.state == "working" or self.snapshot.dialog is not None))
+            ):
+                self._sleep_after_reply = True
+                await self._emit_state(self._idle_engaged_phase())
+            else:
+                await self._enter_standby(reason="phrase")
+            return
+
+        if stop_early == "check_in":
+            if not self._check_in_asked:
+                await self._run_check_in()
+            else:
+                await self._emit_state(self._idle_engaged_phase())
+            return
+
+        if stop_early == "session" and deferred_session_action is not None:
+            if not from_trailing_sleep:
+                self._sleep_after_reply = False
+            await self._execute_session_action(
+                deferred_session_action.op,
+                deferred_session_action.name,
+                deferred_session_action.text,
+            )
+            return
+
+        self.snapshot.append_history("user", user_text)
+        if spoken:
+            self.snapshot.append_history("assistant", spoken)
+            if safe_action.op == "none" and override_msg is None:
+                await self.send({"t": "local_reply", "text": spoken})
+        if self._sleep_after_reply and not self._pending_agent_turn:
+            await self._maybe_drain_sleep()
 
     async def _handle_user_turn(self, user_text: str) -> None:
         cancel = self._cancel_gen
@@ -633,6 +1561,7 @@ class _SessionRuntime:
 
     async def _narrate_event(self, event_desc: str, *, is_reply: bool = False) -> None:
         cancel = self._cancel_gen
+        turn_epoch = self._attach_epoch
         messages = build_event_messages(self.snapshot, event_desc, is_reply=is_reply)
         sbuf = SentenceBuffer()
 
@@ -641,18 +1570,26 @@ class _SessionRuntime:
                 lambda: self.engines.stream_llm(messages, cancel, max_tokens=140),
                 cancel,
             ):
-                if cancel.is_set():
+                if cancel.is_set() or turn_epoch != self._attach_epoch:
                     break
                 for sent in sbuf.push(tok):
                     yield sent
-            if not cancel.is_set():
+            if not cancel.is_set() and turn_epoch == self._attach_epoch:
                 last = sbuf.flush()
                 if last:
                     yield last
 
         spoken = await self._speak_sentences(_sentences(), cancel)
-        if not cancel.is_set() and spoken:
+        if cancel.is_set() or turn_epoch != self._attach_epoch:
+            return
+        if spoken:
             self.snapshot.append_history("assistant", spoken)
+        if self.is_jarvis and is_reply:
+            self._touch_activity()
+            if self.snapshot.dialog is None and self.snapshot.state != "working":
+                self._pending_agent_turn = False
+                if self._sleep_after_reply and self._jarvis_mode == "engaged":
+                    await self._maybe_drain_sleep()
 
 
 def _check_headers(headers: Any, token: str | None) -> tuple[bool, int, str]:
@@ -828,18 +1765,63 @@ def create_app(
                 await ws.send_text(json.dumps({"t": "error", "text": "expected start frame"}))
                 await ws.close(code=1002)
                 return
+            mode = "jarvis" if start.get("mode") == "jarvis" else "hands_free"
+            pane = str(start.get("pane") or "")
+            attached = True if mode == "hands_free" else bool(pane)
+            raw_sessions = start.get("sessions")
+            available_sessions = (
+                [
+                    str(item.get("name") if isinstance(item, dict) else item).strip()
+                    for item in raw_sessions
+                    if str(item.get("name") if isinstance(item, dict) else item).strip()
+                ]
+                if isinstance(raw_sessions, list)
+                else []
+            )
             snap = AgentSnapshot(
-                pane=str(start.get("pane") or ""),
-                session_name=str(start.get("session_name") or "agent"),
+                pane=pane,
+                session_name=str(start.get("session_name") or ("agent" if attached else "")),
+                attached=attached,
                 state=str(start.get("state") or "idle"),
-                can_prompt=bool(start.get("can_prompt", True)),
-                can_answer=bool(start.get("can_answer", True)),
-                can_interrupt=bool(start.get("can_interrupt", True)),
+                can_prompt=bool(start.get("can_prompt", attached)),
+                can_answer=bool(start.get("can_answer", attached)),
+                can_interrupt=bool(start.get("can_interrupt", attached)),
                 dialog=start.get("dialog") if isinstance(start.get("dialog"), dict) else None,
                 last_reply=str(start.get("last_reply") or ""),
+                available_sessions=available_sessions,
             )
             voice = str(start.get("voice") or eng.default_voice).strip().lower()
-            runtime = _SessionRuntime(ws, eng, voice, snap)
+            raw_wake = start.get("wake_phrases")
+            wake_phrases = (
+                [str(p).strip() for p in raw_wake if str(p).strip()]
+                if isinstance(raw_wake, list)
+                else None
+            )
+            raw_sleep = start.get("sleep_phrases")
+            sleep_phrases = (
+                [str(p).strip() for p in raw_sleep if str(p).strip()]
+                if isinstance(raw_sleep, list)
+                else None
+            )
+            try:
+                checkin_secs = max(0.0, float(start.get("checkin_secs", 45.0)))
+            except (TypeError, ValueError):
+                checkin_secs = 45.0
+            try:
+                chatter_cap_secs = max(1.0, float(start.get("chatter_cap_secs", 240.0)))
+            except (TypeError, ValueError):
+                chatter_cap_secs = 240.0
+            runtime = _SessionRuntime(
+                ws,
+                eng,
+                voice,
+                snap,
+                mode=mode,
+                wake_phrases=wake_phrases,
+                sleep_phrases=sleep_phrases,
+                checkin_secs=checkin_secs,
+                chatter_cap_secs=chatter_cap_secs,
+            )
             await runtime.send(
                 {
                     "t": "ready",
@@ -848,6 +1830,8 @@ def create_app(
                     "sample_rate_out": eng.sample_rate_out,
                 }
             )
+            if runtime.is_jarvis:
+                await runtime._emit_state("standby")
             while True:
                 msg = json.loads(await ws.receive_text())
                 t = msg.get("t")
@@ -859,6 +1843,18 @@ def create_app(
                     await runtime.handle_interrupt_cmd()
                 elif t == "replay":
                     await runtime.handle_replay()
+                elif t == "manual_wake":
+                    await runtime.handle_manual_wake()
+                elif t == "manual_standby":
+                    await runtime.handle_manual_standby()
+                elif t == "set_session":
+                    await runtime.handle_set_session(msg)
+                elif t == "set_sessions":
+                    runtime.handle_set_sessions(msg)
+                elif t == "set_config":
+                    runtime.handle_set_config(msg)
+                elif t == "action_result":
+                    runtime.handle_action_result(msg)
                 elif t == "stop":
                     break
         except WebSocketDisconnect:

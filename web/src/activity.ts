@@ -1,6 +1,7 @@
-// What the agent is doing now, for the chat's typing bubble: the newest thinking, message or tool
-// call of the current turn. Agents can keep their reasoning to themselves (its text is then empty),
-// so thinking alone can be missing for minutes. Nothing of an earlier turn is ever shown.
+// What the agent is doing now, for the chat's typing bubble: the current step's thinking block
+// whenever the agent shared non-empty thinking text, falling back to its tool calls or interim
+// messages only when a step has no thinking text (such as an empty/redacted thinking block).
+// Nothing of an earlier turn is ever shown.
 
 import type { Ev } from "./types.js";
 
@@ -23,11 +24,9 @@ function excerpt(markdown: string): string {
   return line.length > MESSAGE_MAX ? `${line.slice(0, MESSAGE_MAX).trimEnd()}…` : line;
 }
 
-/** What an event says the agent is doing; null when it says nothing. */
-function activityOf(ev: Ev): string | null {
+/** What a non-thinking event says the agent is doing; null when it says nothing. */
+function fallbackActivityOf(ev: Ev): string | null {
   switch (ev.k) {
-    case "thinking":
-      return ev.text.trim() ? ev.text : null;
     case "assistant":
       return excerpt(ev.text) || null;
     case "tool":
@@ -40,12 +39,18 @@ function activityOf(ev: Ev): string | null {
 const startsTurn = (ev: Ev) => ev.k === "user" || ev.k === "answer";
 
 export class ActivityState {
-  /** What the newest telling event of the turn says. */
+  /** What the current step is showing: its thinking block when present, else tool/message fallback. */
   private latest: string | null = null;
   /** The turn's newest thinking among the events, to know the server's excerpt of it. */
   private thought: string | null = null;
   /** Thinking the server tells of before its event arrives. */
   private live: string | null = null;
+  /** True while the current step already has a non-empty thinking block. */
+  private stepHasThinking = false;
+  /** True after a tool result, so a following tool/message without new thinking starts a fallback step. */
+  private stepEnded = false;
+  /** True once `latest` belongs to a step that started after a result or empty thinking block. */
+  private sawStepStartBeforeLatest = false;
   private seenTurnBoundary = false;
   private loaded = false;
   private prevState: string | null = null;
@@ -61,6 +66,9 @@ export class ActivityState {
     this.latest = null;
     this.thought = null;
     this.live = null;
+    this.stepHasThinking = false;
+    this.stepEnded = false;
+    this.sawStepStartBeforeLatest = false;
   }
 
   /** Takes in one event, newer than all before it. */
@@ -70,11 +78,37 @@ export class ActivityState {
       this.seenTurnBoundary = true;
       return;
     }
-    const activity = activityOf(ev);
+    if (ev.k === "result") {
+      this.stepEnded = true;
+      return;
+    }
+    if (ev.k === "thinking") {
+      this.stepEnded = false;
+      if (ev.text.trim()) {
+        this.latest = ev.text;
+        this.thought = ev.text;
+        this.live = null;
+        this.stepHasThinking = true;
+        this.sawStepStartBeforeLatest = false;
+      } else {
+        // Explicit empty thinking block: let the following tool call stand in for this step.
+        this.stepHasThinking = false;
+        this.sawStepStartBeforeLatest = true;
+      }
+      return;
+    }
+    if (ev.k !== "assistant" && ev.k !== "tool") return;
+    if ((this.stepHasThinking || this.live !== null) && !this.stepEnded) return;
+    const activity = fallbackActivityOf(ev);
     if (activity === null) return;
+    if (this.stepEnded) {
+      this.stepHasThinking = false;
+      this.stepEnded = false;
+      this.live = null;
+      this.sawStepStartBeforeLatest = true;
+    }
     this.latest = activity;
     this.live = null;
-    if (ev.k === "thinking") this.thought = ev.text;
   }
 
   onReset(events: readonly Ev[]): void {
@@ -86,8 +120,7 @@ export class ActivityState {
     if (this.seenTurnBoundary || this.sub) return;
     if (this.metaInvalidated) {
       // The turn has just started, and its prompt is not here yet: these are the last one's.
-      this.latest = null;
-      this.thought = null;
+      this.clear();
     } else if (this.latest === null) {
       this.live = live ?? this.prevMetaThinking;
     }
@@ -108,11 +141,30 @@ export class ActivityState {
         this.seenTurnBoundary = true;
         return;
       }
-      if (this.latest === null) {
-        this.latest = activityOf(ev);
-        if (this.latest !== null) this.live = null;
+      if (ev.k === "result") {
+        if (this.latest !== null) this.sawStepStartBeforeLatest = true;
+        continue;
       }
-      if (this.thought === null && ev.k === "thinking" && ev.text.trim()) this.thought = ev.text;
+      if (ev.k === "thinking") {
+        if (ev.text.trim()) {
+          if (this.thought === null) this.thought = ev.text;
+          if (!this.stepHasThinking && !this.sawStepStartBeforeLatest) {
+            this.latest = ev.text;
+            this.stepHasThinking = true;
+            this.live = null;
+          }
+        } else if (this.latest !== null && !this.stepHasThinking) {
+          this.sawStepStartBeforeLatest = true;
+        }
+        continue;
+      }
+      if (this.latest === null) {
+        const activity = fallbackActivityOf(ev);
+        if (activity !== null) {
+          this.latest = activity;
+          this.live = null;
+        }
+      }
     }
   }
 
@@ -129,7 +181,10 @@ export class ActivityState {
       this.metaInvalidated = false;
       // An excerpt of thinking that came as an event already is no news: something newer may show.
       const known = trimmed !== null && this.thought !== null && sameThinkingPrefix(this.thought, trimmed);
-      if (!known) this.live = trimmed;
+      if (!known) {
+        this.live = trimmed;
+        if (trimmed !== null) this.stepEnded = false;
+      }
     }
     this.prevState = state;
     this.prevMetaThinking = trimmed;

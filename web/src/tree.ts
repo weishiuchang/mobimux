@@ -7,7 +7,8 @@
 import { conn } from "./conn";
 import { dialogView, openDialog } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
-import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
+import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, micIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
+import { launchJarvisForPane } from "./jarvissettings";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
 import { modelLabel } from "./modelsearch";
 import { modelSelect } from "./modelselect";
@@ -255,6 +256,313 @@ export function offerFolder(dir: string, create: CreateReq) {
 
 /** Starts an agent in a folder, with nothing else. */
 const startIn = (agent: string, dir: string) => start({ agent, dir, session: "", labels: [], prompt: "", model: modelFor(agent) });
+
+/** Options for reusing the shared Start-session sheet outside the home tree. */
+export interface StartSessionOptions {
+  /** Hide the plain shell option and shell templates (for views that attach to agent sessions). */
+  agentOnly?: boolean;
+  /** Runs right before sending `create` (from the form or a template), e.g. to route the created pane back to Jarvis mode. */
+  onStart?: () => void;
+}
+
+/** A template's one-tap start: its name, agent, folder and labels. A hold offers to edit or
+ * delete it. */
+function templateButton(tp: Template, go: () => void, options?: StartSessionOptions): HTMLElement {
+  const btn = h(
+    "button",
+    { class: "welcome-start", type: "button", onclick: go },
+    agentIcon(tp.agent),
+    h(
+      "span",
+      { class: "welcome-start-text" },
+      h("span", { class: "welcome-agent" }, tp.name),
+      h("span", { class: "welcome-dir" }, [shortPath(tp.dir, latest?.home ?? ""), ...tp.labels, tp.model].filter(Boolean).join(" · ")),
+    ),
+    h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
+  );
+  onLongPress(btn, () => templateMenu(tp, options));
+  return btn;
+}
+
+function templateMenu(tp: Template, options?: StartSessionOptions) {
+  menuSheet(`Template: ${tp.name}`, [
+    {
+      label: "Start",
+      run: () => {
+        options?.onStart?.();
+        start(tp);
+      },
+    },
+    { label: "Edit template", run: () => openNew(tp, undefined, undefined, undefined, options) },
+    {
+      label: "Delete template",
+      danger: true,
+      run: () =>
+        confirmSheet(
+          `Delete the template "${tp.name}"?`,
+          "Sessions started from it keep running.",
+          "Delete template",
+          () => conn.send({ t: "template_delete", name: tp.name }),
+        ),
+    },
+  ]);
+}
+
+/** The start sheet: the templates to start with one tap, then a form for the agent, folder,
+ * session name, labels and first prompt, which can be saved as a template. The form is filled in
+ * from `template` (to change it), else from `fill` (a row's New), else with what this device
+ * started last. When `nestIn` is set and the chosen kind is a shell, the shell opens as a new
+ * window nested inside that session instead of a top-level session. */
+function openNew(
+  template?: Template,
+  fill?: StartReq,
+  fillPane?: string,
+  nestIn?: { pane: string; session: string },
+  options?: StartSessionOptions,
+) {
+  const t = latest;
+  if (!t) return;
+  if (options?.agentOnly && !t.agents.length) {
+    toast("No agents available on this server", "error");
+    return;
+  }
+  const from: StartReq | undefined = template ?? fill;
+  const agentSel = h(
+    "select",
+    null,
+    ...t.agents.map((a) => h("option", { value: a }, a)),
+    options?.agentOnly ? null : h("option", { value: "shell" }, "shell"),
+  );
+  // A template's agent and folder, else those this device started last.
+  const last = lastStart();
+  const pick = from?.agent ?? last?.agent;
+  if (pick && [...agentSel.options].some((o) => o.value === pick)) agentSel.value = pick;
+  const dir = h("input", {
+    type: "text",
+    placeholder: "~/path/to/project",
+    value: from?.dir ?? last?.dir ?? t.folders.at(-1) ?? "",
+    autocapitalize: "off",
+    autocorrect: "off",
+    spellcheck: "false",
+  });
+  // Completes the folder from the server's home folder, the folders of running agents first.
+  const bare = (f: string) => f.replace(/\/+$/, "");
+  const folderCompletion = pathCompletion(
+    dir,
+    {
+      folder: {
+        known: (typed) =>
+          t.folders
+            .map((f) => (typed.startsWith("~") && (f === t.home || f.startsWith(`${t.home}/`)) ? `~${f.slice(t.home.length)}` : f))
+            .filter((f) => f.toLowerCase().startsWith(typed.toLowerCase()) && bare(f) !== bare(typed))
+            .map((f) => `${bare(f)}/`),
+      },
+    },
+    () => refreshFolderModels(),
+  );
+  const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
+  const nameRow = h("label", null, "Session name", clearable(name));
+  // Labels: a template's, else the label the home page shows.
+  const shownLabel = chosenLabel(t.labels);
+  const picked = new Set(from ? from.labels : shownLabel !== null && shownLabel !== UNLABELLED ? [shownLabel] : []);
+  const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showInstructions() });
+  const labelChips = h("div", { class: "start-labels" });
+  const labelField = h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, clearable(newLabel));
+  const instructionsNote = h("p", { class: "hint" });
+  const nestNote = h("p", { class: "hint", hidden: true });
+  const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
+  const promptCompletion = pathCompletion(prompt, { rooted: true }, () => {});
+  const promptRow = h("label", null, "First prompt", clearable(prompt));
+  promptRow.append(promptCompletion.box);
+  const heading = h("h2", null, template ? `Template: ${template.name}` : "Start an agent");
+  const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
+  const isShell = () => agentSel.value === "shell";
+  const nestingShell = () => Boolean(nestIn && isShell());
+  // The model depends on the agent: each harness offers its own, and the last one chosen for it.
+  let modelTouched = false;
+  const models = modelSelect(() => (modelTouched = true));
+  const modelRow = h("label", null, "Model", models.el);
+  let modelReq = 0;
+  let modelWanted = "";
+  let modelsReady = false;
+  let modelDir = "";
+  let saveBtn: HTMLButtonElement | null = null;
+  function showInstructions() {
+    const shell = isShell();
+    const nesting = nestingShell();
+    const told = shell ? "" : instructionsOf(labels());
+    instructionsNote.hidden = !told;
+    instructionsNote.textContent = told ? `The agent is also given its labels' instructions: ${told}` : "";
+    nestNote.hidden = !nesting;
+    nestNote.textContent = nesting && nestIn ? `Starts as a new window nested under ${nestIn.session}.` : "";
+    heading.textContent = template ? `Template: ${template.name}` : nesting ? "Start a shell" : "Start an agent";
+    nameRow.hidden = nesting;
+    labelField.hidden = nesting;
+    if (saveBtn) saveBtn.hidden = nesting;
+    promptRow.hidden = shell;
+    modelRow.hidden = shell;
+  }
+  /** Asks the server for the agent's models in the destination folder: at opening with the
+   * template's/row's model (or the one this device last chose), on a change of agent with the
+   * one last chosen for it, and on a folder change keeping the current choice. */
+  function loadModels(mode: "first" | "agent" | "folder") {
+    const shell = isShell();
+    const folder = dir.value.trim();
+    const req = ++modelReq;
+    modelsReady = false;
+    if (mode !== "folder") {
+      modelTouched = false;
+      modelWanted = mode === "first" && from ? (from.model ?? "") : modelFor(agentSel.value);
+    } else {
+      modelWanted = modelTouched ? models.value() : modelWanted;
+    }
+    modelDir = folder;
+    modelRow.hidden = shell;
+    if (shell) {
+      models.setModels([], "", { resetSearch: true });
+      models.setDisabled(true);
+      return;
+    }
+    models.setModels([], modelWanted, { defaultLabel: "Default (loading…)", resetSearch: mode !== "folder" });
+    models.setDisabled(true);
+    conn.send({
+      t: "models",
+      agent: agentSel.value,
+      req,
+      ...(folder ? { dir: folder } : {}),
+      ...(mode === "first" && fillPane ? { pane: fillPane } : {}),
+      ...(modelWanted ? { model: modelWanted } : {}),
+    });
+  }
+  function refreshFolderModels() {
+    if (isShell()) return;
+    if (dir.value.trim() === modelDir) return;
+    loadModels("folder");
+  }
+  dir.addEventListener("change", refreshFolderModels);
+  const offModels = conn.on((m: ServerMsg) => {
+    if (m.t !== "models" || m.req !== modelReq || m.agent !== agentSel.value) return;
+    const wanted = modelTouched ? models.value() : modelWanted;
+    models.setModels(m.models, wanted);
+    models.setDisabled(false);
+    modelsReady = true;
+  });
+  function drawLabels() {
+    const choices = [...new Set([...t!.labels, ...picked])];
+    labelChips.replaceChildren(
+      ...choices.map((l) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: `label-chip${picked.has(l) ? " on" : ""}`,
+            "aria-pressed": `${picked.has(l)}`,
+            onclick: () => {
+              if (!picked.delete(l)) picked.add(l);
+              drawLabels();
+            },
+          },
+          l,
+        ),
+      ),
+    );
+    showInstructions();
+  }
+  agentSel.addEventListener("change", () => {
+    showInstructions();
+    loadModels("agent");
+  });
+  drawLabels();
+  loadModels("first");
+  const req = (): StartReq => ({
+    agent: agentSel.value,
+    dir: dir.value.trim(),
+    session: name.value.trim(),
+    labels: labels(),
+    prompt: isShell() ? "" : prompt.value.trim(),
+    model: isShell() ? "" : modelsReady ? models.value() : modelWanted,
+  });
+  const runStart = (s: StartReq, inPane?: string) => {
+    options?.onStart?.();
+    start(s, inPane);
+  };
+  const saveTemplate = () => {
+    const r = req();
+    leave().then(() =>
+      askText(
+        "Save as template",
+        "Template name",
+        template?.name ?? "",
+        (n) => {
+          conn.send({ t: "template_save", template: { name: n, ...r } });
+          // Saved under a new name, it replaces the template it was edited from.
+          if (template && template.name !== n) conn.send({ t: "template_delete", name: template.name });
+          toast(`Saved the template ${n}`);
+        },
+      ),
+    );
+  };
+  const templates = from
+    ? []
+    : options?.agentOnly
+      ? t.settings.templates.filter((tp) => tp.agent !== "shell")
+      : t.settings.templates;
+  /** Closes the sheet, ending the folder's completion with it. */
+  const leave = () => {
+    folderCompletion.stop();
+    offModels();
+    return close();
+  };
+  saveBtn = h(
+    "button",
+    { type: "button", hidden: nestingShell(), onclick: saveTemplate },
+    template ? "Save template" : "Save as template",
+  ) as HTMLButtonElement;
+  const close = openSheet(
+    templates.length ? h("h2", null, "Start a template") : null,
+    templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => leave().then(() => runStart(tp)), options))) : null,
+    templates.length ? h("p", { class: "hint" }, "Hold a template to edit or delete it.") : null,
+    h(
+      "form",
+      {
+        class: "sheet-form",
+        onsubmit: (e: Event) => {
+          e.preventDefault();
+          const r = req();
+          const target = nestingShell() ? nestIn!.pane : undefined;
+          leave().then(() => runStart(r, target));
+        },
+      },
+      heading,
+      h("label", null, "Agent", agentSel),
+      modelRow,
+      h("label", null, "Folder", clearable(dir)),
+      folderCompletion.box,
+      nestNote,
+      nameRow,
+      labelField,
+      instructionsNote,
+      promptRow,
+      h(
+        "div",
+        { class: "sheet-actions" },
+        h("button", { type: "button", onclick: () => leave() }, "Cancel"),
+        saveBtn,
+        h("button", { type: "submit", class: "primary" }, "Start"),
+      ),
+    ),
+  );
+  // Closed by back or the backdrop too: stop listening for the agent's models and paths.
+  close.done.then(() => {
+    offModels();
+    promptCompletion.stop();
+  });
+}
+
+/** Opens the shared Start-session sheet (templates + agent/model/folder/name/labels/prompt). */
+export function openStartSessionSheet(options?: StartSessionOptions) {
+  openNew(undefined, undefined, undefined, undefined, options);
+}
 
 /** The command that attaches a terminal on the computer to the pane's session, at the pane; null
  * when the pane is gone. Names are quoted for the shell when they need it. */
@@ -1396,6 +1704,9 @@ export function treeView(root: HTMLElement): () => void {
       ...(caps?.archive !== false
         ? [{ label: session.archived ? "Unarchive" : "Archive", run: () => conn.send({ t: "archive", pane: pane.key, on: !session.archived }) }]
         : []),
+      ...(latest?.voice && pane.agent && !session.reviewer && !session.aside && !session.archived
+        ? [{ label: "Jarvis mode", run: () => launchJarvisForPane(pane.key) }]
+        : []),
       ...(caps?.rename !== false
         ? [{ label: "Rename session", run: () => renameSession(pane.key, session.name) }]
         : []),
@@ -1504,6 +1815,9 @@ export function treeView(root: HTMLElement): () => void {
     const rightActions = session.reviewer
       ? []
       : [
+          ...(latest?.voice && pane.agent && !session.aside && !session.archived
+            ? [{ label: "Jarvis", icon: micIcon(), kind: "jarvis", run: () => launchJarvisForPane(pane.key) }]
+            : []),
           ...(caps?.rename !== false
             ? [
                 nestedShell
@@ -1971,263 +2285,6 @@ export function treeView(root: HTMLElement): () => void {
     );
     const group = h("div", { class: "agent-group" }, gestures(row, pane, session), ...subprocessSection(pane));
     return nested ? h("div", { class: "pane-nest" }, group) : group;
-  }
-
-  /** A template's one-tap start: its name, agent, folder and labels. A hold offers to edit or
-   * delete it. */
-  function templateButton(tp: Template, go: () => void): HTMLElement {
-    const btn = h(
-      "button",
-      { class: "welcome-start", type: "button", onclick: go },
-      agentIcon(tp.agent),
-      h(
-        "span",
-        { class: "welcome-start-text" },
-        h("span", { class: "welcome-agent" }, tp.name),
-        h("span", { class: "welcome-dir" }, [shortPath(tp.dir, home), ...tp.labels, tp.model].filter(Boolean).join(" · ")),
-      ),
-      h("span", { class: "welcome-go", "aria-hidden": "true" }, "›"),
-    );
-    onLongPress(btn, () => templateMenu(tp));
-    return btn;
-  }
-
-  function templateMenu(tp: Template) {
-    menuSheet(`Template: ${tp.name}`, [
-      { label: "Start", run: () => start(tp) },
-      { label: "Edit template", run: () => openNew(tp) },
-      {
-        label: "Delete template",
-        danger: true,
-        run: () => confirmSheet(`Delete the template "${tp.name}"?`, "Sessions started from it keep running.", "Delete template", () => conn.send({ t: "template_delete", name: tp.name })),
-      },
-    ]);
-  }
-
-  /** The start sheet: the templates to start with one tap, then a form for the agent, folder,
-   * session name, labels and first prompt, which can be saved as a template. The form is filled in
-   * from `template` (to change it), else from `fill` (a row's New), else with what this device
-   * started last. When `nestIn` is set and the chosen kind is a shell, the shell opens as a new
-   * window nested inside that session instead of a top-level session. */
-  function openNew(
-    template?: Template,
-    fill?: StartReq,
-    fillPane?: string,
-    nestIn?: { pane: string; session: string },
-  ) {
-    const t = latest;
-    if (!t) return;
-    const from: StartReq | undefined = template ?? fill;
-    const agentSel = h("select", null, ...t.agents.map((a) => h("option", { value: a }, a)), h("option", { value: "shell" }, "shell"));
-    // A template's agent and folder, else those this device started last.
-    const last = lastStart();
-    const pick = from?.agent ?? last?.agent;
-    if (pick && [...agentSel.options].some((o) => o.value === pick)) agentSel.value = pick;
-    const dir = h("input", { type: "text", placeholder: "~/path/to/project", value: from?.dir ?? last?.dir ?? t.folders.at(-1) ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
-    // Completes the folder from the server's home folder, the folders of running agents first.
-    const bare = (f: string) => f.replace(/\/+$/, "");
-    const folderCompletion = pathCompletion(
-      dir,
-      {
-        folder: {
-          known: (typed) =>
-            t.folders
-              .map((f) => (typed.startsWith("~") && (f === t.home || f.startsWith(`${t.home}/`)) ? `~${f.slice(t.home.length)}` : f))
-              .filter((f) => f.toLowerCase().startsWith(typed.toLowerCase()) && bare(f) !== bare(typed))
-              .map((f) => `${bare(f)}/`),
-        },
-      },
-      () => refreshFolderModels(),
-    );
-    const name = h("input", { type: "text", placeholder: "optional", value: from?.session ?? "", autocapitalize: "off", autocorrect: "off", spellcheck: "false" });
-    const nameRow = h("label", null, "Session name", clearable(name));
-    // Labels: a template's, else the label the home page shows.
-    const shownLabel = chosenLabel(t.labels);
-    const picked = new Set(from ? from.labels : shownLabel !== null && shownLabel !== UNLABELLED ? [shownLabel] : []);
-    const newLabel = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false", oninput: () => showInstructions() });
-    const labelChips = h("div", { class: "start-labels" });
-    const labelField = h("div", { class: "start-label-field" }, h("span", null, "Labels"), labelChips, clearable(newLabel));
-    const instructionsNote = h("p", { class: "hint" });
-    const nestNote = h("p", { class: "hint", hidden: true });
-    const prompt = h("textarea", { rows: 3, maxlength: 4000, placeholder: "optional: what the agent is asked first" }, from?.prompt ?? "");
-    const promptCompletion = pathCompletion(prompt, { rooted: true }, () => {});
-    const promptRow = h("label", null, "First prompt", clearable(prompt));
-    promptRow.append(promptCompletion.box);
-    const heading = h("h2", null, template ? `Template: ${template.name}` : "Start an agent");
-    const labels = () => [...picked, ...(newLabel.value.trim() ? [newLabel.value.trim()] : [])];
-    const isShell = () => agentSel.value === "shell";
-    const nestingShell = () => Boolean(nestIn && isShell());
-    // The model depends on the agent: each harness offers its own, and the last one chosen for it.
-    let modelTouched = false;
-    const models = modelSelect(() => (modelTouched = true));
-    const modelRow = h("label", null, "Model", models.el);
-    let modelReq = 0;
-    let modelWanted = "";
-    let modelsReady = false;
-    let modelDir = "";
-    let saveBtn: HTMLButtonElement | null = null;
-    function showInstructions() {
-      const shell = isShell();
-      const nesting = nestingShell();
-      const told = shell ? "" : instructionsOf(labels());
-      instructionsNote.hidden = !told;
-      instructionsNote.textContent = told ? `The agent is also given its labels' instructions: ${told}` : "";
-      nestNote.hidden = !nesting;
-      nestNote.textContent = nesting && nestIn ? `Starts as a new window nested under ${nestIn.session}.` : "";
-      heading.textContent = template ? `Template: ${template.name}` : nesting ? "Start a shell" : "Start an agent";
-      nameRow.hidden = nesting;
-      labelField.hidden = nesting;
-      if (saveBtn) saveBtn.hidden = nesting;
-      promptRow.hidden = shell;
-      modelRow.hidden = shell;
-    }
-    /** Asks the server for the agent's models in the destination folder: at opening with the
-     * template's/row's model (or the one this device last chose), on a change of agent with the
-     * one last chosen for it, and on a folder change keeping the current choice. */
-    function loadModels(mode: "first" | "agent" | "folder") {
-      const shell = isShell();
-      const folder = dir.value.trim();
-      const req = ++modelReq;
-      modelsReady = false;
-      if (mode !== "folder") {
-        modelTouched = false;
-        modelWanted = mode === "first" && from ? (from.model ?? "") : modelFor(agentSel.value);
-      } else {
-        modelWanted = modelTouched ? models.value() : modelWanted;
-      }
-      modelDir = folder;
-      modelRow.hidden = shell;
-      if (shell) {
-        models.setModels([], "", { resetSearch: true });
-        models.setDisabled(true);
-        return;
-      }
-      models.setModels([], modelWanted, { defaultLabel: "Default (loading…)", resetSearch: mode !== "folder" });
-      models.setDisabled(true);
-      conn.send({
-        t: "models",
-        agent: agentSel.value,
-        req,
-        ...(folder ? { dir: folder } : {}),
-        ...(mode === "first" && fillPane ? { pane: fillPane } : {}),
-        ...(modelWanted ? { model: modelWanted } : {}),
-      });
-    }
-    function refreshFolderModels() {
-      if (isShell()) return;
-      if (dir.value.trim() === modelDir) return;
-      loadModels("folder");
-    }
-    dir.addEventListener("change", refreshFolderModels);
-    const offModels = conn.on((m: ServerMsg) => {
-      if (m.t !== "models" || m.req !== modelReq || m.agent !== agentSel.value) return;
-      const wanted = modelTouched ? models.value() : modelWanted;
-      models.setModels(m.models, wanted);
-      models.setDisabled(false);
-      modelsReady = true;
-    });
-    function drawLabels() {
-      const choices = [...new Set([...t!.labels, ...picked])];
-      labelChips.replaceChildren(
-        ...choices.map((l) =>
-          h(
-            "button",
-            {
-              type: "button",
-              class: `label-chip${picked.has(l) ? " on" : ""}`,
-              "aria-pressed": `${picked.has(l)}`,
-              onclick: () => {
-                if (!picked.delete(l)) picked.add(l);
-                drawLabels();
-              },
-            },
-            l,
-          ),
-        ),
-      );
-      showInstructions();
-    }
-    agentSel.addEventListener("change", () => {
-      showInstructions();
-      loadModels("agent");
-    });
-    drawLabels();
-    loadModels("first");
-    const req = (): StartReq => ({
-      agent: agentSel.value,
-      dir: dir.value.trim(),
-      session: name.value.trim(),
-      labels: labels(),
-      prompt: isShell() ? "" : prompt.value.trim(),
-      model: isShell() ? "" : modelsReady ? models.value() : modelWanted,
-    });
-    const saveTemplate = () => {
-      const r = req();
-      leave().then(() =>
-        askText(
-          "Save as template",
-          "Template name",
-          template?.name ?? "",
-          (n) => {
-            conn.send({ t: "template_save", template: { name: n, ...r } });
-            // Saved under a new name, it replaces the template it was edited from.
-            if (template && template.name !== n) conn.send({ t: "template_delete", name: template.name });
-            toast(`Saved the template ${n}`);
-          },
-        ),
-      );
-    };
-    const templates = from ? [] : t.settings.templates;
-    /** Closes the sheet, ending the folder's completion with it. */
-    const leave = () => {
-      folderCompletion.stop();
-      offModels();
-      return close();
-    };
-    saveBtn = h(
-      "button",
-      { type: "button", hidden: nestingShell(), onclick: saveTemplate },
-      template ? "Save template" : "Save as template",
-    ) as HTMLButtonElement;
-    const close = openSheet(
-      templates.length ? h("h2", null, "Start a template") : null,
-      templates.length ? h("div", { class: "start-templates" }, ...templates.map((tp) => templateButton(tp, () => leave().then(() => start(tp))))) : null,
-      templates.length ? h("p", { class: "hint" }, "Hold a template to edit or delete it.") : null,
-      h(
-        "form",
-        {
-          class: "sheet-form",
-          onsubmit: (e: Event) => {
-            e.preventDefault();
-            const r = req();
-            const target = nestingShell() ? nestIn!.pane : undefined;
-            leave().then(() => start(r, target));
-          },
-        },
-        heading,
-        h("label", null, "Agent", agentSel),
-        modelRow,
-        h("label", null, "Folder", clearable(dir)),
-        folderCompletion.box,
-        nestNote,
-        nameRow,
-        labelField,
-        instructionsNote,
-        promptRow,
-        h(
-          "div",
-          { class: "sheet-actions" },
-          h("button", { type: "button", onclick: () => leave() }, "Cancel"),
-          saveBtn,
-          h("button", { type: "submit", class: "primary" }, "Start"),
-        ),
-      ),
-    );
-    // Closed by back or the backdrop too: stop listening for the agent's models and paths.
-    close.done.then(() => {
-      offModels();
-      promptCompletion.stop();
-    });
   }
 
   const off = conn.on((m: ServerMsg) => {

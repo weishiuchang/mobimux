@@ -374,6 +374,168 @@ pub fn default_followups() -> FollowupConfig {
     }
 }
 
+/// Explicit default start profile used by Jarvis mode when starting a session by voice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JarvisStartProfile {
+    pub agent: String,
+    #[serde(default)]
+    pub model: String,
+    pub dir: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+}
+
+/// Server-wide settings for always-listening Jarvis mode (`#/jarvis`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JarvisSettings {
+    #[serde(default = "default_jarvis_wake_phrases")]
+    pub wake_phrases: Vec<String>,
+    #[serde(default = "default_jarvis_sleep_phrases")]
+    pub sleep_phrases: Vec<String>,
+    #[serde(default = "default_jarvis_checkin_secs")]
+    pub checkin_secs: u16,
+    #[serde(default = "default_jarvis_chatter_cap_secs")]
+    pub chatter_cap_secs: u16,
+    #[serde(default)]
+    pub start: Option<JarvisStartProfile>,
+}
+
+fn default_jarvis_wake_phrases() -> Vec<String> {
+    vec!["computer".to_string()]
+}
+
+fn default_jarvis_sleep_phrases() -> Vec<String> {
+    [
+        "thank you",
+        "thanks",
+        "thanks computer",
+        "thank you computer",
+        "that's all",
+        "that is all",
+        "stand by",
+        "standby",
+        "never mind",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect()
+}
+
+fn default_jarvis_checkin_secs() -> u16 {
+    45
+}
+
+fn default_jarvis_chatter_cap_secs() -> u16 {
+    240
+}
+
+impl Default for JarvisSettings {
+    fn default() -> Self {
+        JarvisSettings {
+            wake_phrases: default_jarvis_wake_phrases(),
+            sleep_phrases: default_jarvis_sleep_phrases(),
+            checkin_secs: default_jarvis_checkin_secs(),
+            chatter_cap_secs: default_jarvis_chatter_cap_secs(),
+            start: None,
+        }
+    }
+}
+
+fn clean_jarvis_phrase(raw: &str, kind: &str) -> Result<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let len = collapsed.chars().count();
+    if !(2..=40).contains(&len) {
+        bail!("Each {kind} phrase must be 2 to 40 characters");
+    }
+    if !collapsed
+        .chars()
+        .all(|c| c.is_alphabetic() || matches!(c, ' ' | '\'' | '’' | '-'))
+    {
+        bail!("Each {kind} phrase may contain only letters, spaces, apostrophes, or hyphens");
+    }
+    Ok(collapsed)
+}
+
+/// Validates and normalizes `JarvisSettings`. `valid_agents` lists the registered agent ids.
+pub fn validate_jarvis(cfg: &JarvisSettings, valid_agents: &[&str]) -> Result<JarvisSettings> {
+    let mut wake_phrases = Vec::new();
+    let mut seen_wake = BTreeSet::new();
+    for raw in &cfg.wake_phrases {
+        let p = clean_jarvis_phrase(raw, "wake")?;
+        if seen_wake.insert(p.to_lowercase()) {
+            wake_phrases.push(p);
+        }
+    }
+    if wake_phrases.is_empty() || wake_phrases.len() > 8 {
+        bail!("Jarvis needs 1 to 8 wake phrases");
+    }
+
+    let mut sleep_phrases = Vec::new();
+    let mut seen_sleep = BTreeSet::new();
+    for raw in &cfg.sleep_phrases {
+        let p = clean_jarvis_phrase(raw, "sleep")?;
+        if seen_sleep.insert(p.to_lowercase()) {
+            sleep_phrases.push(p);
+        }
+    }
+    if sleep_phrases.len() > 12 {
+        bail!("Jarvis allows at most 12 sleep phrases");
+    }
+
+    if cfg.checkin_secs != 0 && !(15..=180).contains(&cfg.checkin_secs) {
+        bail!("Check-in delay must be 0 (off) or between 15 and 180 seconds");
+    }
+    if !(60..=600).contains(&cfg.chatter_cap_secs) {
+        bail!("Idle chatter cap must be between 60 and 600 seconds");
+    }
+
+    let start = match &cfg.start {
+        None => None,
+        Some(p) => {
+            let agent = p.agent.trim();
+            let dir = p.dir.trim();
+            let model = p.model.trim();
+            if agent.is_empty() && dir.is_empty() {
+                None
+            } else {
+                if agent.is_empty() || !valid_agents.contains(&agent) {
+                    bail!("Choose a valid agent for the Jarvis default start profile");
+                }
+                if dir.is_empty()
+                    || dir.chars().count() > 1024
+                    || dir.chars().any(|c| c.is_control())
+                {
+                    bail!("Choose a valid folder for the Jarvis default start profile");
+                }
+                if model.chars().count() > 200 || model.chars().any(|c| c.is_control()) {
+                    bail!("Invalid model name in Jarvis start profile");
+                }
+                let mut labels = p
+                    .labels
+                    .iter()
+                    .map(|l| clean_label(l))
+                    .collect::<Result<Vec<_>>>()?;
+                labels.sort_by_key(|l| l.to_lowercase());
+                labels.dedup();
+                Some(JarvisStartProfile {
+                    agent: agent.to_string(),
+                    model: model.to_string(),
+                    dir: dir.to_string(),
+                    labels,
+                })
+            }
+        }
+    };
+
+    Ok(JarvisSettings {
+        wake_phrases,
+        sleep_phrases,
+        checkin_secs: cfg.checkin_secs,
+        chatter_cap_secs: cfg.chatter_cap_secs,
+        start,
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// The user's own saved prompts; the defaults are merged in on read.
@@ -400,6 +562,9 @@ pub struct Settings {
     /// Preferred global speaker voice for the local hands-free voice daemon.
     #[serde(default = "default_voice")]
     pub voice: String,
+    /// Server-wide settings for always-listening Jarvis mode.
+    #[serde(default)]
+    pub jarvis: JarvisSettings,
 }
 
 fn default_voice() -> String {
@@ -417,6 +582,7 @@ impl Default for Settings {
             followup_defaults: default_followups(),
             idle_defaults: crate::idle::Defaults::default(),
             voice: default_voice(),
+            jarvis: JarvisSettings::default(),
         }
     }
 }
@@ -619,7 +785,8 @@ fn clean_label(name: &str) -> Result<String> {
 /// label merges the two.
 fn rename_in(d: &mut Data, from: &str, to: &str) {
     let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
-    for list in d.sessions.values_mut().chain(templates) {
+    let jarvis = d.settings.jarvis.start.iter_mut().map(|s| &mut s.labels);
+    for list in d.sessions.values_mut().chain(templates).chain(jarvis) {
         for l in list.iter_mut().filter(|l| *l == from) {
             *l = to.to_string();
         }
@@ -934,7 +1101,8 @@ impl Store {
             d.labels.retain(|l| l != name);
             d.label_projects.remove(name);
             let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
-            for l in d.sessions.values_mut().chain(templates) {
+            let jarvis = d.settings.jarvis.start.iter_mut().map(|s| &mut s.labels);
+            for l in d.sessions.values_mut().chain(templates).chain(jarvis) {
                 l.retain(|x| x != name);
             }
             Ok(())
@@ -1061,6 +1229,23 @@ impl Store {
             d.settings.voice = clean.to_string();
             Ok(())
         })
+    }
+
+    /// Validates and persists server-wide Jarvis settings.
+    pub fn set_jarvis(
+        &self,
+        cfg: &JarvisSettings,
+        valid_agents: &[&str],
+    ) -> Result<JarvisSettings> {
+        let clean = validate_jarvis(cfg, valid_agents)?;
+        self.change(|d| {
+            if let Some(start) = &clean.start {
+                d.labels.extend(start.labels.iter().cloned());
+            }
+            d.settings.jarvis = clean.clone();
+            Ok(())
+        })?;
+        Ok(clean)
     }
 }
 
@@ -1388,6 +1573,85 @@ mod tests {
         let reloaded = Store::open(&dir.join("state.json")).settings().suggest;
         assert!(!reloaded.on);
         assert_eq!(reloaded.count, 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn jarvis_settings_validate_persist_and_follow_labels() {
+        let (s, dir) = store();
+        let def = s.settings().jarvis;
+        assert_eq!(def.wake_phrases, vec!["computer"]);
+        assert_eq!(def.checkin_secs, 45);
+        assert_eq!(def.chatter_cap_secs, 240);
+        assert!(def.start.is_none());
+
+        let agents = ["agent-a", "agent-b"];
+        let mut bad = def.clone();
+        bad.wake_phrases = vec![];
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
+        bad.wake_phrases = vec!["x".into()];
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
+        bad.wake_phrases = vec!["hello!".into()];
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
+        bad.checkin_secs = 10;
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
+        bad.chatter_cap_secs = 30;
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
+        bad.start = Some(JarvisStartProfile {
+            agent: "shell".into(),
+            model: String::new(),
+            dir: "~".into(),
+            labels: vec![],
+        });
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let good = JarvisSettings {
+            wake_phrases: vec![" Computer ".into(), "computer".into(), "Hey Jarvis".into()],
+            sleep_phrases: vec!["thank you".into(), "that's all".into()],
+            checkin_secs: 0,
+            chatter_cap_secs: 180,
+            start: Some(JarvisStartProfile {
+                agent: "agent-a".into(),
+                model: "fast-model".into(),
+                dir: "~/kitchen".into(),
+                labels: vec!["cooking".into()],
+            }),
+        };
+        let saved = s.set_jarvis(&good, &agents).unwrap();
+        assert_eq!(saved.wake_phrases, vec!["Computer", "Hey Jarvis"]);
+        assert_eq!(s.labels(), vec!["cooking"]);
+
+        s.save_label(&edit(Some("cooking"), "kitchen", "", &[], &[]))
+            .unwrap();
+        assert_eq!(
+            s.settings().jarvis.start.as_ref().unwrap().labels,
+            vec!["kitchen"]
+        );
+        let reloaded = Store::open(&dir.join("state.json")).settings().jarvis;
+        assert_eq!(reloaded.checkin_secs, 0);
+        assert_eq!(reloaded.chatter_cap_secs, 180);
+        assert_eq!(reloaded.start.as_ref().unwrap().labels, vec!["kitchen"]);
+
+        s.delete_label("kitchen").unwrap();
+        assert!(
+            s.settings()
+                .jarvis
+                .start
+                .as_ref()
+                .unwrap()
+                .labels
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
