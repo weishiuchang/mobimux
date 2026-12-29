@@ -554,7 +554,9 @@ the old one.
     verification across toggles, exact dialog-signature matching, local vs. hosted `TreeVoice.kind`
     handling, rate-limited `probe_fresh` on-demand `/health` probing, deterministic session matching,
     spoken name sanitization, locked-session mutation refusal, explicit start-profile requirement,
-    duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit, and
+    duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit,
+    detached semaphore-bounded concierge action dispatch surviving session teardown while refusing
+    locked execution, and
     attaching a freshly spawned pane before `app.tree` scans its agent; `monitor.rs` tests verify
     omitting `tree.voice` when `--voice-url` is absent; `store::tests::jarvis_settings_validate_persist_and_follow_labels`
     verifies `JarvisSettings` defaults, validation bounds, persistence, and label rename/delete
@@ -563,7 +565,7 @@ the old one.
     `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
     Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
     raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, `initial_mode`
-    (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.35` / `0.20`), streaming partial
+    (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.15` / `0.10`), streaming partial
     wake-prefix detection (start-of-utterance, optional filler, word-boundary stability, mid-sentence
     rejection, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
     (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
@@ -575,7 +577,16 @@ the old one.
     `switch_session` / `start_session` and untrusted section-tag spoofing, `action_result` outcomes
     (`ok`, `ambiguous`, `not_found`, `exists`, `no_profile`), single quiet check-in with 12 s
     response window (including `"yes"`, `"no thanks"`, and ignored chatter surviving VAD's
-    `hearing` state transition), `chatter_cap_secs` ceiling, full-duplex stop-word barge-in across
+    `hearing` state transition), `chatter_cap_secs` ceiling, in-flight `thinking` protection
+    against check-in timers and single-word background noise artifacts, fallback verbal confirmation
+    when `send_prompt` has an empty `SAY:` line and empty-history suppression on downgraded
+    `ACTION: sleep`, wake-prefixed `addressed_directly` override refusing `ACTION: ignore` (routing
+    multi-word prompts to the agent and asking to repeat on unclear 1-word speech),
+    `parse_action_line` spacing/hyphen variant normalization, `promises_agent_delegation` recovery
+    dispatching `send_prompt` when an `ACTION: none` reply promises to pass the request to the
+    agent (while respecting read-only/dialog guards), `pcm16_rms_db`
+    level calculations and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
+    with echo rejection, full-duplex stop-word barge-in across
     the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /
     `match_explicit_agent_stop` variants, ordered AEC-fragmented echo prefixes, STT onset
     artifacts like `"to stop"`, compound-noun/embedded-negation and contiguous/gap-fragmented
@@ -603,23 +614,27 @@ the old one.
   - Frontend (`cd web && npm test`): `jarvis.test.ts` verifies banner/phase formatting (including
     `paused`, `muted`, `standby`, and `engaged` sub-phases), dynamic `<ActivationWord> / Stand by`
     button labeling (`formatWakeButtonLabel`), tap-only Mute toggle, unconditional lock/hide
-    teardown, centered above-composer default orb placement and viewport drag clamping, route-pane
+    teardown, `jarvisHidePauseTarget` foreground auto-resume mode tracking across listening,
+    mid-start, muted, locked, and inactive states, centered above-composer default orb placement and viewport drag clamping, route-pane
     matching, merged Settings → Jarvis summaries (both with and without `--voice-url`), pending
     `VoiceAudioTransport.start()` cancellation on early `stop()`, local Web Audio wake chimes (zero
     mic gating), subtle single "heard" pip following the wake/sleep sound toggles, standby tone,
     and custom clip > 256 KiB rejection; `voicestatus.test.ts`
     verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
     `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling (including smooth gain ramps),
-    `MicAutoGain` adaptive soft-speech boost, room-noise idle hold, loud-transient backoff, and
-    soft clipping guard, base64 little-endian
+    `MicAutoGain` adaptive whisper (`-56 dBFS`) boost, room-noise idle hold, loud-transient
+    backoff, bounded `[0, 1]` post-AGC meter level, and soft clipping guard, base64 little-endian
     round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
-    end-of-stream completion, Android Speaker vs. Earpiece `getUserMedia` constraints (with
-    browser `noiseSuppression: false`), half-duplex
+    end-of-stream completion, Android Speaker vs. Earpiece and desktop `getUserMedia` constraints
+    (with `noiseSuppression: false`, `voiceIsolation: false`, and full-duplex `echoCancellation: true`
+    preserved), half-duplex
     playback mic gating, full-duplex Android route default, `listAudioOutputs` deduplication /
     default ordering, and `applyAudioOutput` fallback when a saved sink disappears;
     `wakelock.test.ts` verifies unsupported reporting, bounded backoff re-acquisition on unexpected
     OS `release` events, stable-hold budget reset, focus/gesture recovery after rejection,
-    in-flight sentinel release on early `release()`, and zero leftover timers or listeners.
+    in-flight sentinel release on early `release()`, and zero leftover timers or listeners;
+    `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping configuration, release/reset,
+    pending-`play()` race cancellation, autoplay rejection safety, and headless no-op behavior.
   - Manual Playwright & hardware check: verify in phone portrait (390 × 844) and tablet landscape
     (1280 × 800) across dark, light, LCARS, and 8-bit themes:
     - Chat header shows the **Jarvis** mic button (hidden when `--voice-url` is absent) in place of

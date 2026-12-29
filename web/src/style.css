@@ -1681,6 +1681,8 @@ header .jarvis-hdr-btn.on {
 }
 
 .jv-banner {
+  position: relative;
+  overflow: hidden;
   flex: none;
   display: flex;
   align-items: center;
@@ -1694,6 +1696,32 @@ header .jarvis-hdr-btn.on {
   color: var(--dim);
 }
 .jv-banner[hidden] { display: none; }
+.jv-mic-meter {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  opacity: 0;
+  pointer-events: none;
+}
+.jv-sheet[data-jarvis-mode="standby"] .jv-mic-meter,
+.jv-sheet[data-jarvis-mode="engaged"] .jv-mic-meter {
+  opacity: 0.45;
+}
+.jv-mic-meter-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  will-change: transform;
+  transition: transform 75ms linear;
+}
+.jv-sheet[data-jarvis-mode="standby"] .jv-mic-meter-fill {
+  background: var(--ok);
+}
 .jv-banner-dot {
   width: 10px;
   height: 10px;

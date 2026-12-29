@@ -76,44 +76,67 @@ describe("voiceaudio PCM helpers", () => {
     assert.equal(spk.constraints.echoCancellation, false);
     assert.equal(spk.constraints.noiseSuppression, false);
     assert.equal(spk.constraints.autoGainControl, false);
+    assert.equal(spk.constraints.voiceIsolation, false);
     const ear = audioConstraintsForRoute(true, "earpiece");
     assert.equal(ear.halfDuplex, false);
     assert.equal(ear.constraints.echoCancellation, true);
     assert.equal(ear.constraints.noiseSuppression, false);
     assert.equal(ear.constraints.autoGainControl, true);
+    assert.equal(ear.constraints.voiceIsolation, false);
     // Desktop always uses full-duplex hardware AEC (with browser noiseSuppression off):
-    const desk = audioConstraintsForRoute(false, "speaker");
-    assert.equal(desk.halfDuplex, false);
-    assert.equal(desk.constraints.echoCancellation, true);
-    assert.equal(desk.constraints.noiseSuppression, false);
+    for (const route of ["speaker", "earpiece"] as const) {
+      const desk = audioConstraintsForRoute(false, route);
+      assert.equal(desk.halfDuplex, false);
+      assert.equal(desk.constraints.echoCancellation, true);
+      assert.equal(desk.constraints.noiseSuppression, false);
+      assert.equal(desk.constraints.autoGainControl, true);
+      assert.equal(desk.constraints.voiceIsolation, false);
+    }
   });
 
-  it("adaptively boosts quiet speech without pumping room silence or clipping loud transients", () => {
-    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 8.0 });
+  it("boosts -56 dBFS whispers without pumping steady room noise or clipping loud speech", () => {
+    const whisperRms = 10 ** (-56 / 20);
+    const whisper = new Float32Array(512);
+    for (let i = 0; i < whisper.length; i++) {
+      whisper[i] = whisperRms * Math.SQRT2 * Math.sin((i * 2 * Math.PI) / 16);
+    }
+
+    // Cold-start AGC immediately boosts a -56 dBFS whisper without needing quiet-room priming.
+    const coldAgc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
+    let coldLast = { fromGain: 1, toGain: 1, level: 0 };
+    for (let i = 0; i < 8; i++) coldLast = coldAgc.step(whisper);
+    assert.ok(coldLast.toGain >= 9.0 && coldLast.toGain <= 10.0, `expected cold-start whisper boost, got ${coldLast.toGain}`);
+
+    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
     assert.equal(agc.currentGain, 2.5);
+    assert.equal(agc.targetRms, 0.16);
 
     // Steady quiet room noise stays near idleGain instead of pumping to maxGain.
-    const quietRoom = new Float32Array(512).fill(0.002);
-    for (let i = 0; i < 20; i++) agc.step(quietRoom);
-    assert.ok(agc.currentGain <= 2.6, `expected idle gain on room noise, got ${agc.currentGain}`);
-
-    // Soft far-field speech (-39 dBFS, 0.015 sine amplitude) ramps up smoothly and holds full
-    // boost across ~9.6 s (300 chunks) without the noise floor overtaking the speaker's voice.
-    const softSpeech = new Float32Array(512);
-    for (let i = 0; i < softSpeech.length; i++) softSpeech[i] = 0.015 * Math.sin((i * 2 * Math.PI) / 16);
-    let last = { fromGain: 1, toGain: 1 };
-    for (let i = 0; i < 8; i++) last = agc.step(softSpeech);
-    assert.ok(last.toGain >= 5.0 && last.toGain <= 8.0, `expected strong boost for soft speech, got ${last.toGain}`);
-    for (let i = 0; i < 300; i++) last = agc.step(softSpeech);
+    const quietRoom = new Float32Array(512).fill(0.0008);
+    for (let i = 0; i < 40; i++) agc.step(quietRoom);
     assert.ok(
-      last.toGain >= 7.5 && last.toGain <= 8.0,
-      `expected sustained boost over ~10 s of quiet speech, got ${last.toGain}`,
+      agc.currentGain >= 2.4 && agc.currentGain <= 2.6,
+      `expected idle gain on room noise, got ${agc.currentGain}`,
     );
 
-    // Sudden loud close-up shout backs off fast and soft limiter prevents hard clipping.
-    const shout = new Float32Array(512).fill(0.8);
+    // A -56 dBFS RMS whisper ramps up smoothly and holds full boost across ~9.6 s (300 chunks)
+    // without the noise floor overtaking the speaker's voice.
+    let last = { fromGain: 1, toGain: 1, level: 0 };
+    for (let i = 0; i < 8; i++) last = agc.step(whisper);
+    assert.ok(last.toGain >= 9.0 && last.toGain <= 10.0, `expected strong whisper boost, got ${last.toGain}`);
+    for (let i = 0; i < 300; i++) last = agc.step(whisper);
+    assert.ok(
+      last.toGain >= 9.9 && last.toGain <= 10.0,
+      `expected sustained whisper boost over ~10 s, got ${last.toGain}`,
+    );
+
+    // Sudden loud close-up speech backs off fast and never reaches hard digital clipping.
+    const shout = new Float32Array(512);
+    for (let i = 0; i < shout.length; i++) shout[i] = 0.8 * Math.sin((i * 2 * Math.PI) / 16);
     const drop = agc.step(shout);
     assert.ok(drop.toGain < last.toGain * 0.5, `expected fast backoff on loud shout, got ${drop.toGain}`);
+    const attenuated = downsampleTo16kPcm16(shout, 16000, drop.fromGain, drop.toGain);
+    assert.ok([...attenuated].every((sample) => sample > -32768 && sample < 32767));
     const limited = softLimitSample(2.0);
     assert.ok(limited > 0.9 && limited < 0.995, `expected soft-limited peak, got ${limited}`);
     assert.equal(softLimitSample(0.5), 0.5);
@@ -123,6 +146,27 @@ describe("voiceaudio PCM helpers", () => {
     assert.equal(boosted.length, 100);
     assert.ok(boosted[0] >= 3200 && boosted[0] <= 3350);
     assert.ok(boosted[boosted.length - 1] >= 6450 && boosted[boosted.length - 1] <= 6650);
+  });
+
+  it("returns bounded post-AGC meter levels that rise with speech", () => {
+    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 10.0 });
+    const empty = agc.step(new Float32Array(0));
+    assert.deepEqual(empty, { fromGain: 2.5, toGain: 2.5, level: 0 });
+    const silence = agc.step(new Float32Array(512));
+    assert.equal(silence.level, 0);
+    const room = agc.step(new Float32Array(512).fill(0.0005));
+
+    const speech = new Float32Array(512);
+    for (let i = 0; i < speech.length; i++) speech[i] = 0.08 * Math.sin((i * 2 * Math.PI) / 16);
+    let spoken = agc.step(speech);
+    for (let i = 0; i < 3; i++) spoken = agc.step(speech);
+    const loud = agc.step(new Float32Array(512).fill(1));
+
+    for (const result of [empty, silence, room, spoken, loud]) {
+      assert.ok(result.level >= 0 && result.level <= 1, `meter level out of bounds: ${result.level}`);
+    }
+    assert.ok(spoken.level > room.level, `expected speech meter ${spoken.level} above room meter ${room.level}`);
+    assert.equal(loud.level, 1);
   });
 
   it("streams Read aloud chunks through a bounded schedule window and fires onFinish only after playback ends", () => {

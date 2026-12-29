@@ -1,6 +1,7 @@
 // Floating Jarvis overlay: draggable double-heart-beating mic orb + user-driven hoverover sheet.
 // Mounted once on document.body so Jarvis stays live and attached across all routes.
 
+import { AudioFocusHolder } from "./audiofocus";
 import { conn } from "./conn";
 import { dialogView, openDialog } from "./dialog";
 import { h, toast } from "./dom";
@@ -32,6 +33,7 @@ import {
   formatWakeButtonLabel,
   isViewingPane,
   jarvisBannerText,
+  jarvisHidePauseTarget,
   nextJarvisModeOnMuteToggle,
   nextJarvisModeOnTeardown,
   switchSessionPromptLabel,
@@ -134,6 +136,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
   let phase = "listening";
   let awaitingSleep = false;
   let wantListening = false;
+  let pausedByHide = false;
+  let resumeEngaged = false;
+  let resumeAfterReconnect = false;
   let starting = false;
   let startEpoch = 0;
   let sid = 0;
@@ -218,7 +223,15 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
   const bannerDot = h("span", { class: "jv-banner-dot", "aria-hidden": "true" });
   const bannerText = h("span", { class: "jv-banner-text" });
-  const bannerBar = h("div", { class: "jv-banner", role: "status", "aria-live": "polite" }, bannerDot, bannerText);
+  const micMeterFill = h("span", { class: "jv-mic-meter-fill" });
+  const micMeter = h("div", { class: "jv-mic-meter", "aria-hidden": "true" }, micMeterFill);
+  const bannerBar = h(
+    "div",
+    { class: "jv-banner", role: "status", "aria-live": "polite" },
+    bannerDot,
+    bannerText,
+    micMeter,
+  );
   const switchBannerBtn = h("button", {
     type: "button",
     class: "jv-banner jv-banner-switch",
@@ -493,6 +506,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   });
 
   // --- Wake Lock ---
+  const audioFocus = new AudioFocusHolder();
   const wakeLock = new ScreenWakeLock((next) => {
     wakeLockState = next;
     if (active && expanded) renderBannerAndControls();
@@ -516,11 +530,25 @@ export function createJarvisOverlay(): JarvisOverlayController {
     });
   }
 
+  let lastRenderedMicLevel = 0;
+
+  function renderMicMeter(level: number) {
+    const clamped = Math.round(Math.max(0, Math.min(1, level)) * 200) / 200;
+    if (clamped === lastRenderedMicLevel) return;
+    lastRenderedMicLevel = clamped;
+    micMeterFill.style.transform = `scaleX(${clamped})`;
+  }
+
+  function zeroMicMeter() {
+    renderMicMeter(0);
+  }
+
   function setExpanded(next: boolean) {
     if (!active) next = false;
     if (!next) pendingSwitch = null;
     if (expanded === next) return;
     expanded = next;
+    if (!expanded) zeroMicMeter();
     if (expanded) expandedAt = Date.now();
     renderVisibility();
     if (expanded) renderAll();
@@ -614,6 +642,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
 
     const isMutedOrPaused = mode === "muted" || mode === "paused";
+    if (isMutedOrPaused) zeroMicMeter();
     const muteLabel = mode === "muted" ? "Unmute" : mode === "paused" ? "Resume" : "Mute";
     const muteKey = `${mode}:${starting}:${voiceReady}`;
     if (muteKey !== lastMuteBtnKey) {
@@ -758,6 +787,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   }
 
   function stopAudioAndBackend(sendStop: boolean) {
+    zeroMicMeter();
     startEpoch++;
     starting = false;
     clearReconnectTimer();
@@ -770,6 +800,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     audio = null;
     t?.stop();
     releaseWakeLock();
+    audioFocus.release();
     audioPlaying = false;
     if (sendStop && activeSid) {
       conn.send({ t: "jarvis_stop" });
@@ -817,6 +848,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     starting = true;
     lastError = "";
     stopActiveReadAloud();
+    audioFocus.acquire();
     // Request Screen Wake Lock synchronously within the tap gesture so Android/mobile browsers
     // do not reject after the async getUserMedia/AudioWorklet startup completes.
     acquireWakeLock();
@@ -839,6 +871,10 @@ export function createJarvisOverlay(): JarvisOverlayController {
           audioPlaying = playing;
           renderBannerAndControls();
         },
+        (level) => {
+          if (!expanded || !active || mode === "muted" || mode === "paused" || audio !== transport) return;
+          renderMicMeter(level);
+        },
       );
     } catch (e) {
       ok = false;
@@ -857,6 +893,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     if (!ok || !active || document.hidden || conn.locked) {
       transport.stop();
       releaseWakeLock();
+      audioFocus.release();
       starting = false;
       wantListening = false;
       mode = "paused";
@@ -867,6 +904,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     if (!conn.online || !tree?.voice?.ready) {
       transport.stop();
       releaseWakeLock();
+      audioFocus.release();
       starting = false;
       wantListening = true;
       mode = "paused";
@@ -907,8 +945,10 @@ export function createJarvisOverlay(): JarvisOverlayController {
       reconnectTimer = null;
       if (!active || !wantListening || mode === "muted") return;
       if (document.hidden || conn.locked || !conn.online || !tree?.voice?.ready) return;
+      const restoreAfterHide = resumeAfterReconnect;
+      resumeAfterReconnect = false;
       // Auto-reconnect after a brief drop resumes calmly in Standby.
-      void startListening(false);
+      void startListening(restoreAfterHide ? requestedEngaged : false);
     }, delay);
   }
 
@@ -934,6 +974,8 @@ export function createJarvisOverlay(): JarvisOverlayController {
     disarmCreate?.();
     disarmCreate = null;
     wantListening = false;
+    pausedByHide = false;
+    resumeAfterReconnect = false;
     starting = false;
     stopAudioAndBackend(true);
     active = false;
@@ -964,6 +1006,8 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
   // --- Controls ---
   function onMuteTap() {
+    pausedByHide = false;
+    resumeAfterReconnect = false;
     const action = nextJarvisModeOnMuteToggle(mode);
     if (action === "mute") {
       teardownTo("muted", true);
@@ -973,6 +1017,8 @@ export function createJarvisOverlay(): JarvisOverlayController {
   }
 
   function onWakeOrStandbyTap() {
+    pausedByHide = false;
+    resumeAfterReconnect = false;
     if (mode === "engaged") {
       conn.send({ t: "jarvis_standby" });
     } else if (mode === "standby") {
@@ -1423,6 +1469,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     if (!online) {
       if (sid || starting) {
         const wasWanting = wantListening || starting;
+        requestedEngaged = starting ? requestedEngaged : mode === "engaged";
         stopAudioAndBackend(false);
         wantListening = wasWanting;
         mode = "paused";
@@ -1436,6 +1483,8 @@ export function createJarvisOverlay(): JarvisOverlayController {
   });
 
   conn.onLocked(() => {
+    pausedByHide = false;
+    resumeAfterReconnect = false;
     if (!active) return;
     teardownTo(nextJarvisModeOnTeardown(), true);
   });
@@ -1443,13 +1492,36 @@ export function createJarvisOverlay(): JarvisOverlayController {
   document.addEventListener("visibilitychange", () => {
     if (!active) return;
     if (document.hidden) {
+      const target = jarvisHidePauseTarget(
+        active,
+        conn.locked,
+        mode,
+        starting,
+        requestedEngaged,
+        wantListening || resumeAfterReconnect,
+      );
+      resumeAfterReconnect = false;
+      pausedByHide = target.shouldAutoResume;
+      resumeEngaged = target.resumeEngaged;
       teardownTo(nextJarvisModeOnTeardown(), true);
+    } else if (active && pausedByHide && !conn.locked && mode === "paused" && !starting) {
+      pausedByHide = false;
+      resumeAfterReconnect = false;
+      requestedEngaged = resumeEngaged;
+      if (conn.online && tree?.voice?.ready) {
+        void startListening(resumeEngaged, null, { supersede: true });
+      } else {
+        wantListening = true;
+        resumeAfterReconnect = true;
+      }
     }
   });
 
   // --- Controller API ---
   return {
     activateForPane(pane: string, preCtx: AudioContext | null) {
+      pausedByHide = false;
+      resumeAfterReconnect = false;
       if (conn.locked || document.hidden) {
         closeCtx(preCtx);
         return;

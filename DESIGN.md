@@ -1977,7 +1977,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   polls write nothing to disk.
 - **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
   `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
-  `voiceaudio.ts`,
+  `audiofocus.ts`, `voiceaudio.ts`,
   `src/voice.rs`, `src/store.rs`, and `voice/mobimux_voice/{concierge,server}.py`): mounts directly
   on `document.body` so it floats above every route without unmounting across hash navigation,
   reusing the encrypted WebSocket, `voiceaudio.ts` AudioWorklet pipeline (16 kHz mic PCM16 with
@@ -2011,19 +2011,22 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
     0 GPU compute on Linux CUDA; models remain resident), uses sensitive Silero VAD thresholds
-    (`VAD_START_PROB = 0.35`, `VAD_END_PROB = 0.20`) with a 400 ms PCM16 pre-roll ring buffer
+    (`VAD_START_PROB = 0.15`, `VAD_END_PROB = 0.10`) with a 400 ms PCM16 pre-roll ring buffer
     (12,800 bytes) so soft starts and initial consonants of wake words are never clipped, rotates
     STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`), matches wake prefixes on word
     boundaries on streaming partials (emitting `wake` immediately for a zero-gating local Web Audio
     chime straight to `ctx.destination`), and suppresses TTS on unsolicited agent replies. On the
     browser capture path (`voiceaudio.ts`), full-duplex mode disables browser `noiseSuppression`
-    (keeping `echoCancellation` and `autoGainControl` active so OS/WebRTC close-talk gates do not
-    drop arm's-length speech), and `MicAutoGain` applies noise-floor-aware adaptive software gain
-    (+3.5 to +12 dB full-duplex; +8 to +18 dB on Android Loud speaker where OS AGC is disabled)
-    with per-chunk linear gain ramping and a C1-smooth soft limiter. When Jarvis transitions into
-    `thinking` with non-empty heard speech, `playHeardPip` emits a zero-gating 45 ms 740 Hz local
-    pip (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`) and the floating orb speeds
-    up its GPU-composited pulse (`data-jarvis-phase="thinking"`).
+    and OS-level `voiceIsolation` (keeping `echoCancellation` and `autoGainControl` active so
+    full-duplex stop/barge-in stays instant while OS/WebRTC close-talk gates do not drop
+    arm's-length speech), and `MicAutoGain` applies noise-floor-aware adaptive software gain
+    (+8 to +20 dB full-duplex; +12 to +24 dB on Android Loud speaker where OS AGC is disabled,
+    targeting −16 dBFS) with per-chunk linear gain ramping, a C1-smooth soft limiter, and a
+    throttled `[0..1]` post-AGC meter level driving a 3 px GPU-composited bar along the bottom of
+    the expanded Jarvis sheet banner (zeroed and skipped while collapsed, muted, or paused). When
+    Jarvis transitions into `thinking` with non-empty heard speech, `playHeardPip` emits a
+    zero-gating 45 ms 740 Hz local pip (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`)
+    and the floating orb speeds up its GPU-composited pulse (`data-jarvis-phase="thinking"`).
   - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
     emitting `local_reply` for Jarvis's spoken card), filters room
     chatter (`ACTION: ignore`, never appended to `snapshot.history` so llama.cpp's `--cache-reuse`
@@ -2032,7 +2035,19 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     emitting `sleep`), enforces one quiet check-in
     (`checkin_secs`) plus a hard `chatter_cap_secs` ceiling, and deterministically validates
     `switch_session` / `start_session` against `<user_speech>` so untrusted agent text can never
-    switch or spawn sessions.
+    switch or spawn sessions. While an Engaged LLM turn is in flight (`_thinking_active` /
+    running `_gen_task`), `_watchdog` never preempts it for check-in or timeout, single-word
+    noise/filler artifacts do not cancel it (Stop, Sleep, Dialog fast-paths, and multi-word
+    follow-ups still preempt immediately), `is_tts_echo` gates strictly on live TTS playback (`_is_tts_playing`) rather than
+    `thinking`, empty-`SAY:` `send_prompt`/`steer` replies speak a brief `"Sent to the agent."`
+    confirmation, downgraded empty `none` turns are omitted from history, wake-prefixed utterances
+    set `addressed_directly="true"` so `validate_action` never allows `ignore` or `check_in`
+    (routing multi-word requests to the attached agent or asking to repeat), `parse_action_line`
+    normalizes spacing/hyphen action variants (`send prompt` / `send-prompt`, etc.),
+    `promises_agent_delegation` upgrades slipped `ACTION: none` turns whose own `SAY:` text
+    explicitly promises delegation to the attached agent, and each wake, empty
+    Engaged utterance, and turn logs privacy-safe metadata (`words`, `wake_prefixed`, `raw_op`,
+    `safe_op`, `llm_ms`, `cancelled`, `rms_db`, `peak_vad`) at `INFO`.
   - Because local TTS synthesizes much faster than real time, `server.py` tracks the estimated
     client playback end time (`_playback_until`) from sent PCM sample durations plus the
     AudioWorklet jitter cushion (`_is_audio_active()`), plus a 1.2 s post-playback stop/barge
@@ -2058,7 +2073,13 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
     `app.chat_notify`, resolves spoken session names deterministically, creates voice-started
     sessions only when `Store.settings.jarvis.start` is explicitly configured (via
-    `actions::create_on`), emits `jarvis.prompted { sid, pane }` after `send_prompt` or `steer` so
+    `actions::create_on`), dispatches committed concierge actions (`send_prompt`, `steer`,
+    compound switch prompts, `answer_dialog`, `dialog_*`, `interrupt`) via detached tasks scoped to
+    the unlocked connection (`UnlockedTasks.open` `watch` channel + shared `voice_actions`
+    `Semaphore(MAX_CONCURRENT_ACTIONS)` also shared by `start_session`, so unlocked `jarvis_stop`
+    tab switches never abort an already-committed prompt mid-`tmux paste`, restarts cannot bypass
+    the concurrency cap, and passkey lock or disconnect cancels suspended actions immediately)
+    with privacy-safe dispatch/delivery `INFO` logs, emits `jarvis.prompted { sid, pane }` after `send_prompt` or `steer` so
     an open chat view on `pane` scrolls straight to the latest messages, hot-retargets via
     `set_session` (wiping daemon context, waiting through
     `JARVIS_NEW_PANE_GRACE` when attaching a freshly spawned pane before its agent appears) and
@@ -2076,11 +2097,18 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `navigator.wakeLock.request("screen")` inside the start tap gesture and keeps it alive by
     re-acquiring on unexpected OS/browser `release` events (bounded backoff, reset after 10 s of
     stable hold), `focus`/`pageshow`/`visibilitychange`, and next user gesture when blocked,
-    rendering a quiet status/warning line at the bottom of the Jarvis sheet; locking, hiding the
-    tab, muting, or ending Jarvis releases the sentinel and removes all listeners/timers
-    immediately. Locking or hiding the tab enters **Paused** state (keeping the attached pane and
-    orb position until tapped to resume); tapping **Mute** closes the mic track while staying
-    attached; tapping **End** or reloading tears down the session and resets the orb position.
+    rendering a quiet status/warning line at the bottom of the Jarvis sheet; alongside it,
+    `AudioFocusHolder` (`audiofocus.ts`) loops a same-origin sub-audible 15 Hz `-57 dBFS` WAV
+    (`/jarvis-focus.wav`, 3,244 B under existing `default-src 'self'` CSP, above Chromium's
+    `-70 dBFS` audibility threshold) so Android Chrome claims `AUDIOFOCUS_GAIN` and pauses
+    background music while Jarvis listens. Locking, hiding the tab, muting, or ending Jarvis
+    releases both the wake lock and audio focus immediately. Hiding the tab records the active
+    listening mode (`jarvisHidePauseTarget`) in **Paused** state and automatically resumes into
+    that previous mode (`Standby` or `Engaged`) when returning while unlocked (deferring cleanly
+    across a mobile WebSocket reconnect if still offline, and never auto-resuming after explicit
+    **Mute** or passkey lock); locking stays **Paused** until tapped to resume; tapping **Mute**
+    closes the mic track while staying attached; tapping **End** or reloading tears down the
+    session and resets the orb position.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
   it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
@@ -2464,7 +2492,8 @@ voice/               optional local voice concierge companion daemon, MLX on App
 web/                 frontend (Vite)
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html
-  public/            manifest, icons, the transparent reindeer and witch pictures, and
+  public/            manifest, icons, the transparent reindeer and witch pictures,
+                     jarvis-focus.wav (sub-audible 15 Hz WAV for Jarvis media AudioFocus), and
                      voice-worklet.js (same-origin AudioWorklet for local voice capture and
                      continuous real-time-thread PCM playback)
   src/               main.ts (router), conn.ts (the page's channel, outbox), noise.ts (Noise on
@@ -2492,6 +2521,7 @@ web/                 frontend (Vite)
                      jarvissettings.ts (unified Settings → Jarvis sheet and session-create handoff),
                      jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
                      wakelock.ts (Screen Wake Lock lifecycle and OS-drop recovery, with wakelock.test.ts),
+                     audiofocus.ts (same-origin sub-audible AudioFocus holder, with audiofocus.test.ts),
                      asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,

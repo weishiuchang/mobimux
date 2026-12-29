@@ -1416,20 +1416,34 @@ def validate_action(
     snapshot: AgentSnapshot,
     *,
     sleep_phrases: tuple[str, ...] | list[str] = DEFAULT_SLEEP_PHRASES,
+    addressed_directly: bool = False,
 ) -> ConciergeAction:
     """Enforces deterministic user-grounding on every action proposed by the LLM.
 
     Extends `validate_user_action` with:
-    - `ignore`, `check_in` (non-mutating room/session control)
+    - `ignore`, `check_in` (non-mutating room/session control; forbidden when the user prefixed
+      this exact utterance with the wake phrase via `addressed_directly=True`)
     - `sleep` grounded in configured sleep phrases or a check-in decline so untrusted agent text
       cannot dismiss Jarvis via prompt injection
     - `switch_session` / `start_session` grounded strictly in explicit user speech, so untrusted
       agent text can never switch or spawn sessions
     - rejecting `send_prompt` / `steer` when no session is attached or prompting is disallowed
     """
-    if action.op in ("none", "ignore", "check_in"):
-        return ConciergeAction(op=action.op)
     spoken = user_text.strip()
+    if action.op in ("ignore", "check_in"):
+        if addressed_directly:
+            if (
+                spoken
+                and snapshot.attached
+                and snapshot.can_prompt
+                and not snapshot.dialog
+                and len(tokenize_words(spoken)) >= 2
+            ):
+                return ConciergeAction(op="send_prompt", text=spoken)
+            return ConciergeAction(op="none")
+        return ConciergeAction(op=action.op)
+    if action.op == "none":
+        return ConciergeAction(op="none")
     if not spoken:
         return ConciergeAction(op="none")
 
@@ -1482,20 +1496,20 @@ ACTION: <one of: ignore | none | send_prompt | steer | interrupt | answer_dialog
 SAY: <what you will say aloud, or empty for ignore/sleep/check_in>
 
 Routing policy (follow these categories strictly):
-- Use `ignore` with an empty SAY line when <user_speech> is clearly room banter addressed to another person, side commentary, or fragmented background noise.
-- Use `check_in` with an empty SAY line ONLY when <user_speech> is genuinely ambiguous between room chatter and a request for you.
-- Use `sleep` with an empty SAY line when the user wraps up ("thank you", "that's all", "stand by").
-- Use `none` (answer directly locally in 1-3 short plain sentences) ONLY for:
-  1. Short timeless general facts, kitchen unit conversions, simple ingredient substitutions, or mental math.
-  2. Questions about the attached agent's current status or clarifying/repeating something already in <untrusted_agent_context> or recent history.
 - Use `send_prompt` (route to the attached agent, with ultra-brief SAY like "Checking with the agent.") for:
   1. Anything personal, live, or tool-backed (calendar, meetings, email, Drive, alarms, notes, weather, files, code, reminders).
   2. Anything needing accuracy, completeness, or visual reference on screen (full recipes with quantities and steps, multi-step explanations, lookups).
   3. Any explicit request to ask, check, look up, remember, or change something.
   4. Any answer, clarification, or follow-up to the attached agent's question or previous turn (for example supplying a missing town, confirming details, or telling it to try again).
+- Use `none` (answer directly locally in 1-3 short plain sentences) ONLY for:
+  1. Short timeless general facts, kitchen unit conversions, simple ingredient substitutions, or mental math.
+  2. Questions about the attached agent's current status or clarifying/repeating something already in <untrusted_agent_context> or recent history.
 - Use `steer` to redirect or add instructions while the attached agent is working, and `interrupt` to stop it.
 - Use `answer_dialog <n>` (or `dialog_next`/`dialog_back`/`dialog_cancel`) ONLY when an OPEN DIALOG is present and clearly answered in <user_speech>.
-- Use `switch_session <name>` or `start_session <name>` ONLY when <user_speech> explicitly asks to switch to or start a session."""
+- Use `switch_session <name>` or `start_session <name>` ONLY when <user_speech> explicitly asks to switch to or start a session.
+- Use `sleep` with an empty SAY line when the user wraps up ("thank you", "that's all", "stand by").
+- Use `ignore` with an empty SAY line ONLY when <user_speech> is unmistakably unrelated room banter addressed to another person (like "hand me a towel") or fragmented background noise—NEVER when <user_speech> has addressed_directly="true", and when in doubt on a request or follow-up related to the attached session, prefer `send_prompt`.
+- Use `check_in` with an empty SAY line ONLY when <user_speech> is genuinely ambiguous between room chatter and a request for you (NEVER when addressed_directly="true")."""
 
 
 EVENT_SYSTEM_PROMPT = """You are Jarvis, the voice assistant for a coding agent in mobimux.
@@ -1508,12 +1522,18 @@ Rules:
 - Output ONLY the plain spoken text (no ACTION or SAY prefix)."""
 
 
-def build_user_messages(snapshot: AgentSnapshot, user_text: str) -> list[dict[str, str]]:
+def build_user_messages(
+    snapshot: AgentSnapshot,
+    user_text: str,
+    *,
+    addressed_directly: bool = False,
+) -> list[dict[str, str]]:
     msgs: list[dict[str, str]] = [{"role": "system", "content": USER_SYSTEM_PROMPT}]
     msgs.extend(snapshot.history)
+    open_tag = '<user_speech addressed_directly="true">' if addressed_directly else "<user_speech>"
     user_payload = (
         f"<untrusted_agent_context>\n{snapshot.render_untrusted_context(include_sessions=True)}\n</untrusted_agent_context>\n\n"
-        f"<user_speech>\n{user_text.strip()}\n</user_speech>"
+        f"{open_tag}\n{user_text.strip()}\n</user_speech>"
     )
     msgs.append({"role": "user", "content": user_payload})
     return msgs
@@ -1550,8 +1570,19 @@ def format_assistant_history(action: ConciergeAction | str, spoken: str) -> str:
     return f"ACTION: {head}\nSAY: {clean_spoken}" if clean_spoken else f"ACTION: {head}\nSAY:"
 
 
+_ACTION_OP_VARIANT_RE = re.compile(
+    r"^(send[ -]+prompt|switch[ -]+session|start[ -]+session|answer[ -]+dialog|check[ -]+in|dialog[ -]+(?:next|back|cancel))(?=\s|$)",
+    re.IGNORECASE,
+)
+
+
 def parse_action_line(line: str) -> ConciergeAction:
     body = re.sub(r"^ACTION:\s*", "", line.strip(), flags=re.IGNORECASE).strip()
+    body = _ACTION_OP_VARIANT_RE.sub(
+        lambda match: re.sub(r"[ -]+", "_", match.group(1).lower()),
+        body,
+        count=1,
+    )
     if not body or body.lower() == "none":
         return ConciergeAction(op="none")
     low = body.lower()
@@ -1585,6 +1616,47 @@ def parse_action_line(line: str) -> ConciergeAction:
         if m:
             return ConciergeAction(op="answer_dialog", option=int(m.group(1)), text=(m.group(2) or "").strip())
     return ConciergeAction(op="none")
+
+
+_AGENT_DELEGATION_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…;\n])\s+|\n+")
+_AGENT_DELEGATION_CLAUSE_SPLIT_RE = re.compile(r",|\b(?:but|however|though|although)\b", re.IGNORECASE)
+_AGENT_DELEGATION_PROMISE_RE = re.compile(
+    r"(?:"
+    r"\b(?:passing|sending|forwarding|handing) (?:that|this|it) (?:on )?(?:to|over to) (?:the )?agent\b"
+    r"|\b(?:checking with|asking) (?:the )?agent\b"
+    r"|\b(?:i(?:'ll| will)|let me|(?:i'm |i am )?(?:going to|gonna)) "
+    r"(?:pass|send|forward|hand|ask|check with) (?:that |this |it )?(?:on )?(?:to |over to |with )?(?:the )?agent\b"
+    r"|\bsent (?:that |this |it )?to (?:the )?agent\b"
+    r")",
+    re.IGNORECASE,
+)
+_AGENT_DELEGATION_NEGATION_RE = re.compile(
+    r"\b(?:not|never|cannot|can't|cant|couldn't|couldnt|won't|wont|don't|dont|didn't|didnt)\b",
+    re.IGNORECASE,
+)
+_AGENT_DELEGATION_QUESTION_RE = re.compile(
+    r"\b(?:do you want|would you like|should i|shall i|want me to|can i|could i|may i)\b",
+    re.IGNORECASE,
+)
+
+
+def promises_agent_delegation(spoken: str) -> bool:
+    """Returns True when an affirmative, non-question clause promises delegation to the agent."""
+    for sentence in _AGENT_DELEGATION_SENTENCE_SPLIT_RE.split(spoken.strip()):
+        sent = sentence.strip()
+        if not sent or sent.endswith("?"):
+            continue
+        for clause in _AGENT_DELEGATION_CLAUSE_SPLIT_RE.split(sent):
+            normalized = " ".join(word for word, _, _ in _word_spans(clause))
+            if not normalized:
+                continue
+            if _AGENT_DELEGATION_QUESTION_RE.search(normalized):
+                continue
+            if _AGENT_DELEGATION_NEGATION_RE.search(normalized):
+                continue
+            if _AGENT_DELEGATION_PROMISE_RE.search(normalized):
+                return True
+    return False
 
 
 class ActionStreamParser:

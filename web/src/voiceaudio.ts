@@ -125,11 +125,13 @@ export function setVoiceAudioRoute(route: VoiceAudioRoute): VoiceAudioRoute {
   return route;
 }
 
+type JarvisAudioTrackConstraints = MediaTrackConstraints & { voiceIsolation?: boolean };
+
 /** Selects `getUserMedia` constraints and half-duplex gating for a platform and output route. */
 export function audioConstraintsForRoute(
   android: boolean,
   route: VoiceAudioRoute,
-): { constraints: MediaTrackConstraints; halfDuplex: boolean } {
+): { constraints: JarvisAudioTrackConstraints; halfDuplex: boolean } {
   // On Android Chrome, voice-communication effects put AudioManager into MODE_IN_COMMUNICATION
   // (quiet top earpiece); disabling them keeps MODE_NORMAL (phone loudspeaker) with mic gating.
   if (android && route === "speaker") {
@@ -138,6 +140,7 @@ export function audioConstraintsForRoute(
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
+        voiceIsolation: false,
         channelCount: 1,
       },
       halfDuplex: true,
@@ -150,6 +153,7 @@ export function audioConstraintsForRoute(
       // reaches Silero VAD + neural STT, which handle room noise natively.
       noiseSuppression: false,
       autoGainControl: true,
+      voiceIsolation: false,
       channelCount: 1,
     },
     halfDuplex: false,
@@ -202,19 +206,19 @@ export function softLimitSample(x: number): number {
 }
 
 /** Noise-floor-aware adaptive software AGC for microphone capture. Lifts quiet or far-field
- * speech toward `-20 dBFS` (especially on Android Loud speaker where OS AGC is disabled) while
+ * speech toward `-16 dBFS` (especially on Android Loud speaker where OS AGC is disabled) while
  * leaving steady room noise near a modest resting floor and backing off fast on loud speech. */
 export class MicAutoGain {
   readonly idleGain: number;
   readonly maxGain: number;
   readonly targetRms: number;
   private gain: number;
-  private noiseRms = 0.003;
+  private noiseRms = 0.0008;
 
   constructor(opts: { idleGain: number; maxGain: number; targetRms?: number }) {
     this.idleGain = Math.max(1, opts.idleGain);
     this.maxGain = Math.max(this.idleGain, opts.maxGain);
-    this.targetRms = opts.targetRms ?? 0.1;
+    this.targetRms = opts.targetRms ?? 0.16;
     this.gain = this.idleGain;
   }
 
@@ -224,15 +228,15 @@ export class MicAutoGain {
 
   reset(): void {
     this.gain = this.idleGain;
-    this.noiseRms = 0.003;
+    this.noiseRms = 0.0008;
   }
 
   /** Computes the previous and next gain for one float32 mic chunk (~32 ms) so resampling can
    * ramp smoothly across the chunk with zero boundary clicks. */
-  step(samples: Float32Array): { fromGain: number; toGain: number } {
+  step(samples: Float32Array): { fromGain: number; toGain: number; level: number } {
     const prev = this.gain;
     const n = samples.length;
-    if (!n) return { fromGain: prev, toGain: prev };
+    if (!n) return { fromGain: prev, toGain: prev, level: 0 };
     let sumSq = 0;
     let peak = 0;
     for (let i = 0; i < n; i++) {
@@ -243,7 +247,7 @@ export class MicAutoGain {
     }
     const rms = Math.sqrt(sumSq / n);
 
-    const speechThreshold = Math.max(0.0035, this.noiseRms * 2.2);
+    const speechThreshold = Math.max(0.0012, this.noiseRms * 1.4);
     const peakCap = peak > 1e-6 ? 0.85 / peak : this.maxGain;
 
     if (rms > speechThreshold) {
@@ -264,7 +268,9 @@ export class MicAutoGain {
       }
     }
     this.gain = Math.max(1, Math.min(this.maxGain, this.gain));
-    return { fromGain: prev, toGain: this.gain };
+    const dbfs = 20 * Math.log10(Math.max(rms * this.gain, 1e-6));
+    const level = Math.max(0, Math.min(1, (dbfs + 55) / 45));
+    return { fromGain: prev, toGain: this.gain, level };
   }
 }
 
@@ -392,6 +398,9 @@ export class VoiceAudioTransport {
   private workletPlaying = false;
   private reportedPlaying = false;
   private onPlayingChange: ((playing: boolean) => void) | null = null;
+  private onMicLevel: ((level: number) => void) | null = null;
+  private lastMicLevel = 0;
+  private lastMicLevelEmitMs = -Infinity;
   private nextPlayAt = 0;
   private playbackMuteUntil = 0;
   private pending: Int16Array[] = [];
@@ -404,7 +413,9 @@ export class VoiceAudioTransport {
     this.halfDuplex = cfg.halfDuplex;
     // Android Loud speaker disables OS AGC to avoid handset routing, so give it more software headroom.
     this.micAgc = new MicAutoGain(
-      cfg.halfDuplex ? { idleGain: 2.5, maxGain: 8.0 } : { idleGain: 1.5, maxGain: 4.0 },
+      cfg.halfDuplex
+        ? { idleGain: 4.0, maxGain: 16.0, targetRms: 0.16 }
+        : { idleGain: 2.5, maxGain: 10.0, targetRms: 0.16 },
     );
   }
 
@@ -426,8 +437,12 @@ export class VoiceAudioTransport {
     onChunk: (pcm16B64: string) => void,
     preUnlockedCtx?: AudioContext | null,
     onPlayingChange?: (playing: boolean) => void,
+    onMicLevel?: (level: number) => void,
   ): Promise<void> {
     this.onPlayingChange = onPlayingChange ?? null;
+    this.onMicLevel = onMicLevel ?? null;
+    this.lastMicLevel = 0;
+    this.lastMicLevelEmitMs = -Infinity;
     if (this.closed) {
       if (preUnlockedCtx && preUnlockedCtx.state !== "closed") void preUnlockedCtx.close().catch(() => {});
       return;
@@ -481,15 +496,26 @@ export class VoiceAudioTransport {
     }
     const src = this.source!;
 
+    const emitMicLevel = (level: number) => {
+      const nowMs = ctx.currentTime * 1000;
+      const droppingToZero = level === 0 && this.lastMicLevel > 0;
+      if (!droppingToZero && nowMs - this.lastMicLevelEmitMs < 80) return;
+      this.lastMicLevel = level;
+      this.lastMicLevelEmitMs = nowMs;
+      this.onMicLevel?.(level);
+    };
+
     const pushFloat = (samples: Float32Array) => {
       if (this.closed) return;
       const activeCount = this.activeSources.size + (this.workletPlaying ? 1 : 0);
       if (shouldGateMicForPlayback(this.halfDuplex, activeCount, ctx.currentTime, this.playbackMuteUntil)) {
         this.pending = [];
         this.pendingSamples = 0;
+        emitMicLevel(0);
         return;
       }
-      const { fromGain, toGain } = this.micAgc.step(samples);
+      const { fromGain, toGain, level } = this.micAgc.step(samples);
+      emitMicLevel(level);
       const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate, fromGain, toGain);
       if (!pcm.length) return;
       this.pending.push(pcm);
@@ -658,6 +684,11 @@ export class VoiceAudioTransport {
     this.interruptPlayback();
     this.micAgc.reset();
     this.onPlayingChange = null;
+    const onMicLevel = this.onMicLevel;
+    this.onMicLevel = null;
+    onMicLevel?.(0);
+    this.lastMicLevel = 0;
+    this.lastMicLevelEmitMs = -Infinity;
     this.pending = [];
     this.pendingSamples = 0;
     try {

@@ -19,6 +19,7 @@ import {
   formatWakeButtonLabel,
   isViewingPane,
   jarvisBannerText,
+  jarvisHidePauseTarget,
   jarvisRowSummary,
   jarvisSettingsSearchItems,
   nextJarvisModeOnMuteToggle,
@@ -104,6 +105,60 @@ describe("jarvisstate helpers", () => {
     assert.equal(nextJarvisModeOnMuteToggle("paused"), "unmute");
 
     assert.equal(nextJarvisModeOnTeardown(), "paused");
+  });
+
+  it("restores the previous listening mode only after a listening session was hidden", () => {
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "standby", false, false), {
+      shouldAutoResume: true,
+      resumeEngaged: false,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "engaged", false, false), {
+      shouldAutoResume: true,
+      resumeEngaged: true,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "standby", true, false), {
+      shouldAutoResume: true,
+      resumeEngaged: false,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "standby", true, true), {
+      shouldAutoResume: true,
+      resumeEngaged: true,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "paused", true, true), {
+      shouldAutoResume: true,
+      resumeEngaged: true,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "paused", true, false), {
+      shouldAutoResume: true,
+      resumeEngaged: false,
+    });
+    // Offline-paused or deferred-reconnect sessions preserve auto-resume across subsequent hides.
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "paused", false, true, true), {
+      shouldAutoResume: true,
+      resumeEngaged: true,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "paused", false, false, true), {
+      shouldAutoResume: true,
+      resumeEngaged: false,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(true, false, "muted", false, true, true), {
+      shouldAutoResume: false,
+      resumeEngaged: false,
+    });
+    for (const mode of ["muted", "paused"] as const) {
+      assert.deepEqual(jarvisHidePauseTarget(true, false, mode, false, true), {
+        shouldAutoResume: false,
+        resumeEngaged: false,
+      });
+    }
+    assert.deepEqual(jarvisHidePauseTarget(true, true, "engaged", false, true), {
+      shouldAutoResume: false,
+      resumeEngaged: false,
+    });
+    assert.deepEqual(jarvisHidePauseTarget(false, false, "engaged", false, true), {
+      shouldAutoResume: false,
+      resumeEngaged: false,
+    });
   });
 
   it("fills defaults and summarizes merged Settings -> Jarvis row for configured and browser-only setups", () => {

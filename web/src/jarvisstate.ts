@@ -93,6 +93,23 @@ export function nextJarvisModeOnTeardown(): JarvisViewMode {
   return "paused";
 }
 
+export function jarvisHidePauseTarget(
+  active: boolean,
+  locked: boolean,
+  mode: JarvisViewMode,
+  starting: boolean,
+  requestedEngaged: boolean,
+  wantListening = false,
+): { shouldAutoResume: boolean; resumeEngaged: boolean } {
+  if (!active || locked || mode === "muted" || (mode === "paused" && !starting && !wantListening)) {
+    return { shouldAutoResume: false, resumeEngaged: false };
+  }
+  return {
+    shouldAutoResume: true,
+    resumeEngaged: starting || mode === "paused" ? requestedEngaged : mode === "engaged",
+  };
+}
+
 /** One-line summary shown on the merged Settings -> Jarvis row. */
 export function jarvisRowSummary(
   tree: Tree | null | undefined,

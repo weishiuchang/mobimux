@@ -1392,6 +1392,7 @@ struct UnlockedTasks {
     models_tx: Option<tokio::sync::watch::Sender<ModelsReq>>,
     models_worker: Option<tokio::task::JoinHandle<()>>,
     voice: Option<crate::voice::ActiveVoice>,
+    voice_actions: Arc<tokio::sync::Semaphore>,
     voice_read: Option<(u64, tokio::task::JoinHandle<()>)>,
     handles: Vec<tokio::task::JoinHandle<()>>,
     /// The passkey prompts this page started to unlock the connections' vault.
@@ -1411,6 +1412,9 @@ impl UnlockedTasks {
             models_tx: None,
             models_worker: None,
             voice: None,
+            voice_actions: Arc::new(tokio::sync::Semaphore::new(
+                crate::voice::MAX_CONCURRENT_ACTIONS,
+            )),
             voice_read: None,
             handles: Vec::new(),
             gateway_steps: Arc::default(),
@@ -1876,6 +1880,8 @@ async fn handle(
                 sid,
                 out.clone(),
                 Arc::new(move || guard.is_open()),
+                tasks.open.subscribe(),
+                tasks.voice_actions.clone(),
             );
             tasks.voice = Some(active);
         }

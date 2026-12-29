@@ -4,6 +4,7 @@
 //! `Tree.voice` is omitted, and Read aloud uses browser speech.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -17,7 +18,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -60,7 +61,7 @@ const MAX_AUDIO_B64_LEN: usize = 128 * 1024;
 /// Maximum response bytes accepted from `/health` or `/speak_test` (2 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum concurrent concierge action tasks per session.
-const MAX_CONCURRENT_ACTIONS: usize = 4;
+pub(crate) const MAX_CONCURRENT_ACTIONS: usize = 4;
 /// Maximum characters kept for concierge reply narration/context.
 const MAX_VOICE_REPLY_CHARS: usize = 3000;
 
@@ -75,6 +76,30 @@ async fn send_guarded<F: Fn() -> bool + ?Sized>(out: &Out, is_open: &F, msg: Str
     }
     permit.send(msg);
     true
+}
+
+fn spawn_detached_action(
+    permit: OwnedSemaphorePermit,
+    mut open_rx: watch::Receiver<bool>,
+    action: impl Future<Output = ()> + Send + 'static,
+) {
+    drop(tokio::spawn(async move {
+        let _permit = permit;
+        if !*open_rx.borrow_and_update() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = async {
+                while *open_rx.borrow_and_update() {
+                    if open_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {}
+            _ = action => {}
+        }
+    }));
 }
 
 /// Truncates `s` on a UTF-8 character boundary to at most `MAX_VOICE_REPLY_CHARS` characters.
@@ -561,6 +586,7 @@ impl ActiveVoice {
 
 /// Starts one per-connection Jarvis voice bridge, decoupled from any open chat view and
 /// hot-retargetable across sessions.
+#[allow(clippy::too_many_arguments)]
 pub fn start_jarvis_session(
     app: Arc<App>,
     client: Arc<VoiceClient>,
@@ -569,6 +595,8 @@ pub fn start_jarvis_session(
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    open_rx: watch::Receiver<bool>,
+    action_sem: Arc<Semaphore>,
 ) -> ActiveVoice {
     let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAP);
     let (ctrl_tx, ctrl_rx) = mpsc::channel(CTRL_QUEUE_CAP);
@@ -581,6 +609,8 @@ pub fn start_jarvis_session(
             sid,
             out.clone(),
             is_open.clone(),
+            open_rx,
+            action_sem,
             audio_rx,
             ctrl_rx,
         )
@@ -1275,6 +1305,8 @@ async fn run_jarvis_session(
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    open_rx: watch::Receiver<bool>,
+    action_sem: Arc<Semaphore>,
     mut audio_rx: mpsc::Receiver<String>,
     mut ctrl_rx: mpsc::Receiver<VoiceCtrl>,
 ) -> Result<()> {
@@ -1697,16 +1729,40 @@ async fn run_jarvis_session(
                                             if has_prompt {
                                                 if !is_open() {
                                                     prompt_err = Some("Session is locked".into());
-                                                } else if let Err(e) = execute_concierge_action(&app, &target_pane, "send_prompt", prompt.trim(), None, &[], "").await {
-                                                    tracing::warn!(pane = %target_pane, "compound switch prompt failed: {e:#}");
-                                                    let _ = send_guarded(&out, &*is_open, json!({"t": "error", "text": e.to_string()}).to_string()).await;
-                                                    prompt_err = Some(e.to_string());
+                                                } else if let Ok(permit) = action_sem.clone().try_acquire_owned() {
+                                                    let (res_tx, res_rx) = oneshot::channel();
+                                                    let app_c = app.clone();
+                                                    let out_c = out.clone();
+                                                    let open_c = is_open.clone();
+                                                    let pane_c = target_pane.clone();
+                                                    let prompt_c = prompt.trim().to_string();
+                                                    spawn_detached_action(permit, open_rx.clone(), async move {
+                                                        tracing::info!(pane = %pane_c, op = "send_prompt", chars = prompt_c.len(), "dispatching compound switch prompt");
+                                                        let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "").await;
+                                                        match &res {
+                                                            Err(e) => {
+                                                                tracing::warn!(pane = %pane_c, "compound switch prompt failed: {e:#}");
+                                                                let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
+                                                            }
+                                                            Ok(()) => {
+                                                                tracing::info!(pane = %pane_c, op = "send_prompt", "compound switch prompt delivered");
+                                                                let _ = send_guarded(&out_c, &*open_c, json!({
+                                                                    "t": "jarvis.prompted",
+                                                                    "sid": sid,
+                                                                    "pane": pane_c,
+                                                                }).to_string()).await;
+                                                            }
+                                                        }
+                                                        let _ = res_tx.send(res.map_err(|e| e.to_string()));
+                                                    });
+                                                    match res_rx.await {
+                                                        Ok(Ok(())) => {}
+                                                        Ok(Err(err)) => prompt_err = Some(err),
+                                                        Err(_) => prompt_err = Some("Session is locked".into()),
+                                                    }
                                                 } else {
-                                                    let _ = send_guarded(&out, &*is_open, json!({
-                                                        "t": "jarvis.prompted",
-                                                        "sid": sid,
-                                                        "pane": target_pane,
-                                                    }).to_string()).await;
+                                                    tracing::warn!(pane = %target_pane, op = "send_prompt", "dropping compound switch prompt: too many in flight");
+                                                    prompt_err = Some("Too many actions in flight".into());
                                                 }
                                             }
                                             let res_frame = if let Some(err) = prompt_err {
@@ -1756,7 +1812,7 @@ async fn run_jarvis_session(
                                     continue;
                                 }
                                 if op == "start_session" {
-                                    if actions.len() >= MAX_CONCURRENT_ACTIONS {
+                                    let Ok(permit) = action_sem.clone().try_acquire_owned() else {
                                         let _ = sink.send(Message::Text(json!({
                                             "t": "action_result",
                                             "id": id,
@@ -1764,12 +1820,13 @@ async fn run_jarvis_session(
                                             "detail": "Too many actions in flight",
                                         }).to_string().into())).await;
                                         continue;
-                                    }
+                                    };
                                     let app_c = app.clone();
                                     let tx_c = start_done_tx.clone();
                                     let open_c = is_open.clone();
                                     let req_epoch = attach_epoch;
                                     actions.spawn(async move {
+                                        let _permit = permit;
                                         let result = run_start_session(app_c, name, prompt, open_c).await;
                                         let _ = tx_c.send(StartSessionDone { action_id: id, requested_epoch: req_epoch, result }).await;
                                     });
@@ -1785,19 +1842,21 @@ async fn run_jarvis_session(
                                     tracing::debug!(origin = %origin, current = %pane_c, op = %op, "dropping stale concierge action after retarget");
                                     continue;
                                 }
-                                if actions.len() >= MAX_CONCURRENT_ACTIONS {
+                                let Ok(permit) = action_sem.clone().try_acquire_owned() else {
                                     tracing::warn!(pane = %pane_c, op = %op, "dropping concierge action: too many in flight");
                                     continue;
-                                }
+                                };
                                 let app_c = app.clone();
                                 let out_c = out.clone();
                                 let open_c = is_open.clone();
-                                actions.spawn(async move {
-                                    if !open_c() {
-                                        return;
-                                    }
+                                if !open_c() {
+                                    continue;
+                                }
+                                spawn_detached_action(permit, open_rx.clone(), async move {
+                                    tracing::info!(pane = %pane_c, op = %op, chars = text.len(), "dispatching concierge action");
                                     match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
                                         Ok(()) => {
+                                            tracing::info!(pane = %pane_c, op = %op, "concierge action delivered");
                                             if matches!(op.as_str(), "send_prompt" | "steer") {
                                                 let _ = send_guarded(
                                                     &out_c,
@@ -2165,6 +2224,105 @@ mod tests {
         assert!(parse_loopback_url("https://127.0.0.1:7878").is_err());
         assert!(parse_loopback_url("http://user:pass@127.0.0.1:7878").is_err());
         assert!(parse_loopback_url("http://127.0.0.1:7878?x=1").is_err());
+    }
+
+    #[tokio::test]
+    async fn detached_actions_respect_shared_limit_outlive_stop_and_cancel_on_lock() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        let action_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS));
+        let (open_tx, open_rx) = watch::channel(true);
+        let release = Arc::new(Notify::new());
+        let (started_tx, mut started_rx) = mpsc::channel(MAX_CONCURRENT_ACTIONS);
+        let (done_tx, mut done_rx) = mpsc::channel(MAX_CONCURRENT_ACTIONS);
+
+        // Session 1 spawns MAX_CONCURRENT_ACTIONS detached tasks and exits (simulating jarvis_stop).
+        async {
+            for _ in 0..MAX_CONCURRENT_ACTIONS {
+                let permit = action_sem.clone().try_acquire_owned().unwrap();
+                let release = release.clone();
+                let started_tx = started_tx.clone();
+                let done_tx = done_tx.clone();
+                spawn_detached_action(permit, open_rx.clone(), async move {
+                    started_tx.send(()).await.unwrap();
+                    release.notified().await;
+                    done_tx.send(()).await.unwrap();
+                });
+            }
+        }
+        .await;
+
+        // A restarted Jarvis session sharing `action_sem` cannot exceed MAX_CONCURRENT_ACTIONS
+        // while Session 1's detached tasks remain blocked.
+        assert!(action_sem.clone().try_acquire_owned().is_err());
+        for _ in 0..MAX_CONCURRENT_ACTIONS {
+            tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        for _ in 0..MAX_CONCURRENT_ACTIONS {
+            release.notify_one();
+        }
+        for _ in 0..MAX_CONCURRENT_ACTIONS {
+            tokio::time::timeout(Duration::from_secs(1), done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while action_sem.available_permits() != MAX_CONCURRENT_ACTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Locking mid-flight while an action is suspended cancels it immediately with zero
+        // post-lock side effects and releases its semaphore permit.
+        let (mid_started_tx, mid_started_rx) = oneshot::channel();
+        let side_effect = Arc::new(AtomicBool::new(false));
+        let side_effect_c = side_effect.clone();
+        let unblock_mid = Arc::new(Notify::new());
+        let unblock_mid_c = unblock_mid.clone();
+        let permit = action_sem.clone().try_acquire_owned().unwrap();
+        spawn_detached_action(permit, open_rx.clone(), async move {
+            let _ = mid_started_tx.send(());
+            unblock_mid_c.notified().await;
+            side_effect_c.store(true, Ordering::SeqCst);
+        });
+        tokio::time::timeout(Duration::from_secs(1), mid_started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = open_tx.send(false);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while action_sem.available_permits() != MAX_CONCURRENT_ACTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        unblock_mid.notify_one();
+        tokio::task::yield_now().await;
+        assert!(!side_effect.load(Ordering::SeqCst));
+
+        // Actions spawned after the unlocked phase closes never start at all.
+        let locked_ran = Arc::new(AtomicBool::new(false));
+        let locked_ran_c = locked_ran.clone();
+        let permit = action_sem.clone().try_acquire_owned().unwrap();
+        spawn_detached_action(permit, open_rx, async move {
+            locked_ran_c.store(true, Ordering::SeqCst);
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while action_sem.available_permits() != MAX_CONCURRENT_ACTIONS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!locked_ran.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -2917,6 +3075,7 @@ mod tests {
 
         let client = Arc::new(VoiceClient::new(&format!("http://{addr}"), None).unwrap());
         let (browser_tx, mut browser_rx) = mpsc::channel::<String>(32);
+        let (_open_tx, open_rx) = watch::channel(true);
         let active = start_jarvis_session(
             app.clone(),
             client,
@@ -2925,6 +3084,8 @@ mod tests {
             42,
             browser_tx,
             Arc::new(|| true),
+            open_rx,
+            Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS)),
         );
 
         // 1. Daemon receives start frame with initial_mode=engaged attached to alpha.

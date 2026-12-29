@@ -6,6 +6,7 @@ import base64
 import re
 import threading
 import time
+from array import array
 from typing import Iterator
 
 import pytest
@@ -32,13 +33,14 @@ from mobimux_voice.concierge import (
     match_sleep_phrase,
     match_wake_prefix,
     parse_action_line,
+    promises_agent_delegation,
     strip_wake_prefix,
     validate_action,
     validate_user_action,
 )
 from mobimux_voice.config import VoiceConfig, is_loopback_host, is_loopback_host_header
 import mobimux_voice.server as voice_server
-from mobimux_voice.server import create_app
+from mobimux_voice.server import create_app, pcm16_rms_db
 
 
 class _FakeVad:
@@ -135,10 +137,88 @@ def test_loopback_host_and_header_checks() -> None:
     assert not is_loopback_host_header(None)
 
 
+def test_pcm16_rms_db() -> None:
+    assert pcm16_rms_db(b"") == -96.0
+    assert pcm16_rms_db(b"\x00") == -96.0
+    assert pcm16_rms_db(b"\x00\x00" * 512) == -96.0
+
+    full_scale = array("h", [32767, -32768] * 256).tobytes()
+    assert pcm16_rms_db(full_scale + b"\xff") == pytest.approx(0.0, abs=0.001)
+    assert pcm16_rms_db(array("h", [-32768]).tobytes()) == pytest.approx(0.0, abs=0.001)
+
+    quiet_amplitude = round(32768 * 10 ** (-50 / 20))
+    quiet = array("h", [quiet_amplitude, -quiet_amplitude] * 256).tobytes()
+    assert pcm16_rms_db(quiet) == pytest.approx(-50.0, abs=0.1)
+
+
 def test_fast_stop_phrases() -> None:
     assert match_fast_stop("stop", was_speaking=False)
     assert match_fast_stop("be quiet", was_speaking=True)
     assert not match_fast_stop("please run tests", was_speaking=False)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("ACTION: send prompt", ConciergeAction(op="send_prompt")),
+        ("ACTION: send-prompt change the timer", ConciergeAction(op="send_prompt", text="change the timer")),
+        ("ACTION: switch session cooking", ConciergeAction(op="switch_session", name="cooking")),
+        ("ACTION: switch-session cooking", ConciergeAction(op="switch_session", name="cooking")),
+        ("ACTION: start-session research", ConciergeAction(op="start_session", name="research")),
+        ("ACTION: answer dialog 2", ConciergeAction(op="answer_dialog", option=2)),
+        ("ACTION: answer-dialog 2 yes", ConciergeAction(op="answer_dialog", option=2, text="yes")),
+        ("ACTION: check in", ConciergeAction(op="check_in")),
+        ("ACTION: check-in", ConciergeAction(op="check_in")),
+        ("ACTION: dialog next", ConciergeAction(op="dialog_next")),
+        ("ACTION: dialog-next", ConciergeAction(op="dialog_next")),
+        ("ACTION: dialog back", ConciergeAction(op="dialog_back")),
+        ("ACTION: dialog-back", ConciergeAction(op="dialog_back")),
+        ("ACTION: dialog cancel", ConciergeAction(op="dialog_cancel")),
+        ("ACTION: dialog-cancel", ConciergeAction(op="dialog_cancel")),
+    ],
+)
+def test_parse_action_line_normalizes_spacing_and_hyphen_variants(line: str, expected: ConciergeAction) -> None:
+    assert parse_action_line(line) == expected
+
+
+@pytest.mark.parametrize(
+    "spoken",
+    [
+        "I'm passing that to the agent.",
+        "Sending this on to the agent.",
+        "Forwarding it over to agent!",
+        "Handing that to the agent",
+        "Checking with the agent.",
+        "Asking the agent.",
+        "I'll ask the agent.",
+        "I will send it to the agent.",
+        "Let me check with the agent.",
+        "Sent that to the agent.",
+        "I can't do that directly, but I'll pass that to the agent.",
+        "I don't have timer access. Passing that to the agent.",
+    ],
+)
+def test_promises_agent_delegation_matches_explicit_promises(spoken: str) -> None:
+    assert promises_agent_delegation(spoken)
+
+
+@pytest.mark.parametrize(
+    "spoken",
+    [
+        "The agent finished.",
+        "No session is attached.",
+        "The agent is working on that.",
+        "I couldn't reach the agent.",
+        "I can't send that to the agent.",
+        "I won't ask the agent.",
+        "Do you want me to ask the agent?",
+        "Should I check with the agent?",
+        "Would you like me to pass that to the agent",
+        "You can ask the agent yourself.",
+    ],
+)
+def test_promises_agent_delegation_rejects_status_and_negated_replies(spoken: str) -> None:
+    assert not promises_agent_delegation(spoken)
 
 
 @pytest.mark.parametrize("split_at", range(1, len("ACTION: send_prompt\nSAY: Ready now.")))
@@ -1869,6 +1949,102 @@ class _LongPlaybackConciergeEngines(_ConciergeFakeEngines):
             yield self._chunk_bytes
 
 
+def test_ws_whisper_vad_routes_prompt_and_preserves_stop_echo_guards() -> None:
+    class _WhisperVad:
+        def feed_pcm16(self, pcm16: bytes) -> list[float]:
+            return [0.18] if pcm16[:1] == b"\x12" else [0.05]
+
+    class _WhisperEngines(_LongPlaybackConciergeEngines):
+        def new_vad(self) -> _WhisperVad:
+            return _WhisperVad()
+
+    engines = _WhisperEngines(
+        partial_sequences=[
+            ["run the whisper checks"],
+            ["stop"],
+            ["stop"],
+        ],
+        llm_replies=[
+            "ACTION: send_prompt\nSAY: Please stop by the status page later.",
+            "The report is ready for your review.",
+        ],
+        audio_secs=8.0,
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-whisper-vad"), engines_factory=lambda _c: engines)
+    whisper_pcm = base64.b64encode(bytes([18, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-whisper-vad"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "repo",
+                    "voice": "serena",
+                    "state": "idle",
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_prompt = False
+            for _ in range(30):
+                msg = ws.receive_json()
+                if msg.get("t") == "action" and msg.get("op") == "send_prompt":
+                    assert msg.get("text") == "run the whisper checks"
+                    saw_prompt = True
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert saw_prompt
+            assert engines.stt_created == 1
+
+            # This "stop" is echo of the active reply and must not cut playback.
+            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            echo_frames = []
+            for _ in range(20):
+                msg = ws.receive_json()
+                echo_frames.append(msg)
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert not any(msg.get("t") == "interrupt_audio" for msg in echo_frames)
+            assert len(engines.llm_calls) == 1
+
+            ws.send_json({"t": "event", "kind": "reply", "text": "A different report is ready."})
+            for _ in range(20):
+                msg = ws.receive_json()
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+
+            # This fresh "stop" is not echoed and interrupts before the utterance finalizes.
+            tts_before_stop = len(engines.tts_calls)
+            ws.send_json({"t": "audio", "pcm16": whisper_pcm})
+            stop_frames = []
+            for _ in range(10):
+                msg = ws.receive_json()
+                stop_frames.append(msg)
+                if msg.get("t") == "interrupt_audio":
+                    break
+            assert any(msg.get("t") == "interrupt_audio" for msg in stop_frames)
+
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            for _ in range(10):
+                msg = ws.receive_json()
+                if msg.get("t") == "state" and msg.get("phase") == "listening":
+                    break
+            assert len(engines.tts_calls) == tts_before_stop
+
+
 def test_jarvis_ws_stop_word_barge_in_during_client_playback_after_tts_finishes() -> None:
     engines = _LongPlaybackConciergeEngines(
         partial_sequences=[
@@ -2337,6 +2513,64 @@ def test_initial_mode_engaged_starts_engaged_immediately():
             assert got_reply
 
 
+@pytest.mark.parametrize(
+    ("can_prompt", "dialog", "expect_prompt"),
+    [
+        pytest.param(True, None, True, id="dispatches"),
+        pytest.param(False, None, False, id="read-only"),
+        pytest.param(
+            True,
+            {"sig": "sig-timer", "question": "Change the timer?", "options": ["Yes", "No"]},
+            False,
+            id="dialog-open",
+        ),
+    ],
+)
+def test_ws_none_delegation_promise_recovers_only_when_prompting_is_allowed(
+    can_prompt: bool,
+    dialog: dict | None,
+    expect_prompt: bool,
+) -> None:
+    user_text = "change timer to twenty three minutes"
+    engines = _FakeEngines(
+        llm_reply="ACTION: none\nSAY: I'm passing that to the agent.",
+        transcripts=[user_text],
+    )
+    app = create_app(cfg=VoiceConfig(), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+    expected = {"t": "action", "op": "send_prompt", "pane": "default:0", "text": user_text}
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect("/session", headers={"Host": "127.0.0.1:7878"}) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "cooking",
+                    "state": "asking" if dialog else "idle",
+                    "can_prompt": can_prompt,
+                    "dialog": dialog,
+                    "checkin_secs": 0,
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            actions = []
+            for _ in range(30):
+                msg = ws.receive_json()
+                if msg.get("t") == "action":
+                    actions.append(msg)
+                if msg.get("t") in ("action", "local_reply"):
+                    break
+            assert actions == ([expected] if expect_prompt else [])
+
+
 def test_action_stream_parser_emits_none_when_action_header_omitted() -> None:
     p = ActionStreamParser()
     act, txt = p.feed("Checking with the agent.")
@@ -2789,3 +3023,222 @@ def test_soft_speech_vad_threshold_starts_and_sustains_quiet_utterance() -> None
             assert saw_thinking
             assert saw_reply
             assert len(engines.llm_calls) == 1
+
+
+def test_idle_checkin_timer_does_not_cancel_inflight_thinking_turn() -> None:
+    """When `checkin_secs` elapses while the concierge LLM is still prefilling (`thinking`),
+    `_watchdog` must NOT cancel the user's prompt to speak a check-in."""
+
+    class _SlowLlmEngines(_ConciergeFakeEngines):
+        def stream_llm(self, messages, cancel, max_tokens=180):
+            self.llm_calls.append(messages)
+            for _ in range(10):
+                if cancel.is_set():
+                    return
+                time.sleep(0.05)
+            yield "ACTION: send_prompt\nSAY: Checking with the agent."
+
+    engines = _SlowLlmEngines(partial_sequences=[["give me a step by step"]], llm_replies=[])
+    app = create_app(cfg=VoiceConfig(token="tok-notimer"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-notimer"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "cooking",
+                    "state": "idle",
+                    "voice": "serena",
+                    "checkin_secs": 0.9,
+                    "chatter_cap_secs": 60,
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # Wait close to checkin_secs before finishing the prompt so checkin_secs expires
+            # right in the middle of the 0.5 s LLM prefill.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+
+            saw_prompt = False
+            saw_checkin = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt":
+                    saw_prompt = True
+                if m.get("t") == "state" and m.get("phase") == "check_in":
+                    saw_checkin = True
+                if m.get("t") == "audio_end":
+                    break
+            assert saw_prompt
+            assert not saw_checkin
+
+
+def test_short_noise_during_thinking_does_not_cancel_inflight_prompt() -> None:
+    """A single-word noise/filler artifact finalizing while `Qwen` is still prefilling (`thinking`)
+    must be ignored rather than cancelling the user's real prompt before `send_prompt` fires."""
+
+    class _DelayedLlmEngines(_ConciergeFakeEngines):
+        def stream_llm(self, messages, cancel, max_tokens=180):
+            self.llm_calls.append(messages)
+            for _ in range(20):
+                if cancel.is_set():
+                    return
+                time.sleep(0.05)
+            yield "ACTION: send_prompt\nSAY: Checking with the agent."
+
+    engines = _DelayedLlmEngines(
+        partial_sequences=[["give me a step by step"], ["uh"]],
+        llm_replies=[],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-noise"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-noise"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "cooking", "state": "idle", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # 1. Start the real user prompt -> enters thinking (takes ~1.0 s).
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            for _ in range(10):
+                m = ws.receive_json()
+                if m.get("t") == "state" and m.get("phase") == "thinking":
+                    break
+
+            # 2. While thinking is in flight, a 1-word "uh" artifact starts and finishes (~0.70 s).
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+
+            saw_prompt = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt":
+                    assert m.get("text") == "give me a step by step"
+                    saw_prompt = True
+                if m.get("t") == "audio_end":
+                    break
+            assert saw_prompt
+            assert len(engines.llm_calls) == 1
+
+
+def test_empty_say_send_prompt_speaks_fallback_and_rejected_sleep_skips_empty_history() -> None:
+    """`ACTION: send_prompt` with an empty `SAY:` still speaks a brief fallback confirmation;
+    an unconfigured `ACTION: sleep` downgraded to empty `none` does not pollute history."""
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[["okay"], ["give me a step by step"]],
+        llm_replies=["ACTION: sleep\nSAY:", "ACTION: send_prompt\nSAY:"],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-empty"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-empty"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "cooking", "state": "idle", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # 1. "okay" -> LLM returns unconfigured ACTION: sleep\nSAY: -> downgraded cleanly,
+            #    NOT stored in snapshot.history.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("t") == "state" and m.get("phase") == "listening":
+                    break
+
+            # 2. Real prompt -> ACTION: send_prompt\nSAY: (empty) -> dispatches send_prompt AND
+            #    speaks fallback confirmation; LLM messages must NOT contain a blank history turn.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_prompt = False
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt":
+                    saw_prompt = True
+                if m.get("t") == "audio_end":
+                    break
+            assert saw_prompt
+            assert any("Sent to the agent" in t for t, _ in engines.tts_calls)
+            # Second LLM call should only have [system, user] (no blank assistant turn from turn 1).
+            assert [msg["role"] for msg in engines.llm_calls[1]] == ["system", "user"]
+
+
+def test_wake_prefixed_utterance_never_silently_ignored_even_if_llm_returns_ignore() -> None:
+    """When the user explicitly prefixes an utterance with the wake phrase ('Computer, ...'),
+    `build_user_messages` marks `addressed_directly="true"` and `validate_action` refuses `ignore`
+    / `check_in` — routing multi-word prompts to the attached agent or asking to repeat if too
+    short/unattached."""
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[
+            ["Computer, give me a step by step for the ramen"],
+            ["Computer, uh"],
+        ],
+        llm_replies=[
+            "ACTION: ignore\nSAY:",
+            "ACTION: ignore\nSAY:",
+        ],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-direct"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-direct"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "standby", "pane": "default:0", "session_name": "cooking", "state": "idle", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # 1. Standby wake-prefixed prompt where LLM wrongly outputs ACTION: ignore ->
+            #    must still send_prompt and verbally confirm instead of going silent.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_prompt = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt":
+                    assert m.get("text") == "give me a step by step for the ramen"
+                    saw_prompt = True
+                if m.get("t") == "audio_end":
+                    break
+            assert saw_prompt
+            assert 'addressed_directly="true"' in engines.llm_calls[0][-1]["content"]
+            assert any("Sent to the agent" in t for t, _ in engines.tts_calls)
+
+            # 2. Engaged wake-prefixed 1-word unclear utterance where LLM outputs ACTION: ignore ->
+            #    asks to repeat instead of ghosting silently.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.70)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "audio_end":
+                    break
+            assert any("didn't quite catch that" in t for t, _ in engines.tts_calls)

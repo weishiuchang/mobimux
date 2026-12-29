@@ -1382,10 +1382,11 @@ An aside asks about one reply without steering the main conversation.
     backdrop, or pressing Escape collapses it back to the orb). Expansion and collapse are strictly
     user-driven: incoming Jarvis replies, user speech, and mode changes never auto-expand or
     auto-collapse the sheet.
-    - The sheet header holds a top-left **Minimize** button, a live status dot + phase banner, an
-      attached-session pill (tap to switch to any live agent session, detach to **No session**, or
-      start a new agent session using the standard Start-session sheet), and **⚙** (opening
-      Settings → **Jarvis**).
+    - The sheet header holds a top-left **Minimize** button, a live status dot + phase banner (with
+      a subtle live microphone activity bar along its bottom edge while listening in **Standby** or
+      **Engaged**), an attached-session pill (tap to switch to any live agent session, detach to
+      **No session**, or start a new agent session using the standard Start-session sheet), and
+      **⚙** (opening Settings → **Jarvis**).
     - The sheet body shows only Jarvis's live heard speech and Jarvis's own spoken replies—never a
       duplicate copy of the agent's full chat messages, which remain in the chat view underneath.
       When the attached session has an open permission prompt or multiple-choice question and you
@@ -1405,14 +1406,18 @@ An aside asks about one reply without steering the main conversation.
       orb position).
   - **Lifecycle, lock, and visibility**: while Jarvis is actively listening (in **Standby** or
     **Engaged**), mobimux holds a Screen Wake Lock so the device screen does not time out and lock
-    while waiting for your activation word or reply, automatically re-acquiring it if the browser
+    while waiting for your activation word or reply—automatically re-acquiring it if the browser
     or OS drops it while the tab stays visible, and noting inside the Jarvis sheet whether the
-    screen is being kept awake or if the browser or battery saver blocked it. Hiding the tab,
-    locking mobimux, muting, or ending Jarvis tears down the microphone and Screen Wake Lock
-    immediately; hiding or locking keeps Jarvis attached and the orb in place in a **Paused**
-    state until you tap to resume (a full page reload exits Jarvis cleanly so no microphone starts
-    by itself). Brief network disconnects while visible, unlocked, and unmuted resume
-    automatically.
+    screen is being kept awake or if the browser or battery saver blocked it—and claims media
+    audio focus so background music pauses while Jarvis listens. Hiding the tab, locking mobimux,
+    muting, or ending Jarvis tears down the microphone, audio focus, and Screen Wake Lock
+    immediately. Switching away from mobimux (hiding the tab) keeps Jarvis attached and the orb in
+    place in a **Paused** state and automatically resumes into the previous listening mode
+    (**Standby** or **Engaged**) when you return while unlocked (never auto-resuming if you
+    explicitly tapped **Mute** or after a passkey lock, and falling back to **Paused** if the
+    browser requires a fresh tap). Locking mobimux stays **Paused** until you tap to resume, and a
+    full page reload exits Jarvis cleanly so no microphone starts by itself. Brief network
+    disconnects while visible, unlocked, and unmuted resume automatically.
   - **Wake, sleep, and full-duplex stop phrases**: in **Standby**, saying a configured wake phrase
     at the start of an utterance (default **Computer**, optionally preceded by a short filler such
     as **Hey**) plays a short local chime and enters **Engaged** immediately without clipping the
@@ -1455,7 +1460,9 @@ An aside asks about one reply without steering the main conversation.
       **next** or **submit**), and form navigation (**next**, **submit**, **back**, **cancel**),
       while rejecting conditional or unmatched attempts without speaking a false confirmation.
     - While **Engaged**, background room speech not directed at Jarvis is ignored silently without
-      cluttering conversation memory. After a configurable quiet pause (default 45 s, or disabled
+      cluttering conversation memory, whereas an utterance prefixed with the wake word is never
+      silently ignored (routing to the attached agent or asking you to repeat if unclear). After a
+      configurable quiet pause (default 45 s, or disabled
       at 0) while idle, Jarvis checks in once (*"Anything else I can help with?"*) and returns to
       **Standby** after 12 s of silence or a decline; a configurable idle-chatter ceiling (default
       240 s) returns to **Standby** automatically if continuous background chatter prevents a quiet
