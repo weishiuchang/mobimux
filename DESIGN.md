@@ -1976,7 +1976,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
   polls write nothing to disk.
 - **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
-  `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `voiceaudio.ts`,
+  `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
+  `voiceaudio.ts`,
   `src/voice.rs`, `src/store.rs`, and `voice/mobimux_voice/{concierge,server}.py`): mounts directly
   on `document.body` so it floats above every route without unmounting across hash navigation,
   reusing the encrypted WebSocket, `voiceaudio.ts` AudioWorklet pipeline (16 kHz mic PCM16 with
@@ -2046,11 +2047,16 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   - Per-device preferences (`mobimux.jarvis.wakeSound`, `mobimux.jarvis.sleepSound`,
     `mobimux.voice.route`, `mobimux.voice.outputDevice`, `mobimux.voiceRate`, and IndexedDB custom
     wake clip ≤ 256 KiB and ≤ 1.5 s) live in browser storage; server-wide settings live in
-    `Store.settings.jarvis` with label rename/delete propagation on `start.labels`. Locking or
-    hiding the tab immediately closes mic capture and releases Screen Wake Lock while entering
-    **Paused** state (keeping the attached pane and orb position until tapped to resume); tapping
-    **Mute** closes the mic track while staying attached; tapping **End** or reloading tears down
-    the session and resets the orb position.
+    `Store.settings.jarvis` with label rename/delete propagation on `start.labels`. While Jarvis is
+    actively listening (`Standby` or `Engaged`), `ScreenWakeLock` (`wakelock.ts`) requests
+    `navigator.wakeLock.request("screen")` inside the start tap gesture and keeps it alive by
+    re-acquiring on unexpected OS/browser `release` events (bounded backoff, reset after 10 s of
+    stable hold), `focus`/`pageshow`/`visibilitychange`, and next user gesture when blocked,
+    rendering a quiet status/warning line at the bottom of the Jarvis sheet; locking, hiding the
+    tab, muting, or ending Jarvis releases the sentinel and removes all listeners/timers
+    immediately. Locking or hiding the tab enters **Paused** state (keeping the attached pane and
+    orb position until tapped to resume); tapping **Mute** closes the mic track while staying
+    attached; tapping **End** or reloading tears down the session and resets the orb position.
 - **Sharing in** (`sw.ts`, `share.ts`): the manifest's `share_target` posts
   `multipart/form-data` (`title`, `text`, `url`, `files`) to `/share`; the service worker answers
   it (the server never sees it), puts the files and a meta entry (the distinct text parts, one
@@ -2461,6 +2467,7 @@ web/                 frontend (Vite)
                      jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
                      jarvissettings.ts (unified Settings → Jarvis sheet and session-create handoff),
                      jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
+                     wakelock.ts (Screen Wake Lock lifecycle and OS-drop recovery, with wakelock.test.ts),
                      asidemode.ts (three-mode menu),
                      share.ts (sharing in),
                      connections.ts (approvals, the sign-in's way back), connectionsPage.ts,

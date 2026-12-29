@@ -569,17 +569,20 @@ the old one.
     (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
     Standby when idle, plus standalone sleep draining cleanly when an open dialog closes), Standby
     silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION: ignore` history
-    exclusion, `set_session` history/offer wipe and in-flight generation isolation across hot A→B
-    switches, deterministic prompt-injection grounding blocking untrusted `switch_session` /
-    `start_session` and untrusted section-tag spoofing, `action_result` outcomes (`ok`, `ambiguous`,
-    `not_found`, `exists`, `no_profile`), single quiet check-in with 12 s response window,
-    `chatter_cap_secs` ceiling, full-duplex stop-word barge-in across the entire client playback
-    horizon (`match_fast_stop` / `match_barge_stop` variants, speaker-echo and negation guards,
-    room-chatter resilience during playback, Engaged wake-prefixed stop interrupting both working
-    and newly dispatched `_pending_agent_turn` turns), fast-path multiple-choice dialog selection
-    (spoken number words, ordinals, STT homophones, partial and parenthetical labels, free-text
-    answers, multi-select checkbox combinations, form navigation, and no false LLM confirmation on
-    rejected dialog actions), `ActionStreamParser` split-token and truncated `SAY:` prefix safety,
+    exclusion, multi-turn `ACTION:`/`SAY:` assistant history formatting and alternation across
+    narrated agent replies, `set_session` history/offer wipe and in-flight generation isolation
+    across hot A→B switches, deterministic prompt-injection grounding blocking untrusted
+    `switch_session` / `start_session` and untrusted section-tag spoofing, `action_result` outcomes
+    (`ok`, `ambiguous`, `not_found`, `exists`, `no_profile`), single quiet check-in with 12 s
+    response window (including `"yes"`, `"no thanks"`, and ignored chatter surviving VAD's
+    `hearing` state transition), `chatter_cap_secs` ceiling, full-duplex stop-word barge-in across
+    the entire client playback horizon (`match_fast_stop` / `match_barge_stop` variants,
+    speaker-echo and negation guards, room-chatter resilience during playback, Engaged wake-prefixed
+    stop interrupting both working and newly dispatched `_pending_agent_turn` turns), fast-path
+    multiple-choice dialog selection (spoken number words, ordinals, STT homophones, partial and
+    parenthetical labels, free-text answers, multi-select checkbox combinations, form navigation,
+    and no false LLM confirmation on rejected dialog actions), `ActionStreamParser` split-token,
+    omitted-`ACTION:` fallback, and truncated `SAY:` prefix safety,
     `SentenceBuffer` chunking, quiet-worker tool silence, proactive dialog narration, audio-worker
     failure reporting, Nemotron `list[str]` token accumulation, GPU-thread VAD materialization, TTS
     speech gain/soft-limiting against mocked engines, and `/health` readiness following the engines'.
@@ -604,7 +607,10 @@ the old one.
     round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
     end-of-stream completion, Android Speaker vs. Earpiece `getUserMedia` constraints, half-duplex
     playback mic gating, full-duplex Android route default, `listAudioOutputs` deduplication /
-    default ordering, and `applyAudioOutput` fallback when a saved sink disappears.
+    default ordering, and `applyAudioOutput` fallback when a saved sink disappears;
+    `wakelock.test.ts` verifies unsupported reporting, bounded backoff re-acquisition on unexpected
+    OS `release` events, stable-hold budget reset, focus/gesture recovery after rejection,
+    in-flight sentinel release on early `release()`, and zero leftover timers or listeners.
   - Manual Playwright & hardware check: verify in phone portrait (390 × 844) and tablet landscape
     (1280 × 800) across dark, light, LCARS, and 8-bit themes:
     - Chat header shows the **Jarvis** mic button (hidden when `--voice-url` is absent) in place of

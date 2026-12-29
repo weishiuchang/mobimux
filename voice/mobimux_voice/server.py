@@ -332,6 +332,7 @@ class _SessionRuntime:
         self._pending_turn_idle_since: float | None = None
         self._last_real_activity_at = time.monotonic()
         self._check_in_asked = False
+        self._in_check_in = False
         self._check_in_deadline: float | None = None
         self._pending_offer: tuple[str, str] | None = None
         self._pending_disambiguation: list[str] = []
@@ -382,6 +383,7 @@ class _SessionRuntime:
     def _touch_activity(self) -> None:
         self._last_real_activity_at = time.monotonic()
         self._check_in_asked = False
+        self._in_check_in = False
         self._check_in_deadline = None
 
     def _idle_engaged_phase(self) -> str:
@@ -414,6 +416,7 @@ class _SessionRuntime:
         self._pending_agent_turn = False
         self._pending_turn_idle_since = None
         self._check_in_asked = False
+        self._in_check_in = False
         self._check_in_deadline = None
         self._pending_offer = None
         self._pending_disambiguation = []
@@ -619,6 +622,7 @@ class _SessionRuntime:
                 and not self._in_speech
                 and not self._speaking
                 and (self._gen_task is None or self._gen_task.done())
+                and not self._in_check_in
                 and self._phase != "check_in"
             ):
                 await self._emit_state(self._idle_engaged_phase())
@@ -743,6 +747,7 @@ class _SessionRuntime:
         if self._check_in_asked or self._jarvis_mode != "engaged":
             return
         self._check_in_asked = True
+        self._in_check_in = True
         cancel = self._cancel_gen
         await self._emit_state("check_in")
 
@@ -916,12 +921,12 @@ class _SessionRuntime:
                 await self._emit_state(self._idle_engaged_phase(), heard="")
                 return
             elif not user_text:
-                if self._phase != "check_in":
-                    await self._emit_state(self._idle_engaged_phase())
+                await self._emit_state("check_in" if self._in_check_in else self._idle_engaged_phase())
                 return
 
-        was_check_in = self._phase == "check_in"
+        was_check_in = self._in_check_in or self._phase == "check_in" or self._check_in_deadline is not None
         prev_checkin_deadline = self._check_in_deadline
+        self._in_check_in = False
         self._check_in_deadline = None
 
         # Drop utterances attributable verbatim to Jarvis's own active TTS output before any
@@ -929,6 +934,7 @@ class _SessionRuntime:
         # dialogs or self-dismissing Jarvis).
         if was_speaking and is_tts_echo(user_text, self._last_spoken_words):
             if was_check_in:
+                self._in_check_in = True
                 self._check_in_deadline = prev_checkin_deadline
                 await self._emit_state("check_in")
             else:
@@ -1026,9 +1032,8 @@ class _SessionRuntime:
                 await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
                 if action.op != "none":
                     await self.send(self._action_wire(action))
-                self.snapshot.append_history("user", user_text)
+                self.snapshot.append_turn(user_text, action, reply)
                 if reply:
-                    self.snapshot.append_history("assistant", reply)
                     self._start_generation(self._speak_plain_text(reply))
                 else:
                     await self._emit_state(self._idle_engaged_phase(), heard=user_text)
@@ -1036,8 +1041,7 @@ class _SessionRuntime:
             if is_selection_attempt(user_text):
                 self._touch_activity()
                 reply = "I couldn't match that to an option. Say the option number or name."
-                self.snapshot.append_history("user", user_text)
-                self.snapshot.append_history("assistant", reply)
+                self.snapshot.append_turn(user_text, "none", reply)
                 self._start_generation(self._speak_plain_text(reply))
                 return
 
@@ -1341,9 +1345,13 @@ class _SessionRuntime:
         if cancel.is_set() or turn_epoch != self._attach_epoch:
             return
 
+        if not parser.had_action_header and spoken:
+            log.warning("Concierge LLM omitted ACTION header; treating as local reply")
+
         if stop_early == "ignore":
             # Never append ignored room chatter to snapshot.history (protects llama.cpp prefix cache).
             if was_check_in:
+                self._in_check_in = True
                 self._check_in_deadline = prev_checkin_deadline or (time.monotonic() + self._checkin_window_secs)
                 await self._emit_state("check_in")
             else:
@@ -1378,11 +1386,9 @@ class _SessionRuntime:
             )
             return
 
-        self.snapshot.append_history("user", user_text)
-        if spoken:
-            self.snapshot.append_history("assistant", spoken)
-            if safe_action.op == "none" and override_msg is None:
-                await self.send({"t": "local_reply", "text": spoken})
+        self.snapshot.append_turn(user_text, safe_action, spoken)
+        if spoken and safe_action.op == "none" and override_msg is None:
+            await self.send({"t": "local_reply", "text": spoken})
         if self._sleep_after_reply and not self._pending_agent_turn:
             await self._maybe_drain_sleep()
 
@@ -1406,11 +1412,9 @@ class _SessionRuntime:
                 if last:
                     yield last
 
-        spoken = await self._speak_sentences(_sentences(), cancel)
+        await self._speak_sentences(_sentences(), cancel)
         if cancel.is_set() or turn_epoch != self._attach_epoch:
             return
-        if spoken:
-            self.snapshot.append_history("assistant", spoken)
         if is_reply:
             self._touch_activity()
             if self.snapshot.dialog is None and self.snapshot.state != "working":

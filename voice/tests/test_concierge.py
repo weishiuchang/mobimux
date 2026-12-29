@@ -2334,3 +2334,190 @@ def test_initial_mode_engaged_starts_engaged_immediately():
                     got_reply = True
                     break
             assert got_reply
+
+
+def test_action_stream_parser_emits_none_when_action_header_omitted() -> None:
+    p = ActionStreamParser()
+    act, txt = p.feed("Checking with the agent.")
+    assert act == ConciergeAction(op="none")
+    assert not p.had_action_header
+    assert txt == "Checking with the agent."
+    act2, tail = p.flush()
+    assert act2 is None
+    assert tail == ""
+
+    # Single short token flushed before newline still emits fallback ACTION: none.
+    p2 = ActionStreamParser()
+    act_a, txt_a = p2.feed("S")
+    assert act_a is None and txt_a == ""
+    act_b, txt_b = p2.flush()
+    assert act_b == ConciergeAction(op="none")
+    assert not p2.had_action_header
+    assert txt_b == ""
+
+
+def test_multiturn_history_keeps_action_say_schema_and_alternation_across_agent_replies() -> None:
+    """History fed back to the concierge LLM must strictly alternate user/assistant and format
+    every assistant turn as `ACTION: ...\\nSAY: ...`, never appending bare prose from event
+    narration (which causes small LLMs like Qwen3-4B to drop ACTION headers on follow-up turns)."""
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[
+            ["what's the weather tomorrow"],
+            ["I am in Springfield"],
+        ],
+        llm_replies=[
+            "ACTION: send_prompt\nSAY: Checking with the agent.",
+            "Which town or city should I check?",
+            "ACTION: send_prompt\nSAY: Checking Springfield weather.",
+        ],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-hist"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-hist"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "Jarvis",
+                    "state": "idle",
+                    "voice": "serena",
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            # Turn 1: user asks for weather -> send_prompt.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_action_1 = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt":
+                    saw_action_1 = True
+                if saw_action_1 and m.get("t") == "audio_end":
+                    break
+            assert saw_action_1
+
+            # Agent asks a follow-up question via event(reply) -> narrated aloud.
+            ws.send_json({"t": "event", "kind": "reply", "text": "Which town or city should I check?"})
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "audio_end":
+                    break
+
+            # Turn 2: user answers the agent's question.
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_action_2 = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "action" and m.get("op") == "send_prompt" and "Springfield" in m.get("text", ""):
+                    saw_action_2 = True
+                    break
+            assert saw_action_2
+
+            # Inspect the exact messages passed to the concierge LLM on turn 2 (call index 2).
+            assert len(engines.llm_calls) >= 3
+            turn2_msgs = engines.llm_calls[2]
+            history_msgs = turn2_msgs[1:-1]
+            assert [m["role"] for m in history_msgs] == ["user", "assistant"]
+            assert history_msgs[0]["content"] == "what's the weather tomorrow"
+            assert history_msgs[1]["content"] == "ACTION: send_prompt\nSAY: Checking with the agent."
+            # The agent's question still reaches turn 2 inside <untrusted_agent_context>.
+            assert "Which town or city should I check?" in turn2_msgs[-1]["content"]
+
+
+def test_checkin_replies_survive_vad_hearing_transition() -> None:
+    """Speaking during the check-in window transitions UI phase to 'hearing', which must not
+    clobber check-in recognition for 'yes', 'no thanks', or ignored room chatter."""
+    engines = _ConciergeFakeEngines(
+        partial_sequences=[
+            ["yes"],
+            ["pass the salt"],
+            ["no thanks"],
+        ],
+        llm_replies=[
+            "ACTION: ignore\nSAY:",
+        ],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-chk"), engines_factory=lambda _c: engines)
+    speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-chk"},
+        ) as ws:
+            ws.send_json(
+                {
+                    "t": "start",
+                    "initial_mode": "engaged",
+                    "pane": "default:0",
+                    "session_name": "Jarvis",
+                    "state": "idle",
+                    "voice": "serena",
+                    "checkin_secs": 0.25,
+                    "chatter_cap_secs": 60.0,
+                }
+            )
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            def wait_for_checkin() -> None:
+                for _ in range(30):
+                    m = ws.receive_json()
+                    if m.get("t") == "state" and m.get("phase") == "check_in" and m.get("spoken") is None:
+                        return
+                raise AssertionError("did not reach check_in")
+
+            # 1. Check-in fires -> user says "yes" -> "Go ahead." without calling the LLM.
+            wait_for_checkin()
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_go_ahead = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "state" and m.get("phase") == "speaking" and "Go ahead" in (m.get("spoken") or ""):
+                    saw_go_ahead = True
+                if saw_go_ahead and m.get("t") == "audio_end":
+                    break
+            assert saw_go_ahead
+            assert len(engines.llm_calls) == 0
+
+            # 2. Next check-in fires -> ignored room chatter returns to check_in phase (still active),
+            #    then "no thanks" immediately enters Standby without calling the LLM again.
+            wait_for_checkin()
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            returned_to_checkin = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m.get("t") == "state" and m.get("phase") == "check_in":
+                    returned_to_checkin = True
+                    break
+            assert returned_to_checkin
+            assert len(engines.llm_calls) == 1
+
+            ws.send_json({"t": "audio", "pcm16": speech_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_sleep = False
+            for _ in range(30):
+                m = ws.receive_json()
+                if m == {"t": "sleep"}:
+                    saw_sleep = True
+                    break
+            assert saw_sleep
+            assert len(engines.llm_calls) == 1

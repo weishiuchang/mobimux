@@ -879,6 +879,15 @@ class AgentSnapshot:
         if len(self.history) > MAX_HISTORY_TURNS * 2:
             self.history = self.history[-(MAX_HISTORY_TURNS * 2) :]
 
+    def append_turn(self, user_text: str, action: ConciergeAction | str, spoken: str) -> None:
+        """Appends a balanced (user, assistant) pair with the assistant formatted in the strict
+        `ACTION: ...\\nSAY: ...` wire schema so in-context history reinforces format adherence."""
+        clean_user = user_text.strip()
+        if not clean_user:
+            return
+        self.append_history("user", clean_user)
+        self.append_history("assistant", format_assistant_history(action, spoken))
+
     def render_untrusted_context(self, include_last_reply: bool = True, *, include_sessions: bool = False) -> str:
         """Formats untrusted session/agent data for a clearly delimited user-role block, with any
         section tags in it defused.
@@ -1386,6 +1395,7 @@ Routing policy (follow these categories strictly):
   1. Anything personal, live, or tool-backed (calendar, meetings, email, Drive, alarms, notes, weather, files, code, reminders).
   2. Anything needing accuracy, completeness, or visual reference on screen (full recipes with quantities and steps, multi-step explanations, lookups).
   3. Any explicit request to ask, check, look up, remember, or change something.
+  4. Any answer, clarification, or follow-up to the attached agent's question or previous turn (for example supplying a missing town, confirming details, or telling it to try again).
 - Use `steer` to redirect or add instructions while the attached agent is working, and `interrupt` to stop it.
 - Use `answer_dialog <n>` (or `dialog_next`/`dialog_back`/`dialog_cancel`) ONLY when an OPEN DIALOG is present and clearly answered in <user_speech>.
 - Use `switch_session <name>` or `start_session <name>` ONLY when <user_speech> explicitly asks to switch to or start a session."""
@@ -1426,6 +1436,21 @@ def build_event_messages(
         {"role": "system", "content": EVENT_SYSTEM_PROMPT},
         {"role": "user", "content": user_payload},
     ]
+
+
+def format_assistant_history(action: ConciergeAction | str, spoken: str) -> str:
+    """Formats an assistant history turn in the exact two-line `ACTION:` / `SAY:` schema."""
+    if isinstance(action, ConciergeAction):
+        if action.op == "answer_dialog" and action.option is not None:
+            head = f"answer_dialog {action.option}"
+        elif action.op in ("switch_session", "start_session") and action.name:
+            head = f"{action.op} {action.name}"
+        else:
+            head = action.op
+    else:
+        head = action.strip() or "none"
+    clean_spoken = " ".join(spoken.split())
+    return f"ACTION: {head}\nSAY: {clean_spoken}" if clean_spoken else f"ACTION: {head}\nSAY:"
 
 
 def parse_action_line(line: str) -> ConciergeAction:
@@ -1476,6 +1501,7 @@ class ActionStreamParser:
         self._buf = ""
         self._action_done = False
         self._say_started = False
+        self.had_action_header = False
         self.action: ConciergeAction = ConciergeAction(op="none")
 
     def feed(self, chunk: str) -> tuple[ConciergeAction | None, str]:
@@ -1495,14 +1521,16 @@ class ActionStreamParser:
                     if self._could_be_say_prefix(stripped):
                         return None, ""
                     self._action_done = True
+                    emitted_action = self.action
                 else:
                     return None, ""
             else:
                 first_line, rest = self._buf.split("\n", 1)
                 if first_line.strip().upper().startswith("ACTION:"):
+                    self.had_action_header = True
                     self.action = parse_action_line(first_line)
-                    emitted_action = self.action
                     self._buf = rest
+                emitted_action = self.action
                 self._action_done = True
 
         # Strip optional leading whitespace and `SAY:` prefix safely across arbitrary token splits.
@@ -1539,14 +1567,19 @@ class ActionStreamParser:
         self._buf = ""
         if not self._action_done and rem.upper().startswith("ACTION:"):
             self._action_done = True
+            self.had_action_header = True
             self.action = parse_action_line(rem)
             return self.action, ""
-        self._action_done = True
+        emitted_action: ConciergeAction | None = None
+        if not self._action_done:
+            self._action_done = True
+            if rem:
+                emitted_action = self.action
         self._say_started = True
         if self._could_be_say_prefix(rem):
-            return None, ""
+            return emitted_action, ""
         rem = re.sub(r"^SAY:\s*", "", rem, flags=re.IGNORECASE)
-        return None, rem
+        return emitted_action, rem
 
 
 _NON_SENTENCE_DOT_RE = re.compile(

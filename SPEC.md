@@ -1403,11 +1403,16 @@ An aside asks about one reply without steering the main conversation.
       **Chat** (jumps straight to the attached session's chat and minimizes the sheet), and **End**
       (stops Jarvis completely, closes the microphone and wake lock, hides the orb, and resets the
       orb position).
-  - **Lifecycle, lock, and visibility**: hiding the tab or locking mobimux always tears down the
-    microphone and Screen Wake Lock immediately while keeping Jarvis attached and the orb in place
-    in a **Paused** state until you tap to resume (a full page reload exits Jarvis cleanly so no
-    microphone starts by itself). Brief network disconnects while visible, unlocked, and unmuted
-    resume automatically.
+  - **Lifecycle, lock, and visibility**: while Jarvis is actively listening (in **Standby** or
+    **Engaged**), mobimux holds a Screen Wake Lock so the device screen does not time out and lock
+    while waiting for your activation word or reply, automatically re-acquiring it if the browser
+    or OS drops it while the tab stays visible, and noting inside the Jarvis sheet whether the
+    screen is being kept awake or if the browser or battery saver blocked it. Hiding the tab,
+    locking mobimux, muting, or ending Jarvis tears down the microphone and Screen Wake Lock
+    immediately; hiding or locking keeps Jarvis attached and the orb in place in a **Paused**
+    state until you tap to resume (a full page reload exits Jarvis cleanly so no microphone starts
+    by itself). Brief network disconnects while visible, unlocked, and unmuted resume
+    automatically.
   - **Wake, sleep, and full-duplex stop phrases**: in **Standby**, saying a configured wake phrase
     at the start of an utterance (default **Computer**, optionally preceded by a short filler such
     as **Hey**) plays a short local chime and enters **Engaged** immediately without clipping the

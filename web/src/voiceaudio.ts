@@ -438,6 +438,12 @@ export class VoiceAudioTransport {
             }
             this.workletPlaying = nowPlaying;
             this.notifyPlaying(nowPlaying);
+          } else if (ev.data?.t === "ended" && this.workletPlaying) {
+            if (this.halfDuplex && this.ctx) {
+              this.playbackMuteUntil = Math.max(this.playbackMuteUntil, this.ctx.currentTime + HALF_DUPLEX_TAIL_S);
+            }
+            this.workletPlaying = false;
+            this.notifyPlaying(false);
           }
         };
         player.connect(ctx.destination);

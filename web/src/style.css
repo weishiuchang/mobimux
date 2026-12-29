@@ -1846,6 +1846,19 @@ header .jarvis-hdr-btn.on {
   border-color: color-mix(in srgb, var(--bad) 60%, var(--line));
   color: var(--bad);
 }
+.jv-awake-note {
+  padding: 0 14px 12px;
+  font-size: 0.72rem;
+  line-height: 1.3;
+  text-align: center;
+  color: var(--dim);
+}
+.jv-awake-note.is-warn {
+  color: var(--warn);
+}
+.jv-awake-note[hidden] {
+  display: none;
+}
 
 /* Jarvis session picker & settings helpers */
 .jv-pick-sheet { display: flex; flex-direction: column; gap: 12px; }

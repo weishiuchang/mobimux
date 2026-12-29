@@ -54,6 +54,7 @@ import {
   voiceAudioRoute,
   voiceOutputDeviceId,
 } from "./voiceaudio";
+import { ScreenWakeLock, type WakeLockState } from "./wakelock";
 import { disposeZoomBoxes } from "./zoom";
 
 const ORB_SIZE = 68;
@@ -139,7 +140,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   let audio: VoiceAudioTransport | null = null;
   let audioPlaying = false;
   let pendingAudio: VoiceAudioTransport | null = null;
-  let wakeLock: WakeLockSentinel | null = null;
+  let wakeLockState: WakeLockState = "idle";
   let disarmCreate: (() => void) | null = null;
   let reconnectTimer: number | null = null;
   let reconnectAttempts = 0;
@@ -333,6 +334,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   ) as HTMLButtonElement;
 
   const controls = h("div", { class: "jv-controls" }, muteBtn, wakeStandbyBtn, stopBtn, outputBtn, openChatBtn, endBtn);
+  const awakeNote = h("div", { class: "jv-awake-note", role: "status", hidden: true });
 
   const sheetCard = h(
     "section",
@@ -342,6 +344,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     switchBannerBtn,
     sheetBody,
     controls,
+    awakeNote,
   );
   const sheetBackdrop = h("div", { class: "jv-sheet-backdrop", hidden: true }, sheetCard);
   let expandedAt = 0;
@@ -490,28 +493,18 @@ export function createJarvisOverlay(): JarvisOverlayController {
   });
 
   // --- Wake Lock ---
-  async function acquireWakeLock() {
-    if (!active || wakeLock || document.hidden || conn.locked) return;
-    if (!("wakeLock" in navigator) || !navigator.wakeLock?.request) return;
-    try {
-      const sentinel = await navigator.wakeLock.request("screen");
-      if (!active || !wantListening || mode === "muted" || mode === "paused" || document.hidden || conn.locked) {
-        void sentinel.release().catch(() => {});
-        return;
-      }
-      wakeLock = sentinel;
-      sentinel.addEventListener("release", () => {
-        if (wakeLock === sentinel) wakeLock = null;
-      });
-    } catch {
-      // Wake lock unsupported or denied by battery saver; degrade gracefully.
-    }
+  const wakeLock = new ScreenWakeLock((next) => {
+    wakeLockState = next;
+    if (active && expanded) renderBannerAndControls();
+  });
+
+  function acquireWakeLock() {
+    if (!active || document.hidden || conn.locked) return;
+    wakeLock.acquire();
   }
 
   function releaseWakeLock() {
-    const wl = wakeLock;
-    wakeLock = null;
-    if (wl) void wl.release().catch(() => {});
+    wakeLock.release();
   }
 
   // --- Helpers & Rendering ---
@@ -643,6 +636,23 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
     const viewingAttached = isViewingPane(location.hash, attachedPane);
     openChatBtn.hidden = !attachedPane || viewingAttached;
+
+    const listeningNow = voiceReady && !starting && (mode === "standby" || mode === "engaged");
+    if (listeningNow && wakeLockState === "held") {
+      awakeNote.hidden = false;
+      awakeNote.className = "jv-awake-note";
+      awakeNote.textContent = "Keeping screen awake while listening";
+    } else if (listeningNow && wakeLockState === "blocked") {
+      awakeNote.hidden = false;
+      awakeNote.className = "jv-awake-note is-warn";
+      awakeNote.textContent = "Screen may still lock (blocked by browser or battery saver)";
+    } else if (listeningNow && wakeLockState === "unsupported") {
+      awakeNote.hidden = false;
+      awakeNote.className = "jv-awake-note is-warn";
+      awakeNote.textContent = "Screen may still lock (unsupported in this browser)";
+    } else {
+      awakeNote.hidden = true;
+    }
   }
 
   let renderedLocalText: string | null = null;
@@ -806,6 +816,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
     starting = true;
     lastError = "";
     stopActiveReadAloud();
+    // Request Screen Wake Lock synchronously within the tap gesture so Android/mobile browsers
+    // do not reject after the async getUserMedia/AudioWorklet startup completes.
+    acquireWakeLock();
     renderAll();
 
     const myEpoch = ++startEpoch;
@@ -842,6 +855,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
     if (!ok || !active || document.hidden || conn.locked) {
       transport.stop();
+      releaseWakeLock();
       starting = false;
       wantListening = false;
       mode = "paused";
@@ -851,6 +865,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
     if (!conn.online || !tree?.voice?.ready) {
       transport.stop();
+      releaseWakeLock();
       starting = false;
       wantListening = true;
       mode = "paused";
@@ -869,10 +884,10 @@ export function createJarvisOverlay(): JarvisOverlayController {
     mode = engaged ? "engaged" : "standby";
     phase = engaged ? "listening" : "standby";
     awaitingSleep = false;
-    // Send jarvis_start synchronously before requesting wake lock so any subsequent End/lock/hide
+    // Send jarvis_start synchronously before ensuring wake lock so any subsequent End/lock/hide
     // teardown always orders jarvis_stop after jarvis_start with no async race window.
     conn.send({ t: "jarvis_start", pane: attachedPane, sid: nextSid, engaged });
-    void acquireWakeLock();
+    acquireWakeLock();
     renderAll();
   }
 
