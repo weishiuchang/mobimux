@@ -552,7 +552,7 @@ export function openJarvisSettings(onClosed?: () => void) {
     h("h3", null, "Chimes (this device)"),
     h("div", { class: "jv-inline-row" }, soundSelect, testChimeBtn),
     customBox,
-    h("label", { class: "check-row" }, sleepToneBox, h("span", null, "Play subtle tone when returning to Standby")),
+    h("label", { class: "check-row" }, sleepToneBox, h("span", null, "Play subtle tones when Jarvis hears a prompt or returns to Standby")),
     routeField,
     h("h3", null, "Voice-created sessions"),
     h(

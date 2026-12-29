@@ -9,9 +9,11 @@ import {
   downsampleTo16kPcm16,
   isAndroidDevice,
   listAudioOutputs,
+  MicAutoGain,
   setVoiceAudioRoute,
   setVoiceOutputDeviceId,
   shouldGateMicForPlayback,
+  softLimitSample,
   voiceAudioRoute,
   voiceOutputDeviceId,
   VoiceReadPlayer,
@@ -72,13 +74,55 @@ describe("voiceaudio PCM helpers", () => {
     const spk = audioConstraintsForRoute(true, "speaker");
     assert.equal(spk.halfDuplex, true);
     assert.equal(spk.constraints.echoCancellation, false);
+    assert.equal(spk.constraints.noiseSuppression, false);
+    assert.equal(spk.constraints.autoGainControl, false);
     const ear = audioConstraintsForRoute(true, "earpiece");
     assert.equal(ear.halfDuplex, false);
     assert.equal(ear.constraints.echoCancellation, true);
-    // Desktop always uses full-duplex hardware AEC regardless of stored route:
+    assert.equal(ear.constraints.noiseSuppression, false);
+    assert.equal(ear.constraints.autoGainControl, true);
+    // Desktop always uses full-duplex hardware AEC (with browser noiseSuppression off):
     const desk = audioConstraintsForRoute(false, "speaker");
     assert.equal(desk.halfDuplex, false);
     assert.equal(desk.constraints.echoCancellation, true);
+    assert.equal(desk.constraints.noiseSuppression, false);
+  });
+
+  it("adaptively boosts quiet speech without pumping room silence or clipping loud transients", () => {
+    const agc = new MicAutoGain({ idleGain: 2.5, maxGain: 8.0 });
+    assert.equal(agc.currentGain, 2.5);
+
+    // Steady quiet room noise stays near idleGain instead of pumping to maxGain.
+    const quietRoom = new Float32Array(512).fill(0.002);
+    for (let i = 0; i < 20; i++) agc.step(quietRoom);
+    assert.ok(agc.currentGain <= 2.6, `expected idle gain on room noise, got ${agc.currentGain}`);
+
+    // Soft far-field speech (-39 dBFS, 0.015 sine amplitude) ramps up smoothly and holds full
+    // boost across ~9.6 s (300 chunks) without the noise floor overtaking the speaker's voice.
+    const softSpeech = new Float32Array(512);
+    for (let i = 0; i < softSpeech.length; i++) softSpeech[i] = 0.015 * Math.sin((i * 2 * Math.PI) / 16);
+    let last = { fromGain: 1, toGain: 1 };
+    for (let i = 0; i < 8; i++) last = agc.step(softSpeech);
+    assert.ok(last.toGain >= 5.0 && last.toGain <= 8.0, `expected strong boost for soft speech, got ${last.toGain}`);
+    for (let i = 0; i < 300; i++) last = agc.step(softSpeech);
+    assert.ok(
+      last.toGain >= 7.5 && last.toGain <= 8.0,
+      `expected sustained boost over ~10 s of quiet speech, got ${last.toGain}`,
+    );
+
+    // Sudden loud close-up shout backs off fast and soft limiter prevents hard clipping.
+    const shout = new Float32Array(512).fill(0.8);
+    const drop = agc.step(shout);
+    assert.ok(drop.toGain < last.toGain * 0.5, `expected fast backoff on loud shout, got ${drop.toGain}`);
+    const limited = softLimitSample(2.0);
+    assert.ok(limited > 0.9 && limited < 0.995, `expected soft-limited peak, got ${limited}`);
+    assert.equal(softLimitSample(0.5), 0.5);
+
+    // Smooth gain ramp across downsampleTo16kPcm16 amplifies cleanly without clipping.
+    const boosted = downsampleTo16kPcm16(new Float32Array(300).fill(0.05), 48000, 2.0, 4.0);
+    assert.equal(boosted.length, 100);
+    assert.ok(boosted[0] >= 3200 && boosted[0] <= 3350);
+    assert.ok(boosted[boosted.length - 1] >= 6450 && boosted[boosted.length - 1] <= 6650);
   });
 
   it("streams Read aloud chunks through a bounded schedule window and fires onFinish only after playback ends", () => {

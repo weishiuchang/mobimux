@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   MAX_CUSTOM_CHIME_BYTES,
+  playHeardPip,
   playStandbyTone,
   playWakeChime,
   saveCustomChime,
+  setSleepSoundEnabled,
+  setWakeSoundPreset,
 } from "./jarvischime.ts";
 import { VoiceAudioTransport } from "./voiceaudio.ts";
 import {
@@ -221,6 +224,43 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     playStandbyTone(standby.ctx, true);
     const freqs = standby.tones.filter((t) => t.type === "sine").map((t) => Math.round(t.freq));
     assert.deepEqual(freqs, [880, 587]);
+  });
+
+  it("plays a subtle single heard pip and follows the existing wake/sleep sound toggles", () => {
+    const store = new Map<string, string>();
+    const origStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => store.set(k, v),
+        removeItem: (k: string) => store.delete(k),
+      },
+    });
+    try {
+      // Enabled by default (wake=star_trek, sleep tones=on).
+      const onCtx = fakeAudioContext();
+      playHeardPip(onCtx.ctx);
+      assert.deepEqual(
+        onCtx.tones.filter((t) => t.type === "sine").map((t) => Math.round(t.freq)),
+        [740],
+      );
+
+      // Silenced when Wake sound is set to Off.
+      setWakeSoundPreset("off");
+      const wakeOffCtx = fakeAudioContext();
+      playHeardPip(wakeOffCtx.ctx);
+      assert.equal(wakeOffCtx.tones.length, 0);
+
+      // Silenced when subtle tones checkbox is turned off.
+      setWakeSoundPreset("star_trek");
+      setSleepSoundEnabled(false);
+      const sleepOffCtx = fakeAudioContext();
+      playHeardPip(sleepOffCtx.ctx);
+      assert.equal(sleepOffCtx.tones.length, 0);
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origStorage });
+    }
   });
 
   it("rejects custom audio clips larger than 256 KiB before decoding", async () => {

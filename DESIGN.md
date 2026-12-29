@@ -2010,11 +2010,20 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android Echo-cancelled
     full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
-    0 GPU compute on Linux CUDA; models remain resident), keeps a 300 ms PCM16 pre-roll ring buffer (9,600 bytes) so initial consonants of wake
-    words are never clipped, rotates STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`),
-    matches wake prefixes on word boundaries on streaming partials (emitting `wake` immediately for
-    a zero-gating local Web Audio chime straight to `ctx.destination`), and suppresses TTS on
-    unsolicited agent replies.
+    0 GPU compute on Linux CUDA; models remain resident), uses sensitive Silero VAD thresholds
+    (`VAD_START_PROB = 0.35`, `VAD_END_PROB = 0.20`) with a 400 ms PCM16 pre-roll ring buffer
+    (12,800 bytes) so soft starts and initial consonants of wake words are never clipped, rotates
+    STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`), matches wake prefixes on word
+    boundaries on streaming partials (emitting `wake` immediately for a zero-gating local Web Audio
+    chime straight to `ctx.destination`), and suppresses TTS on unsolicited agent replies. On the
+    browser capture path (`voiceaudio.ts`), full-duplex mode disables browser `noiseSuppression`
+    (keeping `echoCancellation` and `autoGainControl` active so OS/WebRTC close-talk gates do not
+    drop arm's-length speech), and `MicAutoGain` applies noise-floor-aware adaptive software gain
+    (+3.5 to +12 dB full-duplex; +8 to +18 dB on Android Loud speaker where OS AGC is disabled)
+    with per-chunk linear gain ramping and a C1-smooth soft limiter. When Jarvis transitions into
+    `thinking` with non-empty heard speech, `playHeardPip` emits a zero-gating 45 ms 740 Hz local
+    pip (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`) and the floating orb speeds
+    up its GPU-composited pulse (`data-jarvis-phase="thinking"`).
   - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
     emitting `local_reply` for Jarvis's spoken card), filters room
     chatter (`ACTION: ignore`, never appended to `snapshot.history` so llama.cpp's `--cache-reuse`
@@ -2030,7 +2039,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     grace window (`POST_PLAYBACK_GRACE_S`, separate from `is_tts_echo` so dialog answers right
     after a question are never dropped) covering network, relay, and Bluetooth output latency.
     During active playback or that grace tail, Jarvis avoids false room-noise/echo cutoffs by
-    running streaming partial stop-word and wake-prefix detection     (`match_barge_stop` / `match_fast_stop` / `match_explicit_agent_stop` in `concierge.py`,
+    running streaming partial stop-word and wake-prefix detection (`match_barge_stop` /
+    `match_fast_stop` / `match_explicit_agent_stop` in `concierge.py`,
     tolerating ordered AEC-fragmented echo prefixes and single-word STT onset artifacts while
     preserving negation, compound-noun, and contiguous/gap-fragmented `last_spoken` echo guards,
     plus Engaged wake-prefix stripping and `_pending_agent_turn` coverage). `cancel_speech` marks

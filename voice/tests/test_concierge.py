@@ -2735,3 +2735,57 @@ def test_mlx_priority_gpu_executor_runs_vad_stt_ahead_of_queued_tts_llm() -> Non
     for fut in (f_block, f_tts1, f_tts2, f_vad, f_stt):
         fut.result(timeout=2.0)
     assert order == ["blocker", "vad", "stt", "tts1", "tts2"]
+
+
+def test_soft_speech_vad_threshold_starts_and_sustains_quiet_utterance() -> None:
+    """Soft conversational speech with VAD probabilities ~0.40 (start) and ~0.25 (sustain) must
+    trigger and hold an utterance without requiring the user to shout."""
+
+    class _SoftVad:
+        def feed_pcm16(self, pcm16: bytes) -> list[float]:
+            if pcm16 and pcm16[0] == 40:
+                return [0.40]
+            if pcm16 and pcm16[0] == 25:
+                return [0.25]
+            return [0.05]
+
+    class _SoftEngines(_ConciergeFakeEngines):
+        def new_vad(self):
+            return _SoftVad()
+
+    engines = _SoftEngines(
+        partial_sequences=[["check status"]],
+        llm_replies=["ACTION: none\nSAY: All clear."],
+    )
+    app = create_app(cfg=VoiceConfig(token="tok-softvad"), engines_factory=lambda _c: engines)
+    start_pcm = base64.b64encode(bytes([40, 0] * 512)).decode("ascii")
+    sustain_pcm = base64.b64encode(bytes([25, 0] * 512)).decode("ascii")
+    silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
+
+    with TestClient(app, base_url="http://127.0.0.1:7878") as client:
+        with client.websocket_connect(
+            "/session",
+            headers={"Host": "127.0.0.1:7878", "Authorization": "Bearer tok-softvad"},
+        ) as ws:
+            ws.send_json({"t": "start", "initial_mode": "engaged", "pane": "default:0", "session_name": "demo", "state": "idle", "voice": "serena"})
+            assert ws.receive_json()["t"] == "ready"
+            assert ws.receive_json()["t"] == "state"
+
+            ws.send_json({"t": "audio", "pcm16": start_pcm})
+            time.sleep(0.35)
+            # Soft sustain frame (0.25) keeps utterance alive rather than cutting off mid-word.
+            ws.send_json({"t": "audio", "pcm16": sustain_pcm})
+            time.sleep(0.75)
+            ws.send_json({"t": "audio", "pcm16": silence_pcm})
+            saw_thinking = False
+            saw_reply = False
+            for _ in range(25):
+                m = ws.receive_json()
+                if m.get("t") == "state" and m.get("phase") == "thinking":
+                    saw_thinking = True
+                if m.get("t") == "local_reply":
+                    saw_reply = True
+                    break
+            assert saw_thinking
+            assert saw_reply
+            assert len(engines.llm_calls) == 1

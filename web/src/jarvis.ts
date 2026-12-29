@@ -16,7 +16,7 @@ import {
   speakerIcon,
   stopIcon,
 } from "./icons";
-import { playStandbyTone, playWakeChime } from "./jarvischime";
+import { playHeardPip, playStandbyTone, playWakeChime } from "./jarvischime";
 import {
   ORB_POS_STORAGE_KEY,
   publishJarvisState,
@@ -544,6 +544,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   let lastOrbIconKey = "";
   function renderOrb() {
     orb.dataset.jarvisMode = mode;
+    orb.dataset.jarvisPhase = phase;
     const iconKey = mode === "muted" ? "off" : "on";
     if (iconKey !== lastOrbIconKey) {
       lastOrbIconKey = iconKey;
@@ -555,7 +556,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
         : mode === "paused"
           ? "Jarvis paused — tap to open controls"
           : mode === "engaged"
-            ? `Jarvis ${phase === "speaking" ? "speaking" : "listening"} — tap to open controls`
+            ? `Jarvis ${phase === "speaking" ? "speaking" : phase === "thinking" ? "thinking" : "listening"} — tap to open controls`
             : `Jarvis standby — say "${firstWakePhrase()}" or tap to open controls`;
     orb.setAttribute("aria-label", label);
     orb.title = label;
@@ -1341,6 +1342,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
     if (m.t === "jarvis.state") {
       if (m.sid && m.sid !== sid) return;
+      const prevPhase = phase;
       const nextMode: JarvisViewMode = m.mode === "engaged" ? "engaged" : "standby";
       mode = nextMode;
       phase = m.phase || (nextMode === "engaged" ? "listening" : "standby");
@@ -1350,6 +1352,14 @@ export function createJarvisOverlay(): JarvisOverlayController {
       if (nextMode === "standby") {
         heardText = "";
         spokenText = "";
+      }
+      if (
+        nextMode === "engaged" &&
+        phase === "thinking" &&
+        prevPhase !== "thinking" &&
+        heardText.trim().length > 0
+      ) {
+        playHeardPip(audio?.audioContext);
       }
       renderBannerAndControls();
       renderSheetBody();

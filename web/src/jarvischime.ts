@@ -345,6 +345,34 @@ export async function playWakeChime(
   }
 }
 
+/** Plays the subtle single "heard" pip right when Jarvis captures a query and begins thinking.
+ * Follows the existing wake/sleep sound controls (silenced if Wake sound is Off or subtle tones
+ * are unchecked) and connects straight to `ctx.destination` without mic gating. */
+export function playHeardPip(sharedCtx?: AudioContext | null, force = false): void {
+  if (!force && (wakeSoundPreset() === "off" || !sleepSoundEnabled())) return;
+  const ownCtx = !sharedCtx;
+  const ctx = sharedCtx ?? makeTempAudioContext();
+  if (!ctx || ctx.state === "closed") return;
+  const run = () => {
+    if ((ctx.state as AudioContextState) === "closed") return;
+    const t = ctx.currentTime + 0.004;
+    scheduleTone(ctx, 740.0, t, 0.045, 0.12, "sine", 0.03);
+    if (ownCtx) window.setTimeout(() => void ctx.close().catch(() => {}), 140);
+  };
+  const start = () => {
+    if ((ctx.state as AudioContextState) === "closed") return;
+    if (ctx.state === "suspended") {
+      void ctx.resume().then(run).catch(() => {
+        if (ownCtx) void ctx.close().catch(() => {});
+      });
+    } else {
+      run();
+    }
+  };
+  if (ownCtx) void applySavedOutput(ctx).then(start);
+  else start();
+}
+
 /** Plays the subtle descending standby tone when returning to Standby (if enabled on this device). */
 export function playStandbyTone(sharedCtx?: AudioContext | null, force = false): void {
   if (!force && !sleepSoundEnabled()) return;

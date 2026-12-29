@@ -146,7 +146,9 @@ export function audioConstraintsForRoute(
   return {
     constraints: {
       echoCancellation: true,
-      noiseSuppression: true,
+      // Browser/Android noiseSuppression aggressively gates normal arm's-length speech before it
+      // reaches Silero VAD + neural STT, which handle room noise natively.
+      noiseSuppression: false,
       autoGainControl: true,
       channelCount: 1,
     },
@@ -188,13 +190,102 @@ export function canPlayVoiceAudio(): boolean {
   return "AudioContext" in window || "webkitAudioContext" in window;
 }
 
-/** Downsamples mono float32 audio from `fromRate` to 16 kHz signed 16-bit PCM. */
-export function downsampleTo16kPcm16(input: Float32Array, fromRate: number): Int16Array {
+const SOFT_LIMIT_KNEE = 0.75;
+const SOFT_LIMIT_HEADROOM = 0.24;
+
+/** C1-smooth soft limiter keeping boosted speech below full scale without hard digital clipping. */
+export function softLimitSample(x: number): number {
+  const mag = Math.abs(x);
+  if (mag <= SOFT_LIMIT_KNEE) return x;
+  const shaped = SOFT_LIMIT_KNEE + SOFT_LIMIT_HEADROOM * Math.tanh((mag - SOFT_LIMIT_KNEE) / SOFT_LIMIT_HEADROOM);
+  return x < 0 ? -Math.min(1, shaped) : Math.min(1, shaped);
+}
+
+/** Noise-floor-aware adaptive software AGC for microphone capture. Lifts quiet or far-field
+ * speech toward `-20 dBFS` (especially on Android Loud speaker where OS AGC is disabled) while
+ * leaving steady room noise near a modest resting floor and backing off fast on loud speech. */
+export class MicAutoGain {
+  readonly idleGain: number;
+  readonly maxGain: number;
+  readonly targetRms: number;
+  private gain: number;
+  private noiseRms = 0.003;
+
+  constructor(opts: { idleGain: number; maxGain: number; targetRms?: number }) {
+    this.idleGain = Math.max(1, opts.idleGain);
+    this.maxGain = Math.max(this.idleGain, opts.maxGain);
+    this.targetRms = opts.targetRms ?? 0.1;
+    this.gain = this.idleGain;
+  }
+
+  get currentGain(): number {
+    return this.gain;
+  }
+
+  reset(): void {
+    this.gain = this.idleGain;
+    this.noiseRms = 0.003;
+  }
+
+  /** Computes the previous and next gain for one float32 mic chunk (~32 ms) so resampling can
+   * ramp smoothly across the chunk with zero boundary clicks. */
+  step(samples: Float32Array): { fromGain: number; toGain: number } {
+    const prev = this.gain;
+    const n = samples.length;
+    if (!n) return { fromGain: prev, toGain: prev };
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < n; i++) {
+      const s = samples[i];
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / n);
+
+    const speechThreshold = Math.max(0.0035, this.noiseRms * 2.2);
+    const peakCap = peak > 1e-6 ? 0.85 / peak : this.maxGain;
+
+    if (rms > speechThreshold) {
+      // Speech-active frames must never raise `noiseRms`, or sustained quiet speech fades out.
+      const desired = Math.max(1, Math.min(this.maxGain, this.targetRms / rms, peakCap));
+      const alpha = desired < this.gain ? 0.75 : 0.35;
+      this.gain += (desired - this.gain) * alpha;
+    } else {
+      // Update noise floor only on non-speech frames: track quieter rooms fast, steady hum slowly.
+      if (rms < this.noiseRms) {
+        this.noiseRms = this.noiseRms * 0.85 + rms * 0.15;
+      } else {
+        this.noiseRms += (rms - this.noiseRms) * 0.01;
+      }
+      this.gain += (this.idleGain - this.gain) * 0.08;
+      if (peak > 1e-6 && peak * this.gain > 0.85) {
+        this.gain = Math.max(1, Math.min(this.gain, peakCap));
+      }
+    }
+    this.gain = Math.max(1, Math.min(this.maxGain, this.gain));
+    return { fromGain: prev, toGain: this.gain };
+  }
+}
+
+/** Downsamples mono float32 audio from `fromRate` to 16 kHz signed 16-bit PCM, optionally
+ * applying a smooth linear gain ramp and soft limiter without extra buffer allocations. */
+export function downsampleTo16kPcm16(
+  input: Float32Array,
+  fromRate: number,
+  fromGain = 1,
+  toGain = fromGain,
+): Int16Array {
   if (!input.length) return new Int16Array(0);
+  const applyGain = fromGain !== 1 || toGain !== 1;
   if (fromRate <= 0 || fromRate === TARGET_IN_RATE) {
     const out = new Int16Array(input.length);
+    const denom = Math.max(1, input.length - 1);
     for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
+      const raw = input[i];
+      const s = applyGain
+        ? softLimitSample(raw * (fromGain + ((toGain - fromGain) * i) / denom))
+        : Math.max(-1, Math.min(1, raw));
       out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
     }
     return out;
@@ -202,13 +293,17 @@ export function downsampleTo16kPcm16(input: Float32Array, fromRate: number): Int
   const ratio = fromRate / TARGET_IN_RATE;
   const outLen = Math.max(1, Math.floor(input.length / ratio));
   const out = new Int16Array(outLen);
+  const denom = Math.max(1, outLen - 1);
   for (let i = 0; i < outLen; i++) {
     const pos = i * ratio;
     const idx = Math.floor(pos);
     const frac = pos - idx;
     const a = input[idx] ?? 0;
     const b = input[Math.min(idx + 1, input.length - 1)] ?? a;
-    const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
+    const interp = a + (b - a) * frac;
+    const s = applyGain
+      ? softLimitSample(interp * (fromGain + ((toGain - fromGain) * i) / denom))
+      : Math.max(-1, Math.min(1, interp));
     out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
   }
   return out;
@@ -286,6 +381,7 @@ const WORKLET_PATH = "/voice-worklet.js";
 export class VoiceAudioTransport {
   readonly halfDuplex: boolean;
   private readonly audioConstraints: MediaTrackConstraints;
+  private readonly micAgc: MicAutoGain;
   private ctx: AudioContext | null = null;
   private stream: MediaStream | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
@@ -306,6 +402,10 @@ export class VoiceAudioTransport {
     const cfg = audioConstraintsForRoute(isAndroidDevice(), route);
     this.audioConstraints = cfg.constraints;
     this.halfDuplex = cfg.halfDuplex;
+    // Android Loud speaker disables OS AGC to avoid handset routing, so give it more software headroom.
+    this.micAgc = new MicAutoGain(
+      cfg.halfDuplex ? { idleGain: 2.5, maxGain: 8.0 } : { idleGain: 1.5, maxGain: 4.0 },
+    );
   }
 
   /** Shared unlocked AudioContext for zero-gating local chimes (null once stopped). */
@@ -389,7 +489,8 @@ export class VoiceAudioTransport {
         this.pendingSamples = 0;
         return;
       }
-      const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate);
+      const { fromGain, toGain } = this.micAgc.step(samples);
+      const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate, fromGain, toGain);
       if (!pcm.length) return;
       this.pending.push(pcm);
       this.pendingSamples += pcm.length;
@@ -555,6 +656,7 @@ export class VoiceAudioTransport {
   stop(): Promise<void> {
     this.closed = true;
     this.interruptPlayback();
+    this.micAgc.reset();
     this.onPlayingChange = null;
     this.pending = [];
     this.pendingSamples = 0;

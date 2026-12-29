@@ -1571,6 +1571,8 @@ header .jarvis-hdr-btn.on {
 }
 .jv-orb[data-jarvis-mode="engaged"]::before { animation: jv-ring-engaged 2.2s ease-in-out infinite; }
 .jv-orb[data-jarvis-mode="engaged"] .jv-orb-ico { animation: jv-icon-engaged 2.2s ease-in-out infinite; }
+.jv-orb[data-jarvis-mode="engaged"][data-jarvis-phase="thinking"]::before { animation: jv-ring-engaged 0.9s ease-in-out infinite; }
+.jv-orb[data-jarvis-mode="engaged"][data-jarvis-phase="thinking"] .jv-orb-ico { animation: jv-icon-engaged 0.9s ease-in-out infinite; }
 
 .jv-orb[data-jarvis-mode="muted"] {
   background: var(--bad);

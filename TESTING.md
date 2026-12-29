@@ -563,7 +563,7 @@ the old one.
     `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
     Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
     raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, `initial_mode`
-    (`"engaged"` vs `"standby"`) startup, 300 ms PCM pre-roll ring buffer, streaming partial
+    (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.35` / `0.20`), streaming partial
     wake-prefix detection (start-of-utterance, optional filler, word-boundary stability, mid-sentence
     rejection, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
     (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
@@ -606,11 +606,15 @@ the old one.
     teardown, centered above-composer default orb placement and viewport drag clamping, route-pane
     matching, merged Settings → Jarvis summaries (both with and without `--voice-url`), pending
     `VoiceAudioTransport.start()` cancellation on early `stop()`, local Web Audio wake chimes (zero
-    mic gating) and standby tone, and custom clip > 256 KiB rejection; `voicestatus.test.ts`
+    mic gating), subtle single "heard" pip following the wake/sleep sound toggles, standby tone,
+    and custom clip > 256 KiB rejection; `voicestatus.test.ts`
     verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
-    `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling, base64 little-endian
+    `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling (including smooth gain ramps),
+    `MicAutoGain` adaptive soft-speech boost, room-noise idle hold, loud-transient backoff, and
+    soft clipping guard, base64 little-endian
     round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
-    end-of-stream completion, Android Speaker vs. Earpiece `getUserMedia` constraints, half-duplex
+    end-of-stream completion, Android Speaker vs. Earpiece `getUserMedia` constraints (with
+    browser `noiseSuppression: false`), half-duplex
     playback mic gating, full-duplex Android route default, `listAudioOutputs` deduplication /
     default ordering, and `applyAudioOutput` fallback when a saved sink disappears;
     `wakelock.test.ts` verifies unsupported reporting, bounded backoff re-acquisition on unexpected

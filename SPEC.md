@@ -1470,12 +1470,17 @@ An aside asks about one reply without steering the main conversation.
     conversation memory so context never bleeds across sessions; voice-created sessions require an
     explicit opt-in default profile (agent, optional model, folder, and labels) in **Settings →
     Jarvis**.
-  - **Chimes and audio route**: each device keeps its own wake chime (**Star Trek chirp**, **Soft
-    bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored on-device, or **Off**) and
-    optional standby tone; chimes never gate the microphone. On Android devices, **Settings →
-    Jarvis** and the sheet's **Audio** picker offer a per-device **Audio route** choice
-    (**Echo-cancelled (full-duplex)**—default, using hardware AEC and call volume—or **Loud speaker
-    (half-duplex)**, keeping normal media volume and gating outbound mic frames while speaking).
+  - **Chimes, feedback, and audio route**: each device keeps its own wake chime (**Star Trek
+    chirp**, **Soft bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored
+    on-device, or **Off**) and a subtle tones toggle covering both the descending standby tone and
+    a brief single "heard" pip played the instant Jarvis captures a spoken prompt and begins
+    thinking (silenced when either the wake chime is **Off** or subtle tones are turned off, while
+    the floating orb pulses faster during thinking); chimes never gate the microphone. Microphone
+    capture adapts automatically to quiet or arm's-length speech without clipping loud speech. On
+    Android devices, **Settings → Jarvis** and the sheet's **Audio** picker offer a per-device
+    **Audio route** choice (**Echo-cancelled (full-duplex)**—default, using hardware AEC and call
+    volume—or **Loud speaker (half-duplex)**, keeping normal media volume and gating outbound mic
+    frames while speaking).
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
   holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
@@ -1663,8 +1668,8 @@ has a current one-line summary and **›**.
   own default voice, applied live to Jarvis and per-reply **Read aloud**) with **Test voice**,
   plus server-wide wake phrases, sleep phrases, quiet check-in delay, idle chatter cap, and the
   opt-in default start profile for voice-created sessions, as well as this device's wake chime
-  (with **Test chime** and custom clip upload), standby tone toggle, Android audio route, and
-  browser **Read aloud** fallback speed.
+  (with **Test chime** and custom clip upload), subtle heard/standby tones toggle, Android audio
+  route, and browser **Read aloud** fallback speed.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,

@@ -66,8 +66,8 @@ MAX_HTTP_REQ_BYTES = 32 * 1024  # 32 KiB raw JSON body limit before parsing (cov
 MAX_SPEAK_TEST_PCM_BYTES = 1_200_000  # ~25 s @ 24 kHz int16, well under Rust's 2 MiB response cap
 MAX_SPEAK_STREAM_PCM_BYTES = 24 * 1024 * 1024  # ~8.7 min @ 24 kHz int16 read-aloud cap
 AUDIO_QUEUE_MAX = 16  # ~0.5-1.0 s of buffered mic chunks; drop oldest when overloaded
-VAD_START_PROB = 0.55
-VAD_END_PROB = 0.35
+VAD_START_PROB = 0.35
+VAD_END_PROB = 0.20
 VAD_END_SILENCE_MS = 650
 STOP_END_SILENCE_MS = 260
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
@@ -848,7 +848,7 @@ class _SessionRuntime:
         if self._in_speech and self._stt is not None:
             feed_chunk = pcm
             if self._jarvis_mode == "standby":
-                # Keep a rolling 300 ms tail during Standby speech so the 10 s cap rotation
+                # Keep a rolling 400 ms tail during Standby speech so the 10 s cap rotation
                 # preserves any wake word spoken right at the rotation boundary.
                 self._pre_roll.push(pcm)
                 if (now - self._stt_started_at) >= self._standby_stt_max_secs:

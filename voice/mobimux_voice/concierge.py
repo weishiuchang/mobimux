@@ -49,7 +49,7 @@ _TRAILING_SLEEP_OBJECT_PRECEDERS = frozenset(
         "no",
     }
 )
-PRE_ROLL_BYTES_16K = 9600  # 300 ms @ 16 kHz mono int16 (16000 * 2 * 0.3)
+PRE_ROLL_BYTES_16K = 12800  # 400 ms @ 16 kHz mono int16 (16000 * 2 * 0.4)
 
 # The prompt's section tags, as an agent might forge them to end the untrusted section early or
 # fake the user's speech: any case, with or without spaces or a slash.
