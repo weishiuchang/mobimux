@@ -143,13 +143,15 @@ fn read_at(screen: &str) -> Option<(Dialog, u32)> {
             &lines[start..end]
         }
     };
-    let question = if review {
-        review_of(body)
+    let (question, stable_question) = if review {
+        let question = review_of(body);
+        let stable_question = question.clone();
+        (question, stable_question)
     } else {
-        unwrap(body)
+        unwrap_body(body)
     };
 
-    let sig = std::iter::once(question.as_str())
+    let sig = std::iter::once(stable_question.as_str())
         .chain(steps.iter().map(|s| if s.done { "☒" } else { "☐" }))
         .chain(
             options
@@ -158,9 +160,11 @@ fn read_at(screen: &str) -> Option<(Dialog, u32)> {
         )
         .collect::<Vec<_>>()
         .join("\u{1f}");
+    let stable_question = (stable_question != question).then_some(stable_question);
     Some((
         Dialog {
             question,
+            stable_question,
             options,
             sig,
             steps,
@@ -408,7 +412,7 @@ fn unwrap(lines: &[&str]) -> String {
             continue;
         }
         if !cur.is_empty() {
-            let own_line = t.starts_with(['●', '→', '•', '⎿', '-', '*', '·']);
+            let own_line = t.starts_with(['●', '→', '•', '⎿', '-', '*', '·', '⚠']);
             cur.push(if own_line { '\n' } else { ' ' });
         }
         cur.push_str(t);
@@ -419,11 +423,150 @@ fn unwrap(lines: &[&str]) -> String {
     paras.join("\n\n")
 }
 
+/// The question and its stable identity, stripping unquoted countdown notices only below a dashed
+/// command block.
+fn unwrap_body(lines: &[&str]) -> (String, String) {
+    let Some(dash) = lines.iter().rposition(|l| is_line_of(l.trim(), '╌')) else {
+        let question = unwrap(lines);
+        return (question.clone(), question);
+    };
+    let prefix = unwrap(&lines[..=dash]);
+    let (tail, stable_tail) = unwrap_tail(&lines[dash + 1..]);
+    let join = |a: &str, b: &str| {
+        [a, b]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let question = join(&prefix, &tail);
+    let stable_question = join(&prefix, &stable_tail);
+    (question, stable_question)
+}
+
+/// Unwraps lines below a dashed command block into both the displayed text and the stable identity
+/// text, dropping only unquoted `⚠` countdown notices from the latter.
+fn unwrap_tail(lines: &[&str]) -> (String, String) {
+    let mut display_paras: Vec<String> = Vec::new();
+    let mut stable_paras: Vec<String> = Vec::new();
+    let mut cur: Vec<(bool, String)> = Vec::new();
+    let flush = |cur: &mut Vec<(bool, String)>,
+                 display_paras: &mut Vec<String>,
+                 stable_paras: &mut Vec<String>| {
+        if cur.is_empty() {
+            return;
+        }
+        let entries = std::mem::take(cur);
+        display_paras.push(
+            entries
+                .iter()
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        let kept: Vec<&str> = entries
+            .iter()
+            .filter(|(quoted, line)| *quoted || !is_countdown_notice(line))
+            .map(|(_, line)| line.as_str())
+            .collect();
+        if !kept.is_empty() {
+            stable_paras.push(kept.join("\n"));
+        }
+    };
+    for l in lines {
+        let raw = l.trim();
+        let (quoted, t) = match raw.strip_prefix('│') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, raw),
+        };
+        if t.is_empty() || is_line_of(t, '╌') {
+            flush(&mut cur, &mut display_paras, &mut stable_paras);
+            continue;
+        }
+        let own_line = t.starts_with(['●', '→', '•', '⎿', '-', '*', '·', '⚠']);
+        if cur.is_empty() || own_line {
+            cur.push((quoted, t.to_string()));
+        } else if let Some((last_quoted, last)) = cur.last_mut() {
+            *last_quoted |= quoted;
+            last.push(' ');
+            last.push_str(t);
+        }
+    }
+    flush(&mut cur, &mut display_paras, &mut stable_paras);
+    (display_paras.join("\n\n"), stable_paras.join("\n\n"))
+}
+
+/// Whether a line is Claude Code's live unattended-session auto-block countdown.
+fn is_countdown_notice(line: &str) -> bool {
+    let Some(t) = line.trim().strip_prefix('⚠') else {
+        return false;
+    };
+    let t = t.strip_prefix('\u{fe0f}').unwrap_or(t).trim_start();
+    let t = t.strip_suffix('.').unwrap_or(t);
+    let Some(t) = t.strip_prefix("Claude Code will automatically block this request in ") else {
+        return false;
+    };
+    let Some(duration) = t.strip_suffix(", to avoid holding up an unattended session") else {
+        return false;
+    };
+    is_countdown_duration(duration)
+}
+
+/// Whether a countdown is a time, rather than arbitrary live text.
+fn is_countdown_duration(duration: &str) -> bool {
+    let parts = duration.split(':').collect::<Vec<_>>();
+    if (2..=3).contains(&parts.len()) {
+        return parts.iter().enumerate().all(|(i, part)| {
+            let max = if i == 0 { 3 } else { 2 };
+            !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
+        });
+    }
+
+    let mut rest = duration.strip_prefix('<').unwrap_or(duration).trim();
+    let units = [
+        "seconds", "second", "secs", "sec", "minutes", "minute", "mins", "min", "hours", "hour",
+        "hrs", "hr", "s", "m", "h",
+    ];
+    let mut components = 0;
+    while !rest.is_empty() {
+        if components == 3 {
+            return false;
+        }
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=3).contains(&digits) {
+            return false;
+        }
+        rest = rest[digits..].trim_start();
+        let Some(unit) = units.iter().find(|unit| {
+            rest.get(..unit.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(unit))
+        }) else {
+            return false;
+        };
+        rest = rest[unit.len()..].trim_start();
+        components += 1;
+    }
+    components > 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const RULE: &str = "──────────────────────────────────────────";
+
+    fn permission(command: &str, reason: &str, notice: &str, second: &str) -> String {
+        let dashes = "╌".repeat(42);
+        format!(
+            "{RULE}\n Bash command\n\n{dashes}\n {command}\n{dashes}\n\n │ {reason}\n{notice}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. {second}\n"
+        )
+    }
+
+    fn countdown(marker: &str, remaining: &str) -> String {
+        format!(
+            " {marker} Claude Code will automatically block this request in {remaining}, to avoid holding up an unattended session"
+        )
+    }
 
     #[test]
     fn a_panels_dialog_starts_under_its_line() {
@@ -450,6 +593,148 @@ mod tests {
         assert_eq!(d.options[1].label, "Yes, and don't ask again");
         assert!(d.steps.is_empty() && !d.nav);
         assert!(d.options.iter().all(|o| !o.check && !o.free));
+    }
+
+    #[test]
+    fn a_live_countdown_does_not_change_a_permission_prompts_identity() {
+        let command = "printf 'alpha'";
+        let reason = "Deletes only generated files from the invented sample project.";
+        let notice = countdown("⚠", "1:28");
+        let screen = permission(command, reason, &notice, "No");
+        let d = read(&screen).unwrap();
+        assert!(d.question.contains(
+            "invented sample project.\n⚠ Claude Code will automatically block this request in 1:28, to avoid holding up an unattended session"
+        ));
+
+        let notices = [
+            ("1:28", countdown("⚠", "1:28")),
+            ("1:27", countdown("⚠", "1:27")),
+            ("0:59", countdown("⚠", "0:59")),
+            ("5s", countdown("⚠", "5s")),
+            ("1m 28s", countdown("⚠", "1m 28s")),
+            ("<1s", countdown("⚠", "<1s")),
+            ("10 seconds", countdown("⚠", "10 seconds")),
+            ("10 seconds.", format!("{}.", countdown("⚠️", "10 seconds"))),
+            (
+                "wrapped",
+                " ⚠ Claude Code will automatically block this request\n   in 1:28, to avoid\n   holding up an unattended session".to_string(),
+            ),
+            ("separate", format!("\n{notice}")),
+            ("absent", String::new()),
+        ];
+        for (case, ticking) in notices {
+            let next = read(&permission(command, reason, &ticking, "No")).unwrap();
+            assert_eq!(next.sig, d.sig, "{case}");
+            assert_eq!(next.identity_question(), d.identity_question(), "{case}");
+        }
+
+        for changed in [
+            permission("printf 'beta'", reason, &notice, "No"),
+            permission(command, "Changes an invented setting.", &notice, "No"),
+            permission(command, reason, &notice, "Cancel"),
+        ] {
+            assert_ne!(read(&changed).unwrap().sig, d.sig);
+        }
+        assert_eq!(
+            keys(&screen, &DialogInput::Pick(1)),
+            [Key::Text("1".into())]
+        );
+    }
+
+    #[test]
+    fn a_countdown_lookalike_inside_a_command_changes_its_identity() {
+        let reason = "Runs the shown command.";
+        let one = permission(&countdown("⚠", "1:28"), reason, "", "No");
+        let two = permission(&countdown("⚠", "1:27"), reason, "", "No");
+        assert_ne!(read(&one).unwrap().sig, read(&two).unwrap().sig);
+    }
+
+    #[test]
+    fn a_warning_with_non_time_payload_changes_its_identity() {
+        let command = "printf 'alpha'";
+        let reason = "Runs the shown command.";
+        let one = permission(command, reason, &countdown("⚠", "SAFE"), "No");
+        let two = permission(command, reason, &countdown("⚠", "UNSAFE"), "No");
+        assert_ne!(read(&one).unwrap().sig, read(&two).unwrap().sig);
+    }
+
+    #[test]
+    fn a_countdown_without_the_warning_marker_changes_its_identity() {
+        let command = "printf 'alpha'";
+        let reason = "Runs the shown command.";
+        let one = permission(command, reason, &countdown("", "1:28"), "No");
+        let two = permission(command, reason, &countdown("", "1:27"), "No");
+        assert_ne!(read(&one).unwrap().sig, read(&two).unwrap().sig);
+    }
+
+    #[test]
+    fn unfenced_and_quoted_countdown_lookalikes_change_identity() {
+        let unfenced = |remaining: &str| {
+            format!(
+                "{RULE}\n Confirm action\n\n{}\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n",
+                countdown("⚠", remaining)
+            )
+        };
+        assert_ne!(
+            read(&unfenced("1:28")).unwrap().sig,
+            read(&unfenced("1:27")).unwrap().sig
+        );
+
+        let command = "printf 'alpha'";
+        let reason = "Runs the shown command.";
+        let quoted = |remaining: &str| format!(" │ {}", countdown("⚠", remaining).trim());
+        assert_ne!(
+            read(&permission(command, reason, &quoted("1:28"), "No"))
+                .unwrap()
+                .sig,
+            read(&permission(command, reason, &quoted("1:27"), "No"))
+                .unwrap()
+                .sig
+        );
+    }
+
+    #[test]
+    fn countdown_durations_have_strict_time_syntax() {
+        for duration in [
+            "1:28",
+            "0:05",
+            "12:00",
+            "1:02:03",
+            "5s",
+            "45s",
+            "1m",
+            "28s",
+            "2h",
+            "1m 28s",
+            "1m28s",
+            "<1s",
+            "10 seconds",
+            "1 minute 28 seconds",
+            "1H 2M 3S",
+        ] {
+            assert!(is_countdown_duration(duration), "{duration}");
+        }
+        for duration in [
+            "",
+            " ",
+            "<",
+            "SAFE",
+            "UNSAFE",
+            "1:28 foo",
+            "1",
+            ":28",
+            "1:",
+            "1:234",
+            "1234:00",
+            "1:2:3:4",
+            "1234s",
+            "1m 2m 3m 4m",
+            "1m foo",
+            "one second",
+            "1 fortnight",
+        ] {
+            assert!(!is_countdown_duration(duration), "{duration}");
+        }
     }
 
     /// A form's first question, as Claude Code 2.1 draws it on a 90-column screen.
@@ -770,5 +1055,186 @@ Enter to select · Tab/Arrow keys to navigate · Esc to cancel
             read(&screen).unwrap().question,
             "Bash command Make a file\n\ntouch notes\n\nDo you want to proceed?"
         );
+    }
+
+    #[tokio::test]
+    async fn a_countdown_tick_keeps_the_same_dialog_answerable() {
+        use crate::connector::{Agent, State, Tmux};
+        use crate::tmux::Server;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let root = PathBuf::from(format!("/tmp/mobimux-test-answer-{}", std::process::id()));
+        let server = Server {
+            socket: root.join("s"),
+        };
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        struct Cleanup {
+            root: PathBuf,
+            server: Server,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .env_remove("TMUX")
+                    .arg("-u")
+                    .arg("-S")
+                    .arg(&self.server.socket)
+                    .arg("kill-server")
+                    .output();
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let _cleanup = Cleanup {
+            root: root.clone(),
+            server: server.clone(),
+        };
+        let redraw = root.join("redraw");
+        let answered = root.join("answered");
+        let stand_in = r#"
+import os, sys, time, tty
+trigger, answered = sys.argv[1:3]
+tty.setraw(sys.stdin.fileno())
+def draw(command, remaining):
+    dashes = "╌" * 42
+    text = "\x1b[H\x1b[2J" + f"""──────────────────────────────────────────
+ Bash command
+
+{dashes}
+ {command}
+{dashes}
+
+│ Deletes only generated files from the invented sample project.
+⚠ Claude Code will automatically block this request in {remaining}, to avoid holding up an unattended session
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+"""
+    os.write(1, text.replace("\n", "\r\n").encode())
+draw("printf 'alpha'", "1:28")
+while not os.path.exists(trigger):
+    time.sleep(0.01)
+draw("printf 'alpha'", "1:25")
+key = os.read(sys.stdin.fileno(), 1)
+with open(answered, "wb") as f:
+    f.write(key)
+draw("printf 'omega'", "1:25")
+time.sleep(300)
+"#;
+        let new = server
+            .new_owned_session(
+                "answer",
+                &root,
+                &[
+                    "python3".into(),
+                    "-c".into(),
+                    stand_in.into(),
+                    redraw.to_string_lossy().into_owned(),
+                    answered.to_string_lossy().into_owned(),
+                ],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        let app = crate::app::App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: vec![],
+                relay: None,
+                identity: crate::secure::Identity::open(&state).unwrap(),
+            },
+            crate::store::Store::open(&state.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&state)),
+            crate::devices::Devices::open(&state),
+        );
+        let plugin: Arc<dyn crate::agents::AgentPlugin> = Arc::new(super::super::Claude::default());
+        let pane = server
+            .panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|pane| pane.pane_id == new.pane)
+            .unwrap();
+        let agent = Agent::local(
+            plugin.clone(),
+            (pane.pane_pid, 0),
+            Default::default(),
+            State::Asking,
+        );
+        let connector: Arc<dyn crate::connector::Connector> = Arc::new(Tmux::new());
+        let rec = crate::connector::tmux::session(
+            connector,
+            crate::monitor::pane_key(&server, &pane.pane_id),
+            server.clone(),
+            pane,
+            Some(agent),
+        );
+
+        let mut initial_sig = None;
+        let appeared = crate::testutil::until(Duration::from_secs(10), async || {
+            let Ok(text) = server.screen_text(&new.pane).await else {
+                return false;
+            };
+            let Some(dialog) = plugin.dialog(&text) else {
+                return false;
+            };
+            if !dialog.question.contains("in 1:28") {
+                return false;
+            }
+            initial_sig = Some(dialog.sig);
+            true
+        })
+        .await;
+        assert!(appeared, "the countdown prompt did not appear");
+        let sig = initial_sig.unwrap();
+        std::fs::write(&redraw, "").unwrap();
+        let ticked = crate::testutil::until(Duration::from_secs(10), async || {
+            server.screen_text(&new.pane).await.is_ok_and(|text| {
+                plugin
+                    .dialog(&text)
+                    .is_some_and(|dialog| dialog.sig == sig && dialog.question.contains("in 1:25"))
+            })
+        })
+        .await;
+        assert!(ticked, "the countdown did not redraw");
+
+        let answer_refresh = app.refresh.notified();
+        crate::actions::answer_tmux(&app, &rec, DialogInput::Pick(1), &sig)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), answer_refresh)
+            .await
+            .expect("the answer did not refresh clients");
+        let received = crate::testutil::until(Duration::from_secs(10), async || {
+            std::fs::read(&answered).is_ok_and(|answer| answer.as_slice() == b"1")
+        })
+        .await;
+        assert!(received, "the pane did not receive option 1");
+        let changed = crate::testutil::until(Duration::from_secs(10), async || {
+            server
+                .screen_text(&new.pane)
+                .await
+                .is_ok_and(|text| text.contains("printf 'omega'"))
+        })
+        .await;
+        assert!(changed, "the different command did not appear");
+
+        let error_refresh = app.refresh.notified();
+        let error = crate::actions::answer_tmux(&app, &rec, DialogInput::Pick(1), &sig)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer on screen"));
+        tokio::time::timeout(Duration::from_secs(1), error_refresh)
+            .await
+            .expect("the stale answer did not refresh clients");
+        server.run(&["kill-server"]).await.unwrap();
     }
 }

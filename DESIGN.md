@@ -349,14 +349,26 @@ follow-up actions stay tmux-only and check the session's capabilities.
   mark, so prompts can be retried or withdrawn in any order.
 - **Dialog answers**: the answer is sent only if a fresh capture still shows a dialog with the same
   signature (question, steps answered, options and which are picked) that offers it (`Text` only to
-  a `free` option, `Next`/`Back` only with `nav`, `Cancel` always). The plugin's `dialog_keys`
-  turns it into keys, sent 250 ms apart (the agent redraws between them; a named key may repeat,
-  `send-keys -N`). `Cancel` is the card's ✕: Esc, after leaving a text option, which closes the
-  agent's prompt. The pane's `closed_dialogs` entry then keeps that signature from showing:
-  `App::open_dialog` filters what each scan reads, so the state is what the agent reports
-  (Claude Code's receipt says `waiting` for a real prompt), and drops the entry once another dialog
-  or none is on screen. The page (`openDialog` in `dialog.ts`) hides the card at once, for 5 s or
-  until the server says so.
+  a `free` option, `Next`/`Back` only with `nav`, `Cancel` always). Plugins omit structurally scoped
+  volatile live text from `Dialog::sig`, such as Claude Code's `⚠` auto-block countdown outside
+  dashed command blocks, and expose the stable text via `Dialog::identity_question`; Jarvis
+  multi-select validation uses it too. Open chat views wake on `(sig, question)` (`ChatSig`) and
+  emit a lightweight `chat.dialog` frame when only `dialog.question` changes, updating `.dialog-q`
+  in place without running full `chat.meta` rendering. The home page likewise skips row rebuilds
+  for question-only tree updates and reuses open dialog cards, so unsubmitted typed text and focus
+  survive repaints. The plugin's `dialog_keys` turns the answer into keys, sent 250 ms apart (the
+  agent redraws between them; a named key may repeat, `send-keys -N`). `Cancel` is the card's ✕:
+  Esc, after leaving a text option, which closes the agent's prompt. The pane's `closed_dialogs`
+  entry then keeps that signature from showing: `App::open_dialog` filters what each scan reads, so
+  the state is what the agent reports (Claude Code's receipt says `waiting` for a real prompt), and
+  drops the entry once another dialog or none is on screen. The page (`openDialog` in `dialog.ts`)
+  hides the card at once, for 5 s or until the server says so. When a fresh capture no longer
+  matches or does not offer the input, `answer_tmux` triggers `App::refresh`; a refused `answer` or
+  `dialog_move` carries `pane` and `sig` on its `error` frame, so the page re-enables disabled
+  choices. Home-page `answered` entries are keyed by `(pane, sig)`; an empty set skips the
+  active-dialog scan. Entries tolerate brief redraw gaps (`3 s`) before pruning, but clear
+  immediately when the pane exits, its dialog is replaced, or an answer is refused. Offline taps say
+  so without disabling the card.
 - **Interrupt** (the stop button, `actions::interrupt`): Esc means more than interrupt in Claude
   Code. In vim mode (a global setting) the first Esc only leaves INSERT mode, and two Escs within
   about 0.3 s while idle open its Rewind menu; a blind Esc per tap did one or the other. So the
@@ -461,9 +473,10 @@ prompt, its start); records that add nothing do not. So `TurnUsage {requests, to
 context_to, secs, cost}` (null before a prompt) is what a turn's requests added (on every branch),
 its context from the one it began with (null before the first reply or just after a compaction) to
 the latest reply's, and its time from its prompt to its last event. The view sends it as
-`chat.usage` whenever it changes. Every chat stream message (`chat.meta`, `chat.reset`,
-`chat.append`, `chat.older`, `chat.screen`, `chat.usage`, `chat.suggest`, `chat.export`) carries
-its `pane` and `sub`, and the page ignores one for another view, so a message already on its way
+`chat.usage` whenever it changes. Every chat stream message (`chat.meta`, `chat.dialog`,
+`chat.reset`, `chat.append`, `chat.older`, `chat.screen`, `chat.usage`, `chat.suggest`,
+`chat.export`) carries its `pane` and `sub`, and the page ignores one for another view, so a
+message already on its way
 when the user opens another conversation cannot replace it. `Conn.start` remembers the view it put
 in the handshake; if `this.view` changed before the handshake completes, `entered` sends the current
 view (or `unview` on the home page) instead of leaving the stale view open.
@@ -1473,7 +1486,7 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   settings including the saved prompts and follow-up defaults, and each agent's `dialog` and
   `reload` command), `followup_defaults_save`, `followup_session_save`, `followup_run`,
   `chat.meta` (including the session's follow-up config, so its session sheet has the project
-  folder), `chat.reset`,
+  folder), `chat.dialog {pane, sub, sig, question}`, `chat.reset`,
   `chat.append`, `chat.older`, `chat.screen`, `chat.export` (Markdown), `chat.usage {usage}`,
   `chat.suggest {items}`, `aside_progress {pane, stage}`, `term.meta`, `term.frame`, `gone`, `ack`, `withdrawn`, `created`, `no_folder`, `error`,
   `status`, `pong`, `push_state {endpoint, prefs | null, sessions | null, paused}`, `push_tested`,

@@ -2320,7 +2320,7 @@ async fn handle(
                 None => DialogInput::Pick(n),
             };
             if let Err(e) = actions::answer(app, &pane, input, &sig).await {
-                reply(failed(e)).await;
+                reply(json!({"t": "error", "text": e.to_string(), "pane": pane, "sig": sig})).await;
             }
         }
         In::DialogMove { pane, sig, back } => {
@@ -2330,7 +2330,7 @@ async fn handle(
                 DialogInput::Next
             };
             if let Err(e) = actions::answer(app, &pane, input, &sig).await {
-                reply(failed(e)).await;
+                reply(json!({"t": "error", "text": e.to_string(), "pane": pane, "sig": sig})).await;
             }
         }
         In::DialogClose { pane, sig } => {

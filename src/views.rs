@@ -108,6 +108,34 @@ impl Follower {
     }
 }
 
+fn dialog_question_only(
+    prev: &serde_json::Value,
+    cur: &serde_json::Value,
+) -> Option<(String, String)> {
+    let prev_dialog = prev.get("dialog")?.as_object()?;
+    let cur_dialog = cur.get("dialog")?.as_object()?;
+    let prev_sig = prev_dialog.get("sig")?.as_str()?;
+    let cur_sig = cur_dialog.get("sig")?.as_str()?;
+    if prev_sig.is_empty() || prev_sig != cur_sig {
+        return None;
+    }
+    let prev_question = prev_dialog.get("question")?.as_str()?;
+    let cur_question = cur_dialog.get("question")?.as_str()?;
+    if prev_question == cur_question {
+        return None;
+    }
+
+    let mut stripped_prev = prev.clone();
+    let mut stripped_cur = cur.clone();
+    for meta in [&mut stripped_prev, &mut stripped_cur] {
+        meta["dialog"]["question"] = json!("");
+        if let Some(question) = meta.pointer_mut("/agent/dialog/question") {
+            *question = json!("");
+        }
+    }
+    (stripped_prev == stripped_cur).then(|| (cur_sig.to_string(), cur_question.to_string()))
+}
+
 /// Chat mode for a pane, an agent outside tmux, or one of their agents' subagents.
 pub async fn chat(
     app: Arc<App>,
@@ -121,6 +149,7 @@ pub async fn chat(
     let mut first = 0usize; // index of the oldest event the browser has
     let mut epoch = u64::MAX;
     let mut last_meta = String::new();
+    let mut last_meta_value: Option<serde_json::Value> = None;
     let mut last_usage = String::new();
     let mut last_suggest = String::new();
     let mut last_screen = String::new();
@@ -195,7 +224,7 @@ pub async fn chat(
             json!({"main": main, "at": a.at, "question": a.question})
         });
         drop(sessions);
-        let meta = json!({
+        let meta_val = json!({
             "t": "chat.meta",
             "pane": key,
             "connector": rec.map(|r| r.connector.id()),
@@ -251,7 +280,7 @@ pub async fn chat(
             },
             "asides": asides,
             "aside": aside,
-                         "queue": if sub.is_none() && rec.is_some_and(|r| r.caps().prompt) {
+            "queue": if sub.is_none() && rec.is_some_and(|r| r.caps().prompt) {
                 app.queues().view(&key)
             } else {
                 None
@@ -288,19 +317,34 @@ pub async fn chat(
                     .and_then(|a| a.plugin.as_ref())
                     .and_then(|p| p.reload_command()),
             },
-        })
-        .to_string();
+        });
+        let meta = meta_val.to_string();
+        let next_meta = (meta, meta_val);
         // First tick sends `chat.meta` before `chat.reset` so the page knows the session before
-        // rendering history; later ticks defer `chat.meta` until after `chat.append` so a reply
-        // arrives before the `idle` state flip.
+        // rendering history; later ticks defer metadata updates until after `chat.append` so a
+        // reply arrives before the `idle` state flip.
         let deferred_meta = if last_meta.is_empty() {
-            if out.send(meta.clone()).await.is_err() {
+            if out.send(next_meta.0.clone()).await.is_err() {
                 return;
             }
-            last_meta = meta;
+            last_meta = next_meta.0.clone();
+            last_meta_value = Some(next_meta.1.clone());
             None
-        } else if meta != last_meta {
-            Some(meta)
+        } else if next_meta.0 != last_meta {
+            let question_only = last_meta_value
+                .as_ref()
+                .and_then(|prev| dialog_question_only(prev, &next_meta.1));
+            Some(match question_only {
+                Some((sig, question)) => json!({
+                    "t": "chat.dialog",
+                    "pane": key,
+                    "sub": sub,
+                    "sig": sig,
+                    "question": question,
+                })
+                .to_string(),
+                None => next_meta.0.clone(),
+            })
         } else {
             None
         };
@@ -596,10 +640,11 @@ pub async fn chat(
         }
 
         if let Some(meta) = deferred_meta {
-            if out.send(meta.clone()).await.is_err() {
+            if out.send(meta).await.is_err() {
                 return;
             }
-            last_meta = meta;
+            last_meta = next_meta.0;
+            last_meta_value = Some(next_meta.1);
         }
 
         // Keep OS file watches bound only to this view's active transcript and status receipt.
@@ -898,5 +943,82 @@ mod tests {
         let m = frame_message(Some(&a), &b);
         assert_eq!(m["changed"], json!([[1, "TWO"]]));
         assert!(m.get("rows").is_none());
+    }
+
+    fn dialog_meta() -> serde_json::Value {
+        json!({
+            "t": "chat.meta",
+            "state": "asking",
+            "queue": [],
+            "footer": [],
+            "dialog": {
+                "sig": "dialog-1",
+                "question": "Automatically blocking in 1:28",
+                "options": ["Yes", "No"],
+            },
+            "agent": {
+                "dialog": {
+                    "sig": "dialog-1",
+                    "question": "Automatically blocking in 1:28",
+                    "options": ["Yes", "No"],
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn dialog_ticks_can_send_only_the_new_question() {
+        let prev = dialog_meta();
+        let mut cur = prev.clone();
+        cur["dialog"]["question"] = json!("Automatically blocking in 1:27");
+        cur["agent"]["dialog"]["question"] = json!("Automatically blocking in 1:27");
+        assert_eq!(
+            dialog_question_only(&prev, &cur),
+            Some((
+                "dialog-1".to_string(),
+                "Automatically blocking in 1:27".to_string()
+            ))
+        );
+
+        let mut top_only = prev.clone();
+        top_only["dialog"]["question"] = json!("Automatically blocking in 1:27");
+        assert_eq!(
+            dialog_question_only(&prev, &top_only),
+            Some((
+                "dialog-1".to_string(),
+                "Automatically blocking in 1:27".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn any_other_meta_change_sends_the_full_meta() {
+        let prev = dialog_meta();
+        let mut cur = prev.clone();
+        cur["dialog"]["question"] = json!("Automatically blocking in 1:27");
+        cur["agent"]["dialog"]["question"] = json!("Automatically blocking in 1:27");
+
+        let mut sig = cur.clone();
+        sig["dialog"]["sig"] = json!("dialog-2");
+        let mut state = cur.clone();
+        state["state"] = json!("working");
+        let mut queue = cur.clone();
+        queue["queue"] = json!(["next"]);
+        let mut footer = cur.clone();
+        footer["footer"] = json!(["insert mode"]);
+        let mut options = cur.clone();
+        options["dialog"]["options"] = json!(["Yes", "Cancel"]);
+        let mut empty_sig = cur.clone();
+        empty_sig["dialog"]["sig"] = json!("");
+        empty_sig["agent"]["dialog"]["sig"] = json!("");
+        for changed in [sig, state, queue, footer, options, empty_sig] {
+            assert_eq!(dialog_question_only(&prev, &changed), None);
+        }
+
+        let mut without_dialog = prev.clone();
+        without_dialog["dialog"] = serde_json::Value::Null;
+        assert_eq!(dialog_question_only(&without_dialog, &cur), None);
+        assert_eq!(dialog_question_only(&prev, &without_dialog), None);
+        assert_eq!(dialog_question_only(&prev, &prev), None);
     }
 }

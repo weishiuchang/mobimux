@@ -262,6 +262,7 @@ pub(crate) async fn answer_tmux<'a>(
         .context("No agent runs in that pane")?;
     let text = tmux.server.screen_text(&tmux.pane.pane_id).await?;
     let Some(d) = plugin.dialog(&text).filter(|d| d.sig == sig) else {
+        app.refresh.notify_one();
         bail!("That question is no longer on screen; nothing was sent");
     };
     let offered = match &input {
@@ -272,6 +273,7 @@ pub(crate) async fn answer_tmux<'a>(
     };
     let keys = plugin.dialog_keys(&text, &input);
     if !offered || keys.is_empty() {
+        app.refresh.notify_one();
         bail!("That question does not take this answer; nothing was sent");
     }
     // Closed for good, whatever the agent makes of the Esc.

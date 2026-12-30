@@ -199,7 +199,7 @@ pub async fn run(app: Arc<App>) {
         struct ChatSig<'a> {
             state: State,
             progress: u64,
-            dialog: Option<&'a str>,
+            dialog: Option<(&'a str, &'a str)>,
             model: Option<&'a str>,
             provider: Option<&'a str>,
             title: Option<&'a str>,
@@ -211,7 +211,10 @@ pub async fn run(app: Arc<App>) {
                 s.agent.as_ref().map(|a| ChatSig {
                     state: a.state,
                     progress: a.progress,
-                    dialog: a.dialog.as_ref().map(|d| d.sig.as_str()),
+                    dialog: a
+                        .dialog
+                        .as_ref()
+                        .map(|d| (d.sig.as_str(), d.question.as_str())),
                     model: a.model.as_deref(),
                     provider: a.provider.as_deref(),
                     title: a.title.as_deref(),

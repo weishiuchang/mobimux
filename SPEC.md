@@ -1583,6 +1583,10 @@ An aside asks about one reply without steering the main conversation.
   - The card shows everything the prompt says above its choices (a long question whole, a
     permission prompt's command), and each choice with its explanation, however tall the prompt is
     on the agent's screen.
+  - Live text inside a prompt, such as an agent's countdown before automatically blocking a
+    request, updates in place without flashing or resetting the card, and without rejecting an
+    answer. If an answer cannot be sent because mobimux is disconnected or the server refuses it
+    while the prompt stays open, mobimux says so and leaves the choices available to try again.
   - A choice given earlier is ticked. Where several may be picked, choices are checkboxes, turned
     on and off with a tap.
   - A choice that takes the user's own words (Claude Code's **Type something else**) opens a text box

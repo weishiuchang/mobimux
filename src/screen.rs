@@ -17,6 +17,10 @@ pub enum Block {
 pub struct Dialog {
     /// Everything the dialog says above its options, wrapped lines joined; paragraphs apart.
     pub question: String,
+    /// Stable question text used for dialog identity when `question` carries volatile live text
+    /// (such as a ticking countdown); `None` when `question` itself is already stable.
+    #[serde(skip)]
+    pub stable_question: Option<String>,
     pub options: Vec<DialogOption>,
     /// Identifies this dialog, so an answer is sent only while the same dialog is on screen.
     pub sig: String,
@@ -24,6 +28,13 @@ pub struct Dialog {
     pub steps: Vec<DialogStep>,
     /// Whether the user can move between the steps (`DialogInput::Next`, `Back`).
     pub nav: bool,
+}
+
+impl Dialog {
+    /// The question text that identifies this dialog, ignoring live status text.
+    pub fn identity_question(&self) -> &str {
+        self.stable_question.as_deref().unwrap_or(&self.question)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

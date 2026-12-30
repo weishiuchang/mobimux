@@ -7,7 +7,7 @@ import {
   notifyJarvisAudioReleased,
 } from "./audiofocus";
 import { conn } from "./conn";
-import { dialogView, openDialog } from "./dialog";
+import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
 import { h, toast } from "./dom";
 import {
   chatIcon,
@@ -746,7 +746,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
         dialogBox.hidden = true;
         dialogBox.replaceChildren();
       }
-    }
+    } else if (activeDlg) updateDialogQuestion(dialogBox, activeDlg);
 
     renderCaptions();
 
@@ -1348,6 +1348,11 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
 
     if (!active) return;
+
+    if (m.t === "error" && m.pane && m.sig && attachedPane === m.pane && renderedDialogKey === `${m.pane}::${m.sig}`) {
+      unlockDialog(dialogBox);
+      return;
+    }
 
     if (m.t === "voice.ready") {
       if (m.sid && m.sid !== sid) return;

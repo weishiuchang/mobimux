@@ -5,7 +5,7 @@
 // + button starts agents from a form or a saved template.
 
 import { conn } from "./conn";
-import { dialogView, openDialog } from "./dialog";
+import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
 import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
@@ -91,9 +91,11 @@ const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base"
 
 let latest: Tree | null = null;
 let home = "";
-/** Prompts answered from the home page, by their signature, so a repaint before the agent moves
- * on does not offer them again. */
-const answered = new Set<string>();
+/** Prompts answered from the home page, by pane and signature: 0 while shown, otherwise when the
+ * dialog went missing, so a brief redraw does not offer the answer again. */
+const answered = new Map<string, number>();
+const ANSWERED_REDRAW_MS = 3000;
+const answeredKey = (pane: string, sig: string) => `${pane}\n${sig}`;
 /** A rename asked for here, until a tree shows it done: then this device's settings for the
  * session move to its new key. */
 let renaming: { pane: string; from: string; name: string } | null = null;
@@ -111,15 +113,39 @@ export function watchTree(onTree: (t: Tree) => void) {
         renaming = null;
       }
       const keys = new Set<string>();
+      const trackAnswered = answered.size > 0;
+      const livePanes = trackAnswered ? new Set<string>() : null;
+      const liveDialogs = trackAnswered ? new Map<string, string>() : null;
       for (const server of m.servers) {
         for (const session of server.sessions) {
           syncSessionFollowups(session.key, session.followups);
           keys.add(session.key);
+          if (livePanes && liveDialogs) {
+            for (const window of session.windows) {
+              for (const p of window.panes) {
+                livePanes.add(p.key);
+                if (p.agent?.dialog) liveDialogs.set(p.key, p.agent.dialog.sig);
+              }
+            }
+          }
+        }
+      }
+      if (livePanes && liveDialogs) {
+        const now = Date.now();
+        for (const [key, missingSince] of answered) {
+          const sep = key.indexOf("\n");
+          const paneKey = key.slice(0, sep);
+          const sig = key.slice(sep + 1);
+          if (missingSince !== 0 && now - missingSince >= ANSWERED_REDRAW_MS) answered.delete(key);
+          else if (liveDialogs.get(paneKey) === sig) answered.set(key, 0);
+          else if (!livePanes.has(paneKey) || liveDialogs.has(paneKey)) answered.delete(key);
+          else if (missingSince === 0) answered.set(key, now);
         }
       }
       pruneSessionFollowups(keys);
       onTree(m);
     }
+    if (m.t === "error" && m.pane && m.sig) answered.delete(answeredKey(m.pane, m.sig));
   });
 }
 
@@ -873,6 +899,35 @@ export function treeView(root: HTMLElement): () => void {
   root.append(header, selBar, bar, controls, body, fab);
   /** A tree arrived while a finger was on a row: drawn once it lifts. */
   let waiting = false;
+  /** One retained card per stable row slot and pane, so label changes never swap inputs. */
+  const dialogCards = new Map<string, { paneKey: string; sig: string; done: boolean; el: HTMLElement }>();
+  const seenDialogKeys = new Set<string>();
+  const dialogCardKey = (slot: string, paneKey: string) => `${slot}\n${paneKey}`;
+  let lastTreeShape = "";
+
+  function treeShape(t: Tree): string {
+    return JSON.stringify(t, (k, v) => (k === "dialog" && v && typeof v === "object" ? { ...v, question: "" } : v));
+  }
+
+  function updateOpenDialogQuestions(t: Tree): boolean {
+    const live = new Map<string, Dialog | null>();
+    for (const server of t.servers) {
+      for (const session of server.sessions) {
+        for (const window of session.windows) {
+          for (const pane of window.panes) {
+            if (pane.agent?.dialog) live.set(pane.key, openDialog(pane.key, pane.agent.dialog));
+          }
+        }
+      }
+    }
+    for (const card of dialogCards.values()) {
+      const d = live.get(card.paneKey) ?? null;
+      const done = d ? answered.has(answeredKey(card.paneKey, d.sig)) : false;
+      if (!d || card.sig !== d.sig || card.done !== done) return false;
+      updateDialogQuestion(card.el, d);
+    }
+    return true;
+  }
 
   /** The text a session's card shows for the search's three fields. */
   const cardText = (name: string, created: number, preview: string | null) =>
@@ -883,6 +938,8 @@ export function treeView(root: HTMLElement): () => void {
   function render() {
     const t = latest;
     if (!t) {
+      dialogCards.clear();
+      lastTreeShape = "";
       controls.hidden = true;
       body.replaceChildren(h("div", { class: "empty" }, "Connecting…"));
       return;
@@ -892,6 +949,16 @@ export function treeView(root: HTMLElement): () => void {
       return;
     }
     waiting = false;
+    seenDialogKeys.clear();
+    let focusedDialog: { cardKey: string; start: number | null; end: number | null } | null = null;
+    const active = document.activeElement;
+    if (active instanceof HTMLInputElement) {
+      for (const [cardKey, card] of dialogCards) {
+        if (!card.el.contains(active)) continue;
+        focusedDialog = { cardKey, start: active.selectionStart, end: active.selectionEnd };
+        break;
+      }
+    }
     const keys = new Set<string>();
     const liveProcesses = new Set<string>();
     const label = chosenLabel(t.labels);
@@ -927,7 +994,7 @@ export function treeView(root: HTMLElement): () => void {
           const where = manyServers ? server.name : null;
           if (layout.primary) {
             if (session.archived && pane.key === layout.primary.pane.key) {
-              archived.push(agentRow(pane, pane.agent!, session.name, session, where));
+              archived.push(agentRow(pane, pane.agent!, session.name, session, where, false, "archived"));
             }
           } else if (session.archived) {
             archived.push(otherRow(pane, name, session, where));
@@ -942,10 +1009,10 @@ export function treeView(root: HTMLElement): () => void {
     const sort = sortChoice();
     const agents = listed(t, label, sort).filter((l) => matchesSession(l.session));
     const outside = t.outside.filter((o) => matchesCard(o.name, 0, o.agent.preview));
-    const row = (l: Listed) =>
+    const row = (l: Listed, slot: string) =>
       l.session.aside && openDialog(l.pane.key, l.pane.agent.dialog)
-        ? asideAsking(l.pane, l.pane.agent.dialog!, l.name)
-        : agentRow(l.pane, l.pane.agent, l.name, l.session, manyServers ? l.server : null);
+        ? asideAsking(l.pane, l.pane.agent.dialog!, l.name, slot)
+        : agentRow(l.pane, l.pane.agent, l.name, l.session, manyServers ? l.server : null, false, slot);
     body.replaceChildren();
     for (const o of t.outside) keys.add(o.key);
     const empty = !agentsInTmux && label === null && !t.outside.length;
@@ -954,6 +1021,8 @@ export function treeView(root: HTMLElement): () => void {
     if (searching && !agents.length && !others.length && !archived.length && !outside.length) {
       body.append(h("div", { class: "empty" }, `No live sessions match “${sessionQuery.trim()}”.`));
       body.append(renderPast());
+      dialogCards.clear();
+      lastTreeShape = "";
       showSelection();
       return;
     }
@@ -961,27 +1030,27 @@ export function treeView(root: HTMLElement): () => void {
     if (!searching && (agents.length || others.length) && !empty && !localStorage.getItem(TIP_KEY)) body.append(rowTip(t.labels.length > 0));
     // One list (by name, latest change or creation); or a section per group, by what needs the
     // user or by label.
-    const section = (cls: string, name: string, rows: Listed[]) =>
+    const section = (cls: string, name: string, rows: Listed[], slot: string) =>
       h(
         "section",
         { class: `group ${cls}`, "aria-label": name },
         h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), `${name} · ${rows.length}`),
-        ...rows.map(row),
+        ...rows.map((r) => row(r, slot)),
       );
     if (sort === "status") {
       for (const g of GROUPS) {
         const rows = agents.filter((l) => l.group === g.id);
-        if (rows.length) body.append(section(g.id, g.name, rows));
+        if (rows.length) body.append(section(g.id, g.name, rows, `group:${g.id}`));
       }
     } else if (sort === "label") {
       // A session with several labels shows under each; a question also under its own label.
       for (const l of t.labels) {
         const rows = agents.filter((a) => a.session.labels.includes(l));
-        if (rows.length) body.append(section("by-label", l, rows));
+        if (rows.length) body.append(section("by-label", l, rows, `label:${l}`));
       }
       const none = agents.filter((a) => !a.session.labels.length);
-      if (none.length) body.append(section("by-label none", "No label", none));
-    } else if (agents.length) body.append(h("section", { class: "group all", "aria-label": "Agents" }, ...agents.map(row)));
+      if (none.length) body.append(section("by-label none", "No label", none, "label:"));
+    } else if (agents.length) body.append(h("section", { class: "group all", "aria-label": "Agents" }, ...agents.map((r) => row(r, "all"))));
     if (archived.length) {
       const archivedOpen = open.has(ARCHIVED_GROUP);
       body.append(
@@ -1040,6 +1109,18 @@ export function treeView(root: HTMLElement): () => void {
     }
     body.append(renderPast());
     if (!body.childElementCount) body.append(h("div", { class: "empty" }, "No sessions with this label."));
+    for (const [cardKey, card] of dialogCards) {
+      if (!seenDialogKeys.has(cardKey) || !card.el.isConnected) dialogCards.delete(cardKey);
+    }
+    if (focusedDialog) {
+      const card = dialogCards.get(focusedDialog.cardKey);
+      const input = card?.el.querySelector<HTMLInputElement>(".dialog-input");
+      if (input?.isConnected) {
+        input.focus({ preventScroll: true });
+        if (focusedDialog.start !== null && focusedDialog.end !== null) input.setSelectionRange(focusedDialog.start, focusedDialog.end);
+      }
+    }
+    lastTreeShape = dialogCards.size > 0 ? treeShape(t) : "";
     // Rows whose panes have gone are no longer selected.
     if (selected) for (const k of selected) if (!keys.has(k)) selected.delete(k);
     showSelection();
@@ -1606,13 +1687,26 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   /** The question an agent waits on, answered from its row. */
-  function dialogBox(pane: Pane, d: Dialog): HTMLElement {
-    // Answered from here: kept off through repaints until the agent moves on.
-    return h("div", { class: "row-dialog" }, ...dialogView(pane.key, d, render, answered.has(d.sig), () => answered.add(d.sig)));
+  function dialogBox(pane: Pane, d: Dialog, slot: string): HTMLElement {
+    const key = dialogCardKey(slot, pane.key);
+    seenDialogKeys.add(key);
+    const done = answered.has(answeredKey(pane.key, d.sig));
+    const cached = dialogCards.get(key);
+    if (cached && cached.sig === d.sig && cached.done === done) {
+      updateDialogQuestion(cached.el, d);
+      return cached.el;
+    }
+    const el = h(
+      "div",
+      { class: "row-dialog" },
+      ...dialogView(pane.key, d, render, done, () => answered.set(answeredKey(pane.key, d.sig), 0)),
+    );
+    dialogCards.set(key, { paneKey: pane.key, sig: d.sig, done, el });
+    return el;
   }
 
   /** An aside waiting on a question: answered here as well as under its conversation. */
-  function asideAsking(pane: Pane, d: Dialog, name: string): HTMLElement {
+  function asideAsking(pane: Pane, d: Dialog, name: string, slot: string): HTMLElement {
     return h(
       "div",
       { class: "agent-group asking" },
@@ -1621,7 +1715,7 @@ export function treeView(root: HTMLElement): () => void {
         { class: "row agent asking", href: `#/chat/${pane.key}` },
         h("div", { class: "row-top" }, h("span", { class: "aside-tag", title: "Aside" }, asideIcon()), h("span", { class: "row-title" }, name), h("span", { class: "state asking" }, "needs you")),
       ),
-      dialogBox(pane, d),
+      dialogBox(pane, d, slot),
     );
   }
 
@@ -2056,6 +2150,7 @@ export function treeView(root: HTMLElement): () => void {
     session: Session,
     server: string | null,
     nested = false,
+    slot = "all",
   ): HTMLElement {
     const open = openGroups();
     const running = agent.subagents.filter((s) => !s.done);
@@ -2143,15 +2238,15 @@ export function treeView(root: HTMLElement): () => void {
       "div",
       { class: `agent-group ${agent.state}` },
       gestures(main, pane, session),
-      agent.state === "asking" && openDialog(pane.key, agent.dialog) ? dialogBox(pane, agent.dialog!) : null,
+      agent.state === "asking" && openDialog(pane.key, agent.dialog) ? dialogBox(pane, agent.dialog!, slot) : null,
       agent.alert ? alertRow(pane, agent.alert) : null,
       automationBanner(pane.key, agent, session),
       ...children.map(({ window, pane: child }) =>
         child.agent
-          ? agentRow(child, child.agent, paneLabel(session, window.index, child), session, server, true)
+          ? agentRow(child, child.agent, paneLabel(session, window.index, child), session, server, true, slot)
           : otherRow(child, paneLabel(session, window.index, child), session, server, true),
       ),
-      ...reviewersOf(session, pane).map((r) => reviewerRows(r, server)),
+      ...reviewersOf(session, pane).map((r) => reviewerRows(r, server, slot)),
       ...running.map(subRow),
       ...tasksRunning.map((t) => taskRow(pane.key, t, true)),
       ...(pane.asides ?? []).map(asideRow),
@@ -2192,12 +2287,12 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   /** A reviewer session, nested under the agent that started it. */
-  function reviewerRows(session: Session, server: string | null): HTMLElement {
+  function reviewerRows(session: Session, server: string | null, slot: string): HTMLElement {
     const primary = sessionPanes(session).primary;
     return h(
       "div",
       { class: "reviewer-session" },
-      primary?.pane.agent ? agentRow(primary.pane, primary.pane.agent, session.name, session, server, true) : null,
+      primary?.pane.agent ? agentRow(primary.pane, primary.pane.agent, session.name, session, server, true, slot) : null,
     );
   }
 
@@ -2297,7 +2392,20 @@ export function treeView(root: HTMLElement): () => void {
       toast("Transcript deleted");
       render();
     }
-    if (m.t === "tree") render();
+    if (m.t === "tree") {
+      if (dialogCards.size > 0 && !waiting && latest && treeShape(latest) === lastTreeShape && updateOpenDialogQuestions(latest)) return;
+      render();
+    }
+    if (m.t === "error" && m.pane && m.sig) {
+      answered.delete(answeredKey(m.pane, m.sig));
+      for (const card of dialogCards.values()) {
+        if (card.paneKey === m.pane && card.sig === m.sig) {
+          card.done = false;
+          unlockDialog(card.el);
+        }
+      }
+      render();
+    }
     if (m.t === "process_info") {
       const key = processInfoKey(m.pane, m.pid);
       processInfoPending.delete(key);

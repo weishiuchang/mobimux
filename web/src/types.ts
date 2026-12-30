@@ -761,6 +761,7 @@ export interface TurnUsage {
 export type ServerMsg =
   | Tree
   | ChatMeta
+  | { t: "chat.dialog"; pane: string; sub: string | null; sig: string; question: string }
   | { t: "chat.reset"; pane: string; sub: string | null; start: number; events: Ev[]; lead: { index: number; text: string } | null; next?: string | null }
   | { t: "chat.append"; pane: string; sub: string | null; events: Ev[] }
   | { t: "chat.older"; pane: string; sub: string | null; start: number; events: Ev[] }
@@ -798,7 +799,7 @@ export type ServerMsg =
    * cannot list them. Answers a request with the same `req`. */
   | { t: "models"; agent: string; req: number; models: string[] }
   | { t: "gone"; pane: string }
-  | { t: "error"; text: string }
+  | { t: "error"; text: string; pane?: string; sig?: string }
   | { t: "pong" }
   /** mobimux's answer to the handshake: its build, and whether this page's login is locked. */
   | { t: "hello"; build: string; script: string | null; version: string; push_key: string | null; now: number; locked: boolean }

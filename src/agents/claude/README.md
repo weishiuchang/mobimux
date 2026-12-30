@@ -91,8 +91,12 @@ files and screen; the plugin contract is in [../README.md](../README.md).
 - **Screen**: dialogs (`dialog.rs`) are numbered options with `❯` on the selected one, read from
   the bottom 80 lines (a question form with long questions and descriptions is tall). The dialog's
   text runs from its top rule or heading to option 1; long questions are quoted with `│`, and a
-  permission prompt's command stands between dashed lines (`╌`). An AskUserQuestion form has
-  option descriptions indented under their labels, checkboxes `[ ]` / `[✔]` when several may be
+  permission prompt's command stands between dashed lines (`╌`). The live unattended-session
+  auto-block countdown (`⚠ Claude Code will automatically block this request in …, to avoid holding
+  up an unattended session`) stays on its own line in `question`. It is omitted from `sig` only when
+  it appears unquoted below the dashed command block, with `⚠` and a valid duration, so ticking
+  seconds do not change the dialog's identity. An AskUserQuestion form has option
+  descriptions indented under their labels, checkboxes `[ ]` / `[✔]` when several may be
   picked (with a `Next` line under them), and a tick after the answer given earlier. It comes in
   two drawings, both read, as sessions keep the version they started with:
   - Seen on 2.1.358: a heading under the rule, `Ask  Color ✔   Size   Submit` (`✔` answered;

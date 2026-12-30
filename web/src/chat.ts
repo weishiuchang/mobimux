@@ -1,7 +1,7 @@
 // Chat mode: an agent's conversation as message bubbles, with a composer.
 
 import { conn, type Pending } from "./conn";
-import { dialogView, openDialog } from "./dialog";
+import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
 import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
 import { type Attachment, MAX_BYTES, splitAttachments, upload, withAttachments } from "./attach";
@@ -2186,7 +2186,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       return;
     }
     // The same question back within moments is the agent redrawing its screen, not a new one.
-    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) return;
+    if (d.sig === dialogBox.dataset.sig && (wasShown || Date.now() - questionGone < REDRAW_MS)) {
+      updateDialogQuestion(dialogBox, d);
+      return;
+    }
     // A new question: flashed unless it was there when the chat opened.
     if (shownState !== null) flash(dialogBox);
     dialogBox.dataset.sig = d.sig;
@@ -3120,6 +3123,12 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "chat.meta":
         if (forThisView(m)) updateMeta(m);
         break;
+      case "chat.dialog":
+        if (!forThisView(m)) break;
+        if (meta?.dialog && meta.dialog.sig === m.sig) meta.dialog.question = m.question;
+        if (meta?.agent?.dialog && meta.agent.dialog.sig === m.sig) meta.agent.dialog.question = m.question;
+        if (!readOnly && m.sig === dialogBox.dataset.sig) updateDialogQuestion(dialogBox, m);
+        break;
       case "chat.reset":
         if (!forThisView(m)) break;
         setScreenMode(false);
@@ -3206,6 +3215,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         }
         break;
       }
+      case "error":
+        if (m.pane === pane && m.sig && m.sig === dialogBox.dataset.sig) unlockDialog(dialogBox);
+        break;
       case "tree":
         renderQuick();
         renderJarvisBtn();

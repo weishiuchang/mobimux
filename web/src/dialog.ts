@@ -4,7 +4,7 @@
 // page's rows.
 
 import { conn } from "./conn";
-import { clearable, h } from "./dom";
+import { clearable, h, toast } from "./dom";
 import { crossIcon } from "./icons";
 import { pathCompletion } from "./pathcomplete";
 import type { Dialog } from "./types";
@@ -21,12 +21,27 @@ export function openDialog(pane: string, d: Dialog | null | undefined): Dialog |
   return d && !closing.has(closingKey(pane, d)) ? d : null;
 }
 
+export function updateDialogQuestion(container: HTMLElement, d: Pick<Dialog, "question">): void {
+  const q = container.querySelector(".dialog-q");
+  const next = d.question || "The agent is asking";
+  if (q && q.textContent !== next) q.textContent = next;
+}
+
+export function unlockDialog(container: HTMLElement): void {
+  for (const b of container.querySelectorAll<HTMLButtonElement>(".dialog-opt, .dialog-move, .dialog-send")) b.disabled = false;
+}
+
 /** The dialog's parts, filled in for `pane`; with `done`, its buttons off (answered already).
  * Every answer names the dialog by its signature, so the server sends it only while that same
- * dialog is on screen; buttons stay off until the agent shows the next one. `sent` hears of each
- * answer, and `closed` when the dialog is closed (`openDialog` then gives none) or back. */
+ * dialog is on screen; buttons stay off until the agent shows the next one, or the server refuses
+ * the answer. `sent` hears of each answer, and `closed` when the dialog is closed (`openDialog`
+ * then gives none) or back. */
 export function dialogView(pane: string, d: Dialog, closed: () => void, done = false, sent?: () => void): HTMLElement[] {
   const send = (msg: Record<string, unknown>) => {
+    if (!conn.online) {
+      toast("Not connected: nothing was sent", "error");
+      return;
+    }
     for (const b of buttons) b.disabled = true;
     conn.send({ pane, sig: d.sig, ...msg });
     sent?.();
@@ -78,6 +93,10 @@ export function dialogView(pane: string, d: Dialog, closed: () => void, done = f
     const go = () => {
       const text = input.value.trim();
       if (!text) return;
+      if (!conn.online) {
+        toast("Not connected: nothing was sent", "error");
+        return;
+      }
       completion.stop();
       send({ t: "answer", n, text });
     };

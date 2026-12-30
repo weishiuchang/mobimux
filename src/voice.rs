@@ -910,10 +910,11 @@ fn collect_dialog_targets(option: Option<u32>, options: &[u32]) -> Vec<u32> {
     out
 }
 
-/// True when `next` is the exact same checkbox dialog as `orig` (same question, nav, step titles,
-/// and ordered `(n, label, check, free)` options — permitting only `picked` and `sig` changes).
+/// True when `next` is the exact same checkbox dialog as `orig` (same question identity, nav, step
+/// titles, and ordered `(n, label, check, free)` options — permitting only `picked`, `sig`, and
+/// volatile question text changes).
 fn same_checkbox_dialog(orig: &Dialog, next: &Dialog) -> bool {
-    orig.question == next.question
+    orig.identity_question() == next.identity_question()
         && orig.nav == next.nav
         && orig.options.iter().any(|o| o.check)
         && orig.steps.len() == next.steps.len()
@@ -2997,6 +2998,7 @@ mod tests {
 
         let d = Dialog {
             question: "Which sizes?".into(),
+            stable_question: None,
             options: vec![
                 DialogOption {
                     n: 1,
@@ -3055,6 +3057,25 @@ mod tests {
         let mut restepped = toggled;
         restepped.steps[0].title = "Confirm".into();
         assert!(!same_checkbox_dialog(&d, &restepped));
+    }
+
+    #[test]
+    fn checkbox_dialog_identity_ignores_live_question_text() {
+        let orig = Dialog {
+            question: "Proceed? Automatically blocking in 1:28".into(),
+            stable_question: Some("Proceed?".into()),
+            options: vec![crate::screen::DialogOption {
+                check: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut ticking = orig.clone();
+        ticking.question = "Proceed? Automatically blocking in 1:27".into();
+        assert!(same_checkbox_dialog(&orig, &ticking));
+
+        ticking.stable_question = Some("Delete instead?".into());
+        assert!(!same_checkbox_dialog(&orig, &ticking));
     }
 
     #[tokio::test]

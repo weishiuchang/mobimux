@@ -973,6 +973,13 @@ the old one.
   card's ✕ sends nothing; `/answer` refuses a stale prompt (409) and a
   locked browser (401); the service worker's notification for it has Yes and No buttons, and its No
   answers (the stand-in sees 3).
+- A permission prompt with a live countdown, covered by countdown unit and real-tmux answer tests in
+  `claude/dialog.rs` (including rejection of lookalike commands and non-time payloads), `views.rs`
+  (`chat.dialog` question-only delta), and `voice.rs` (`same_checkbox_dialog` across countdown
+  ticks), and by a stand-in Claude Code whose countdown ticks every second: chat and home-page cards
+  update the countdown text in place without flashing or resetting, unsubmitted typed text on the
+  home page survives, and tapping Yes after ticks succeeds. A failed answer re-enables the choices,
+  while offline taps say so and leave them enabled.
 - Answers, on a test server with a stand-in Claude Code (receipt and transcript written by hand)
   whose conversation asked two questions and got answers, one with a note: one answer bubble on
   the user's side after the agent's text and before its reply, each question small over its
