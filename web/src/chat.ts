@@ -647,32 +647,43 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     typingToggle,
     readOnly ? "" : stopBtn,
   );
+  let renderedTypingMode: ReturnType<typeof typingBubbleMode> | null = null;
+  let renderedTypingText: string | null = null;
   function renderTyping() {
     const mode = typingBubbleMode(conn.online, typingOpen);
-    const offline = mode === "offline";
-    typingToggle.classList.toggle("offline", offline);
-    if (offline) {
-      typingToggle.removeAttribute("aria-expanded");
-      typingToggle.title = "Connection status";
-      typingToggle.setAttribute("aria-label", "Not connected. Open connection status");
-      typing.setAttribute("aria-label", "Not connected to mobimux");
-      typingDots.hidden = true;
-      typingText.hidden = true;
-      typingOffline.hidden = false;
-      if (!readOnly) stopBtn.hidden = true;
-      return;
+    if (mode !== renderedTypingMode) {
+      renderedTypingMode = mode;
+      const offline = mode === "offline";
+      typingToggle.classList.toggle("offline", offline);
+      if (offline) {
+        typingToggle.removeAttribute("aria-expanded");
+        typingToggle.title = "Connection status";
+        typingToggle.setAttribute("aria-label", "Not connected. Open connection status");
+        typing.setAttribute("aria-label", "Not connected to mobimux");
+        typingDots.hidden = true;
+        typingText.hidden = true;
+        typingOffline.hidden = false;
+        if (!readOnly) stopBtn.hidden = true;
+        return;
+      }
+      const expanded = mode === "activity";
+      typingToggle.setAttribute("aria-expanded", String(expanded));
+      const label = expanded ? "Hide what the agent is doing" : "Show what the agent is doing";
+      typingToggle.title = label;
+      typingToggle.setAttribute("aria-label", label);
+      typing.setAttribute("aria-label", "The agent is working");
+      typingOffline.hidden = true;
+      typingDots.hidden = expanded;
+      typingText.hidden = !expanded;
+      if (!readOnly) stopBtn.hidden = false;
     }
-    const expanded = mode === "activity";
-    typingToggle.setAttribute("aria-expanded", String(expanded));
-    const label = expanded ? "Hide what the agent is doing" : "Show what the agent is doing";
-    typingToggle.title = label;
-    typingToggle.setAttribute("aria-label", label);
-    typing.setAttribute("aria-label", "The agent is working");
-    typingOffline.hidden = true;
-    typingDots.hidden = expanded;
-    typingText.hidden = !expanded;
-    if (expanded) typingText.textContent = activity.current() ?? "Working, nothing to show yet.";
-    if (!readOnly) stopBtn.hidden = false;
+    if (mode === "activity") {
+      const nextText = activity.current() ?? "Working, nothing to show yet.";
+      if (nextText !== renderedTypingText) {
+        renderedTypingText = nextText;
+        typingText.textContent = nextText;
+      }
+    }
   }
   renderTyping();
   // Prompts waiting for the agent to finish: after its current turn, so below the typing dots.
@@ -1798,6 +1809,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     earlier.hidden = first === 0;
     loadingOlder = false;
     renderPrinted();
+    renderTyping();
     if (!findBar.hidden) runFind(false);
     // Replies now in view may own asides that a later reply showed until now.
     if (!readOnly) for (const rep of replies.values()) renderReplyFoot(rep);

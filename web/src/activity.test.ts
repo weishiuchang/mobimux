@@ -11,7 +11,7 @@ const says = (text: string): Ev => ({ k: "assistant", text });
 const result = (): Ev => ({ k: "result", id: "t1", text: "a\nb", error: false });
 
 describe("ActivityState", () => {
-  it("clears what earlier turns did on reset, append, and idle->working", () => {
+  it("clears earlier-turn thinking and fallback on reset, append, answer, and idle->working", () => {
     const t = new ActivityState(false);
     t.onMeta("working", null);
     t.onReset([
@@ -21,25 +21,20 @@ describe("ActivityState", () => {
     ]);
     assert.equal(t.current(), null);
 
-    // Prepending older history never resurrects turn 1's thinking once a turn boundary was seen.
     t.onPrepend([thinking("ancient thought")]);
     assert.equal(t.current(), null);
 
-    // New thinking in turn 2 appears and updates live as newer thinking arrives.
     t.onAppend([thinking("turn 2 step 1\nmore detail")]);
     assert.equal(t.current(), "turn 2 step 1\nmore detail");
-    // Matching one-line meta summary does not downgrade full multi-line thinking.
     t.onMeta("working", "turn 2 step 1");
     assert.equal(t.current(), "turn 2 step 1\nmore detail");
 
     t.onAppend([tool(), thinking("turn 2 step 2")]);
     assert.equal(t.current(), "turn 2 step 2");
 
-    // Answering a dialog resets pre-question thinking.
     t.onAppend([answer()]);
     assert.equal(t.current(), null);
 
-    // Transitioning idle -> working clears previous turn thinking even before Ev::User arrives.
     t.onAppend([thinking("finished turn thought")]);
     t.onMeta("idle", "finished turn thought");
     t.onMeta("working", "finished turn thought");
@@ -53,147 +48,151 @@ describe("ActivityState", () => {
     assert.equal(t.current(), null);
     t.onReset([tool(), tool()]);
     assert.equal(t.current(), null);
-    // Once metadata publishes genuinely new thinking, it becomes visible again.
     t.onMeta("working", "fresh thought");
     assert.equal(t.current(), "fresh thought");
   });
 
-  it("shows live streaming meta.thinking over an earlier finalized thinking block", () => {
+  it("shows live streaming meta.thinking over earlier thinking and retains it when an aside clears meta mid-step", () => {
     const t = new ActivityState(false);
     t.onReset([user("ask"), thinking("block 1 full text")]);
     assert.equal(t.current(), "block 1 full text");
 
-    // Streaming delta for block 2 arrives via meta before Ev::Thinking is appended.
     t.onMeta("working", "block 2 streaming...");
     assert.equal(t.current(), "block 2 streaming...");
 
-    // Finalized block 2 arrives via append and replaces the streaming excerpt.
+    // Streaming asides clear meta.thinking to null on toolcall_start/text_start before Ev::Thinking arrives.
+    t.onMeta("working", null);
+    assert.equal(t.current(), "block 2 streaming...");
+    t.onAppend([tool("grep foo")]);
+    assert.equal(t.current(), "block 2 streaming...");
+
+    // Finalized thinking upgrades the cached streaming excerpt to full multi-line text.
     t.onAppend([thinking("block 2 streaming...\nfull paragraph")]);
+    assert.equal(t.current(), "block 2 streaming...\nfull paragraph");
+
+    // Empty thinking on a later step keeps the finalized cached thinking rather than flashing a tool call.
+    t.onAppend([result(), thinking(""), tool("cargo test")]);
     assert.equal(t.current(), "block 2 streaming...\nfull paragraph");
   });
 
-  it("prefers thinking blocks over tool calls in the same step and falls back when a step has empty thinking", () => {
+  it("retains cached turn thinking across empty-thinking steps, tool calls, and interim messages", () => {
     const t = new ActivityState(false);
     t.onMeta("working", null);
 
-    // Step 1: thinking + parallel tool calls keeps showing the thinking block.
     t.onReset([user("ask"), thinking("Inspecting zoom.ts"), tool("read zoom.ts"), tool("read style.css")]);
     assert.equal(t.current(), "Inspecting zoom.ts");
 
-    // Tool result keeps showing step 1's thinking while waiting for step 2.
     t.onAppend([result()]);
     assert.equal(t.current(), "Inspecting zoom.ts");
 
-    // Step 2: thinking + interim message + tool call still prefers the thinking block.
-    t.onAppend([thinking("Applying the fix"), says("Updating zoom.ts now."), tool("edit zoom.ts")]);
-    assert.equal(t.current(), "Applying the fix");
+    t.onAppend([thinking(""), tool("cargo test")]);
+    assert.equal(t.current(), "Inspecting zoom.ts");
 
-    // Step 3: after result, an empty thinking block (or omitted thinking) falls back to the tool call.
-    t.onAppend([result(), thinking(""), tool("cargo test")]);
-    assert.equal(t.current(), "Bash cargo test");
+    t.onAppend([result(), says("Checking clippy next."), tool("cargo clippy")]);
+    assert.equal(t.current(), "Inspecting zoom.ts");
 
-    // Step 4: after result, another step without thinking shows its tool call or interim message.
+    t.onAppend([result(), thinking("Two causes left"), tool("read bar.ts")]);
+    assert.equal(t.current(), "Two causes left");
+
+    t.onAppend([result(), thinking("   \n "), tool("edit bar.ts")]);
+    assert.equal(t.current(), "Two causes left");
+  });
+
+  it("falls back to tool calls and interim messages only while the turn has no thinking at all", () => {
+    const t = new ActivityState(false);
+    t.onMeta("working", null);
+
+    t.onReset([user("ask"), thinking(""), tool("read zoom.ts")]);
+    assert.equal(t.current(), "Bash read zoom.ts");
+
     t.onAppend([result(), says("## Reading the **docs** on `foo`\nnow:\n\nMore below.")]);
     assert.equal(t.current(), "Reading the docs on foo now:");
     t.onAppend([tool("rg foo")]);
     assert.equal(t.current(), "Bash rg foo");
 
-    // Step 5: a new thinking block takes over again.
-    t.onAppend([result(), thinking("Two causes left"), tool("read bar.ts")]);
-    assert.equal(t.current(), "Two causes left");
-
     // Long interim message without thinking is truncated cleanly.
     t.onAppend([result(), says("x".repeat(400))]);
     assert.equal(t.current(), `${"x".repeat(300)}…`);
-  });
 
-  it("keeps a fallback step's tool call when the server's excerpt of earlier thinking comes late", () => {
-    const t = new ActivityState(false);
-    t.onMeta("working", null);
-    t.onReset([user("ask")]);
-    // Step 1 has thinking + tool: thinking wins over the same step's tool call.
-    t.onAppend([thinking("Checking the limit\nin detail"), tool("grep limit")]);
-    t.onMeta("working", "Checking the limit");
-    assert.equal(t.current(), "Checking the limit\nin detail");
+    // Once thinking finally arrives in this turn, it replaces fallback and stays over later tool calls.
+    t.onAppend([result(), thinking("Found the root cause"), tool("edit zoom.ts")]);
+    assert.equal(t.current(), "Found the root cause");
+    t.onAppend([result(), tool("cargo test")]);
+    assert.equal(t.current(), "Found the root cause");
 
-    // Step 2 has no thinking block (empty thinking) and runs a tool: tool call shows, and stale
-    // step-1 meta.thinking does not clobber it.
-    t.onAppend([result(), tool("grep fallback")]);
-    t.onMeta("working", "Checking the limit");
-    assert.equal(t.current(), "Bash grep fallback");
-
-    // Step 3 streams new thinking after result, and a same-step tool call arrives before the
-    // finalized thinking event: live thinking stays shown until a later step without thinking.
-    t.onAppend([result()]);
-    t.onMeta("working", "Next, the labels");
-    assert.equal(t.current(), "Next, the labels");
-    t.onAppend([tool("grep label")]);
-    assert.equal(t.current(), "Next, the labels");
-    t.onAppend([result(), tool("after live step")]);
-    assert.equal(t.current(), "Bash after live step");
-
-    // Step 4 streams thinking and then finalizes with thinking + tool: full thinking stays shown.
-    t.onAppend([result()]);
-    t.onMeta("working", "Step 4 thought");
-    assert.equal(t.current(), "Step 4 thought");
-    t.onAppend([thinking("Step 4 thought\nwith details"), tool("read labels.ts")]);
-    assert.equal(t.current(), "Step 4 thought\nwith details");
+    // A new turn starts with no cached thinking, so tool-call fallback works again until it thinks.
+    t.onAppend([user("next"), tool("git status")]);
+    assert.equal(t.current(), "Bash git status");
   });
 
   it("keeps what a new turn did before the server said it is working", () => {
     const t = new ActivityState(false);
     t.onMeta("working", null);
-    t.onReset([user("one"), tool("first")]);
-    t.onMeta("idle", null);
+    t.onReset([user("one"), thinking("turn 1 thought"), tool("first")]);
+    t.onMeta("idle", "turn 1 thought");
     t.onAppend([user("two"), tool("second")]);
-    t.onMeta("working", null);
+    t.onMeta("working", "turn 1 thought");
     assert.equal(t.current(), "Bash second");
-    // The next turn's start clears it, with no prompt seen yet.
+
+    // Next turn's start clears it when no prompt has arrived yet.
     t.onMeta("idle", null);
     t.onMeta("working", null);
     assert.equal(t.current(), null);
   });
 
-  it("reads a long turn's start as it is loaded, upgrading same-step tool calls without pulling earlier steps' thinking", () => {
-    const t = new ActivityState(false);
-    t.onMeta("working", "long turn thought");
-    t.onReset([result(), result()]);
-    assert.equal(t.current(), "long turn thought");
-    t.onPrepend([user("start"), thinking("long turn thought\nsecond line"), tool("grep"), result()]);
-    assert.equal(t.current(), "long turn thought\nsecond line");
+  it("recovers earlier turn thinking on long-turn resets and prepends without clobbering newer thinking", () => {
+    // Long turn (>1 page): meta arrives before reset whose page has only tool calls.
+    const metaFirst = new ActivityState(false);
+    metaFirst.onMeta("working", "long turn thought");
+    metaFirst.onReset([result(), tool("step2 tool")]);
+    assert.equal(metaFirst.current(), "long turn thought");
+    metaFirst.onPrepend([user("start"), thinking("long turn thought\nsecond line"), tool("grep"), result()]);
+    assert.equal(metaFirst.current(), "long turn thought\nsecond line");
 
-    // Chunk boundary split between a step's thinking and its tool call upgrades to the thinking.
-    const split = new ActivityState(false);
-    split.onMeta("working", null);
-    split.onReset([tool("same-step tool")]);
-    assert.equal(split.current(), "Bash same-step tool");
-    split.onPrepend([user("start"), thinking("same-step thought")]);
-    assert.equal(split.current(), "same-step thought");
+    // Long turn (>1 page): reset arrives before meta.
+    const resetFirst = new ActivityState(false);
+    resetFirst.onReset([result(), tool("step2 tool")]);
+    assert.equal(resetFirst.current(), "Bash step2 tool");
+    resetFirst.onMeta("working", "long turn thought");
+    assert.equal(resetFirst.current(), "long turn thought");
 
-    // A step after a result with no thinking keeps its tool call even when an earlier step had thinking.
-    const fallback = new ActivityState(false);
-    fallback.onMeta("working", null);
-    fallback.onReset([result(), tool("step2 tool")]);
-    assert.equal(fallback.current(), "Bash step2 tool");
-    fallback.onPrepend([user("start"), thinking("step1 thought"), tool("step1 tool")]);
-    assert.equal(fallback.current(), "Bash step2 tool");
+    // Prepending an earlier step's thinking in the same turn upgrades a tool-call fallback across results.
+    const multiStep = new ActivityState(false);
+    multiStep.onMeta("working", null);
+    multiStep.onReset([result(), tool("step2 tool")]);
+    assert.equal(multiStep.current(), "Bash step2 tool");
+    multiStep.onPrepend([user("start"), thinking("step1 thought"), tool("step1 tool")]);
+    assert.equal(multiStep.current(), "step1 thought");
 
-    const u = new ActivityState(false);
-    u.onMeta("working", null);
-    u.onReset([result()]);
-    u.onPrepend([tool("old"), user("start"), thinking("")]);
-    assert.equal(u.current(), null);
-    u.onPrepend([tool("older")]);
-    assert.equal(u.current(), null);
+    // Prepending older step 1 thinking never clobbers genuinely newer live streaming thinking.
+    const liveNewer = new ActivityState(false);
+    liveNewer.onReset([result(), result()]);
+    liveNewer.onMeta("working", "step 2 streaming...");
+    liveNewer.onPrepend([user("start"), thinking("step 1 full text")]);
+    assert.equal(liveNewer.current(), "step 2 streaming...");
+
+    // Prepending across a turn boundary never leaks an earlier turn's thinking or tool call.
+    const bounded = new ActivityState(false);
+    bounded.onMeta("working", null);
+    bounded.onReset([result()]);
+    bounded.onPrepend([thinking("previous turn"), tool("old"), user("start"), thinking("")]);
+    assert.equal(bounded.current(), null);
+    bounded.onPrepend([thinking("even older"), tool("older")]);
+    assert.equal(bounded.current(), null);
   });
 
-  it("ignores parent state transitions and meta.thinking for subagents", () => {
+  it("ignores parent state transitions and meta.thinking for subagents while caching own turn thinking", () => {
     const t = new ActivityState(true);
     t.onMeta("idle", "parent thought");
-    t.onReset([result()]);
-    assert.equal(t.current(), null);
+    t.onReset([result(), tool("sub step 1")]);
+    assert.equal(t.current(), "Bash sub step 1");
+
     t.onAppend([thinking("subagent thought")]);
     assert.equal(t.current(), "subagent thought");
+
+    t.onAppend([result(), thinking(""), tool("sub step 2")]);
+    assert.equal(t.current(), "subagent thought");
+
     // Parent idle -> working must never wipe a running subagent's thinking.
     t.onMeta("working", "parent thought");
     assert.equal(t.current(), "subagent thought");

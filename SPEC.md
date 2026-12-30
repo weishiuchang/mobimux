@@ -1036,11 +1036,11 @@ switching when Jarvis is attached to another session.
   bottom, the way a chat app shows someone writing a reply (still dots when the phone asks for
   less motion). Two opposing highlights travel slowly around the bubble's border, whether it
   shows the dots or what the agent is doing; less motion leaves the border still. A tap on the dots
-  expands the same bubble to what the agent is doing: the current step's thinking block whenever
-  the agent shared non-empty thinking text, updating as newer thinking arrives, and falling back to
-  its tool calls (the tool and its one-line summary) or interim messages (the first paragraph,
-  shortened) only when a step has no thinking text (such as an empty or hidden thinking block);
-  another tap collapses it back to the dots. Nothing of an earlier turn is
+  expands the same bubble to what the agent is doing: the current turn's latest non-empty thinking
+  block, updating as newer thinking arrives and keeping the turn's last thinking shown whenever a
+  later step has an empty or absent thinking block; it falls back to tool calls (the tool and its
+  one-line summary) or interim messages (the first paragraph, shortened) only when the current turn
+  has no thinking at all. Another tap collapses it back to the dots. Nothing of an earlier turn is
   ever shown, and it says so when the current turn has nothing to show yet. When the page has no
   connection to the mobimux backend, the bubble stops animating, hides the stop button, and turns
   into a **Not connected** button that opens **Connection status** (returning to the chat on Back);

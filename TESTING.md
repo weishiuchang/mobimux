@@ -752,12 +752,14 @@ the old one.
 - Typing dots, by touch: the dots expand the same bubble to what the agent is doing and a second
   tap collapses them back to dots. Two opposing highlights rotate slowly around the bubble's border
   in both states and are still under `prefers-reduced-motion`. The open bubble follows a transcript
-  as it grows, showing each step's non-empty thinking block over following tool calls and interim
-  messages in the same step, and falling back to tool calls or interim messages only when a step
-  has an empty or absent thinking block (including across `prepend` chunk boundaries). Live streaming
-  excerpts show, and a stale earlier thinking excerpt never overwrites a newer fallback step's tool
-  call; starting a new turn or answering a dialog clears it, and with nothing in the current turn it
-  says so (`activity.test.ts`, and `monitor.rs` for the excerpt). Checked with a stand-in Claude Code and a stand-in pi. The stop button
+  as it grows, showing the current turn's newest non-empty thinking block, keeping that cached
+  thinking on display across later steps with empty or absent thinking blocks and tool calls/interim
+  messages, and falling back to tool calls or interim messages only when the current turn has no
+  current or cached thinking yet (including across `prepend` chunk boundaries and long-turn resets).
+  Live streaming excerpts show and stay cached if an aside clears `meta.thinking` mid-step while
+  working, and matching server excerpts never downgrade full multi-line thinking; starting a new
+  turn or answering a dialog clears it, and with nothing in the current turn it says so
+  (`activity.test.ts`, and `monitor.rs` for the excerpt). Checked with a stand-in Claude Code and a stand-in pi. The stop button
   beside it still interrupts rather than toggling the bubble. When the connection to the mobimux
   backend drops while the bubble is shown, the border stops spinning, the stop button hides, and
   the bubble turns into a **Not connected** button that opens `#/status` (where Back returns to the

@@ -1681,15 +1681,18 @@ In order: how soon the phone shows something, then CPU, memory and disk on the s
   toggles `typingOpen` and swaps the dots for the current turn's activity in the same bubble;
   another tap restores the dots. A registered `--typing-border-angle` custom property drives two
   opposing conic-gradient highlights around the bubble in both states; the animation is 8 s linear,
-  and `prefers-reduced-motion` stops it. `ActivityState` prefers each step's non-empty `thinking`
-  event over following `tool` and `assistant` events in that same step; once a `result` ends a step
-  (or an explicit empty `thinking` block arrives) and the next step emits a `tool` or `assistant`
-  event with no thinking text, that fallback shows instead (and `prepend` across a chunk boundary
-  upgrades same-step fallback tool calls without pulling earlier steps' thinking). It clears on
-  `user`, `answer`, and `idle → working` (unless the new prompt came first), so a new turn never
-  shows an earlier one's. `chat.meta`'s `agent.thinking` shows at once when it is ahead of its event
-  (a streaming aside); an excerpt of thinking already received is ignored, so it never covers a
-  newer fallback step's tool call. Subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
+  and `prefers-reduced-motion` stops it. `ActivityState` keeps the current turn's newest non-empty
+  `thinking` cached client-side across later steps whose thinking block is empty or absent, falling
+  back to the turn's newest `tool` or `assistant` event only while the current turn has neither
+  current nor cached thinking (and `prepend` across a chunk boundary upgrades a fallback tool call
+  or one-line server excerpt to the turn's full thinking without clobbering newer live thinking;
+  `prepend` calls `renderTyping` to refresh an open bubble). It clears on `user`, `answer`, and
+  `idle → working` (unless the new prompt came first), so a new turn never shows an earlier one's.
+  `chat.meta`'s `agent.thinking` shows at once when it is ahead of its event (a streaming aside, or
+  an earlier page of a long turn on `reset`); while working after load, a streaming aside clearing
+  `agent.thinking` to `null` mid-step keeps the cached live excerpt until finalized thinking or a
+  new turn arrives, and an excerpt matching thinking already received is ignored so full multi-line
+  text is not downgraded. Subagents use only their own loaded events. `typingBubbleMode` switches the bubble to `"offline"`
   whenever `!conn.online` (driven by `conn.onStatus`), stopping the border animation, hiding the
   stop button, showing a red dot with "Not connected · Connection status ›", and routing taps to
   `#/status` (where `main.ts` passes the previous hash to `statusView` so Back returns to the
