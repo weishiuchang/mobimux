@@ -59,6 +59,10 @@ const MAX_READ_STREAM_BYTES: usize = 24 * 1024 * 1024;
 const AUDIO_QUEUE_CAP: usize = 16;
 /// Dedicated reliable control & agent event queue cap.
 const CTRL_QUEUE_CAP: usize = 32;
+/// How long Jarvis waits for one alarm or timer call, the owner's approval included.
+const CLOCK_CALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Maximum characters of a tool's answer passed to the daemon.
+const MAX_CLOCK_TEXT_CHARS: usize = 8_000;
 /// Maximum raw base64 characters accepted per browser audio frame (~96 KB PCM).
 const MAX_AUDIO_B64_LEN: usize = 128 * 1024;
 /// Maximum base64 characters accepted for one speaker enrollment or verification clip.
@@ -803,8 +807,58 @@ enum DaemonMsg {
         #[serde(default)]
         speaker: Option<SpeakerVerdict>,
     },
+    /// One alarm or timer tool to run through the gateway, answered by `action_result`.
+    #[serde(rename = "clock")]
+    Clock {
+        id: u64,
+        tool: String,
+        #[serde(default)]
+        args: BTreeMap<String, String>,
+        #[serde(default)]
+        speaker: Option<SpeakerVerdict>,
+    },
     #[serde(rename = "error")]
     Error { text: String },
+}
+
+/// Runs one alarm or timer tool for Jarvis and returns the `action_result` frame that answers it,
+/// with the local time, which the daemon's container may not know. `voice_doubt` is why the
+/// speaker must be confirmed on screen, if so.
+async fn run_clock_call(
+    gateway: &crate::gateway::Gateway,
+    id: u64,
+    tool: &str,
+    args: &BTreeMap<String, String>,
+    voice_doubt: Option<String>,
+) -> String {
+    let called = tokio::time::timeout(
+        CLOCK_CALL_TIMEOUT,
+        gateway.call_for_jarvis(tool, args, voice_doubt),
+    );
+    let (status, text) = match called.await {
+        Err(_) => ("timeout", String::new()),
+        Ok(Err(e)) => ("error", e.to_string()),
+        Ok(Ok(None)) => ("unavailable", String::new()),
+        Ok(Ok(Some(answer))) => {
+            let text: Vec<&str> = answer["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["text"].as_str())
+                .collect();
+            let failed = answer["isError"].as_bool().unwrap_or(false);
+            (if failed { "error" } else { "ok" }, text.join("\n"))
+        }
+    };
+    tracing::info!(tool, status, "Jarvis clock call");
+    json!({
+        "t": "action_result",
+        "id": id,
+        "status": status,
+        "text": text.chars().take(MAX_CLOCK_TEXT_CHARS).collect::<String>(),
+        "now": chrono::Local::now().format("%H:%M:%S").to_string(),
+    })
+    .to_string()
 }
 
 fn dialog_json(d: &Dialog) -> serde_json::Value {
@@ -1632,6 +1686,8 @@ async fn run_jarvis_session(
     let mut last_speaker_revision = app.voiceprints.revision();
     let (speaker_profile, speaker_required, speaker_gate_threshold) =
         daemon_speaker_config(&app, &last_cfg);
+    let mut gateway_rx = app.gateway.changed.subscribe();
+    let mut last_clock = app.gateway.jarvis_connection().is_some();
 
     let start_frame = json!({
         "t": "start",
@@ -1652,6 +1708,7 @@ async fn run_jarvis_session(
         "speaker_profile": speaker_profile,
         "speaker_required": speaker_required,
         "speaker_gate_threshold": speaker_gate_threshold,
+        "clock": last_clock,
         "sessions": sessions_json(&last_sessions),
     });
     sink.send(Message::Text(start_frame.to_string().into()))
@@ -1676,6 +1733,12 @@ async fn run_jarvis_session(
     let mut tree_rx = app.tree.subscribe();
     let mut chat_rx = app.chat_notify.subscribe();
     let (start_done_tx, mut start_done_rx) = mpsc::channel::<StartSessionDone>(8);
+    // Calls outlive a stopped Jarvis, so a timer asked for is still set; their answers are dropped.
+    let (clock_done_tx, mut clock_done_rx) = mpsc::channel::<String>(MAX_CONCURRENT_ACTIONS);
+    // Apart from the agents' actions, so a clock that does not answer holds none of those up.
+    let clock_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_ACTIONS));
+    // Dropped, and so its call given up, when a newer status is asked for or the session ends.
+    let mut clock_status: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut actions = JoinSet::new();
 
     // Helper closure-style macro-free async block via inline helper function below.
@@ -1728,6 +1791,24 @@ async fn run_jarvis_session(
         tokio::select! {
             biased;
             Some(_) = actions.join_next(), if !actions.is_empty() => {}
+            Some(frame) = clock_done_rx.recv() => {
+                if let Err(e) = sink.send(Message::Text(frame.into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+            }
+            changed = gateway_rx.changed() => {
+                if changed.is_err() {
+                    break Ok(());
+                }
+                let clock = app.gateway.jarvis_connection().is_some();
+                if clock != last_clock {
+                    last_clock = clock;
+                    let frame = json!({"t": "set_config", "clock": clock});
+                    if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                        break Err(anyhow!("voice daemon closed: {e}"));
+                    }
+                }
+            }
             Some(done) = start_done_rx.recv() => {
                 if done.requested_epoch != attach_epoch {
                     // User switched sessions while start_session was running; do not hijack attachment.
@@ -2205,6 +2286,48 @@ async fn run_jarvis_session(
                                             let _ = send_guarded(&out_c, &*open_c, json!({"t": "error", "text": e.to_string()}).to_string()).await;
                                         }
                                     }
+                                });
+                            }
+                            DaemonMsg::Clock { id, tool, args, speaker } => {
+                                if !is_open() {
+                                    continue;
+                                }
+                                // A new request's status stands in for an abandoned one's.
+                                let superseded = (tool == "status").then(|| {
+                                    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                                    clock_status = Some(tx);
+                                    rx
+                                });
+                                let Ok(permit) = clock_sem.clone().try_acquire_owned() else {
+                                    let busy = json!({
+                                        "t": "action_result",
+                                        "id": id,
+                                        "status": "error",
+                                        "text": "too many calls at once",
+                                    });
+                                    if let Err(e) = sink.send(Message::Text(busy.to_string().into())).await {
+                                        break Err(anyhow!("voice daemon closed: {e}"));
+                                    }
+                                    continue;
+                                };
+                                let gateway = app.gateway.clone();
+                                let done = clock_done_tx.clone();
+                                let doubt = voice_gate_reason(
+                                    &app.store.settings().jarvis,
+                                    app.voiceprints.is_enrolled(),
+                                    app.voiceprints.is_corrupt(),
+                                    speaker.as_ref(),
+                                );
+                                spawn_detached_action(permit, open_rx.clone(), async move {
+                                    let call = run_clock_call(&gateway, id, &tool, &args, doubt);
+                                    let frame = match superseded {
+                                        Some(dropped) => tokio::select! {
+                                            frame = call => frame,
+                                            _ = dropped => return,
+                                        },
+                                        None => call.await,
+                                    };
+                                    let _ = done.send(frame).await;
                                 });
                             }
                             DaemonMsg::Error { text } => {
@@ -2837,6 +2960,28 @@ mod tests {
         .await
         .unwrap();
         assert!(!locked_ran.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn clock_calls_are_answered_with_their_outcome_and_the_time() {
+        let msg = r#"{"t":"clock","id":7,"tool":"start_timer","args":{"length":"10m"}}"#;
+        let Ok(DaemonMsg::Clock { id, tool, args, .. }) = serde_json::from_str(msg) else {
+            panic!("not a clock call");
+        };
+        let dir = std::env::temp_dir().join(format!("mobimux-test-clock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gateway = crate::gateway::Gateway::open(&dir, Vec::new(), None);
+        let answer = |frame: String| serde_json::from_str::<serde_json::Value>(&frame).unwrap();
+        // No connection is on for Jarvis.
+        let a = answer(run_clock_call(&gateway, id, &tool, &args, None).await);
+        assert_eq!((&a["t"], &a["id"]), (&json!("action_result"), &json!(7)));
+        assert_eq!(a["status"], "unavailable");
+        let now = a["now"].as_str().unwrap();
+        assert!(chrono::NaiveTime::parse_from_str(now, "%H:%M:%S").is_ok());
+        // A tool Jarvis does not have.
+        let a = answer(run_clock_call(&gateway, 8, "delete_alarm", &args, None).await);
+        assert_eq!(a["status"], "error");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

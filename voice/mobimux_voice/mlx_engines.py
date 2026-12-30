@@ -369,6 +369,7 @@ class MlxVoiceEngines:
         messages: list[dict[str, str]],
         cancel: threading.Event,
         max_tokens: int = 180,
+        temperature: float = 0.35,
     ) -> Iterator[str]:
         def _make_gen() -> Iterator[Any]:
             try:

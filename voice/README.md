@@ -101,6 +101,14 @@ available. Below the threshold Jarvis asks you to confirm on screen; short or un
 verification is blocked too. Unless the match is high-confidence, Jarvis avoids sharing private
 details aloud. These local similarity scores are an additional check, not proof of identity.
 
+## Alarms and timers
+
+With `clock: true` in a session's `start` or `set_config`, Jarvis handles alarms and timers itself.
+It sends `clock` frames (`id`, `tool`, `args`, and the `speaker` verdict when verification is on),
+and expects an `action_result` for each: `status` (`ok`, `error`, `timeout` or `unavailable`), the
+tool's `text`, and `now`, the local time as `HH:MM:SS`. mobimux runs the tools; this service holds
+no address or sign-in. Below the speaker threshold Jarvis says so before asking for anything.
+
 ## Use it
 
 Start mobimux with:

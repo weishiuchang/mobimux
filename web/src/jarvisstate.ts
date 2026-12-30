@@ -189,7 +189,7 @@ export function jarvisSettingsSearchItems(
       ? [
           {
             label: "Jarvis",
-            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled notify audio released routine automation music resume`,
+            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled notify audio released routine automation music resume connections alarms timers mcp`,
           },
           {
             label: "Voice recognition",

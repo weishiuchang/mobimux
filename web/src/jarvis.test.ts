@@ -199,6 +199,7 @@ describe("jarvisstate helpers", () => {
     const allText = items.map((i) => i.text).join(" ");
     assert.match(allText, /jarvis/);
     assert.match(allText, /Star Trek/);
+    assert.match(allText, /connections alarms timers/);
     assert.match(allText, /read aloud/i);
     assert.ok(items.some((i) => i.label === "Voice recognition"));
     for (const term of ["voiceprint", "speaker verification", "record sample", "test my voice", "MCP gate", "confidence threshold 70"]) {

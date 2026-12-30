@@ -56,7 +56,10 @@ class VoiceEngines(Protocol):
         messages: list[dict[str, str]],
         cancel: threading.Event,
         max_tokens: int = 180,
-    ) -> Iterator[str]: ...
+        temperature: float = 0.35,
+    ) -> Iterator[str]:
+        """Streams the concierge model's reply, without any thinking. MLX always takes the likeliest
+        token, so `temperature` counts only on Linux."""
 
     def stream_tts(
         self,

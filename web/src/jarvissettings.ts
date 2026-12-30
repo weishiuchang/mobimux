@@ -2,6 +2,7 @@
 // hoverover sheet's gear button, plus the one-shot session-creation attach hook.
 
 import { conn } from "./conn";
+import { askState } from "./connections";
 import { clearable, h, toast } from "./dom";
 import {
   clearCustomChime,
@@ -27,7 +28,7 @@ import { pathCompletion } from "./pathcomplete";
 import { confirmSheet, openSheet } from "./sheet";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { currentTree } from "./tree";
-import type { JarvisSettings, ServerMsg, TreeSpeaker } from "./types";
+import type { GatewayConnection, JarvisSettings, ServerMsg, TreeSpeaker } from "./types";
 import {
   isAndroidDevice,
   playPcm16Preview,
@@ -436,6 +437,49 @@ class SpeakerRecognitionSettings {
 }
 
 /** Opens the unified Jarvis & voice settings sheet. */
+/** The owner's connections, each with a switch that lets Jarvis use it. A switch applies at once,
+ * as on the Connections page, so Save and Cancel leave it alone. */
+function jarvisConnections(): HTMLElement {
+  const list = h("div", { class: "check-list jv-connections" }, h("p", { class: "hint" }, "Loading…"));
+  const row = (c: GatewayConnection): HTMLElement => {
+    const box = h("input", { type: "checkbox", checked: c.jarvis.on, disabled: !c.jarvis.fits && !c.jarvis.on }) as HTMLInputElement;
+    box.addEventListener("change", () => {
+      box.disabled = true;
+      load({ op: "offer", connection: c.name, agent: "Jarvis", on: box.checked });
+    });
+    const about = c.jarvis.fits ? c.description : "Jarvis can't use this one: ask your agent instead.";
+    return h("label", { class: "check-row" }, box, h("span", null, c.name, about ? h("span", { class: "hint jv-connection-about" }, about) : null));
+  };
+  const show = (connections: GatewayConnection[]) =>
+    list.replaceChildren(
+      ...(connections.length
+        ? connections.map(row)
+        : [h("p", { class: "hint" }, "No connections yet. Add one in Settings → Connections.")]),
+    );
+  let shown: GatewayConnection[] | null = null;
+  const load = (req: object) =>
+    void askState(req).then(
+      (s) => show((shown = s.connections)),
+      (e: Error) => {
+        // A switch that failed goes back to what the server last said.
+        if (shown) {
+          show(shown);
+          toast(e.message, "error");
+        } else {
+          list.replaceChildren(h("p", { class: "hint" }, `Could not load your connections: ${e.message}`));
+        }
+      },
+    );
+  load({ op: "state" });
+  return h(
+    "div",
+    null,
+    h("h3", null, "Connections"),
+    h("p", { class: "hint" }, "Let Jarvis set, change and check your alarms and timers itself, with no agent needed. Changes apply at once."),
+    list,
+  );
+}
+
 export function openJarvisSettings(onClosed?: () => void) {
   const initialTree = currentTree();
   const hasVoiceService = Boolean(initialTree?.voice);
@@ -982,6 +1026,7 @@ export function openJarvisSettings(onClosed?: () => void) {
       'Posts a silent, auto-clearing notification ("Jarvis audio released" · "Jarvis muted" or "Jarvis ended") when you tap Mute or End, so Samsung Modes and Routines or Android automation apps can resume music.',
     ),
     routeField,
+    jarvisConnections(),
     h("h3", null, "Voice-created sessions"),
     h(
       "p",

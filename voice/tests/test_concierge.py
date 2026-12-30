@@ -113,7 +113,7 @@ class _FakeEngines:
         return None
 
     def stream_llm(
-        self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180
+        self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180, temperature: float = 0.35
     ) -> Iterator[str]:
         self.llm_calls.append(messages)
         for ch in self._llm_reply.split(" "):
@@ -1249,7 +1249,7 @@ class _ConciergeFakeEngines(_FakeEngines):
         return _ScriptedStt(seq, fed, self.discarded_stts)
 
     def stream_llm(
-        self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180
+        self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180, temperature: float = 0.35
     ) -> Iterator[str]:
         self.llm_calls.append(messages)
         reply = self._llm_replies.pop(0) if self._llm_replies else self._llm_reply
@@ -1800,7 +1800,7 @@ def test_jarvis_ws_hot_switch_isolates_inflight_generation_and_chatter_cap_beats
     started_a = threading.Event()
 
     class BlockingSwitchEngines(_ConciergeFakeEngines):
-        def stream_llm(self, messages, cancel, max_tokens=180):
+        def stream_llm(self, messages, cancel, max_tokens=180, temperature=0.35):
             self.llm_calls.append(messages)
             if len(self.llm_calls) == 1:
                 started_a.set()
@@ -2439,7 +2439,7 @@ def test_jarvis_ws_stop_during_reply_narration_does_not_interrupt_idle_agent_and
             )
 
         def stream_llm(
-            self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180
+            self, messages: list[dict[str, str]], cancel: threading.Event, max_tokens: int = 180, temperature: float = 0.35
         ) -> Iterator[str]:
             self.llm_calls.append(messages)
             reply = self._llm_replies.pop(0) if self._llm_replies else "ACTION: none\nSAY: Done."
@@ -2900,7 +2900,7 @@ def test_whisper_vad_triggers_during_silent_llm_thinking_before_playback() -> No
 
             return _WhisperVad()
 
-        def stream_llm(self, messages, cancel, max_tokens=160):
+        def stream_llm(self, messages, cancel, max_tokens=160, temperature=0.35):
             self.llm_calls.append(messages)
             entered_llm.set()
             while not cancel.is_set() and not release_llm.is_set():
@@ -3292,7 +3292,7 @@ def test_idle_checkin_timer_does_not_cancel_inflight_thinking_turn() -> None:
     `_watchdog` must NOT cancel the user's prompt to speak a check-in."""
 
     class _SlowLlmEngines(_ConciergeFakeEngines):
-        def stream_llm(self, messages, cancel, max_tokens=180):
+        def stream_llm(self, messages, cancel, max_tokens=180, temperature=0.35):
             self.llm_calls.append(messages)
             for _ in range(10):
                 if cancel.is_set():
@@ -3350,7 +3350,7 @@ def test_short_noise_during_thinking_does_not_cancel_inflight_prompt() -> None:
     must be ignored rather than cancelling the user's real prompt before `send_prompt` fires."""
 
     class _DelayedLlmEngines(_ConciergeFakeEngines):
-        def stream_llm(self, messages, cancel, max_tokens=180):
+        def stream_llm(self, messages, cancel, max_tokens=180, temperature=0.35):
             self.llm_calls.append(messages)
             for _ in range(20):
                 if cancel.is_set():

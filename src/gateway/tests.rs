@@ -27,6 +27,8 @@ struct Fake {
     /// The metadata names another resource, or another issuer.
     other_resource: bool,
     other_issuer: bool,
+    /// The MCP server has the alarm and timer tools instead.
+    clock: bool,
     rejected: usize,
     revoked: Vec<String>,
     /// The `initialize` requests the MCP server answered.
@@ -125,6 +127,32 @@ fn mcp_tools() -> Value {
     ])
 }
 
+/// The alarm and timer tools, as Alarm Sync's server names them.
+fn clock_tools() -> Value {
+    [
+        "status",
+        "ping",
+        "set_alarm",
+        "arm_alarm",
+        "disarm_alarm",
+        "delete_alarm",
+        "start_timer",
+        "pause_timer",
+        "resume_timer",
+        "cancel_timer",
+        "stop_ringing",
+    ]
+    .iter()
+    .map(|n| {
+        json!({
+            "name": n,
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": matches!(*n, "status" | "ping")},
+        })
+    })
+    .collect()
+}
+
 /// An MCP server; `/mcp` wants the current access token, `/open` none.
 async fn mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes, open: bool) -> Response {
     let base = f.lock().unwrap().base.clone();
@@ -146,7 +174,10 @@ async fn mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes, open: boo
             f.lock().unwrap().sessions += 1;
             json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake"}})
         }
-        "tools/list" => json!({"tools": mcp_tools()}),
+        "tools/list" => {
+            let clock = f.lock().unwrap().clock;
+            json!({"tools": if clock { clock_tools() } else { mcp_tools() }})
+        }
         "tools/call" => {
             f.lock().unwrap().calls.push(msg["params"].clone());
             json!({"content": [{"type": "text", "text": format!("did {}", msg["params"]["name"].as_str().unwrap())}]})
@@ -208,8 +239,7 @@ fn caller() -> Caller {
     Caller {
         agent: "agent-a".into(),
         session: Some("work".into()),
-        identity: None,
-        pane: None,
+        ..Caller::default()
     }
 }
 
@@ -2424,5 +2454,108 @@ async fn a_server_on_plain_http_is_taken_only_while_it_needs_no_sign_in() {
     assert_eq!(fake.lock().unwrap().calls.len(), 1);
     // The add's probe opened the one session, which listed the tools and took the call.
     assert_eq!(fake.lock().unwrap().sessions, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
+    let (fake, base) = start_fake(3600).await;
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    gw.add_remote("mail", "", &format!("{base}/open"), None, REDIRECT)
+        .await
+        .unwrap();
+    fake.lock().unwrap().clock = true;
+    gw.add_remote("alarms", "", &format!("{base}/open"), None, REDIRECT)
+        .await
+        .unwrap();
+    let none = BTreeMap::new();
+    let args = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+
+    // Offered to agents from the start, but not to Jarvis.
+    assert!(!gw.tools_for("agent-a").is_empty());
+    assert!(gw.tools_for(JARVIS).is_empty());
+    assert_eq!(gw.jarvis_connection(), None);
+    assert!(
+        gw.call_for_jarvis("status", &none, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Only a connection with the tools it knows can be turned on.
+    assert!(gw.set_offered("mail", JARVIS, Some(true)).is_err());
+    gw.set_offered("alarms", JARVIS, Some(true)).unwrap();
+    assert_eq!(gw.jarvis_connection().as_deref(), Some("alarms"));
+    let state = gw.state(None);
+    let shown = |name: &str| {
+        let all = state["connections"].as_array().unwrap();
+        all.iter().find(|c| c["name"] == name).unwrap()["jarvis"].clone()
+    };
+    assert_eq!(shown("mail"), json!({"fits": false, "on": false}));
+    assert_eq!(shown("alarms"), json!({"fits": true, "on": true}));
+
+    let r = gw
+        .call_for_jarvis("start_timer", &args("length", "10m"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r["content"][0]["text"], "did start_timer");
+    let sent = fake.lock().unwrap().calls.last().unwrap().clone();
+    assert_eq!(sent["arguments"], json!({"length": "10m"}));
+    assert_eq!(gw.log(1)["entries"][0]["agent"], JARVIS);
+
+    // Nothing reaches the server for other tools, other arguments or long ones.
+    let before = fake.lock().unwrap().calls.len();
+    for (tool, a) in [
+        ("delete_alarm", args("id", "a1b")),
+        ("arm_alarm", args("id", "a1b")),
+        ("start_timer", args("device", "Phone")),
+        (
+            "start_timer",
+            args("label", &"x".repeat(JARVIS_ARG_MAX + 1)),
+        ),
+    ] {
+        assert!(
+            gw.call_for_jarvis(tool, &a, None).await.is_err(),
+            "{tool} {a:?}"
+        );
+    }
+    // A voice in doubt asks first, once each time; an agent's own voice gate is not Jarvis's.
+    gw.arm_voice_gate(process_identity(77), "An agent's turn".into(), false);
+    let r = gw.call_for_jarvis("status", &none, None).await;
+    assert_eq!(r.unwrap().unwrap()["content"][0]["text"], "did status");
+    let call = {
+        let gw = gw.clone();
+        tokio::spawn(async move {
+            let doubt = Some("Voice too short".to_string());
+            gw.call_for_jarvis("status", &BTreeMap::new(), doubt).await
+        })
+    };
+    let pending = wait_for_pending(&gw).await;
+    assert_eq!(pending["agent"], JARVIS);
+    assert_eq!(pending["voice_gate_reason"], "Voice too short");
+    assert_eq!(pending["allow_always"], false);
+    gw.answer(pending["id"].as_str().unwrap(), Answer::Deny)
+        .unwrap();
+    assert_eq!(call.await.unwrap().unwrap().unwrap()["isError"], true);
+    let before = before + 1;
+    // The owner's grants hold for Jarvis as for any agent.
+    gw.set_grant("alarms", Class::Write, Grant::Denied).unwrap();
+    let r = gw
+        .call_for_jarvis("cancel_timer", &args("id", "a1b"), None)
+        .await;
+    assert_eq!(r.unwrap().unwrap()["isError"], true);
+    assert_eq!(fake.lock().unwrap().calls.len(), before);
+
+    // Off again, or a server whose tools changed, and Jarvis loses it.
+    fake.lock().unwrap().clock = false;
+    gw.reload_tools("alarms").await;
+    assert_eq!(gw.jarvis_connection(), None);
+    fake.lock().unwrap().clock = true;
+    gw.reload_tools("alarms").await;
+    assert!(gw.jarvis_connection().is_some());
+    gw.set_offered("alarms", JARVIS, None).unwrap();
+    assert_eq!(gw.jarvis_connection(), None);
     std::fs::remove_dir_all(&dir).unwrap();
 }

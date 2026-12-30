@@ -1963,6 +1963,8 @@ header .jarvis-hdr-btn.on {
 .jv-settings-form .check-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .jv-settings-form .check-row input[type="checkbox"] { width: 18px; height: 18px; flex: none; margin: 0; }
 .jv-settings-form .check-list { display: flex; flex-wrap: wrap; gap: 10px; }
+.jv-settings-form .check-list.jv-connections { flex-direction: column; flex-wrap: nowrap; gap: 2px; }
+.jv-connection-about { display: block; }
 .jv-settings-form .form-error { color: var(--bad); margin: 0; font-size: 0.875rem; }
 
 /* Speaker enrollment, verification clips, and connection gating. */

@@ -84,6 +84,24 @@ const OUTBOUND_VERBS: &[&str] = &[
     "send", "reply", "forward", "share", "post", "publish", "invite",
 ];
 
+/// Jarvis, as a caller of the gateway, as pages and the log name it. Unlike an agent it is offered nothing until the owner turns
+/// a connection on for it, and then only its alarm and timer tools.
+pub const JARVIS: &str = "Jarvis";
+/// The tools Jarvis can use, each with the arguments it may give. A connection fits Jarvis when it
+/// has them all (Alarm Sync's MCP server does).
+const JARVIS_TOOLS: &[(&str, &[&str])] = &[
+    ("status", &[]),
+    ("set_alarm", &["time", "days", "label"]),
+    ("disarm_alarm", &["id"]),
+    ("start_timer", &["length", "label"]),
+    ("pause_timer", &["id"]),
+    ("resume_timer", &["id"]),
+    ("cancel_timer", &["id"]),
+    ("stop_ringing", &[]),
+];
+/// The longest argument Jarvis may give a tool, in bytes.
+const JARVIS_ARG_MAX: usize = 100;
+
 /// A class of tools, granted as one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -219,6 +237,14 @@ impl Connection {
             Upstream::Remote { .. } => &self.tools,
             Upstream::GoogleDrive => drive::tools(),
         }
+    }
+
+    fn fits_jarvis(&self) -> bool {
+        JARVIS_TOOLS.iter().all(|(name, _)| {
+            self.tools()
+                .iter()
+                .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
+        })
     }
 
     /// A tool's class: the owner's, else from what mobimux knows of the upstream, else from the
@@ -400,6 +426,8 @@ pub struct Caller {
     pub session: Option<String>,
     pub identity: Option<crate::connector::AgentIdentity>,
     pub(crate) pane: Option<String>,
+    /// Jarvis only: why the voice that asked for this call must be confirmed on screen.
+    pub(crate) voice_doubt: Option<String>,
 }
 
 /// A call waiting for the owner's answer.
@@ -1460,6 +1488,7 @@ impl Gateway {
                     "tools_error": c.tools_error,
                     "grants": c.grants,
                     "agents": offered,
+                    "jarvis": {"fits": c.fits_jarvis(), "on": c.offered.get(JARVIS) == Some(&true)},
                 })
             })
             .collect();
@@ -2242,6 +2271,9 @@ impl Gateway {
 
     pub fn set_offered(&self, name: &str, agent: &str, on: Option<bool>) -> Result<()> {
         self.edit(name, true, |c| {
+            if agent == JARVIS && on == Some(true) && !c.fits_jarvis() {
+                bail!("Jarvis can only use alarms and timers.");
+            }
             match on {
                 Some(on) => c.offered.insert(agent.to_string(), on),
                 None => c.offered.remove(agent),
@@ -2519,6 +2551,47 @@ impl Gateway {
         )
     }
 
+    /// The connection Jarvis uses for alarms and timers: the first the owner turned on for it.
+    pub fn jarvis_connection(&self) -> Option<String> {
+        let inner = self.lock();
+        let found = inner
+            .data
+            .connections
+            .iter()
+            .find(|c| offered(&inner.data, c, JARVIS).0)?;
+        Some(found.name.clone())
+    }
+
+    /// Runs one alarm or timer tool for Jarvis, within the owner's grants; None when no connection
+    /// is on for it. With `voice_doubt`, a call the grants allow asks the owner first. Fails on a tool or an argument that is none of [`JARVIS_TOOLS`].
+    pub async fn call_for_jarvis(
+        &self,
+        tool: &str,
+        args: &BTreeMap<String, String>,
+        voice_doubt: Option<String>,
+    ) -> Result<Option<Value>> {
+        let (tool, takes) = JARVIS_TOOLS
+            .iter()
+            .find(|(name, _)| *name == tool)
+            .context("Jarvis has no such tool.")?;
+        if args
+            .iter()
+            .any(|(k, v)| !takes.contains(&k.as_str()) || v.len() > JARVIS_ARG_MAX)
+        {
+            bail!("Jarvis cannot give {tool} those arguments.");
+        }
+        let Some(connection) = self.jarvis_connection() else {
+            return Ok(None);
+        };
+        let caller = Caller {
+            agent: JARVIS.into(),
+            voice_doubt,
+            ..Caller::default()
+        };
+        let name = format!("{connection}_{tool}");
+        Ok(Some(self.call(&caller, &name, json!(args), &|_| {}).await))
+    }
+
     /// Runs one tool call for `caller`; its result as MCP's `tools/call` gives it.
     pub async fn call(
         &self,
@@ -2749,6 +2822,10 @@ impl Gateway {
     }
 
     pub(crate) fn voice_gate_reason(&self, caller: &Caller) -> Option<String> {
+        // Jarvis's own calls answer for the voice that asked, not for an agent's turn.
+        if caller.agent == JARVIS {
+            return caller.voice_doubt.clone();
+        }
         let inner = self.lock();
         if let Some(reason) = caller.identity.as_ref().and_then(|identity| {
             inner
@@ -2846,7 +2923,11 @@ impl Gateway {
         let _guard = PendingGuard { gw: self, id };
         self.bump();
         if push {
-            let who = req.caller.session.as_deref().unwrap_or("An agent");
+            let who = match req.caller.session.as_deref() {
+                Some(session) => session,
+                None if req.caller.agent == JARVIS => JARVIS,
+                None => "An agent",
+            };
             self.notify(
                 &req.caller.agent,
                 &format!(
@@ -3393,6 +3474,12 @@ struct Refusal {
 /// Whether `agent` sees connection `c`, and the agent's own server for the same upstream, when it
 /// has one (which hides the connection unless the owner chose otherwise).
 fn offered(data: &Data, c: &Connection, agent: &str) -> (bool, Option<String>) {
+    if agent == JARVIS {
+        return (
+            c.offered.get(JARVIS) == Some(&true) && c.fits_jarvis(),
+            None,
+        );
+    }
     let own = match &c.upstream {
         Upstream::Remote { url } => data.routes.get(agent).and_then(|r| {
             r.servers

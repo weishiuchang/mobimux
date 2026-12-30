@@ -673,9 +673,7 @@ class CudaVoiceEngines:
                 import sherpa_onnx
 
                 config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                    model=sherpa_onnx.SpeakerEmbeddingModelConfig(
-                        model=str(self._speaker_path), num_threads=2, provider="cpu"
-                    )
+                    model=str(self._speaker_path), num_threads=2, provider="cpu"
                 )
                 speaker = sherpa_onnx.SpeakerEmbeddingExtractor(config)
                 if not speaker:
@@ -716,6 +714,7 @@ class CudaVoiceEngines:
         messages: list[dict[str, str]],
         cancel: threading.Event,
         max_tokens: int = 180,
+        temperature: float = 0.35,
     ) -> Iterator[str]:
         """Streams the concierge's reply from llama.cpp, without any thinking, and hangs up as
         soon as `cancel` is set.
@@ -731,7 +730,7 @@ class CudaVoiceEngines:
         payload = {
             "messages": fitted,
             "max_tokens": reply_limit,
-            "temperature": 0.35,
+            "temperature": temperature,
             "top_p": 0.9,
             "repeat_penalty": 1.05,
             "chat_template_kwargs": {"enable_thinking": False},

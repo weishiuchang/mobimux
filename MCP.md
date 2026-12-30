@@ -261,6 +261,22 @@ it runs the agent's own command:
 - The command carries the plugin's id, so the gateway knows which agent each `mobimux mcp`
   serves.
 
+### Jarvis
+
+The voice assistant is a caller too, but the reverse of an agent: nothing is offered to it until the
+owner turns a connection on for it in Settings, Jarvis.
+
+- It hears a whole room and its model is small, so it takes only connections whose tools mobimux
+  knows how to drive safely: alarms and timers. Mail, files and calendars stay with the agents.
+- It runs a fixed list of tools with a fixed list of arguments, checked in the gateway rather than
+  left to the voice service. Deleting an alarm is not among them.
+- No program can call under its name: the socket the agents use refuses it.
+- Behind enrolled speaker verification, a call asked for by a voice below the threshold waits for the
+  owner even where the grant is Allowed. The check is made on each call, from that utterance's own
+  score; an agent's voice gate does not touch Jarvis, nor Jarvis's an agent.
+- Its calls pass the same grants, approvals and log as any agent's. The voice service never holds
+  a sign-in or an address.
+
 ### The agents' own access comes first
 
 A connection is offered to an agent only where that agent has no route of its own to the same

@@ -555,6 +555,7 @@ the old one.
     handling, rate-limited `probe_fresh` on-demand `/health` probing, deterministic session matching,
     spoken name sanitization, locked-session mutation refusal, explicit start-profile requirement,
     duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit,
+    alarm and timer calls answered with their outcome and the local time,
     detached semaphore-bounded concierge action dispatch surviving session teardown while refusing
     locked execution,
     attaching a freshly spawned pane before `app.tree` scans its agent, speaker HTTP `/speaker_embed`
@@ -617,13 +618,21 @@ the old one.
     `SentenceBuffer` chunking, quiet-worker tool silence, proactive dialog narration, audio-worker
     failure reporting, Nemotron `list[str]` token accumulation, GPU-thread VAD materialization, TTS
     speech gain/soft-limiting against mocked engines, and `/health` readiness following the engines'.
+    `voice/tests/test_clock.py` covers Jarvis's alarms and timers: reading Alarm Sync's status,
+    lengths, times and days from spoken words, details taken from speech rather than the model,
+    targets that must fit the words, silencing versus switching off, labels kept inside their
+    prompt section, and over the WebSocket a timer set through a question and its answer, a failed
+    call never said to have worked, a slow one, one out of reach, a voice to be confirmed on
+    screen, an agent's reply held meanwhile, an interrupted request's outcome, questions that change
+    nothing whatever the model writes, and other words reaching the agent. After changing its prompt or the model, also try about 60 phrasings against the real
+    model (plan only, make no calls): none may plan a call the words did not ask for.
     `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
     `voice/tests/test_speaker.py` (embedding scoring, centroid+max-sample blending, VAD speech
     trimming and 8 s cap, short-clip/unavailable/mismatch verdicts, fast-path stop/sleep skipping
     speaker inference, and `/speaker_embed` + `/speaker_verify` HTTP endpoints), and
     `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior, speaker verification
-    (including `<speaker_verification>` concierge prompt injection, `user_text` tag neutralization,
-    and dialog gating in `test_concierge.py`), and config
+    (its config built with the real library, `<speaker_verification>` concierge prompt injection,
+    `user_text` tag neutralization, and dialog gating in `test_concierge.py`), and config
     validation. Run them on macOS with
     `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
     container, which runs this checkout's `voice/` as `/src`:
@@ -694,7 +703,9 @@ the old one.
       opt-in audio-release automation notification toggle (permission prompt + silent notification
       on explicit Mute/End, cleared after 2 s or immediately on Unmute, never fired on hide/lock
       or End while already muted/paused), Android audio route, and browser **Read aloud** Speed +
-      Test voice (still shown when `--voice-url` is omitted).
+      Test voice (still shown when `--voice-url` is omitted). Its **Connections** list every
+      connection, off at first; one without alarm and timer tools is greyed out with why; a switch
+      applies at once, survives **Cancel**, and is back in place on reopening.
     - Per-reply **Read aloud** local TTS streaming under strict CSP via `/voice-worklet.js`,
       interruption of active Jarvis speech, and immediate mic/wake-lock teardown on lock/hide/Mute.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the
@@ -1423,6 +1434,9 @@ second card; `/settings` is a panel and adds
   event edits/deletes, Docs person mentions/comments, and shared/unverified Google Docs as outbound
   while rejecting path-traversal IDs, propagating 401 for refresh, surfacing nested recipients
   first in `shown_args`, and issuing only one approval prompt when both Write and Outbound are Ask.
+  Jarvis is offered nothing until turned on, only a connection with all its tools can be, and no
+  other tool or argument of its reaches the server; the grants hold for it, a voice in doubt asks
+  for each call, and no program on the MCP socket passes for it.
   An agent's own server for the same upstream (any case, trailing slash) hides the connection
   (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its servers holds
   no key from their command lines or addresses. Drive: hidden files and folders and mobimux's

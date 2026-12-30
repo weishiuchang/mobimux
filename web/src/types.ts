@@ -967,6 +967,8 @@ export interface GatewayConnection {
   tools_error: string | null;
   grants: Record<ToolClass, Grant>;
   agents: GatewayOffer[];
+  /** Whether Jarvis knows how to use it, and whether the owner lets it. */
+  jarvis: { fits: boolean; on: boolean };
 }
 
 /** An agent that takes MCP servers, and whether mobimux's is among them. */

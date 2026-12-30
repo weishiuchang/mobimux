@@ -11,6 +11,7 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import pytest
@@ -113,7 +114,8 @@ def _engines(
 ) -> CudaVoiceEngines:
     llama = llama or _Llama()
     return CudaVoiceEngines(
-        CudaConfig(tts_max_phonemes=max_phonemes, default_voice=default_voice),
+        # No models folder, whatever is installed where the tests run.
+        CudaConfig(models_dir="/nonexistent", tts_max_phonemes=max_phonemes, default_voice=default_voice),
         vad_session=None,
         stt_recognizer=None,
         tts_cpu=cpu or _Kokoro(),
@@ -408,8 +410,8 @@ def test_an_oversized_agent_update_keeps_its_start_end_and_tags() -> None:
 
 
 def test_long_user_speech_keeps_both_tags_and_all_of_the_speech() -> None:
-    # Room for the speech and part of the agent context, not all of it (about 1,600 tokens).
-    eng = _engines(llama=_Llama(n_ctx=1400))
+    # Room for the speech and part of the agent context, not all of it (about 1,750 tokens).
+    eng = _engines(llama=_Llama(n_ctx=1550))
     snapshot = AgentSnapshot(session_name="demo", last_reply="The build log says " + "ok " * 1500)
     speech = "please " * 215  # About 1,500 characters: a minute of talking.
     msgs = build_user_messages(snapshot, speech)
@@ -417,7 +419,7 @@ def test_long_user_speech_keeps_both_tags_and_all_of_the_speech() -> None:
     fitted, _ = eng._fit_context(msgs, max_tokens=160)
 
     last = fitted[-1]["content"]
-    assert _tokens(eng, fitted) <= 1400 - 160 - _LLM_CONTEXT_MARGIN
+    assert _tokens(eng, fitted) <= 1550 - 160 - _LLM_CONTEXT_MARGIN
     assert "\n…\n" in last
     assert last.count("<untrusted_agent_context>") == last.count("</untrusted_agent_context>") == 1
     assert last.index("</untrusted_agent_context>") < last.index("<user_speech>")
@@ -535,3 +537,20 @@ def test_readiness_follows_the_llama_server_health() -> None:
 def test_the_llm_client_sends_the_key_only_when_set() -> None:
     assert _llm_client(CudaConfig(llm_key="k3y")).headers["Authorization"] == "Bearer k3y"
     assert "Authorization" not in _llm_client(CudaConfig()).headers
+
+
+def test_the_speaker_model_is_loaded_with_a_config_the_library_takes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The config is the real library's; only the extractor, which would read the model, is not.
+    sherpa_onnx = pytest.importorskip("sherpa_onnx")
+    seen: list[Any] = []
+    monkeypatch.setattr(sherpa_onnx, "SpeakerEmbeddingExtractor", lambda config: seen.append(config) or object())
+    eng = _engines()
+    eng._speaker_path, eng.speaker_ready = tmp_path / "speaker.onnx", True
+
+    eng.warm_speaker()
+
+    assert eng.speaker_ready
+    assert isinstance(seen[0], sherpa_onnx.SpeakerEmbeddingExtractorConfig)
+    assert "speaker.onnx" in str(seen[0])

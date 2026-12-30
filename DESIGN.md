@@ -1259,6 +1259,15 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   file is rewritten from memory once it holds 2000 lines), written after the lock is let go (lines
   queue in `log_out`; whoever writes takes them all, in order), and counts in
   `Gateway::changed`'s `calls`.
+- **Jarvis** calls the gateway in process, as the caller `Jarvis` (`JARVIS`):
+  `Gateway::call_for_jarvis` takes only the tools in `JARVIS_TOOLS`, each with only the arguments
+  listed there, and goes through `Gateway::call`, so grants, approvals and the log hold.
+  Its `Caller.voice_doubt`, from `voice_gate_reason` in `voice.rs`, turns Allowed into Ask for that
+  one call, in place of the per-agent voice gates. `mcp::session` drops the name `Jarvis` from any
+  program that gives it.
+  `offered` is the other way round for it: false unless the connection's `offered` holds
+  `Jarvis: true` and `fits_jarvis` finds every one of those tools. The page's `offer` op sets it,
+  and `state` gives each connection's `jarvis {fits, on}`.
 - **Agents' settings** (plugin methods): `mcp_add`/`mcp_remove` give the agent's own command line,
   `mcp_servers` lists its servers (Claude Code: `claude mcp list`; pi: its `mcp.json`). Lists are
   refreshed by `Gateway::refresh_routes`, in a task of its own (a page that goes leaves it to
@@ -1988,6 +1997,33 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   concierge action against the user's spoken words, narrates a finished reply from one copy of it
   (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
   polls write nothing to disk.
+- **Jarvis's alarms and timers** (`voice/mobimux_voice/clock.py`). A 4B model picks the right
+  operation but invents ids and results when it calls tools itself (measured: 0 of 15 requests that
+  needed an id looked up), and the tools' schemas alone take 1,340 of its 2,048 tokens. So the model
+  only writes command lines (`cancel_timer 3`) over a numbered list of what exists, and code does
+  the rest:
+  - `mentions_clock` (or `may_follow_up`, within 60 s of the last such exchange) picks the
+    utterances worth it; every other one costs nothing. The daemon then asks for `status`, reads
+    it (`parse_status`, Alarm Sync's text format), and runs the short prompt at temperature 0.
+    llama.cpp keeps both prompts cached, so going back and forth costs no re-read (about 0.25 s a
+    request on the GTX 1650).
+  - `plan_clock` takes lengths, times, days and labels from the user's words, checks that a target
+    fits them, and gives calls, a question, or "not about these", which hands the words on to the
+    ordinary concierge turn. `spoken_result` builds the reply from the tool's answer; nothing the
+    model writes is spoken. Labels are cut to letters, digits and spaces (with `'`, `&` and `-`)
+    as they are read. Each operation on an entry also needs its verb in the user's words
+    (`_ASKED_RE`), so a label that sways the model still changes nothing.
+  - Over the voice WebSocket: `clock {id, tool, args, speaker}` from the daemon, `speaker`
+    being the utterance's verdict when verification is on, answered by
+    `action_result {id, status: ok | error | timeout | unavailable, text, now}`, `now` being the
+    local time, since the daemon's container runs in UTC. `start` and `set_config` carry `clock`,
+    whether a connection is on for Jarvis, kept current from `Gateway::changed`. In Rust
+    (`run_clock_call`) a call takes at most 45 s and one of the session's four clock
+    permits, apart from the agents' actions, and a change outlives a stopped Jarvis; a `status` is
+    given up when a newer one is asked for. The daemon runs at most three at once.
+  - When `status` takes over 2.5 s, or the voice needs confirming, the prompt first runs without it,
+    so words about something else neither wait nor ask the owner. During a clock turn an agent's
+    reply or dialog is held (`_held_event`) and narrated after it.
 - **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
   `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
   `audiofocus.ts`, `voiceaudio.ts`,

@@ -23,6 +23,20 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 
+from .clock import (
+    ClockCall,
+    ClockMemory,
+    ClockPlan,
+    ClockState,
+    build_clock_messages,
+    complete_request,
+    may_follow_up,
+    mentions_clock,
+    parse_clock_commands,
+    parse_status,
+    plan_clock,
+    spoken_result,
+)
 from .concierge import (
     _DIALOG_CANCEL_WORD_RE,
     _NON_SENTENCE_DOT_RE,
@@ -95,6 +109,11 @@ MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway 
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
 CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
 ACTION_RESULT_TIMEOUT_SECS = 20.0
+CLOCK_RESULT_TIMEOUT_SECS = 50.0  # Past mobimux's own limit on a call, which can wait for an approval.
+CLOCK_SLOW_SECS = 2.5  # Phones can take ten seconds to confirm: say something meanwhile.
+CLOCK_CALLS_AT_ONCE = 3  # One fewer than mobimux runs, so a new request still gets its status.
+CLOCK_ANSWER_SECS = 20.0  # How long the next words can answer "For how long?".
+CLOCK_MEMORY_SECS = 60.0  # How long the next words can mean the timer just spoken about.
 _SENTENCE_END_RE = re.compile(r"([.!?…]+)\s+")
 _HAS_LETTER_RE = re.compile(r"[A-Za-z]")
 
@@ -395,6 +414,7 @@ class _SessionRuntime:
         speaker_profile: dict[str, Any] | None = None,
         speaker_required: bool | None = None,
         speaker_gate_threshold: int = 70,
+        clock: bool = False,
     ) -> None:
         self.ws = ws
         self.engines = engines
@@ -451,6 +471,9 @@ class _SessionRuntime:
         self._pending_offer: tuple[str, str] | None = None
         self._pending_disambiguation: list[str] = []
         self._pending_disambiguation_prompt = ""
+        # Whether mobimux offers Jarvis a connection with the owner's alarms and timers.
+        self._clock = clock
+        self._clock_memory = ClockMemory()
         self._next_action_id = 0
         self._attach_epoch = 0
         self._action_waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -458,6 +481,10 @@ class _SessionRuntime:
         self._gen_seq = 0
         self._cancel_gen = threading.Event()
         self._gen_task: asyncio.Task[None] | None = None
+        # Alarm and timer calls that outlive an interrupted turn, and what the agent said during one.
+        self._clock_tasks: set[asyncio.Task[Any]] = set()
+        self._clock_turn = False
+        self._held_event: tuple[str, bool] | None = None
         self._send_lock = asyncio.Lock()
         self._audio_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=AUDIO_QUEUE_MAX)
         self._audio_task = asyncio.create_task(self._audio_worker())
@@ -538,6 +565,7 @@ class _SessionRuntime:
         self._pending_offer = None
         self._pending_disambiguation = []
         self._pending_disambiguation_prompt = ""
+        self._clock_memory = ClockMemory()
         self._wake_triggered_in_utterance = False
         if was_engaged:
             await self.send({"t": "sleep"})
@@ -565,6 +593,8 @@ class _SessionRuntime:
         self._action_waiters.clear()
         if self._gen_task and not self._gen_task.done():
             self._gen_task.cancel()
+        for task in self._clock_tasks:
+            task.cancel()
         if not self._watchdog_task.done():
             self._watchdog_task.cancel()
         self._audio_task.cancel()
@@ -651,13 +681,15 @@ class _SessionRuntime:
             wire["speaker"] = speaker.to_wire()
         return wire
 
-    def _speaker_blocks_dialog(self, speaker: SpeakerVerdict | None, op: str) -> bool:
+    def _speaker_below_gate(self, speaker: SpeakerVerdict | None) -> bool:
         return (
-            op in ("answer_dialog", "dialog_next", "dialog_back")
-            and speaker is not None
+            speaker is not None
             and self._speaker_gate_threshold > 0
             and (speaker.confidence is None or speaker.confidence < self._speaker_gate_threshold)
         )
+
+    def _speaker_blocks_dialog(self, speaker: SpeakerVerdict | None, op: str) -> bool:
+        return op in ("answer_dialog", "dialog_next", "dialog_back") and self._speaker_below_gate(speaker)
 
     async def _maybe_drain_sleep(self) -> bool:
         """Enters Standby once a deferred sleep phrase has no remaining dialog, turn, or speech."""
@@ -712,6 +744,8 @@ class _SessionRuntime:
             clean_voice = voice.strip().lower()
             if clean_voice and clean_voice in self.engines.voices:
                 self.voice = clean_voice
+        if "clock" in msg:
+            self._clock = msg["clock"] is True
         wp = msg.get("wake_phrases")
         if isinstance(wp, list):
             clean = [str(p).strip() for p in wp if str(p).strip()]
@@ -821,6 +855,9 @@ class _SessionRuntime:
                 return
             self._touch_activity()
             desc = format_dialog_event(self.snapshot.dialog)
+            if self._clock_turn:
+                self._held_event = (desc, False)
+                return
             await self.cancel_speech(notify_client=True)
             self._start_generation(self._narrate_event(desc))
             return
@@ -839,8 +876,12 @@ class _SessionRuntime:
                 return
             if self._in_speech:
                 return
+            desc = f"Agent finished replying:\n{text}"
+            if self._clock_turn:
+                self._held_event = (desc, True)
+                return
             await self.cancel_speech(notify_client=True)
-            self._start_generation(self._narrate_event(f"Agent finished replying:\n{text}", is_reply=True))
+            self._start_generation(self._narrate_event(desc, is_reply=True))
 
     async def _watchdog(self) -> None:
         """Monitors Engaged quiet check-in, 12 s check-in response window, and hard chatter cap.
@@ -1422,7 +1463,8 @@ class _SessionRuntime:
             )
             return
 
-        # 8. Concierge LLM turn (room-chatter filtering + local Q&A + agent routing).
+        # 8. Alarms and timers, when the owner lets Jarvis use them; else a concierge LLM turn
+        # (room-chatter filtering + local Q&A + agent routing).
         # Protect an in-flight `thinking` LLM call from being cancelled by a single-word noise or
         # breath artifact before it emits its ACTION header (Stop/Sleep/Dialog fast-paths above
         # still run immediately, and multi-word follow-ups still override).
@@ -1431,18 +1473,20 @@ class _SessionRuntime:
             return
         await self._emit_state("thinking", heard=user_text)
         self._thinking_active = True
-        self._start_generation(
-            self._handle_user_turn(
-                user_text,
-                rms_db=rms_db,
-                peak_vad=peak_vad,
-                from_trailing_sleep=(sleep_hit is not None),
-                was_check_in=was_check_in,
-                prev_checkin_deadline=prev_checkin_deadline,
-                addressed_directly=addressed_directly,
-                speaker=speaker,
-            )
-        )
+        turn: dict[str, Any] = {
+            "rms_db": rms_db,
+            "peak_vad": peak_vad,
+            "from_trailing_sleep": sleep_hit is not None,
+            "was_check_in": was_check_in,
+            "prev_checkin_deadline": prev_checkin_deadline,
+            "addressed_directly": addressed_directly,
+            "speaker": speaker,
+        }
+        request = self._clock_request(user_text)
+        if request is not None:
+            self._start_generation(self._run_clock_turn(user_text, *request, turn))
+        else:
+            self._start_generation(self._handle_user_turn(user_text, **turn))
 
     def _start_generation(self, coro) -> None:
         # Cancel any prior in-flight generation so an overlapping turn can never escape Stop.
@@ -1611,6 +1655,212 @@ class _SessionRuntime:
 
         detail = str(res.get("detail") or "Could not complete that session action.").strip()
         await self._speak_plain_text(detail)
+
+    def _clock_request(self, user_text: str) -> tuple[str, ClockMemory | None] | None:
+        """Gets the words to read as a request about alarms or timers, and the exchange they may
+        refer to; None when they are for the concierge."""
+        if not self._clock:
+            return None
+        named = mentions_clock(user_text)
+        memory = self._clock_memory if self._clock_memory.live(time.monotonic()) else None
+        if memory is None:
+            return (user_text, None) if named else None
+        if memory.asks and (completed := complete_request(memory, user_text)) is not None:
+            return completed, memory
+        return (user_text, memory) if named or may_follow_up(user_text, memory) else None
+
+    async def _clock_call(
+        self, tool: str, args: dict[str, str], speaker: SpeakerVerdict | None
+    ) -> dict[str, Any]:
+        """Has mobimux run one alarm or timer tool, and returns its answer."""
+        self._next_action_id += 1
+        aid = self._next_action_id
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._action_waiters[aid] = fut
+        frame: dict[str, Any] = {"t": "clock", "id": aid, "tool": tool, "args": args}
+        if speaker is not None:
+            frame["speaker"] = speaker.to_wire()
+        try:
+            await self.send(frame)
+            return await asyncio.wait_for(fut, timeout=CLOCK_RESULT_TIMEOUT_SECS)
+        except TimeoutError:
+            return {"status": "timeout"}
+        finally:
+            self._action_waiters.pop(aid, None)
+
+    async def _run_clock_calls(
+        self,
+        calls: tuple[ClockCall, ...],
+        speaker: SpeakerVerdict | None,
+        cancel: threading.Event,
+        *,
+        noticed: bool,
+        request: str,
+        user_text: str,
+    ) -> str:
+        """Runs the calls, a few at once, and returns what to say about how each went. A slow one
+        is announced, unless the user has been told to wait already (`noticed`)."""
+        gate = asyncio.Semaphore(CLOCK_CALLS_AT_ONCE)
+
+        async def _one_call(call: ClockCall) -> str:
+            async with gate:
+                return spoken_result(call, await self._clock_call(call.tool, call.args, speaker))
+
+        async def _all_calls() -> str:
+            return " ".join(dict.fromkeys(await asyncio.gather(*(_one_call(c) for c in calls))))
+
+        running = asyncio.create_task(_all_calls())
+        self._clock_tasks.add(running)
+        running.add_done_callback(self._clock_tasks.discard)
+        try:
+            done, _ = await asyncio.wait({running}, timeout=CLOCK_SLOW_SECS)
+            if not done and not noticed and not cancel.is_set():
+                await self._speak_sentences(self._one_sentence("One moment."), cancel, end_phase="thinking")
+            return await asyncio.shield(running)
+        except asyncio.CancelledError:
+            # Interrupted, but asked for: the calls go on, and their outcome is shown, not spoken.
+            late = asyncio.create_task(self._show_clock_outcome(running, request, user_text))
+            self._clock_tasks.add(late)
+            late.add_done_callback(self._clock_tasks.discard)
+            raise
+
+    async def _show_clock_outcome(self, running: asyncio.Task[str], request: str, user_text: str) -> None:
+        say = await running
+        if not self._clock_memory.live(time.monotonic()):
+            self._clock_memory = ClockMemory(request, say, False, time.monotonic() + CLOCK_MEMORY_SECS)
+        self.snapshot.append_turn(user_text, "none", say)
+        await self.send({"t": "local_reply", "text": say})
+
+    async def _plan_clock_request(
+        self, state: ClockState, request: str, memory: ClockMemory | None, cancel: threading.Event
+    ) -> ClockPlan:
+        """Has the model name what was asked, and plans it."""
+        messages = build_clock_messages(state, request, memory)
+        reply = ""
+        async for tok in _iter_thread_gen(
+            lambda: self.engines.stream_llm(messages, cancel, max_tokens=60, temperature=0.0), cancel
+        ):
+            reply += tok
+        return plan_clock(parse_clock_commands(reply), request, state, memory)
+
+    async def _clock_status(
+        self,
+        request: str,
+        memory: ClockMemory | None,
+        speaker: SpeakerVerdict | None,
+        cancel: threading.Event,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Gets the alarms and timers there are, and whether the user was told to wait.
+
+        None instead when the words turn out to be about something else while the answer is slow
+        or needs the owner's confirmation: those neither wait for it nor ask for one.
+        """
+
+        async def _told_to_wait(notice: str) -> bool:
+            plan = await self._plan_clock_request(ClockState(), request, memory, cancel)
+            if plan.other or cancel.is_set():
+                return False
+            await self._speak_sentences(self._one_sentence(notice), cancel, end_phase="thinking")
+            return True
+
+        doubted = self._speaker_below_gate(speaker)
+        if doubted and not await _told_to_wait(SPEAKER_GATE_REPLY):
+            return None, False
+        asked = asyncio.ensure_future(self._clock_call("status", {}, speaker))
+        try:
+            done, _ = await asyncio.wait({asked}, timeout=CLOCK_SLOW_SECS)
+            slow = not done and not doubted
+            if slow and not await _told_to_wait("One moment."):
+                return None, False
+            return await asked, doubted or slow
+        finally:
+            asked.cancel()
+
+    async def _playback_over(self, cancel: threading.Event) -> None:
+        """Waits until what was said has been heard, so the next words do not cut it off."""
+        while not cancel.is_set() and (left := self._playback_until - time.monotonic()) > 0:
+            await asyncio.sleep(min(left, 0.1))
+
+    async def _run_clock_turn(
+        self, user_text: str, request: str, memory: ClockMemory | None, turn: dict[str, Any]
+    ) -> None:
+        """Runs a turn about alarms or timers, then tells what the agent said meanwhile."""
+        self._clock_turn, self._held_event = True, None
+        try:
+            await self._handle_clock_turn(user_text, request, memory, turn)
+        finally:
+            self._clock_turn = False
+            held, self._held_event = self._held_event, None
+        cancel = self._cancel_gen
+        await self._playback_over(cancel)
+        if held is None or cancel.is_set() or self._jarvis_mode == "standby":
+            return
+        desc, is_reply = held
+        if is_reply or self.snapshot.dialog is not None:
+            await self._narrate_event(desc, is_reply=is_reply)
+
+    async def _handle_clock_turn(
+        self, user_text: str, request: str, memory: ClockMemory | None, turn: dict[str, Any]
+    ) -> None:
+        """Answers a request about alarms or timers from what their connection says, or hands the
+        words to the concierge when they were about something else."""
+        cancel = self._cancel_gen
+        t0 = time.monotonic()
+        speaker: SpeakerVerdict | None = turn["speaker"]
+        status, noticed = await self._clock_status(request, memory, speaker, cancel)
+        if cancel.is_set():
+            return
+        plan = ClockPlan(other=True)
+        reached = False
+        if status is not None:
+            reached = status.get("status") == "ok"
+            state = ClockState()
+            if reached:
+                try:
+                    state = parse_status(str(status.get("text") or ""), str(status.get("now") or ""))
+                except ValueError:
+                    reached = False
+            plan = await self._plan_clock_request(state, request, memory, cancel)
+            if cancel.is_set():
+                return
+        log.info(
+            "Jarvis clock turn: reached=%s other=%s asks=%s calls=%d plan_ms=%d",
+            reached,
+            plan.other,
+            plan.asks,
+            len(plan.calls),
+            int((time.monotonic() - t0) * 1000),
+        )
+        if plan.other or status is None:
+            self._clock_memory = ClockMemory()
+            self._clock_turn = False
+            await self._handle_user_turn(user_text, **turn)
+            return
+        self._touch_activity()
+        if plan.asks or not turn["from_trailing_sleep"]:
+            self._sleep_after_reply = False
+        asks = reached and plan.asks
+        if not reached:
+            say = spoken_result(ClockCall("status", {}, ""), status)
+        elif plan.calls:
+            say = await self._run_clock_calls(plan.calls, speaker, cancel, noticed=noticed, request=request, user_text=user_text)
+        else:
+            say = plan.say
+        await self._playback_over(cancel)
+        if cancel.is_set():
+            return
+        self._thinking_active = False
+        self._clock_memory = ClockMemory(
+            request, say, asks, time.monotonic() + (CLOCK_ANSWER_SECS if asks else CLOCK_MEMORY_SECS)
+        )
+        await self._speak_sentences(self._one_sentence(say), cancel)
+        if cancel.is_set():
+            return
+        self._touch_activity()
+        self.snapshot.append_turn(user_text, "none", say)
+        await self.send({"t": "local_reply", "text": say})
+        if self._sleep_after_reply:
+            await self._maybe_drain_sleep()
 
     async def _handle_user_turn(
         self,
@@ -2163,6 +2413,7 @@ def create_app(
                 ),
                 speaker_required=start.get("speaker_required"),
                 speaker_gate_threshold=start.get("speaker_gate_threshold", 70),
+                clock=start.get("clock") is True,
             )
             log.info(
                 "Jarvis session started: mode=%s attached=%s can_prompt=%s checkin_secs=%.0f chatter_cap_secs=%.0f",

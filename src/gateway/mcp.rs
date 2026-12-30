@@ -175,6 +175,16 @@ fn session_of(
     })
 }
 
+/// The agent a program's first line names, or none. Jarvis calls in process, held to its own
+/// tools, so no program may use its name.
+fn agent_named(hello: &str) -> String {
+    serde_json::from_str::<Value>(hello)
+        .ok()
+        .and_then(|v| v.get("agent").and_then(|a| a.as_str()).map(str::to_string))
+        .filter(|agent| !agent.eq_ignore_ascii_case(super::JARVIS))
+        .unwrap_or_default()
+}
+
 async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
     let (read, mut write) = stream.into_split();
     let mut lines = Lines::new(BufReader::new(read));
@@ -182,10 +192,7 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
     let Ok(Some(hello)) = lines.next().await else {
         return;
     };
-    let agent = serde_json::from_str::<Value>(&hello)
-        .ok()
-        .and_then(|v| v.get("agent").and_then(|a| a.as_str()).map(str::to_string))
-        .unwrap_or_default();
+    let agent = agent_named(&hello);
     let (session, identity, pane) = match pid {
         Some(pid) => {
             let app = app.clone();
@@ -204,6 +211,7 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
         session,
         identity,
         pane,
+        voice_doubt: None,
     };
     let (out, mut rx) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
@@ -555,6 +563,14 @@ mod tests {
         assert_eq!(l.next().await.unwrap().as_deref(), Some("{\"a\":1}"));
         assert_eq!(l.next().await.unwrap().as_deref(), Some("partial"));
         assert_eq!(l.next().await.unwrap(), None);
+    }
+
+    #[test]
+    fn no_program_passes_for_jarvis() {
+        assert_eq!(agent_named(r#"{"mobimux":1,"agent":"agent-a"}"#), "agent-a");
+        for hello in [r#"{"agent":"Jarvis"}"#, r#"{"agent":"jarvis"}"#, "{}", "x"] {
+            assert_eq!(agent_named(hello), "", "{hello}");
+        }
     }
 
     #[test]

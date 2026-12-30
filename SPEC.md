@@ -1453,6 +1453,30 @@ An aside asks about one reply without steering the main conversation.
       detail in chat while Jarvis summarizes answers concisely for your ears). When Jarvis sends a
       prompt to the session whose chat you are currently viewing, that chat scrolls straight to the
       latest messages so the new prompt and reply follow into view automatically.
+    - **Alarms and timers**: once the owner lets Jarvis use a connection that has them (**Settings →
+      Jarvis**, Connections; off until then), Jarvis handles them itself, with or without an agent
+      session attached: starting timers, setting one-off or repeating alarms, pausing, resuming and
+      cancelling timers, turning alarms off, silencing what rings, and saying what is set or how
+      long is left. Several can go in one sentence (**pause the bread and carry on with the
+      eggs**), and the next words can refer to the last answer (**cancel that one**).
+      - Times, lengths, days and labels are the ones the user said, never guessed. A time said
+        without morning or evening is the next one to come (for waking up, the morning's); the
+        reply always says which. When something is missing or unclear, Jarvis asks (**For how
+        long?**, **Which one?**) and the next words answer it.
+      - It acts only on alarms and timers that exist and that the words fit, asking otherwise. It
+        says something is done only once the connection has answered so, says when no phone has
+        confirmed it yet, and says **One moment.** when the answer takes a few seconds.
+      - A question never changes anything, and nothing is paused, cancelled or turned off unless the
+        user said to. **All of them except…** is asked about rather than guessed.
+      - It cannot delete an alarm (asked to, it turns it off), change or snooze one already set, or
+        set a one-off alarm more than a day ahead, and says so. It also says when an alarm turned
+        off is still set in the Clock app on a phone that has not caught up.
+      - What the agent says meanwhile is spoken afterwards. Interrupted once it has begun, a request
+        is still carried out, and its outcome shown rather than spoken.
+      - Calls follow the connection's grants and appear in **Recent calls** as **Jarvis**; one set
+        to **Ask me** waits up to 45 seconds for the approval.
+      - Words that only mention a timer or alarm (**fix the timer component**) go to the attached
+        agent as usual. So do all such requests while no connection is on for Jarvis.
     - The concierge follows quiet-worker etiquette: it briefly confirms prompts, stays silent while
       the agent runs tools, speaks proactively while **Engaged** when the agent asks a question or
       finishes a reply (staying silent in **Standby**), and keeps the microphone open so you can
@@ -1508,6 +1532,9 @@ An aside asks about one reply without steering the main conversation.
       failing closed on unattributed calls while a gated voice turn is active). The temporary gate
       clears once the turn finishes or the owner sends a typed, queued, or above-threshold voice
       prompt.
+    - **Alarms and timers**: below the threshold, Jarvis says it could not verify the voice, and
+      each look or change waits for the owner's approval on the phone, whatever the connection's
+      grants allow; a **Denied** class stays denied. Other words ask for nothing.
   - **Chimes, feedback, and audio route**: each device keeps its own wake chime (**Star Trek
     chirp**, **Soft bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored
     on-device, or **Off**) and a subtle tones toggle covering both the descending standby tone and
@@ -1711,7 +1738,10 @@ has a current one-line summary and **›**.
   Connections and permission prompts, and setting the 30–95% confidence threshold, default 70%),
   as well as this device's wake chime
   (with **Test chime** and custom clip upload), subtle heard/standby tones toggle, Android audio
-  route, and browser **Read aloud** fallback speed.
+  route, and browser **Read aloud** fallback speed. Under **Connections**, each of the owner's
+  connections has a switch, off at first, that lets Jarvis use it, applied at once. Only one with
+  alarm and timer tools can be turned on; the others say to ask the agent instead. With several
+  on, Jarvis uses the first.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,
@@ -1919,6 +1949,8 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   `pi mcp add mobimux -- <mobimux> mcp --agent pi`; with `--state <folder>` added when mobimux
   keeps its state elsewhere than `~/.local/state/mobimux`), for every folder; **Remove mobimux**
   undoes it. Nothing is added unasked. Its sessions started afterwards see the connections.
+- **Jarvis** is offered no connection until the owner turns one on for it in **Settings →
+  Jarvis** (see Jarvis mode), and then uses only its alarm and timer tools.
 - **An agent's own access comes first.** A connection is not offered to an agent that already
   reaches the same server its own way (Claude Code's claude.ai Gmail connector, for example), so
   the two never mix. Each connection has, per agent, **Automatic** (saying why it is off), **On**
