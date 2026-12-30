@@ -56,6 +56,9 @@ relay's name), so a passkey belongs to the name the page was opened at, which mu
 
 - **Set up**: always with a setup code, whether the page is in or not. webauthn-rs's
   `start_passkey_registration` asks for user verification and excludes passkeys already set up. The
+  page changes its `residentKey` from `discouraged` to `required`: only then does Android keep the
+  passkey in its password manager (synced, with PRF) instead of making a key tied to the device,
+  which has no PRF. A device's old passkey must be removed before it can make another. The
   code is checked at the start and used up at the finish. The passkey is stored with a name the page
   guesses from the device ("Android phone", "Mac").
 - **Unlock**: `start_passkey_authentication` with every passkey set up, user verification required.
@@ -168,8 +171,8 @@ Not covered:
 
 - **Fingerprint for every action**: too much friction for a tool used many times an hour.
 - **Android's biometric API**: only native apps can use it; a web page cannot.
-- **Discoverable-credential login** (no list of passkeys sent): needs the phone to have stored the
-  passkey as discoverable; with one owner, listing their own passkeys works with any authenticator.
+- **Discoverable-credential login** (no list of passkeys sent): passkeys are made discoverable (see
+  Set up), but with one owner, listing their own lets the browser offer only those that still work.
 - **Tailscale identity headers alone** (`Tailscale-User-Login`): stops other people on a shared
   tailnet but not someone holding an unlocked phone, and the owner's tailnet has only their devices.
 - **Hand-written WebAuthn verification**: attestation, counters and CBOR are easy to get subtly

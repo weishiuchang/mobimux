@@ -322,6 +322,10 @@ upstream. Duplicate tools would cost context and leave the model to guess which 
 - **A passkey without PRF** can still unlock mobimux but not the vault, and the page says so.
   - Platform passkeys (Google Password Manager, iCloud Keychain) are expected to give PRF for any
     passkey, including older ones (to check: item 3 below).
+  - On Android, a passkey not made as discoverable is tied to the device instead, outside Google
+    Password Manager, and gives no PRF. The page requires a discoverable one (see
+    [AUTH.md](AUTH.md)'s Set up); a passkey without PRF is replaced by removing it from another
+    device and setting the device up again.
   - A security key gives it only for a passkey made with the extension, so new passkeys are made
     with it.
 

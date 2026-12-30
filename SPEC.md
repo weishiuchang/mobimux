@@ -1899,7 +1899,8 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   mobimux with a passkey also opens the lock, and a passkey used while it is open can open it from
   then on. It locks again whenever mobimux restarts; the page's **Unlock** (or submitting an add or
   sign-in action) opens it without locking mobimux. A passkey that gives no such secret unlocks
-  mobimux but not its connections, and the page says what to do. The only passkey that opens the
+  mobimux but not its connections, and the page says how to replace it: from another device, remove
+  it and add this device again. The only passkey that opens the
   lock cannot be removed while a connection needs it: removing it says to unlock once on another
   device first.
 - **Adding** (automatically turns on or unlocks the passkey's lock if needed):

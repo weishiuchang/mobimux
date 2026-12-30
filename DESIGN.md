@@ -1310,8 +1310,9 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   the approval sheet, one at a time, and the bar on every page; it takes
   `/oauth/callback?code&state` from the address before routing (replacing it with
   `/#/connections`) and hands it over once the page is in. The service worker leaves
-  `/oauth/callback` to the network, so the code is never cached. Passkey prompts ask for `prf` at
-  creation (a security key gives PRF output only for a passkey made with it) and evaluate it on
+  `/oauth/callback` to the network, so the code is never cached. A new passkey must be
+  discoverable (`residentKey: required`; Android otherwise makes one without PRF). Passkey prompts
+  ask for `prf` at creation (a security key gives PRF output only for a passkey made with it) and evaluate it on
   every unlock; the output goes beside the credential, never in it.
 
 ### Server and protocol

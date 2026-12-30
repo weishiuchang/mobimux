@@ -142,7 +142,11 @@ async function createPasskey(name: string, code: string): Promise<void> {
   if (why) throw new Error(why);
   const start = optionsOf(await step({ t: "auth_register_start", code }));
   const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(start.options.publicKey as PublicKeyCredentialCreationOptionsJSON);
-  // A security key gives the PRF secret that locks connections only for a passkey made with it.
+  // Android keeps a passkey in its password manager, which gives the PRF secret that locks
+  // connections, only when a discoverable one is required; otherwise it makes a key tied to the
+  // device, without PRF. The server's library asks for the latter.
+  publicKey.authenticatorSelection = { ...publicKey.authenticatorSelection, residentKey: "required", requireResidentKey: true };
+  // A security key gives that secret only for a passkey made with the extension.
   publicKey.extensions = { ...publicKey.extensions, prf: {} };
   let cred: Credential | null;
   try {

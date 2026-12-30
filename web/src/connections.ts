@@ -57,7 +57,7 @@ export async function unlockConnections(): Promise<GatewayState> {
   const r = await ask({ op: "vault_start" });
   if (r.t !== "gateway_vault_options") throw new Error("mobimux answered out of turn.");
   const { credential, prf } = await getPasskey(r.options, r.prf);
-  if (!prf) throw new Error("This passkey cannot lock connections: it gives no WebAuthn PRF secret. Use a device whose passkey can, or set this device up again for a new passkey.");
+  if (!prf) throw new Error("This passkey cannot lock connections: it gives no WebAuthn PRF secret. Use a device whose passkey can, or replace this one: on another device, open Settings, Passkey lock, remove this device's passkey and choose Add another device, then set this device up with the code.");
   const next = await askState({ op: "vault_finish", step: r.step, credential, prf });
   toast("Connections unlocked");
   return next;

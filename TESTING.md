@@ -1480,7 +1480,9 @@ second card; `/settings` is a panel and adds
   Connections; opening and cancelling **Google account** with no vault yet creates no vault, and
   submitting **Google account**, or **Another MCP server** for the stand-in that asks for a
   sign-in, automatically prompts the passkey once to create and open the vault without a separate
-  Turn on step; **Another MCP server** for the stand-in's open address adds it without the
+  Turn on step; the passkey is made as discoverable (CDP `WebAuthn.getCredentials` says
+  `isResidentCredential`), and with an authenticator without `hasPrf` the vault is not made and the
+  page says how to replace the passkey; **Another MCP server** for the stand-in's open address adds it without the
   passkey and makes no vault; typing a plain HTTP address to another machine (`http://box.local/`)
   says it isn't encrypted, and one to `127.0.0.1` doesn't; the agents list shows the stand-in's own servers;
   **Add mobimux** writes the command line to the stand-in's file; **Another MCP server** goes to
