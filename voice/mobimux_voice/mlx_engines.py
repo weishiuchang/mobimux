@@ -214,6 +214,8 @@ class _PriorityGpuExecutor:
 class MlxVoiceEngines:
     """Keeps the core Apple Silicon MLX models and optional speaker model on one GPU thread."""
 
+    reuses_prompts = False
+
     def __init__(self, cfg: MlxConfig) -> None:
         self.cfg = cfg
         self.sample_rate_in = DEFAULT_SAMPLE_RATE_IN

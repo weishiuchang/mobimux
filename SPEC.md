@@ -1489,6 +1489,10 @@ An aside asks about one reply without steering the main conversation.
       as **options one and three** or **small and large**, staying on the step until you say
       **next** or **submit**), and form navigation (**next**, **submit**, **back**, **cancel**),
       while rejecting conditional or unmatched attempts without speaking a false confirmation.
+    - Jarvis starts on its reply as soon as the user goes quiet, and uses it only if they say no
+      more and nothing it depends on changes: until the request is over, nothing is sent, spoken or
+      shown. A request that stops where a sentence cannot (**tell the agent to…**, **the**, **um**)
+      is given longer to go on, so a pause for thought does not send half of it.
     - While **Engaged**, background room speech not directed at Jarvis is ignored silently without
       cluttering conversation memory, whereas an utterance prefixed with the wake word is never
       silently ignored (routing to the attached agent or asking you to repeat if unclear). After a

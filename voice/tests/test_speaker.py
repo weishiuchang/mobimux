@@ -31,6 +31,8 @@ def _unit(cosine: float) -> list[float]:
 
 
 class _SpeakerEngines:
+    reuses_prompts = False
+
     def __init__(self) -> None:
         self.speaker_ready = True
         self.speaker_model = "test-speaker"

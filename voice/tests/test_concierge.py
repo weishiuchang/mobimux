@@ -72,6 +72,8 @@ class _FakeStt:
 
 
 class _FakeEngines:
+    reuses_prompts = False
+
     def __init__(
         self,
         llm_reply: str = "ACTION: send_prompt\nSAY: Got it, asking the agent now.",
@@ -3495,9 +3497,9 @@ def test_wake_prefixed_utterance_never_silently_ignored_even_if_llm_returns_igno
             assert any("Sent to the agent" in t for t, _ in engines.tts_calls)
 
             # 2. Engaged wake-prefixed 1-word unclear utterance where LLM outputs ACTION: ignore ->
-            #    asks to repeat instead of ghosting silently.
+            #    asks to repeat instead of ghosting silently, once the longer wait after a hesitation is over.
             ws.send_json({"t": "audio", "pcm16": speech_pcm})
-            time.sleep(0.70)
+            time.sleep(1.15)
             ws.send_json({"t": "audio", "pcm16": silence_pcm})
             for _ in range(30):
                 m = ws.receive_json()

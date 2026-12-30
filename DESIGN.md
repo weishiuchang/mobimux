@@ -2030,6 +2030,23 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   concierge action against the user's spoken words, narrates a finished reply from one copy of it
   (leaving the context's reply excerpt out), and disables HTTP access logs so idle health
   polls write nothing to disk.
+- **Jarvis's early replies** (`voice/mobimux_voice/draft.py`, `_update_draft` and
+  `_read_context_ahead` in `server.py`). Most of the wait for a reply is the LLM's, so it starts
+  before the utterance ends:
+  - After `DRAFT_SILENCE_MS` (160 ms) of quiet the concierge's reply to the words so far is
+    generated into a `ReplyDraft`, which has no effect of its own. New words drop it. When the
+    utterance ends, the turn takes the draft only if its key (the whole prompt, with the speaker's
+    band in place of the exact confidence) is equal, and otherwise asks again. Every gate uses the
+    finished utterance's own speaker verdict. Words that code answers (stop, sleep, dialogs,
+    switching, the clock) are not drafted, nor is anything heard while Jarvis speaks.
+  - On engines that keep the prompts they have read (`reuses_prompts`: llama.cpp, not MLX), the
+    context before the user's words is read on waking, after each turn, and when speech starts if it
+    has changed. The agent's last reply comes after the history, so each turn otherwise reads it
+    again: about 3 s for 1,600 characters on the GTX 1650. Standby still uses no GPU.
+  - An utterance ends after 650 ms of quiet, or 1,100 ms when `sounds_unfinished` finds its last word
+    needs more after it. The draft is under way meanwhile, so the longer wait costs little.
+  - Measured on the GTX 1650, from the end of speech to the first audio (650 ms of it the wait for the
+    end): 2.1 s to 1.2 s for short questions, 5.0 s to 1.5 s with an agent's reply in context.
 - **Jarvis's alarms and timers** (`voice/mobimux_voice/clock.py`). A 4B model picks the right
   operation but invents ids and results when it calls tools itself (measured: 0 of 15 requests that
   needed an id looked up), and the tools' schemas alone take 1,340 of its 2,048 tokens. So the model

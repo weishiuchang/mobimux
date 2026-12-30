@@ -1054,6 +1054,21 @@ def is_question_utterance(text: str) -> bool:
     return bool(_QUESTION_LEAD_RE.match(raw))
 
 
+# Words a spoken request does not end on: articles, possessives, conjunctions, prepositions that need
+# an object, and hesitations. Ones that often end a question ("what is it for", "turn it on") are out.
+# "thy" is how the Linux speech recognizer often hears a drawn-out "the".
+_UNFINISHED_TAIL_WORDS = frozenset(
+    "a an the thy my your our their his and or but because if than into from between without "
+    "to of um uh uhm er erm".split()
+)
+
+
+def sounds_unfinished(text: str) -> bool:
+    """Checks whether the words stop where a request is unlikely to end, as in "remind me to"."""
+    words = tokenize_words(text)
+    return len(words) >= 2 and words[-1] in _UNFINISHED_TAIL_WORDS
+
+
 def is_selection_attempt(text: str) -> bool:
     """True when a non-question utterance explicitly frames an option selection (e.g. 'pick purple',
     'option 9'), so an unmatched attempt gets an immediate clarification instead of LLM drift."""

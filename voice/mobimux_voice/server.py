@@ -72,11 +72,13 @@ from .concierge import (
     match_tail_wake_barge,
     match_wake_prefix,
     promises_agent_delegation,
+    sounds_unfinished,
     strip_wake_prefix,
     tokenize_words,
     validate_action,
 )
 from .config import VoiceConfig, is_loopback_host_header
+from .draft import ReplyDraft
 from .engines import SttStream, VoiceEngines, load_engines
 from .speaker import (
     MAX_SPEAKER_PCM_BYTES,
@@ -103,6 +105,9 @@ PLAYBACK_VAD_END_PROB = 0.20
 PLAYBACK_VAD_TAIL_S = 0.25  # matches browser PLAYBACK_AGC_HOLD_S room-reverb tail
 VAD_END_SILENCE_MS = 650
 STOP_END_SILENCE_MS = 260
+UNFINISHED_END_SILENCE_MS = 1100  # The words stop where a sentence cannot, so more is likely coming.
+DRAFT_SILENCE_MS = 160  # Quiet before the concierge starts on a reply that may yet be thrown away.
+USER_REPLY_MAX_TOKENS = 160
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
 POST_PLAYBACK_GRACE_S = 1.2  # Extra stop/barge grace for Wi-Fi/relay/Bluetooth output tail
 MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
@@ -481,6 +486,10 @@ class _SessionRuntime:
         self._gen_seq = 0
         self._cancel_gen = threading.Event()
         self._gen_task: asyncio.Task[None] | None = None
+        self._draft: ReplyDraft | None = None
+        # The prompt last read ahead of the user's words, and the reading of it.
+        self._read_ahead: ReplyDraft | None = None
+        self._read_ahead_key: Any = None
         # Alarm and timer calls that outlive an interrupted turn, and what the agent said during one.
         self._clock_tasks: set[asyncio.Task[Any]] = set()
         self._clock_turn = False
@@ -549,10 +558,13 @@ class _SessionRuntime:
         if notify_wake:
             await self.send({"t": "wake"})
         await self._emit_state(phase, heard=heard)
+        self._read_context_ahead()
 
     async def _enter_standby(self) -> None:
         was_engaged = self._jarvis_mode != "standby"
         self._jarvis_mode = "standby"
+        self._drop_draft()
+        self._stop_reading_ahead()
         self._engaged_event.clear()
         self._sleep_after_reply = False
         self._pending_agent_turn = False
@@ -586,6 +598,8 @@ class _SessionRuntime:
 
     async def close(self) -> None:
         self._closed = True
+        self._drop_draft()
+        self._stop_reading_ahead()
         self._cancel_gen.set()
         for fut in self._action_waiters.values():
             if not fut.done():
@@ -622,6 +636,7 @@ class _SessionRuntime:
         force_interrupt_audio: bool = False,
         wait: bool = True,
     ) -> None:
+        self._drop_draft()
         was_active = self._is_audio_active() or time.monotonic() < self._recent_speech_until
         if mark_barge and was_active:
             self._barged_speech = True
@@ -1058,6 +1073,8 @@ class _SessionRuntime:
                     await asyncio.to_thread(self._stt.feed_pcm16, pre)
                 if self._jarvis_mode == "engaged" and not self._thinking_active:
                     await self._emit_state("hearing", heard="")
+                    if self._gen_task is None or self._gen_task.done():
+                        self._read_context_ahead()
         elif self._in_speech and max_prob >= vad_end_prob:
             self._last_speech_at = now
         elif not self._in_speech:
@@ -1191,16 +1208,136 @@ class _SessionRuntime:
                 if not self._thinking_active or self._interrupted_agent_in_utterance or self._partial_is_fast_stop:
                     await self._emit_state("hearing", heard=display)
 
-            silence_ms = (
-                STOP_END_SILENCE_MS
-                if self._jarvis_mode == "engaged"
-                and (self._interrupted_agent_in_utterance or self._partial_is_fast_stop)
-                else VAD_END_SILENCE_MS
-            )
-            if (now - self._last_speech_at) * 1000.0 >= silence_ms:
+            quiet_ms = (now - self._last_speech_at) * 1000.0
+            if self._jarvis_mode == "engaged" and (
+                self._interrupted_agent_in_utterance or self._partial_is_fast_stop
+            ):
+                silence_ms = STOP_END_SILENCE_MS
+            elif (
+                self._jarvis_mode == "engaged"
+                and self.snapshot.dialog is None  # "Option a" answers one.
+                and sounds_unfinished(self._partial_heard)
+            ):
+                silence_ms = UNFINISHED_END_SILENCE_MS
+            else:
+                silence_ms = VAD_END_SILENCE_MS
+            if quiet_ms >= silence_ms:
                 await self._finish_utterance()
+            else:
+                await self._update_draft(quiet_ms)
+
+    def _drop_draft(self) -> None:
+        draft, self._draft = self._draft, None
+        if draft is not None:
+            draft.cancel()
+
+    def _read_context_ahead(self) -> None:
+        """Has the LLM read everything the next turn's prompt holds before the user's words, so the
+        turn waits only for those. Does nothing if it has read the same already."""
+        if self._closed or self._jarvis_mode != "engaged" or not self.engines.reuses_prompts:
+            return
+        messages = build_user_messages(self.snapshot, "")
+        if messages == self._read_ahead_key:
+            return
+        self._stop_reading_ahead()
+        self._read_ahead_key = messages
+        self._read_ahead = ReplyDraft(
+            self.engines, messages, text="", key=None, max_tokens=USER_REPLY_MAX_TOKENS, only_read=True
+        )
+
+    def _stop_reading_ahead(self) -> None:
+        reading, self._read_ahead = self._read_ahead, None
+        if reading is not None:
+            reading.cancel()
+
+    def _claim_draft(self, key: Any) -> ReplyDraft | None:
+        """Takes the current draft if it answers exactly the turn `key` describes, else drops it."""
+        draft = self._draft
+        if draft is None or draft.key != key:
+            self._drop_draft()
+            return None
+        self._draft = None
+        return draft
+
+    def _reply_key(self, user_text: str, addressed_directly: bool, speaker: SpeakerVerdict | None) -> Any:
+        """Gets what a concierge reply depends on. The speaker's confidence counts only by its
+        band, which is all the prompt's rules use; the gates always use the finished utterance's."""
+        messages = build_user_messages(self.snapshot, user_text, addressed_directly=addressed_directly)
+        return messages, None if speaker is None else (speaker.status, speaker.reason)
+
+    def _draftable_request(self) -> tuple[str, bool] | None:
+        """Gets the words so far, without a wake phrase, and whether they had one, when they would
+        go to the concierge if the utterance ended now; None when code would handle them."""
+        if (
+            self._jarvis_mode != "engaged"
+            or self._interrupted_agent_in_utterance
+            or self._partial_is_fast_stop
+            or self._is_audio_active()
+            or self._in_check_in
+            or self._check_in_deadline is not None
+            or self._pending_disambiguation
+            or self._pending_offer is not None
+            or (self.snapshot.attached and self.snapshot.dialog is not None)
+        ):
+            return None
+        text = self._partial_heard.strip()
+        stripped = strip_wake_prefix(text, self._wake_phrases)
+        addressed_directly = self._wake_triggered_in_utterance or stripped is not None
+        if stripped is not None:
+            text = stripped[1]
+        if (
+            len(tokenize_words(text)) < 2
+            or match_sleep_phrase(text, self._sleep_phrases, has_dialog=False, agent_state=self.snapshot.state)
+            is not None
+            or extract_switch_session(text) is not None
+            or extract_start_session(text) is not None
+            or self._clock_request(text) is not None
+        ):
+            return None
+        return text, addressed_directly
+
+    async def _update_draft(self, quiet_ms: float) -> None:
+        """Keeps the draft in step with the words heard: drops it once they change, and starts one
+        after a short quiet."""
+        heard = self._partial_heard
+        if self._draft is not None:
+            if self._draft.text == heard:
+                return
+            self._drop_draft()
+        if quiet_ms < DRAFT_SILENCE_MS or not heard:
+            return
+        request = self._draftable_request()
+        if request is None:
+            return
+        speaker = await self._verify_speaker(bytes(self._utt_pcm), self._utt_voiced_ms)
+        if self._draftable_request() != request:
+            return  # Something else, such as going to Standby, came first.
+        self._stop_reading_ahead()
+        self._draft = ReplyDraft(
+            self.engines,
+            build_user_messages(self.snapshot, request[0], addressed_directly=request[1], speaker=speaker),
+            text=heard,
+            key=self._reply_key(*request, speaker),
+            max_tokens=USER_REPLY_MAX_TOKENS,
+        )
+
+    async def _verify_speaker(self, utt_pcm: bytes, voiced_ms: int) -> SpeakerVerdict | None:
+        """Scores an utterance against the enrolled voice; None when verification is off."""
+        if not self._speaker_required:
+            return None
+        profile = self._speaker_profile
+        if profile is None:
+            return SpeakerVerdict(status="unavailable", confidence=None, score=None, duration_ms=0)
+        return await asyncio.to_thread(
+            verify_utterance, self.engines, utt_pcm, voiced_ms, profile["embeddings"], profile["model"]
+        )
 
     async def _finish_utterance(self) -> None:
+        await self._route_utterance()
+        if not self._thinking_active:
+            self._drop_draft()
+
+    async def _route_utterance(self) -> None:
         rms_db = self._utt_peak_rms_db
         peak_vad = self._utt_peak_vad
         utt_pcm = bytes(self._utt_pcm) if self._speaker_profile is not None else b""
@@ -1293,22 +1430,7 @@ class _SessionRuntime:
             if speaker_computed:
                 return speaker
             speaker_computed = True
-            if not self._speaker_required:
-                return None
-            profile = self._speaker_profile
-            if profile is None:
-                speaker = SpeakerVerdict(
-                    status="unavailable", confidence=None, score=None, duration_ms=0
-                )
-                return speaker
-            speaker = await asyncio.to_thread(
-                verify_utterance,
-                self.engines,
-                utt_pcm,
-                utt_voiced_ms,
-                profile["embeddings"],
-                profile["model"],
-            )
+            speaker = await self._verify_speaker(utt_pcm, utt_voiced_ms)
             return speaker
 
         # 2. Check-in response window ("Anything else I can help with?").
@@ -1489,6 +1611,7 @@ class _SessionRuntime:
             self._start_generation(self._handle_user_turn(user_text, **turn))
 
     def _start_generation(self, coro) -> None:
+        self._stop_reading_ahead()
         # Cancel any prior in-flight generation so an overlapping turn can never escape Stop.
         self._cancel_gen.set()
         prev = self._gen_task
@@ -1512,6 +1635,7 @@ class _SessionRuntime:
             if my_seq == self._gen_seq:
                 self._speaking = False
                 self._thinking_active = False
+                self._read_context_ahead()
 
     async def _speak_sentences(
         self,
@@ -1880,6 +2004,8 @@ class _SessionRuntime:
         source_pane = self.snapshot.pane
         t0 = time.monotonic()
         word_count = len(tokenize_words(user_text))
+        draft = self._claim_draft(self._reply_key(user_text, addressed_directly, speaker))
+        draft_lead_ms = int((t0 - draft.started_at) * 1000) if draft is not None else 0
         messages = build_user_messages(
             self.snapshot, user_text, addressed_directly=addressed_directly, speaker=speaker
         )
@@ -1965,7 +2091,9 @@ class _SessionRuntime:
 
         async def _sentences() -> AsyncIterator[str]:
             async for tok in _iter_thread_gen(
-                lambda: self.engines.stream_llm(messages, cancel, max_tokens=160),
+                lambda: draft.stream(cancel)
+                if draft is not None
+                else self.engines.stream_llm(messages, cancel, max_tokens=USER_REPLY_MAX_TOKENS),
                 cancel,
             ):
                 if cancel.is_set():
@@ -2026,7 +2154,7 @@ class _SessionRuntime:
             await self.send(self._action_wire(safe_action, pane=source_pane, speaker=speaker))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.info(
-            "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f",
+            "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d draft_lead_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f",
             word_count,
             addressed_directly,
             raw_op,
@@ -2034,6 +2162,7 @@ class _SessionRuntime:
             stop_early,
             len(spoken),
             elapsed_ms,
+            draft_lead_ms,
             cancel.is_set(),
             rms_db,
             peak_vad,

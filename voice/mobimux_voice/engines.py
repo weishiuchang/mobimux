@@ -35,6 +35,8 @@ class VoiceEngines(Protocol):
     sample_rate_out: int
     speaker_ready: bool
     speaker_model: str
+    # Whether the LLM keeps the prompts it has read, so one that starts the same is read faster.
+    reuses_prompts: bool
 
     def is_ready(self) -> bool:
         """Checks whether every engine can serve a request now."""

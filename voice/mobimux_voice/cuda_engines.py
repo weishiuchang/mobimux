@@ -282,6 +282,8 @@ class CudaVoiceEngines:
     Create them with `load`, which loads the models named in a `CudaConfig`.
     """
 
+    reuses_prompts = True
+
     def __init__(
         self,
         cfg: CudaConfig,

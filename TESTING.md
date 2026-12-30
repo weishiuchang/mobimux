@@ -618,6 +618,10 @@ the old one.
     `SentenceBuffer` chunking, quiet-worker tool silence, proactive dialog narration, audio-worker
     failure reporting, Nemotron `list[str]` token accumulation, GPU-thread VAD materialization, TTS
     speech gain/soft-limiting against mocked engines, and `/health` readiness following the engines'.
+    `voice/tests/test_draft.py` covers replies started early: used without asking the LLM again, never
+    acted on or spoken before the utterance ends, dropped on more words, a change in the agent or
+    another speaker band, not made for words that code answers, the longer wait after an unfinished
+    sentence, and reading the context ahead only while Engaged.
     `voice/tests/test_clock.py` covers Jarvis's alarms and timers: reading Alarm Sync's status,
     lengths, times and days from spoken words, details taken from speech rather than the model,
     targets that must fit the words, silencing versus switching off, labels kept inside their
