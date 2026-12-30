@@ -1545,9 +1545,10 @@ An aside asks about one reply without steering the main conversation.
   - **Chimes, feedback, and audio route**: each device keeps its own wake chime (**Star Trek
     chirp**, **Soft bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored
     on-device, or **Off**) and a subtle tones toggle covering both the descending standby tone and
-    a brief single "heard" pip played the instant Jarvis captures a spoken prompt and begins
-    thinking (silenced when either the wake chime is **Off** or subtle tones are turned off, while
-    the floating orb pulses faster during thinking); chimes never gate the microphone. Microphone
+    a brief single "heard" pip, played when Jarvis has captured a spoken prompt but has not begun to
+    answer aloud about 0.75 s later, so a quick answer comes without one (silenced when either the
+    wake chime is **Off** or subtle tones are turned off, while the floating orb pulses faster during
+    thinking); chimes never gate the microphone. Microphone
     capture adapts automatically to quiet or arm's-length speech without clipping loud speech. On
     Android devices, **Settings → Jarvis** and the sheet's **Audio** picker offer a per-device
     **Audio route** choice (**Echo-cancelled (full-duplex)**—default, using hardware AEC and call

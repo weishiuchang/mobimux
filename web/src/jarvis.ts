@@ -21,7 +21,7 @@ import {
   speakerIcon,
   stopIcon,
 } from "./icons";
-import { playHeardPip, playStandbyTone, playWakeChime } from "./jarvischime";
+import { HeardPip, playHeardPip, playStandbyTone, playWakeChime } from "./jarvischime";
 import {
   ORB_POS_STORAGE_KEY,
   publishJarvisState,
@@ -148,6 +148,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   let sid = 0;
   let audio: VoiceAudioTransport | null = null;
   let audioPlaying = false;
+  const heardPip = new HeardPip();
   let pendingAudio: VoiceAudioTransport | null = null;
   let wakeLockState: WakeLockState = "idle";
   let disarmCreate: (() => void) | null = null;
@@ -792,6 +793,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
   function stopAudioAndBackend(sendStop: boolean) {
     zeroMicMeter();
+    heardPip.cancel();
     startEpoch++;
     starting = false;
     clearReconnectTimer();
@@ -1369,6 +1371,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       if (m.sid !== undefined && m.sid !== sid) return;
       if (mode === "muted" || mode === "paused") return;
       stopActiveReadAloud();
+      heardPip.cancel();
       audio?.enqueuePcm16(m.pcm16, m.sample_rate);
       return;
     }
@@ -1418,13 +1421,13 @@ export function createJarvisOverlay(): JarvisOverlayController {
         heardText = "";
         spokenText = "";
       }
-      if (
-        nextMode === "engaged" &&
-        phase === "thinking" &&
-        prevPhase !== "thinking" &&
-        heardText.trim().length > 0
-      ) {
-        playHeardPip(audio?.audioContext);
+      if (nextMode === "engaged" && phase === "thinking") {
+        if (prevPhase !== "thinking" && heardText.trim().length > 0) {
+          heardPip.wait(() => playHeardPip(audio?.audioContext));
+        }
+      } else if (nextMode !== "engaged" || phase !== "speaking") {
+        // "speaking" comes before its first sound, which can take a while: that sound cancels it.
+        heardPip.cancel();
       }
       renderBannerAndControls();
       renderSheetBody();
@@ -1438,6 +1441,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       mode = "engaged";
       phase = "hearing";
       awaitingSleep = false;
+      heardPip.cancel();
       void playWakeChime(audio?.audioContext);
       renderBannerAndControls();
       publish();
@@ -1452,6 +1456,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       awaitingSleep = false;
       heardText = "";
       spokenText = "";
+      heardPip.cancel();
       playStandbyTone(audio?.audioContext);
       renderBannerAndControls();
       renderSheetBody();

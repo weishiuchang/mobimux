@@ -2157,9 +2157,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     AGC never re-amplifies WebRTC AEC speaker residual), a C1-smooth soft limiter, and a
     throttled `[0..1]` post-AGC meter level driving a 3 px GPU-composited bar along the bottom of
     the expanded Jarvis sheet banner (zeroed and skipped while collapsed, muted, or paused). When
-    Jarvis transitions into `thinking` with non-empty heard speech, `playHeardPip` emits a
-    zero-gating 45 ms 740 Hz local pip (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`)
-    and the floating orb speeds up its GPU-composited pulse (`data-jarvis-phase="thinking"`).
+    Jarvis transitions into `thinking` with non-empty heard speech, `HeardPip` waits
+    `HEARD_PIP_DELAY_MS` (750 ms) and then `playHeardPip` emits a zero-gating 45 ms 740 Hz local pip
+    (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`), unless `voice.audio` or another
+    phase comes first: the voice usually follows 0.3–0.7 s after `thinking` and says as much itself.
+    `speaking` does not cancel it, since it is sent before the first sound is synthesized.
+    The floating orb speeds up its GPU-composited pulse (`data-jarvis-phase="thinking"`) at once.
   - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
     emitting `local_reply` for Jarvis's spoken card), filters room
     chatter (`ACTION: ignore`, never appended to `snapshot.history` so llama.cpp's `--cache-reuse`

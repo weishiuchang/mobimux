@@ -351,11 +351,31 @@ export async function playWakeChime(
   }
 }
 
-/** Plays the subtle single "heard" pip right when Jarvis captures a query and begins thinking.
+/** How long Jarvis may think before the "heard" pip says it is working on it. Most replies are
+ * spoken sooner, and the voice then says so itself. */
+export const HEARD_PIP_DELAY_MS = 750;
+
+/** The "heard" pip of one thinking turn at a time, played only if the reply is slow. */
+export class HeardPip {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  /** Starts the wait; `play` runs at its end unless `cancel` comes first. */
+  wait(play: () => void) {
+    this.cancel();
+    this.timer = setTimeout(play, HEARD_PIP_DELAY_MS);
+  }
+
+  /** The reply is being spoken, or the turn is over. */
+  cancel() {
+    clearTimeout(this.timer);
+  }
+}
+
+/** Plays the subtle single "heard" pip.
  * Follows the existing wake/sleep sound controls (silenced if Wake sound is Off or subtle tones
  * are unchecked) and connects straight to `ctx.destination` without mic gating. */
-export function playHeardPip(sharedCtx?: AudioContext | null, force = false): void {
-  if (!force && (wakeSoundPreset() === "off" || !sleepSoundEnabled())) return;
+export function playHeardPip(sharedCtx?: AudioContext | null): void {
+  if (wakeSoundPreset() === "off" || !sleepSoundEnabled()) return;
   const ownCtx = !sharedCtx;
   const ctx = sharedCtx ?? makeTempAudioContext();
   if (!ctx || ctx.state === "closed") return;

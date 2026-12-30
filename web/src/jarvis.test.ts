@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   MAX_CUSTOM_CHIME_BYTES,
+  HEARD_PIP_DELAY_MS,
+  HeardPip,
   playHeardPip,
   playStandbyTone,
   playWakeChime,
@@ -351,6 +353,26 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     } finally {
       Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origStorage });
     }
+  });
+
+  it("waits before the heard pip, and drops it when the reply starts or another turn begins", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pip = new HeardPip();
+    const played: string[] = [];
+    // A quick reply: no pip.
+    pip.wait(() => played.push("quick"));
+    t.mock.timers.tick(HEARD_PIP_DELAY_MS - 1);
+    pip.cancel();
+    t.mock.timers.tick(HEARD_PIP_DELAY_MS);
+    assert.equal(played.length, 0);
+    // A newer turn starts the wait over, and a slow reply gets one pip.
+    pip.wait(() => played.push("replaced"));
+    t.mock.timers.tick(HEARD_PIP_DELAY_MS - 1);
+    pip.wait(() => played.push("slow"));
+    t.mock.timers.tick(HEARD_PIP_DELAY_MS - 1);
+    assert.equal(played.length, 0);
+    t.mock.timers.tick(HEARD_PIP_DELAY_MS * 3);
+    assert.deepEqual(played, ["slow"]);
   });
 
   it("rejects custom audio clips larger than 256 KiB before decoding", async () => {

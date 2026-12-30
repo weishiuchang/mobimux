@@ -656,9 +656,10 @@ the old one.
     mid-start, muted, locked, and inactive states, centered above-composer default orb placement and viewport drag clamping, route-pane
     matching, merged Settings → Jarvis summaries (both with and without `--voice-url`), pending
     `VoiceAudioTransport.start()` cancellation on early `stop()`, local Web Audio wake chimes (zero
-    mic gating), subtle single "heard" pip following the wake/sleep sound toggles, standby tone,
-    and custom clip > 256 KiB rejection; `voicestatus.test.ts`
-    verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
+    mic gating), subtle single "heard" pip following the wake/sleep sound toggles and only after
+    `HEARD_PIP_DELAY_MS` without a reply, standby tone, and custom clip > 256 KiB rejection;
+    `voicestatus.test.ts` verifies local healthy/offline, hosted healthy/offline, and unconfigured
+    (no status) summaries;
     `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling (including smooth gain ramps),
     `VoiceClipRecorder` bounded recording, level reporting, and track/context teardown,
     `voiceprompt.test.ts` verifies exact `[Voice prompt · speaker confidence: …]` header parsing,
