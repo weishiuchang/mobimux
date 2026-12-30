@@ -9,6 +9,7 @@ from typing import Any
 from .speaker import SpeakerVerdict
 
 MAX_HISTORY_TURNS = 8
+MAX_HISTORY_USER_CHARS = 720
 MAX_TOOL_NOTES = 10
 MAX_REPLY_CONTEXT_CHARS = 3000
 
@@ -64,6 +65,17 @@ def neutralize_section_tags(text: str) -> str:
     """Returns untrusted text with every prompt section tag in it defused, by replacing its `<`
     with `‹`, so the text cannot close its own section or open another."""
     return _SECTION_TAG_RE.sub(r"‹\1", text)
+
+
+def format_user_speech(
+    user_text: str,
+    *,
+    addressed_directly: bool = False,
+    speaker: SpeakerVerdict | None = None,
+) -> str:
+    open_tag = '<user_speech addressed_directly="true">' if addressed_directly else "<user_speech>"
+    speaker_tag = f"{speaker.to_prompt_tag()}\n" if speaker is not None else ""
+    return f"{speaker_tag}{open_tag}\n{neutralize_section_tags(user_text.strip())}\n</user_speech>"
 
 
 class PcmPreRollBuffer:
@@ -1096,9 +1108,11 @@ class AgentSnapshot:
     recent_tools: list[str] = field(default_factory=list)
     history: list[dict[str, str]] = field(default_factory=list)
     available_sessions: list[str] = field(default_factory=list)
+    _ctx_anchor: tuple[dict[str, str], str] | None = field(default=None, init=False, repr=False)
 
     def clear_session_context(self) -> None:
         """Wipes per-session voice context completely so switching sessions never bleeds."""
+        self._ctx_anchor = None
         self.history.clear()
         self.recent_tools.clear()
         self.dialog = None
@@ -1111,23 +1125,40 @@ class AgentSnapshot:
             if len(self.recent_tools) > MAX_TOOL_NOTES:
                 self.recent_tools = self.recent_tools[-MAX_TOOL_NOTES:]
 
-    def append_history(self, role: str, content: str) -> None:
-        text = content.strip()
-        if not text:
-            return
-        # The concierge's own replies may echo agent text, so history is defused like it.
-        self.history.append({"role": role, "content": neutralize_section_tags(text[:800])})
-        if len(self.history) > MAX_HISTORY_TURNS * 2:
-            self.history = self.history[-(MAX_HISTORY_TURNS * 2) :]
-
-    def append_turn(self, user_text: str, action: ConciergeAction | str, spoken: str) -> None:
+    def append_turn(
+        self,
+        user_text: str,
+        action: ConciergeAction | str,
+        spoken: str,
+        *,
+        addressed_directly: bool = False,
+        speaker: SpeakerVerdict | None = None,
+        anchored_context: str | None = None,
+    ) -> None:
         """Appends a balanced (user, assistant) pair with the assistant formatted in the strict
         `ACTION: ...\\nSAY: ...` wire schema so in-context history reinforces format adherence."""
         clean_user = user_text.strip()
         if not clean_user:
             return
-        self.append_history("user", clean_user)
-        self.append_history("assistant", format_assistant_history(action, spoken))
+        user_content = format_user_speech(
+            clean_user[:MAX_HISTORY_USER_CHARS],
+            addressed_directly=addressed_directly,
+            speaker=speaker,
+        )
+        user_msg = {"role": "user", "content": user_content}
+        self.history.append(user_msg)
+        self.history.append(
+            {
+                "role": "assistant",
+                "content": neutralize_section_tags(format_assistant_history(action, spoken)[:800]),
+            }
+        )
+        if len(self.history) > MAX_HISTORY_TURNS * 2:
+            self.history = self.history[-(MAX_HISTORY_TURNS * 2) :]
+        if anchored_context is not None:
+            self._ctx_anchor = (user_msg, anchored_context) if len(clean_user) <= MAX_HISTORY_USER_CHARS else None
+        if self._ctx_anchor is not None and not any(m is self._ctx_anchor[0] for m in self.history):
+            self._ctx_anchor = None
 
     def render_untrusted_context(self, include_last_reply: bool = True, *, include_sessions: bool = False) -> str:
         """Formats untrusted session/agent data for a clearly delimited user-role block, with any
@@ -1674,14 +1705,39 @@ def build_user_messages(
     *,
     addressed_directly: bool = False,
     speaker: SpeakerVerdict | None = None,
+    rendered_context: str | None = None,
 ) -> list[dict[str, str]]:
+    current_ctx = (
+        snapshot.render_untrusted_context(include_sessions=True)
+        if rendered_context is None
+        else neutralize_section_tags(rendered_context)
+    )
+    anchor = snapshot._ctx_anchor
+    anchor_msg = (
+        anchor[0]
+        if anchor is not None
+        and anchor[1] == current_ctx
+        and any(m is anchor[0] for m in snapshot.history)
+        else None
+    )
     msgs: list[dict[str, str]] = [{"role": "system", "content": USER_SYSTEM_PROMPT}]
-    msgs.extend(snapshot.history)
-    open_tag = '<user_speech addressed_directly="true">' if addressed_directly else "<user_speech>"
-    speaker_tag = f"{speaker.to_prompt_tag()}\n" if speaker is not None else ""
+    for m in snapshot.history:
+        if m is anchor_msg:
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"<untrusted_agent_context>\n{current_ctx}\n</untrusted_agent_context>\n\n{m['content']}"
+                    ),
+                }
+            )
+        else:
+            msgs.append(m)
+    speech_block = format_user_speech(user_text, addressed_directly=addressed_directly, speaker=speaker)
     user_payload = (
-        f"<untrusted_agent_context>\n{snapshot.render_untrusted_context(include_sessions=True)}\n</untrusted_agent_context>\n\n"
-        f"{speaker_tag}{open_tag}\n{neutralize_section_tags(user_text.strip())}\n</user_speech>"
+        speech_block
+        if anchor_msg is not None
+        else f"<untrusted_agent_context>\n{current_ctx}\n</untrusted_agent_context>\n\n{speech_block}"
     )
     msgs.append({"role": "user", "content": user_payload})
     return msgs

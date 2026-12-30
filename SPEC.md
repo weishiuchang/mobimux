@@ -1502,7 +1502,7 @@ An aside asks about one reply without steering the main conversation.
       240 s) returns to **Standby** automatically if continuous background chatter prevents a quiet
       check-in.
     - The concierge caps agent updates to their first 3,000 characters and remembers its last
-      eight exchanges. On Linux (llama.cpp), when a prompt exceeds the model's context, it drops
+      eight exchanges (each remembered spoken utterance capped at 720 characters). On Linux (llama.cpp), when a prompt exceeds the model's context, it drops
       the oldest exchanges first, then elides the middle of the agent context or user speech where
       possible. When the GPU cannot finish speaking a passage, the service speaks it on the
       processor instead (slower, still faster than real time), so speech never stops partway.

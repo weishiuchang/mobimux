@@ -631,12 +631,17 @@ the old one.
     nothing whatever the model writes, and other words reaching the agent. After changing its prompt or the model, also try about 60 phrasings against the real
     model (plan only, make no calls): none may plan a call the words did not ask for.
     `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
+    `voice/tests/test_mlx_engines.py` (MLX `_PromptKvCache` pinned/dynamic prefix reuse, compact
+    slicing, byte/entry eviction, non-trimmable fallback, cancellation commits, and interleaved
+    event/clock protection), `voice/tests/test_installers.py` (installer bash syntax, `--no-ui` /
+    `--cache-ram 512` flags, and automatic stale-model/cache cleanup on both platforms),
     `voice/tests/test_speaker.py` (embedding scoring, centroid+max-sample blending, VAD speech
     trimming and 8 s cap, short-clip/unavailable/mismatch verdicts, fast-path stop/sleep skipping
     speaker inference, and `/speaker_embed` + `/speaker_verify` HTTP endpoints), and
-    `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior, speaker verification
+    `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior (including ordered
+    3-prompt warmup and context rescue when trimming anchored history), speaker verification
     (its config built with the real library, `<speaker_verification>` concierge prompt injection,
-    `user_text` tag neutralization, and dialog gating in `test_concierge.py`), and config
+    `user_text` tag neutralization, KV-prefix-preserving context anchoring, and dialog gating in `test_concierge.py`), and config
     validation. Run them on macOS with
     `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
     container, which runs this checkout's `voice/` as `/src`:

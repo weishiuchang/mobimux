@@ -7,7 +7,10 @@ lets Silero VAD barge-in interleave cleanly between LLM tokens and TTS chunks.
 
 from __future__ import annotations
 
+import copy
+from collections import OrderedDict
 from concurrent.futures import Future
+from dataclasses import dataclass
 import importlib.util
 import itertools
 import logging
@@ -23,6 +26,196 @@ from .engines import SttStream, VadStream, strip_think_stream
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+def _common_prefix_length(left: tuple[int, ...] | list[int], right: tuple[int, ...] | list[int]) -> int:
+    for i, (a, b) in enumerate(zip(left, right)):
+        if a != b:
+            return i
+    return min(len(left), len(right))
+
+
+@dataclass
+class _PromptCacheEntry:
+    tokens: tuple[int, ...]
+    cache: list[Any]
+    nbytes: int
+
+
+class _PromptKvCache:
+    def __init__(
+        self,
+        *,
+        max_dynamic_entries: int = 2,
+        max_bytes: int = 512 * 1024 * 1024,
+        min_reuse_tokens: int = 32,
+    ) -> None:
+        self.max_dynamic_entries = max_dynamic_entries
+        self.max_bytes = max_bytes
+        self.min_reuse_tokens = min_reuse_tokens
+        self._pinned: list[_PromptCacheEntry] = []
+        self._dynamic: OrderedDict[tuple[int, ...], _PromptCacheEntry] = OrderedDict()
+        self._pinned_bytes = 0
+        self._dynamic_bytes = 0
+
+    @staticmethod
+    def _nbytes(cache: list[Any]) -> int:
+        import mlx.core as mx
+
+        total = 0
+        for layer in cache:
+            keys = getattr(layer, "keys", None)
+            values = getattr(layer, "values", None)
+            if isinstance(keys, mx.array) and isinstance(values, mx.array):
+                total += int(mx.get_array_buffer_size(keys)) + int(mx.get_array_buffer_size(values))
+            else:
+                total += int(getattr(layer, "nbytes", 0))
+        return total
+
+    @classmethod
+    def _estimate_compact_bytes(cls, cache: list[Any], n: int) -> int | None:
+        total = 0
+        for layer in cache:
+            is_trimmable = getattr(layer, "is_trimmable", None)
+            keys = getattr(layer, "keys", None)
+            values = getattr(layer, "values", None)
+            if callable(is_trimmable) and is_trimmable() and keys is not None and values is not None:
+                if getattr(layer, "offset", 0) < n or keys.shape[-2] <= 0 or values.shape[-2] <= 0:
+                    return None
+                total += (int(keys.nbytes) * n) // int(keys.shape[-2])
+                total += (int(values.nbytes) * n) // int(values.shape[-2])
+            else:
+                if getattr(layer, "offset", 0) != n:
+                    return None
+                total += int(getattr(layer, "nbytes", 0))
+        return total
+
+    @staticmethod
+    def _copy_kv_prefix(cache: list[Any], n: int, *, materialize: bool = False) -> list[Any] | None:
+        mx = None
+        if materialize:
+            import mlx.core as mx
+
+        copied: list[Any] = []
+        for layer in cache:
+            is_trimmable = getattr(layer, "is_trimmable", None)
+            if (
+                not callable(is_trimmable)
+                or not is_trimmable()
+                or getattr(layer, "offset", 0) < n
+                or getattr(layer, "keys", None) is None
+                or getattr(layer, "values", None) is None
+            ):
+                return None
+            try:
+                fresh = type(layer)()
+            except (TypeError, ValueError):
+                return None
+            # Exact-size buffers force update_and_fetch to allocate rather than mutate this snapshot;
+            # mx.array breaks slice buffer sharing so step-padded parent allocations are freed.
+            keys = layer.keys[..., :n, :]
+            values = layer.values[..., :n, :]
+            if mx is not None and isinstance(keys, mx.array) and isinstance(values, mx.array):
+                keys = mx.array(keys)
+                values = mx.array(values)
+            fresh.keys = keys
+            fresh.values = values
+            fresh.offset = n
+            copied.append(fresh)
+        return copied
+
+    @classmethod
+    def _compact(cls, cache: list[Any], n: int) -> list[Any] | None:
+        import mlx.core as mx
+
+        compacted = cls._copy_kv_prefix(cache, n, materialize=True)
+        if compacted is not None:
+            mx.eval([array for layer in compacted for array in (layer.keys, layer.values)])
+            return compacted
+        if any(getattr(layer, "offset", 0) != n for layer in cache):
+            return None
+        try:
+            return copy.deepcopy(cache)
+        except Exception:
+            return None
+
+    def checkout(
+        self,
+        prompt_tokens: list[int],
+        make_fresh: Callable[[], list[Any]],
+    ) -> tuple[list[Any], list[int], int]:
+        best: _PromptCacheEntry | None = None
+        best_dynamic = False
+        best_reuse = 0
+        for entry in self._pinned:
+            reuse = min(_common_prefix_length(prompt_tokens, entry.tokens), len(prompt_tokens) - 1)
+            if reuse > best_reuse:
+                best, best_reuse = entry, reuse
+        for entry in self._dynamic.values():
+            reuse = min(_common_prefix_length(prompt_tokens, entry.tokens), len(prompt_tokens) - 1)
+            if reuse > best_reuse:
+                best, best_dynamic, best_reuse = entry, True, reuse
+        if best is None or best_reuse < self.min_reuse_tokens:
+            return make_fresh(), list(prompt_tokens), 0
+        copied = self._copy_kv_prefix(best.cache, best_reuse)
+        if copied is None:
+            if best_reuse != len(best.tokens):
+                return make_fresh(), list(prompt_tokens), 0
+            try:
+                copied = copy.deepcopy(best.cache)
+            except Exception:
+                return make_fresh(), list(prompt_tokens), 0
+        if best_dynamic:
+            self._dynamic.move_to_end(best.tokens)
+        return copied, list(prompt_tokens[best_reuse:]), best_reuse
+
+    def _drop_dynamic(self, key: tuple[int, ...]) -> None:
+        entry = self._dynamic.pop(key)
+        self._dynamic_bytes -= entry.nbytes
+
+    def store(self, tokens: list[int] | tuple[int, ...], cache: list[Any], *, pinned: bool = False) -> None:
+        token_tuple = tuple(int(token) for token in tokens)
+        n = len(token_tuple)
+        if not n or not cache or any(getattr(layer, "offset", 0) < n for layer in cache):
+            return
+        if pinned:
+            compacted = self._compact(cache, n)
+            if compacted is None:
+                return
+            entry = _PromptCacheEntry(token_tuple, compacted, self._nbytes(compacted))
+            for i, old in enumerate(self._pinned):
+                if old.tokens == token_tuple:
+                    self._pinned_bytes -= old.nbytes
+                    self._pinned[i] = entry
+                    self._pinned_bytes += entry.nbytes
+                    break
+            else:
+                self._pinned.append(entry)
+                self._pinned_bytes += entry.nbytes
+            return
+        budget = self.max_bytes - self._pinned_bytes
+        est_bytes = self._estimate_compact_bytes(cache, n)
+        if self.max_dynamic_entries < 1 or est_bytes is None or est_bytes > budget:
+            return
+        # Drop exact/extended entries and make room before materializing so replaced buffers free first.
+        for key in list(self._dynamic):
+            if key == token_tuple or (len(key) < n and token_tuple[: len(key)] == key):
+                self._drop_dynamic(key)
+        while self._dynamic and (
+            len(self._dynamic) + 1 > self.max_dynamic_entries
+            or self._dynamic_bytes + est_bytes > budget
+        ):
+            self._drop_dynamic(next(iter(self._dynamic)))
+        compacted = self._compact(cache, n)
+        if compacted is None:
+            return
+        entry = _PromptCacheEntry(token_tuple, compacted, self._nbytes(compacted))
+        if entry.nbytes > budget:
+            return
+        while self._dynamic and self._dynamic_bytes + entry.nbytes > budget:
+            self._drop_dynamic(next(iter(self._dynamic)))
+        self._dynamic[token_tuple] = entry
+        self._dynamic_bytes += entry.nbytes
 
 
 class _MlxVadStream:
@@ -214,7 +407,7 @@ class _PriorityGpuExecutor:
 class MlxVoiceEngines:
     """Keeps the core Apple Silicon MLX models and optional speaker model on one GPU thread."""
 
-    reuses_prompts = False
+    reuses_prompts = True
 
     def __init__(self, cfg: MlxConfig) -> None:
         self.cfg = cfg
@@ -227,6 +420,9 @@ class MlxVoiceEngines:
         self.speaker_model = ""
         self._speaker_model: Any | None = None
         self._speaker_load_failed = False
+        self._kv_cache = _PromptKvCache()
+        self._user_system_prefix_tokens: list[int] = []
+        self._make_prompt_cache: Callable[[], list[Any]]
 
         # Load all core models on the single MLX GPU thread so every subsequent Metal stream
         # belongs to this exact thread.
@@ -253,9 +449,11 @@ class MlxVoiceEngines:
         log.info("Loading concierge LLM %s", cfg.llm_model)
         from mlx_lm import load as load_llm
         from mlx_lm import stream_generate
+        from mlx_lm.models.cache import make_prompt_cache
 
         self._llm, self._tokenizer = load_llm(cfg.llm_model)
         self._stream_generate = stream_generate
+        self._make_prompt_cache = lambda: make_prompt_cache(self._llm)
 
         log.info("Loading streaming TTS model %s", cfg.tts_model)
         from mlx_audio.tts import load as load_tts
@@ -279,6 +477,7 @@ class MlxVoiceEngines:
         )
         self._speaker_load_failed = False
         self.speaker_model = cfg.speaker_model if self.speaker_ready else ""
+        self._warm_llm_prompt_caches()
         log.info(
             "Core MLX voice models warm (default_voice=%s, voices=%s, out_rate=%d, speaker_ready=%s)",
             self.default_voice,
@@ -348,9 +547,11 @@ class MlxVoiceEngines:
             log.warning("Speaker embedding extraction failed: %s", exc)
             return None
 
-    def _step_llm(self, gen: Iterator[Any]) -> tuple[bool, str]:
+    def _step_llm(self, gen: Iterator[Any], gen_tokens: list[int] | None = None) -> tuple[bool, str]:
         try:
             resp = next(gen)
+            if gen_tokens is not None:
+                gen_tokens.append(int(resp.token))
             return True, str(getattr(resp, "text", "") or "")
         except StopIteration:
             return False, ""
@@ -366,6 +567,70 @@ class MlxVoiceEngines:
         except StopIteration:
             return False, b""
 
+    def _encode_messages(self, messages: list[dict[str, str]]) -> list[int]:
+        try:
+            prompt = self._tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt = self._tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        bos = self._tokenizer.bos_token
+        add_special_tokens = bos is None or not prompt.startswith(bos)
+        return list(self._tokenizer.encode(prompt, add_special_tokens=add_special_tokens))
+
+    def _system_prefix_tokens(self, system_prompt: str) -> list[int]:
+        def _messages(body: str) -> list[dict[str, str]]:
+            return [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": body},
+            ]
+
+        ready = self._encode_messages(_messages("Ready."))
+        other = self._encode_messages(_messages("X"))
+        return ready[: _common_prefix_length(ready, other)]
+
+    def _warm_llm_prompt_caches(self) -> None:
+        from .clock import CLOCK_SYSTEM_PROMPT
+        from .concierge import EVENT_SYSTEM_PROMPT, USER_SYSTEM_PROMPT
+
+        prompts = (
+            ("event", EVENT_SYSTEM_PROMPT),
+            ("clock", CLOCK_SYSTEM_PROMPT),
+            ("user", USER_SYSTEM_PROMPT),
+        )
+        for name, system_prompt in prompts:
+            gen: Iterator[Any] | None = None
+            try:
+                prefix = self._system_prefix_tokens(system_prompt)
+                if not prefix:
+                    continue
+                if name == "user":
+                    self._user_system_prefix_tokens = prefix
+                cache = self._make_prompt_cache()
+                gen = iter(
+                    self._stream_generate(
+                        self._llm,
+                        self._tokenizer,
+                        prompt=prefix,
+                        max_tokens=1,
+                        prompt_cache=cache,
+                    )
+                )
+                next(gen)
+                self._kv_cache.store(prefix, cache, pinned=True)
+            except Exception as exc:  # pragma: no cover - model-specific warmup guard
+                log.warning("LLM %s prompt cache warmup skipped: %s", name, exc)
+            finally:
+                if gen is not None:
+                    gen.close()
+
     def stream_llm(
         self,
         messages: list[dict[str, str]],
@@ -373,40 +638,62 @@ class MlxVoiceEngines:
         max_tokens: int = 180,
         temperature: float = 0.35,
     ) -> Iterator[str]:
+        prompt_tokens: list[int] = []
+        cache: list[Any] = []
+        cache_dynamic = False
+        gen_tokens: list[int] = []
+        gen: Iterator[Any] | None = None
+        had_error = False
+        completed = False
+
         def _make_gen() -> Iterator[Any]:
-            try:
-                prompt = self._tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                    enable_thinking=False,
-                )
-            except TypeError:
-                prompt = self._tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+            nonlocal prompt_tokens, cache, cache_dynamic
+            prompt_tokens = self._encode_messages(messages)
+            user_prefix = self._user_system_prefix_tokens
+            cache_dynamic = len(messages) > 2 or (
+                bool(user_prefix) and prompt_tokens[: len(user_prefix)] == user_prefix
+            )
+            cache, rest_tokens, _reused = self._kv_cache.checkout(prompt_tokens, self._make_prompt_cache)
             return iter(
                 self._stream_generate(
                     self._llm,
                     self._tokenizer,
-                    prompt=prompt,
+                    prompt=rest_tokens,
                     max_tokens=max_tokens,
+                    prompt_cache=cache,
                 )
             )
 
-        gen = self._run(_make_gen)
+        try:
+            gen = self._run(_make_gen)
 
-        def _raw() -> Iterator[str]:
-            while not cancel.is_set():
-                ok, piece = self._run(lambda: self._step_llm(gen))
-                if not ok or cancel.is_set():
-                    break
-                if piece:
-                    yield piece
+            def _raw() -> Iterator[str]:
+                while not cancel.is_set():
+                    ok, piece = self._run(lambda: self._step_llm(gen, gen_tokens))
+                    if not ok or cancel.is_set():
+                        break
+                    if piece:
+                        yield piece
 
-        yield from strip_think_stream(_raw(), cancel)
+            yield from strip_think_stream(_raw(), cancel)
+            completed = not cancel.is_set()
+        except Exception:
+            had_error = True
+            raise
+        finally:
+            if gen is not None:
+
+                def _finish() -> None:
+                    gen.close()
+                    if had_error or not cache_dynamic:
+                        return
+                    offset = min((int(getattr(layer, "offset", 0)) for layer in cache), default=0)
+                    if offset < len(prompt_tokens):
+                        return
+                    all_tokens = prompt_tokens + gen_tokens if completed else prompt_tokens
+                    self._kv_cache.store(all_tokens[:offset], cache)
+
+                self._run(_finish)
 
     def _make_tts_gen(self, text: str, speaker: str) -> Iterator[Any]:
         if hasattr(self._tts, "generate_custom_voice"):

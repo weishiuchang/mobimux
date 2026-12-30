@@ -14,12 +14,15 @@ browser's speech until it is back.
 
 ## Install on macOS (Apple Silicon)
 
-Everything (Python 3.12, its virtual environment, package cache, models, access token and logs)
-stays inside `~/.local/share/mobimux-voice/`:
+Everything (Python 3.12, its virtual environment, models, access token and logs) stays inside
+`~/.local/share/mobimux-voice/`:
 
 ```bash
 voice/install-macos.sh
 ```
+
+Each run cleans up unused or superseded models, old cache revisions, and the temporary `uv` wheel
+cache automatically, keeping the active models and token.
 
 Models (all ungated): `mlx-community/silero-vad`, `nvidia/nemotron-speech-streaming-en-0.6b`,
 `mlx-community/Qwen3-4B-Instruct-2507-4bit`, `mlx-community/pocket-tts` and
@@ -50,8 +53,8 @@ voice/install-linux.sh
 ```
 
 The service runs the code in this checkout, so keep the checkout where it is. After pulling a new
-version of mobimux, run the installer again to pick it up; it keeps the downloaded models and the
-token.
+version of mobimux, run the installer again to pick it up; it keeps the active downloaded models,
+token and LLM key, and automatically removes stale models, partial downloads and old leftovers.
 
 Models: Silero VAD v5, NVIDIA's streaming FastConformer (English, via sherpa-onnx),
 Qwen3-4B-Instruct-2507 (Q4_K_M, served by the official `llama.cpp` CUDA image), Kokoro-82M, and

@@ -69,7 +69,7 @@ SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-rec
 SPEAKER_SHA256="d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23"
 
 safe_model_name() {  # safe_model_name <var_name> <value>
-  if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ || "$2" == "." || "$2" == ".." ]]; then
     echo "$1 must be a plain file or folder name under models/ (got: $2)" >&2
     exit 1
   fi
@@ -137,6 +137,16 @@ fetch() {  # fetch <url> <dest> <sha256>
   mv "$2.part" "$2"
 }
 
+cleanup_voice_root() {
+  find "$VOICE_ROOT/models/vad" -mindepth 1 -maxdepth 1 ! -name "$VAD_NAME" -exec rm -rf -- {} +
+  find "$VOICE_ROOT/models/stt" -mindepth 1 -maxdepth 1 ! -name "$STT_NAME" -exec rm -rf -- {} +
+  find "$VOICE_ROOT/models/llm" -mindepth 1 -maxdepth 1 ! -name "$LLM_NAME" -exec rm -rf -- {} +
+  find "$VOICE_ROOT/models/tts" -mindepth 1 -maxdepth 1 ! -name "$TTS_NAME" ! -name voices-v1.0.bin -exec rm -rf -- {} +
+  find "$VOICE_ROOT/models/speaker" -mindepth 1 -maxdepth 1 ! -name "$SPEAKER_MODEL" -exec rm -rf -- {} +
+  find "$VOICE_ROOT/cuda-cache" -mindepth 1 -maxdepth 1 ! -name llm ! -name voice -exec rm -rf -- {} +
+  find "$VOICE_ROOT" -mindepth 1 -maxdepth 1 \( -name 'venv.pip-*' -o -name 'mobimux_voice.*' \) -exec rm -rf -- {} +
+}
+
 mkdir -p "$VOICE_ROOT"/models/{vad,stt,llm,tts,speaker} "$VOICE_ROOT"/cuda-cache/{llm,voice}
 
 # Generate the loopback bearer token mobimux sends the daemon, and the key the daemon sends the
@@ -196,6 +206,9 @@ elif [ ! -f "$VOICE_ROOT/models/speaker/$SPEAKER_MODEL" ]; then
   echo "Custom speaker model not found at $VOICE_ROOT/models/speaker/$SPEAKER_MODEL" >&2
   exit 1
 fi
+
+echo "==> Removing stale models and installer leftovers"
+cleanup_voice_root
 
 echo "==> Installing mobimux-voice into $VOICE_ROOT/venv (inside $PYTHON_IMAGE)"
 # The venv is built from uv.lock in the image the daemon runs in, at the paths it runs from: the
@@ -260,8 +273,8 @@ services:
     command:
       [
         "--model", "/models/$LLM_NAME", "--host", "0.0.0.0", "--port", "8080",
-        "--api-key-file", "/llm-key", "--no-webui", "--no-slots", "--cache-reuse", "256",
-        "--n-gpu-layers", "99", "--ctx-size", "$LLM_CTX_SIZE", "--batch-size", "512",
+        "--api-key-file", "/llm-key", "--no-ui", "--no-slots", "--cache-reuse", "256",
+        "--cache-ram", "512", "--n-gpu-layers", "99", "--ctx-size", "$LLM_CTX_SIZE", "--batch-size", "512",
         "--ubatch-size", "256", "--flash-attn", "on", "--cache-type-k", "q8_0",
         "--cache-type-v", "q8_0", "--fit", "off", "--parallel", "1"
       ]

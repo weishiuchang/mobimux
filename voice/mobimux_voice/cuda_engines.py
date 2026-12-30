@@ -467,24 +467,27 @@ class CudaVoiceEngines:
             self.sample_rate_out = int(sr)
             if self._tts_gpu is not None:
                 self._check_gpu_tts()
-        from .concierge import USER_SYSTEM_PROMPT
+        from .clock import CLOCK_SYSTEM_PROMPT
+        from .concierge import EVENT_SYSTEM_PROMPT, USER_SYSTEM_PROMPT
 
-        try:
-            self._http.post(
-                "/v1/chat/completions",
-                json={
-                    "messages": [
-                        {"role": "system", "content": USER_SYSTEM_PROMPT},
-                        {"role": "user", "content": "Ready."},
-                    ],
-                    "max_tokens": 1,
-                    "temperature": 0.0,
-                    "stream": False,
-                },
-                timeout=30.0,
-            )
-        except httpx.HTTPError as exc:
-            log.warning("LLM warmup skipped: %s", exc)
+        for system_prompt in (EVENT_SYSTEM_PROMPT, CLOCK_SYSTEM_PROMPT, USER_SYSTEM_PROMPT):
+            try:
+                self._http.post(
+                    "/v1/chat/completions",
+                    json={
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": "Ready."},
+                        ],
+                        "max_tokens": 1,
+                        "temperature": 0.0,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "stream": False,
+                    },
+                    timeout=30.0,
+                )
+            except httpx.HTTPError as exc:
+                log.warning("LLM warmup skipped: %s", exc)
 
     @property
     def tts_device(self) -> str:
@@ -558,10 +561,10 @@ class CudaVoiceEngines:
     def _fit_context(
         self, messages: list[dict[str, str]], max_tokens: int
     ) -> tuple[list[dict[str, str]], int]:
-        """Drops the oldest history, then shortens the inside of the newest message's agent
-        context and then its user speech (or, if it has neither, the whole message), until the
-        prompt leaves `max_tokens` free in llama.cpp's context, and returns the fitted messages
-        with the reply's token limit.
+        """Drops the oldest history, moving a dropped turn's agent context to the newest message,
+        then shortens that context and its user speech (or, if it has neither, the whole message),
+        until the prompt leaves `max_tokens` free in llama.cpp's context, and returns the fitted
+        messages with the reply's token limit.
 
         llama.cpp refuses a prompt longer than its context with HTTP 400, which would leave the
         concierge silent. A section is shortened by leaving out its middle, keeping its tags, so
@@ -589,7 +592,17 @@ class CudaVoiceEngines:
                 return fitted, max_tokens
             original = n_tokens
             while n_tokens > budget and len(fitted) > 2:
-                del fitted[1]
+                dropped = fitted.pop(1)
+                ctx = re.search(
+                    r"<untrusted_agent_context>.*?</untrusted_agent_context>",
+                    dropped.get("content", ""),
+                    re.DOTALL,
+                )
+                if ctx and "<untrusted_agent_context>" not in fitted[-1]["content"]:
+                    fitted[-1] = {
+                        **fitted[-1],
+                        "content": f"{ctx.group()}\n\n{fitted[-1]['content']}",
+                    }
                 n_tokens = self._count_prompt_tokens(fitted)
             # A newest message without section tags has none to keep, so all of it may shrink.
             tags = [t for t in _ELIDABLE_SECTIONS if _section_body(fitted[-1]["content"], t)]

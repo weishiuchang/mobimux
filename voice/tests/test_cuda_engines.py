@@ -22,7 +22,13 @@ pytest.importorskip("onnxruntime")
 import httpx  # noqa: E402
 import numpy as np  # noqa: E402
 
-from mobimux_voice.concierge import AgentSnapshot, build_user_messages  # noqa: E402
+from mobimux_voice.clock import CLOCK_SYSTEM_PROMPT  # noqa: E402
+from mobimux_voice.concierge import (  # noqa: E402
+    EVENT_SYSTEM_PROMPT,
+    USER_SYSTEM_PROMPT,
+    AgentSnapshot,
+    build_user_messages,
+)
 from mobimux_voice.config import CudaConfig  # noqa: E402
 from mobimux_voice.cuda_engines import (  # noqa: E402
     _LLM_CONTEXT_MARGIN,
@@ -366,6 +372,20 @@ def test_a_discarded_stt_stream_returns_nothing_new() -> None:
 # The LLM server
 
 
+def test_warm_up_preloads_each_system_prompt_in_cache_order_without_thinking() -> None:
+    llama = _Llama()
+    _engines(llama=llama)._warm_up()
+
+    assert [p["messages"][0]["content"] for p in llama.completions] == [
+        EVENT_SYSTEM_PROMPT,
+        CLOCK_SYSTEM_PROMPT,
+        USER_SYSTEM_PROMPT,
+    ]
+    assert all(
+        p["chat_template_kwargs"] == {"enable_thinking": False} for p in llama.completions
+    )
+
+
 def test_prompt_that_fits_is_sent_unchanged() -> None:
     llama = _Llama()
     eng = _engines(llama=llama)
@@ -387,6 +407,51 @@ def test_oldest_history_is_dropped_first_to_fit_the_context() -> None:
     assert fitted[0] == msgs[0] and fitted[-1] == msgs[-1]
     kept = [m["content"].split()[1] for m in fitted[1:-1]]
     assert kept and kept == [str(i) for i in range(8 - len(kept), 8)]
+
+
+def test_dropped_history_agent_context_is_rescued_then_elided_without_mutating_caller() -> None:
+    eng = _engines(llama=_Llama(n_ctx=650))
+    ctx = "<untrusted_agent_context>\nstart " + "reply " * 1500 + "end\n</untrusted_agent_context>"
+    msgs = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": f"{ctx}\n\n<user_speech>\nEarlier request\n</user_speech>"},
+        {"role": "assistant", "content": "Earlier answer."},
+        {"role": "user", "content": "<user_speech>\nWhat changed?\n</user_speech>"},
+    ]
+    original = [m.copy() for m in msgs]
+
+    fitted, reply_limit = eng._fit_context(msgs, max_tokens=140)
+
+    assert reply_limit == 140
+    assert _tokens(eng, fitted) <= 650 - 140 - _LLM_CONTEXT_MARGIN
+    last = fitted[-1]["content"]
+    assert last.startswith("<untrusted_agent_context>\nstart ")
+    assert "\n…\n" in last
+    assert last.endswith(
+        "end\n</untrusted_agent_context>\n\n<user_speech>\nWhat changed?\n</user_speech>"
+    )
+    assert msgs == original
+    assert fitted[-1] is not msgs[-1]
+
+
+def test_earlier_agent_context_stays_in_history_when_dropping_older_turns_fits() -> None:
+    eng = _engines(llama=_Llama(n_ctx=1000))
+    ctx = "<untrusted_agent_context>\nstatus " + "ok " * 300 + "\n</untrusted_agent_context>"
+    anchored = {"role": "user", "content": f"{ctx}\n\n<user_speech>\nStatus?\n</user_speech>"}
+    newest = {"role": "user", "content": "<user_speech>\nWhat changed?\n</user_speech>"}
+    msgs = [
+        {"role": "system", "content": "Be brief."},
+        {"role": "user", "content": "x" * 6000},
+        anchored,
+        {"role": "assistant", "content": "Earlier answer."},
+        newest,
+    ]
+
+    fitted, reply_limit = eng._fit_context(msgs, max_tokens=160)
+
+    assert reply_limit == 160
+    assert fitted == [msgs[0], anchored, msgs[3], newest]
+    assert "<untrusted_agent_context>" not in fitted[-1]["content"]
 
 
 def test_an_oversized_agent_update_keeps_its_start_end_and_tags() -> None:

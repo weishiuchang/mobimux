@@ -2006,8 +2006,16 @@ class _SessionRuntime:
         word_count = len(tokenize_words(user_text))
         draft = self._claim_draft(self._reply_key(user_text, addressed_directly, speaker))
         draft_lead_ms = int((t0 - draft.started_at) * 1000) if draft is not None else 0
+        turn_context = self.snapshot.render_untrusted_context(include_sessions=True)
         messages = build_user_messages(
-            self.snapshot, user_text, addressed_directly=addressed_directly, speaker=speaker
+            self.snapshot,
+            user_text,
+            addressed_directly=addressed_directly,
+            speaker=speaker,
+            rendered_context=turn_context,
+        )
+        carried_context = (
+            turn_context if messages[-1]["content"].startswith("<untrusted_agent_context>\n") else None
         )
         parser = ActionStreamParser()
         sbuf = SentenceBuffer()
@@ -2224,7 +2232,14 @@ class _SessionRuntime:
         if safe_action.op == "none" and not spoken and override_msg is None:
             return
 
-        self.snapshot.append_turn(user_text, safe_action, spoken)
+        self.snapshot.append_turn(
+            user_text,
+            safe_action,
+            spoken,
+            addressed_directly=addressed_directly,
+            speaker=speaker,
+            anchored_context=carried_context,
+        )
         if spoken and safe_action.op == "none" and override_msg is None:
             await self.send({"t": "local_reply", "text": spoken})
         if self._sleep_after_reply and not self._pending_agent_turn:

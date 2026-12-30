@@ -38,6 +38,7 @@ if [ -z "$UV_BIN" ]; then
 fi
 
 mkdir -p "$VOICE_ROOT" "$VOICE_ROOT/logs" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR" "$HF_HOME" "$HOME/Library/LaunchAgents"
+trap 'rm -rf "$UV_CACHE_DIR"' EXIT
 
 # Generate a per-install loopback bearer token (0600) once and reuse across upgrades.
 if [ ! -s "$TOKEN_FILE" ]; then
@@ -57,6 +58,7 @@ echo "==> Creating isolated Python 3.12 venv under $VENV"
 
 echo "==> Installing mobimux-voice + MLX dependencies"
 "$UV_BIN" pip install --python "$VENV/bin/python" --editable "$SCRIPT_DIR[dev]"
+rm -rf "$UV_CACHE_DIR"
 
 echo "==> Pre-downloading the 4 core ungated MLX models and speaker model into $HF_HOME"
 "$VENV/bin/python" - "$VAD_MODEL" "$STT_MODEL" "$LLM_MODEL" "$TTS_MODEL" "$SPEAKER_MODEL" <<'PY'
@@ -76,6 +78,38 @@ print(f"  -> {speaker}", flush=True)
 hf_hub_download(speaker, "model.safetensors")
 print("All models downloaded cleanly.")
 PY
+
+echo "==> Pruning unused models and old cache revisions"
+"$VENV/bin/python" - "$VAD_MODEL" "$STT_MODEL" "$LLM_MODEL" "$TTS_MODEL" "$SPEAKER_MODEL" <<'PY'
+import sys
+from huggingface_hub import scan_cache_dir
+
+active = set(sys.argv[1:6])
+info = scan_cache_dir()
+stale = []
+for repo in info.repos:
+    revisions = sorted(repo.revisions, key=lambda revision: revision.last_modified)
+    if repo.repo_id not in active:
+        stale.extend(revisions)
+    elif any(revision.refs for revision in revisions):
+        stale.extend(revision for revision in revisions if not revision.refs)
+    elif len(revisions) > 1:
+        stale.extend(revisions[:-1])
+if stale:
+    strategy = info.delete_revisions(*(revision.commit_hash for revision in stale))
+    freed = strategy.expected_freed_size_str
+    strategy.execute()
+    print(f"Removed {len(stale)} stale cache revisions; freed {freed}.")
+incomplete = list(getattr(info, "incomplete_files", ()))
+for item in incomplete:
+    item.file_path.unlink(missing_ok=True)
+if incomplete:
+    print(f"Removed {len(incomplete)} incomplete download file(s).")
+PY
+
+if [ -e "$VOICE_ROOT/hf" ] && [ "$VOICE_ROOT/hf" != "$HF_HOME" ]; then
+  rm -rf "$VOICE_ROOT/hf"
+fi
 
 echo "==> Writing LaunchAgent $PLIST"
 cat > "$PLIST" <<PLIST

@@ -1975,20 +1975,36 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   On Apple silicon (`mlx_engines.py`, `voice/install-macos.sh`, a LaunchAgent) it runs Silero VAD,
   Nemotron 0.6B streaming STT, Qwen3-4B-Instruct and Kyutai Pocket-TTS on MLX, serializing all MLX
   operations one frame/token/chunk at a time on one dedicated GPU worker thread so Metal streams
-  never cross threads while VAD interleaves mid-generation. On Linux with an NVIDIA GPU
+  never cross threads while VAD interleaves mid-generation. `_PromptKvCache` keeps a bounded
+  two-tier KV prompt cache on that thread: a pinned tier pre-warmed at startup for all three
+  system prompts (`EVENT_SYSTEM_PROMPT`, `CLOCK_SYSTEM_PROMPT`, `USER_SYSTEM_PROMPT`) and a
+  dynamic LRU tier (`max_dynamic_entries=2`, total `max_bytes=512 MiB`) for conversational turns
+  that compacts `KVCache` tensors to exact token length, reuses longest common prefixes (always
+  leaving at least one prompt token for `generate_step`), skips dynamic churn on one-shot
+  event/clock calls, and falls back safely on non-trimmable custom caches. On Linux with an NVIDIA GPU
   (`cuda_engines.py`, `voice/install-linux.sh`, Docker compose project `mobimux-voice`, images
   pinned by digest, venv built from `uv.lock` with precompiled bytecode by uv copied out of its
   pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
   Runtime and sherpa-onnx's streaming NeMo FastConformer 80 ms transducer on the CPU,
   Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
-  on ONNX Runtime CUDA, each container with its own CUDA kernel cache. Per-host model overrides work on both platforms
+  on ONNX Runtime CUDA, each container with its own CUDA kernel cache.   Both installers clean up unused or superseded models, partial downloads, and stale caches
+  (`uv-cache`, older `hf/` directories, old Hugging Face revisions, top-level `cuda-cache/`
+  entries outside `llm`/`voice`, and old venv/backup directories) on every run. Per-host model overrides work on both platforms
   without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,LLM,TTS}_MODEL`,
   and `install-linux.sh` reads `MOBIMUX_VOICE_LLM_MODEL` (local GGUF or paired with
   `MOBIMUX_VOICE_LLM_URL` + `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, and
   `MOBIMUX_VOICE_{VAD,STT,TTS}_MODEL`. Both `mlx_engines.py` and `cuda_engines.py` disable thinking
   mode (`enable_thinking=False`) and wrap streamed output in shared `strip_think_stream`
-  (`engines.py`) so thinking and non-thinking models work interchangeably on either host. llama.cpp has a 2,048-token
-  context and reuses cached prompt chunks of 256 tokens or more (`--cache-reuse`), so dropping the
+  (`engines.py`) so thinking and non-thinking models work interchangeably on either host.
+  To keep multi-turn KV prefixes stable on both backends, `AgentSnapshot` anchors an unchanged
+  `<untrusted_agent_context>` block on the earlier history turn that first carried it and stores
+  per-turn `<user_speech>` / `<speaker_verification>` tags canonically so follow-up turns append
+  only the new user speech without re-evaluating prior turns or repeating an unchanged reply;
+  any change to agent state moves fresh `<untrusted_agent_context>` to the latest turn and drops
+  the older copy. llama.cpp has a 2,048-token
+  context, bounds its host-RAM prompt cache (`--cache-ram 512`), warms all three system prompts at
+  startup (`EVENT`, `CLOCK`, then `USER` last so `USER` stays in VRAM while `EVENT` and `CLOCK`
+  stay warm in RAM), and reuses cached prompt chunks of 256 tokens or more (`--cache-reuse`), so dropping the
   oldest turn does not make it re-read the rest of the conversation (measured: 79 new tokens and
   0.6 s instead of 692 and 4.5 s). It runs flash attention with a `q8_0` KV cache: without flash
   attention its CUDA pool grows by ~50 MiB on a near-full prompt, and with ~400 MiB left beside
@@ -1996,7 +2012,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   (2,660 MiB against 2,830 at idle plus 50, prompt 144 t/s against 132, replies 35 t/s against
   28 on the GTX 1650). It publishes no port, but the
   host and other containers can reach its bridge address, so it answers only requests carrying
-  the API key the installer gives the daemon, with its chat page and slot list off. The daemon
+  the API key the installer gives the daemon, with its chat page (`--no-ui`) and slot list (`--no-slots`) off. The daemon
   waits for it without a deadline (its first start compiles GPU kernels for about a minute) and
   reports the model it serves (`/props`' `model_path`) in `/health`'s `engine`. Kokoro's working
   memory grows with run length, so the daemon synthesizes runs of at most 150 phonemes (split at
@@ -2009,7 +2025,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   logger is set to errors only, since it otherwise logs every convolution of every run.
   llama.cpp rejects a prompt longer than its context with HTTP 400, so before each request the
   daemon counts the prompt with the server's own template and tokenizer (`/apply-template`,
-  `/tokenize`) and drops the oldest history, then leaves out the middle of the newest message's
+  `/tokenize`) and drops the oldest history (moving an anchored `<untrusted_agent_context>` onto
+  the newest message if its host turn is dropped), then leaves out the middle of the newest message's
   agent context and then of its user speech, inside their tags so the boundary survives, until
   the reply fits the context the server reports (`/props`); if even that is not enough it asks
   for a shorter reply, and it sends the prompt unchanged if the server cannot be asked. Each reply
@@ -2039,10 +2056,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     band in place of the exact confidence) is equal, and otherwise asks again. Every gate uses the
     finished utterance's own speaker verdict. Words that code answers (stop, sleep, dialogs,
     switching, the clock) are not drafted, nor is anything heard while Jarvis speaks.
-  - On engines that keep the prompts they have read (`reuses_prompts`: llama.cpp, not MLX), the
-    context before the user's words is read on waking, after each turn, and when speech starts if it
-    has changed. The agent's last reply comes after the history, so each turn otherwise reads it
-    again: about 3 s for 1,600 characters on the GTX 1650. Standby still uses no GPU.
+  - Both engines reuse prompts they have read (`reuses_prompts = True`: llama.cpp and MLX
+    `_PromptKvCache`), so the context before the user's words is read on waking, after each turn,
+    and when speech starts if it has changed. When a new agent reply arrives (or before the first
+    turn), pre-reading warms the cache before the user finishes speaking; on follow-up turns with
+    unchanged agent state, anchoring `<untrusted_agent_context>` in the history turn that first
+    carried it avoids re-evaluating it at all. Standby still uses no GPU.
   - An utterance ends after 650 ms of quiet, or 1,100 ms when `sounds_unfinished` finds its last word
     needs more after it. The draft is under way meanwhile, so the longer wait costs little.
   - Measured on the GTX 1650, from the end of speech to the first audio (650 ms of it the wait for the
