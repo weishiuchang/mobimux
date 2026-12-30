@@ -16,6 +16,7 @@ export function changeAgentModel(
   pane: string,
   agent: ModelAgent,
   changed: (model: string) => void = () => {},
+  sent?: () => { after?: number; conversation?: string },
 ) {
   const current = modelLabel(agent);
   const req = nextReq++;
@@ -23,7 +24,8 @@ export function changeAgentModel(
   const picker = modelSelect(
     (model) => {
       if (!model) return;
-      conn.prompt(pane, `/model ${model}`);
+      const ctx = sent?.();
+      conn.prompt(pane, `/model ${model}`, ctx?.after, ctx?.conversation);
       toast(`Model: ${model}`);
       changed(model);
     },

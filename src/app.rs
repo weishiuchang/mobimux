@@ -265,6 +265,17 @@ impl App {
         self.sessions().get(key).cloned()
     }
 
+    pub fn conversation_id(&self, key: &str) -> Option<String> {
+        self.sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)?
+            .agent
+            .as_ref()?
+            .conversation
+            .id()
+    }
+
     pub fn panes(&self) -> Arc<HashMap<String, PaneRec>> {
         self.panes.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

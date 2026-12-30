@@ -931,6 +931,16 @@ the old one.
   conversation and nothing is left below it (before the fix it stayed below as delivered). Sent and
   the page reloaded 80 ms later (the confirmation lost, answered on reconnect): shown once, nothing
   left below.
+- Sending `/clear` or `/new` to a stand-in clears the delivered bubble as soon as the agent
+  switches to the new conversation, including when another prompt is sent right away and the agent
+  is working.
+- Sending an unrecorded command such as `/compact` or `/model` clears the delivered bubble
+  automatically after 15 seconds while the agent sits idle without further updates, or at once as
+  soon as a later prompt from the same browser appears in the conversation.
+- `delivered.test.ts` covers delivered-prompt matching, FIFO superseding across retried sequence
+  numbers, conversation switches, conversation resets and shrinks, and idle-expiry timing and
+  clock-skew bounds. Rust unit tests cover `ConversationRef::id()` and `chat.meta`'s `conversation`
+  field across conversation switches.
 - A prompt typed while a stand-in Claude Code asks a question, which it records as the question's
   answer (as Claude Code does with a typed answer): shown below until then, then shown as the
   user's answer, with nothing left below within seconds (before the fix it stayed below until the

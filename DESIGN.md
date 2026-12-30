@@ -1520,19 +1520,38 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   session page and full-screen boxes down; a tap asks the service worker to update and reloads.
 - **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to
   visible, `online`, and a `pageshow` from the back-forward cache, the page sends `ping` and starts
-  a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox. A
-  prompt the server confirms leaves the outbox for `mobimux.delivered` (`conn.delivered()`, at most
-  30 minutes old), drawn at the end of its chat as an opaque `.msg.user.delivered` bubble until a
-  user message, or the user's answers to a question (text typed while the agent asks one becomes
-  its answer), contains its text, whitespace collapsed (an agent may join prompts that came in
-  together), or the chat's meta says screen mode, or idle 15 s (`DELIVERED_IDLE_MS`) after it was
-  confirmed. A prompt sent from a chat carries `after`, the conversation's next event index then;
-  the chat keeps its user messages by index (`said`) and checks them whenever the conversation or
-  the delivered prompts change, so a message that came before the confirmation counts too (a socket
-  that died after the server typed the prompt: on reconnect the view, sent first, answers before the
-  outbox's resend), as does one with others after it. One sent from elsewhere (the home page) is
-  looked for in the latest user message. Types are written by hand on both sides (`agents/mod.rs`,
-  `web/src/types.ts`).
+  a new socket if nothing arrives within 3 s. A new socket re-sends the open view and the outbox.
+  `ConversationRef::id()` returns `f:<hex>`, hashing a transcript path, or `c:<hex>`, hashing a
+  connector conversation. This id is carried as `conversation` on `chat.meta` and on the `ack` for
+  a freshly typed prompt; it is captured before `actions::prompt` runs, so a command such as
+  `/clear` carries the conversation it was typed into. A resend answered from the prompt ledger
+  sends `"conversation": null`, so the browser retains the original conversation.
+
+  A prompt the server confirms leaves the outbox for `mobimux.delivered`, kept in acknowledgement
+  order and at most 30 minutes old, and is drawn at the end of its chat as an opaque
+  `.msg.user.delivered` bubble. A prompt sent from a chat carries `after`, the conversation's next
+  event index then, and `conversation`; the chat keeps its user messages by index (`said`).
+  `delivered.ts` (`settledDelivered`) reconciles the delivered prompts on `chat.meta`, `chat.reset`,
+  `chat.append`, outbox changes, and a timer (`deliveredTimer`, cleared on unmount). Direct matches
+  in `said` are dropped, as is any earlier delivered prompt for the same pane superseded by a
+  verified (`after`-anchored) later match. An item is also dropped when `source` is `screen`, when
+  `conversation` changed, when a final loaded conversation has shrunk past `after`, or once the
+  agent is idle and `conn.serverNow()` is at least `DELIVERED_IDLE_MS` (15 s) past both its
+  confirmation and `agent.since`. If an offline prompt flushes after the conversation switched,
+  `conn.acked()` updates its `conversation` to the server's and clears `after` (so it matches only
+  the latest user message, not an earlier identical message in the new conversation). `conn`
+  tracks incoming message sequence numbers (`metaSeq`/`resetSeq` versus `ackSeq`), so a fresh `ack`
+  for a newly switched conversation is never dropped against an older `chat.meta`/`chat.reset`;
+  `chat.ts` pre-normalizes `said` and skips transcript scans on metadata-only ticks and appends
+  without user messages or answers.
+
+  A direct match is a user message, or the user's answers to a question (text typed while the
+  agent asks one becomes its answer), that contains its text, whitespace collapsed (an agent may
+  join prompts that came in together). A message that came before the confirmation counts too (a
+  socket that died after the server typed the prompt: on reconnect the view, sent first, answers
+  before the outbox's resend), as does one with others after it. One sent from elsewhere (the home
+  page) is looked for in the latest user message. Types are written by hand on both sides
+  (`agents/mod.rs`, `web/src/types.ts`).
 
 ```json
 → {"t":"chat","pane":"default:3","sub":null}
@@ -2590,6 +2609,7 @@ web/                 frontend (Vite)
                      term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
                      activity.ts (what the agent is doing, for the typing bubble, with activity.test.ts),
+                     delivered.ts (delivered-prompt settlement and idle expiration, with delivered.test.ts),
                      chatview.ts (what chats show), install.ts, update.ts, drafts.ts, filestore.ts
                      (unsent attachments' bytes in IndexedDB), servers.ts, notifications.ts,
                      notifydefaults.ts (default push prefs and auto-enable policy, with

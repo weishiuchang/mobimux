@@ -1565,9 +1565,12 @@ An aside asks about one reply without steering the main conversation.
   conversation until the agent takes it in and its conversation shows it there, as a message or as
   the answer to a question the agent was asking: a working agent takes in a prompt typed meanwhile
   at its next step, or when its turn ends. It stays through a
-  reload; the agent has it already, so it has no buttons. If the conversation never shows it (an
-  agent read from its screen, or one that recorded it differently), it goes once the agent has
-  been idle 15 seconds after it was sent.
+  reload; the agent has it already, so it has no buttons. It also goes at once when the agent
+  starts or switches to another conversation (such as `/clear` or `/new`), when the conversation
+  resets past where it was sent, or when the agent takes in a later prompt sent from this browser.
+  If the conversation never shows it (an agent read from its screen, or a command or prompt
+  recorded differently), it goes on its own once the agent has been idle 15 seconds after it was
+  sent.
   - **Edit**, while it is on its way, takes it back into the composer to change. mobimux makes sure
     it is then never typed, even if it reaches the server later; if it had reached the agent
     already, the page says so and the edit goes as a new prompt.

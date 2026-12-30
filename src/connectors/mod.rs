@@ -193,6 +193,26 @@ impl ConversationRef {
             ConversationRef::None | ConversationRef::Connector { .. } => None,
         }
     }
+
+    pub fn id(&self) -> Option<String> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        let prefix = match self {
+            ConversationRef::None => return None,
+            ConversationRef::File(path) => {
+                path.hash(&mut h);
+                "f"
+            }
+            ConversationRef::Connector { session, subagent } => {
+                session.hash(&mut h);
+                subagent.hash(&mut h);
+                "c"
+            }
+        };
+        Some(format!("{prefix}:{:016x}", h.finish()))
+    }
 }
 
 /// A helper agent an agent started.
@@ -702,6 +722,30 @@ pub fn outside_name(a: &Agent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_ids_distinguish_conversations() {
+        assert_eq!(ConversationRef::None.id(), None);
+
+        let first = ConversationRef::File("/tmp/first.jsonl".into());
+        let same = ConversationRef::File("/tmp/first.jsonl".into());
+        let second = ConversationRef::File("/tmp/second.jsonl".into());
+        assert_eq!(first.id(), same.id());
+        assert_ne!(first.id(), second.id());
+        assert!(first.id().is_some_and(|id| id.starts_with("f:")));
+
+        let connector = |session: &str, subagent: Option<&str>| ConversationRef::Connector {
+            session: session.into(),
+            subagent: subagent.map(str::to_string),
+        };
+        let main = connector("session", None);
+        let other_session = connector("other", None);
+        let subagent = connector("session", Some("subagent"));
+        assert_ne!(main.id(), other_session.id());
+        assert_ne!(main.id(), subagent.id());
+        assert!(main.id().is_some_and(|id| id.starts_with("c:")));
+        assert!(subagent.id().is_some_and(|id| id.starts_with("c:")));
+    }
 
     #[test]
     fn the_registry_has_the_tmux_and_aside_connectors() {

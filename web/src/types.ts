@@ -632,6 +632,7 @@ export interface ChatMeta {
   state: State;
   dialog: Dialog | null;
   source: "transcript" | "screen";
+  conversation: string | null;
   asides: AsideRef[];
   /** Set when this pane is an aside: the pane it was forked from (if open), and what about. */
   aside: { main: string | null; at: number; question: string } | null;
@@ -781,7 +782,7 @@ export type ServerMsg =
   | TermFrame
   /** Clear this terminal view's local screen and scrollback (a shell's Clear). */
   | { t: "term.clear"; pane: string }
-  | { t: "ack"; client: string; seq: number; ok: boolean; error: string | null }
+  | { t: "ack"; client: string; seq: number; ok: boolean; error: string | null; conversation?: string | null }
   /** A prompt taken back; `typed` when it had reached the agent already. */
   | { t: "withdrawn"; client: string; seq: number; typed: boolean }
   | { t: "created"; pane: string; agent: string; model: string }

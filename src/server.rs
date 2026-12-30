@@ -2259,14 +2259,17 @@ async fn handle(
         } => {
             crate::usage::cancel(app, &pane);
             crate::idle::note_user_prompt(app, &pane);
+            let conversation = app.conversation_id(&pane);
             let r = actions::prompt(app, &pane, &client, seq, &text).await;
-            if matches!(&r, Ok(true)) {
+            let typed = matches!(&r, Ok(true));
+            if typed {
                 crate::voice::clear_voice_gate_for_prompt(app, &pane);
             }
             reply(json!({
                 "t": "ack",
                 "client": client,
                 "seq": seq,
+                "conversation": typed.then_some(conversation).flatten(),
                 "ok": r.is_ok(),
                 "error": r.err().map(|e| e.to_string()),
             }))

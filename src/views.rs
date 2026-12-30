@@ -3,7 +3,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,18 @@ fn dialog_question_only(
     (stripped_prev == stripped_cur).then(|| (cur_sig.to_string(), cur_question.to_string()))
 }
 
+fn selected_conversation<'a>(
+    agent: Option<&'a crate::connector::Agent>,
+    sub: Option<&str>,
+) -> Option<&'a crate::connector::ConversationRef> {
+    match sub {
+        Some(id) => agent
+            .and_then(|a| a.subagents.iter().find(|s| s.id == id))
+            .map(|s| &s.conversation),
+        None => agent.map(|a| &a.conversation),
+    }
+}
+
 /// Chat mode for a pane, an agent outside tmux, or one of their agents' subagents.
 pub async fn chat(
     app: Arc<App>,
@@ -145,6 +157,7 @@ pub async fn chat(
     mut requests: mpsc::Receiver<ChatReq>,
 ) {
     let mut follower: Option<Follower> = None;
+    let mut cached_conv: Option<(crate::connector::ConversationRef, Option<String>)> = None;
     let mut sent = 0usize; // events already sent
     let mut first = 0usize; // index of the oldest event the browser has
     let mut epoch = u64::MAX;
@@ -201,14 +214,19 @@ pub async fn chat(
             remote_done = false;
             remote_after = None;
         }
-        let path = agent.and_then(|a| match &sub {
-            Some(id) => a
-                .subagents
-                .iter()
-                .find(|s| &s.id == id)
-                .and_then(|s| s.conversation.path().map(|p| p.to_path_buf())),
-            None => a.transcript().map(|p| p.to_path_buf()),
-        });
+        let conv = selected_conversation(agent, sub.as_deref());
+        let conversation = match conv {
+            Some(c) => match &cached_conv {
+                Some((cached, id)) if cached == c => id.clone(),
+                _ => {
+                    let id = c.id();
+                    cached_conv = Some((c.clone(), id.clone()));
+                    id
+                }
+            },
+            None => None,
+        };
+        let path = conv.and_then(|c| c.path().map(Path::to_path_buf));
 
         let sessions = app.sessions();
         let asides = match (&sub, agent.and_then(|a| a.transcript())) {
@@ -229,6 +247,7 @@ pub async fn chat(
             "pane": key,
             "connector": rec.map(|r| r.connector.id()),
             "caps": rec.map(|r| r.caps()),
+            "conversation": conversation,
             "sub": sub,
             "session": if outside {
                 agent.map(monitor::outside_name).unwrap_or_default()
@@ -882,6 +901,9 @@ fn frame_message(prev: Option<&crate::tmux::Frame>, f: &crate::tmux::Frame) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connector::{
+        Agent, Capabilities, ConversationRef, Location, Session, SessionInfo, Subagent,
+    };
     use crate::tmux::Frame;
 
     fn frame(rows: &[&str]) -> Frame {
@@ -894,6 +916,127 @@ mod tests {
             cursor_visible: true,
             in_mode: false,
         }
+    }
+
+    #[test]
+    fn selected_conversation_finds_the_named_subagent() {
+        let subagent_path = PathBuf::from("/tmp/subagent.jsonl");
+        let mut agent = Agent::local(
+            crate::agents::registry().pop().unwrap(),
+            (1, 1),
+            Default::default(),
+            State::Idle,
+        );
+        agent.subagents.push(Subagent {
+            id: "sub".into(),
+            kind: "worker".into(),
+            description: String::new(),
+            done: false,
+            tool_use_id: None,
+            conversation: ConversationRef::File(subagent_path),
+        });
+        assert_eq!(
+            selected_conversation(Some(&agent), Some("sub")),
+            Some(&agent.subagents[0].conversation)
+        );
+        assert_eq!(selected_conversation(Some(&agent), Some("missing")), None);
+    }
+
+    async fn next_chat_message(rx: &mut mpsc::Receiver<String>, kind: &str) -> serde_json::Value {
+        loop {
+            let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {kind}"))
+                .unwrap_or_else(|| panic!("chat closed while waiting for {kind}"));
+            let message: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if message["t"] == kind {
+                return message;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_meta_tracks_the_selected_conversation() {
+        let dir = std::env::temp_dir().join(format!("mobimux-views-conv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: crate::secure::Identity::open(&dir).unwrap(),
+            },
+            crate::store::Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(&dir)),
+            crate::devices::Devices::open(&dir),
+        );
+        let first = dir.join("first.jsonl");
+        let second = dir.join("second.jsonl");
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "").unwrap();
+        let first_conversation = ConversationRef::File(first.clone());
+        let second_conversation = ConversationRef::File(second);
+        let key = "proc:1-1".to_string();
+        let agent = Agent::local(
+            app.plugins[0].clone(),
+            (1, 1),
+            crate::agents::Located {
+                transcript: Some(first),
+                ..Default::default()
+            },
+            State::Idle,
+        );
+        let mut session = Session {
+            key: key.clone(),
+            connector: app.connector("tmux").unwrap(),
+            info: SessionInfo {
+                id: key.clone(),
+                name: "outside".into(),
+                created: 0,
+                owned: false,
+                archived: false,
+                cwd: Some(dir.clone()),
+                caps: Capabilities::read_only(),
+                labels_key: key.clone(),
+                followups: Default::default(),
+                idle: Default::default(),
+                followup: None,
+                aside: None,
+            },
+            location: Location::Process,
+            agent: Some(agent),
+        };
+        app.upsert_session(session.clone());
+
+        let (out, mut rx) = mpsc::channel(32);
+        let (_request_tx, requests) = mpsc::channel(1);
+        let view = tokio::spawn(chat(app.clone(), key.clone(), None, out, requests));
+
+        let initial = next_chat_message(&mut rx, "chat.meta").await;
+        assert_eq!(initial["conversation"], json!(first_conversation.id()));
+        next_chat_message(&mut rx, "chat.reset").await;
+
+        session.agent.as_mut().unwrap().conversation = second_conversation.clone();
+        app.upsert_session(session.clone());
+        app.chat_notify.send(key.clone()).unwrap();
+        next_chat_message(&mut rx, "chat.reset").await;
+        let switched = next_chat_message(&mut rx, "chat.meta").await;
+        assert_eq!(switched["conversation"], json!(second_conversation.id()));
+        assert_ne!(initial["conversation"], switched["conversation"]);
+
+        session.agent.as_mut().unwrap().conversation = ConversationRef::None;
+        app.upsert_session(session.clone());
+        app.chat_notify.send(key.clone()).unwrap();
+        let cleared = next_chat_message(&mut rx, "chat.meta").await;
+        assert!(cleared["conversation"].is_null());
+        assert_eq!(cleared["source"], "screen");
+
+        view.abort();
+        let _ = view.await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

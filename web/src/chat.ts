@@ -1,6 +1,7 @@
 // Chat mode: an agent's conversation as message bubbles, with a composer.
 
 import { conn, type Pending } from "./conn";
+import { sameText, settledDelivered } from "./delivered";
 import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
 import { lineDiff } from "./diff";
 import { clearable, copyText, h, onLongPress, type RenderedShare, shareRendered, shareText, switchRow, toast } from "./dom";
@@ -58,10 +59,6 @@ interface FontPinch {
   touchAction: string;
   overflowAnchor: string;
 }
-
-/** How long an agent idles after a prompt was delivered before the chat stops waiting for its
- * conversation to show it. */
-const DELIVERED_IDLE_MS = 15000;
 
 /** How far below the top of the screen a message jumped to starts, in pixels. */
 const LAND_GAP = 8;
@@ -449,7 +446,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
                 compact: () => typeCommand("/compact"),
                 changeModel: (onChosen) => {
                   if (!meta?.agent) return;
-                  changeAgentModel(pane, meta.agent, onChosen);
+                  changeAgentModel(pane, meta.agent, onChosen, () => ({ after: sentAfter(), conversation: sentConversation() }));
                 },
               },
         );
@@ -579,6 +576,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   const emptyNote = h("p", { class: "chat-empty", hidden: true }, "No messages yet. Send a prompt to start the conversation.");
   /** Whether the conversation has arrived, to tell an empty one from one still loading. */
   let loaded = false;
+  let resetFinal = false;
+  let deliveredTimer = 0;
   const showEmpty = () => (emptyNote.hidden = !loaded || screenMode || next > 0);
   const screenBox = h("div", { class: "screen", hidden: true });
   const pendingBox = h("div", { class: "pending" });
@@ -1566,7 +1565,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   /** Types one of the agent's own commands, as a prompt. */
   function typeCommand(command: string) {
-    conn.prompt(pane, command, sentAfter());
+    conn.prompt(pane, command, sentAfter(), sentConversation());
     requestAnimationFrame(scrollToBottom);
   }
 
@@ -1647,15 +1646,25 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   let next = 0;
   /** What the user said in the conversation by index, to tell a delivered prompt when it is there:
    * their messages, and their answers to the agent's questions (text typed while it asks one is
-   * its answer). */
+   * its answer), whitespace-normalized once on arrival. */
   const said = new Map<number, string>();
-  const hear = (ev: Ev, index: number) => {
-    if (ev.k === "user") said.set(index, ev.text);
-    else if (ev.k === "answer") said.set(index, ev.answers.flatMap((a) => [a.answer, a.note ?? ""]).join("\n"));
+  let latestSaid: number | null = null;
+  let metaSeq = 0;
+  let resetSeq = 0;
+  const checkedDelivered = new Set<number>();
+  const hear = (ev: Ev, index: number): [number, string] | null => {
+    let text: string | null = null;
+    if (ev.k === "user") text = sameText(ev.text);
+    else if (ev.k === "answer") text = sameText(ev.answers.flatMap((a) => [a.answer, a.note ?? ""]).join("\n"));
+    if (text === null) return null;
+    said.set(index, text);
+    if (latestSaid === null || index > latestSaid) latestSaid = index;
+    return [index, text];
   };
   /** Where a prompt sent now will show up: at the conversation's next index or later. Unknown
    * before the conversation has loaded, and in a subagent's (whose indices are its own). */
   const sentAfter = () => (loaded && !sub ? next : undefined);
+  const sentConversation = () => (!sub ? (meta?.conversation ?? undefined) : undefined);
 
   function reset(
     start: number,
@@ -1677,6 +1686,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     tail.turn = null;
     asideBegun = false;
     said.clear();
+    latestSaid = null;
+    checkedDelivered.clear();
     printedCards.clear();
     lastPrinted = null;
     first = start;
@@ -1687,12 +1698,14 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       tail.add(ev, next++);
     }
     lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
-    settleDelivered();
+    resetSeq = conn.messageSeq;
+    loaded = true;
+    resetFinal = final;
+    reconcileDelivered("full");
     // Footers were drawn as their turns began: the last one now knows how its turn went.
     if (!readOnly) for (const t of turns.values()) renderFoot(t);
     earlier.hidden = first === 0;
     toStart.classList.remove("busy");
-    loaded = true;
     renderPrinted();
     showEmpty();
     if (!wasOpen) {
@@ -1734,15 +1747,17 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (stick) hasNew = false;
     else if (events.length) hasNew = true;
     activity.onAppend(events);
+    const newSaid: [number, string][] = [];
     for (const ev of events) {
-      hear(ev, next);
+      const heard = hear(ev, next);
+      if (heard !== null) newSaid.push(heard);
       tail.add(ev, next++);
     }
     if (events.length) {
       lastReply = events.at(-1)?.k === "assistant" ? (replies.get(next - 1) ?? null) : null;
       lastPrinted = null;
     }
-    settleDelivered();
+    if (newSaid.length > 0) reconcileDelivered("append", newSaid);
     renderPrinted();
     showEmpty();
     if (tail.turn && !readOnly) renderFoot(tail.turn);
@@ -1883,7 +1898,6 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   }
 
   function updateMeta(m: ChatMeta) {
-    expireDelivered(m);
     if (m.session_key) syncSessionFollowups(m.session_key, m.followups);
     const subagentsChanged = JSON.stringify(m.agent?.subagents) !== JSON.stringify(meta?.agent?.subagents);
     const tasksChanged = JSON.stringify(m.agent?.tasks) !== JSON.stringify(meta?.agent?.tasks);
@@ -1891,7 +1905,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       meta?.state !== m.state ||
       modelLabel(meta?.agent) !== modelLabel(m.agent) ||
       meta?.caps?.model !== m.caps?.model;
+    const conversationChanged = m.conversation !== meta?.conversation;
     meta = m;
+    metaSeq = conn.messageSeq;
+    if (conversationChanged) checkedDelivered.clear();
+    reconcileDelivered(conversationChanged ? "full" : "meta");
     activity.onMeta(m.state, m.agent?.thinking ?? null);
     renderJarvisBtn();
     if (usageMetaChanged && usageSheet && usage && !usageSheet.update(usage, meta)) usageSheet = null;
@@ -2040,7 +2058,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       {
         label: "Ask for a summary first",
         run: () => {
-          conn.prompt(pane, SUMMARY_PROMPT, sentAfter());
+          conn.prompt(pane, SUMMARY_PROMPT, sentAfter(), sentConversation());
           toast("Asked for a summary: send its answer when it arrives");
         },
       },
@@ -2828,7 +2846,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       const typed = editing ? asEdit(editing, input.value) : input.value;
       const text = withAttachments(typed, files.map((f) => ({ name: f.name, path: f.path! })));
       if (later) conn.send({ t: "queue_add", pane, text });
-      else conn.prompt(pane, text, sentAfter());
+      else conn.prompt(pane, text, sentAfter(), sentConversation());
       input.value = "";
       setDraft(pane, "");
       setEditing(null);
@@ -2919,46 +2937,66 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     conn.withdraw(p.seq);
   }
 
-  /** A prompt as the conversation shows it, to tell a delivered one when it arrives there. */
-  const sameText = (t: string) => t.replace(/\s+/g, " ").trim();
-
-  /** Stops showing delivered prompts the conversation has: a user message where the prompt shows
-   * up, whether it came before or after the server confirmed typing it. One sent from elsewhere
-   * (where it shows up is not known) is looked for in the latest user message. */
-  function settleDelivered() {
-    if (sub || !said.size) return;
-    const waiting = conn.delivered().filter((d) => d.pane === pane);
-    if (!waiting.length) return;
-    const latest = Math.max(...said.keys());
-    const done = waiting
-      .filter((d) =>
-        // An agent may put prompts that came in together into one message.
-        [...said].some(([i, text]) => (d.after === undefined ? i === latest : i >= d.after) && sameText(text).includes(sameText(d.text))),
-      )
-      .map((d) => d.seq);
-    conn.dropDelivered(done);
-  }
-
-  /** Stops showing delivered prompts the conversation will not show: the agent shows only its
-   * screen, or it has been idle a while since (it took them in, written some other way). */
-  function expireDelivered(m: ChatMeta) {
-    const stale = conn
-      .delivered()
-      .filter((d) => d.pane === pane && (m.source === "screen" || (m.state === "idle" && Date.now() - d.at > DELIVERED_IDLE_MS)));
-    conn.dropDelivered(stale.map((d) => d.seq));
+  function reconcileDelivered(
+    mode: "full" | "append" | "meta" | "outbox" | "timer",
+    appendedSaid: readonly (readonly [number, string])[] = [],
+  ): boolean {
+    clearTimeout(deliveredTimer);
+    deliveredTimer = 0;
+    if (sub) return false;
+    const raw = conn.delivered().filter((d) => d.pane === pane);
+    if (!raw.length) {
+      checkedDelivered.clear();
+      return false;
+    }
+    const waiting = raw.map((d) => ({ ...d, ackSeq: conn.ackSeqOf(d.seq) }));
+    let saidEntries: Iterable<readonly [number, string]>;
+    if (mode === "meta" || mode === "timer") saidEntries = [];
+    else if (mode === "append") saidEntries = appendedSaid;
+    else if (mode === "full") saidEntries = said;
+    else saidEntries = waiting.every((d) => checkedDelivered.has(d.seq)) ? [] : said;
+    const now = Date.now();
+    const idleAt = meta?.agent ? now - Math.max(0, (conn.serverNow() - meta.agent.since) * 1000) : null;
+    const { drop, nextExpireMs } = settledDelivered(waiting, {
+      said: saidEntries,
+      latestSaid,
+      latestSaidText: latestSaid === null ? null : (said.get(latestSaid) ?? null),
+      loaded: loaded && resetFinal,
+      next,
+      metaSeq,
+      resetSeq,
+      meta: meta ? { source: meta.source, state: meta.state, conversation: meta.conversation, idleAt } : null,
+      now,
+    });
+    if (saidEntries === said) {
+      const dropped = new Set(drop);
+      for (const d of waiting) {
+        if (!dropped.has(d.seq)) checkedDelivered.add(d.seq);
+      }
+    }
+    const live = new Set(waiting.map((d) => d.seq));
+    for (const seq of checkedDelivered) {
+      if (!live.has(seq)) checkedDelivered.delete(seq);
+    }
+    if (drop.length) {
+      conn.dropDelivered(drop);
+      return true;
+    }
+    if (nextExpireMs !== null) {
+      deliveredTimer = window.setTimeout(() => {
+        deliveredTimer = 0;
+        reconcileDelivered("timer");
+      }, nextExpireMs + 50);
+    }
+    return false;
   }
 
   function renderPending(items: Pending[]) {
-    // Just confirmed: the conversation may have shown it already.
-    settleDelivered();
+    if (reconcileDelivered("outbox")) return;
     // Typed into the agent and waiting for it to take them in: as sent, opaque, with no actions.
     const delivered = sub
       ? []
-      : conn
-          .delivered()
-          .filter((d) => d.pane === pane)
-          .sort((a, b) => a.seq - b.seq)
-          .map((d) => h("div", { class: "msg user delivered" }, bubbleOf(d.text, d.at)));
+      : conn.delivered().filter((d) => d.pane === pane).map((d) => h("div", { class: "msg user delivered" }, bubbleOf(d.text, d.at)));
     pendingBox.replaceChildren(
       ...delivered,
       ...items
@@ -3291,6 +3329,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     clearTimeout(flashTimer);
     clearTimeout(panelTimer);
+    clearTimeout(deliveredTimer);
     clearTimeout(scrollJumps);
     clearInterval(automationTicker);
     document.removeEventListener("visibilitychange", onVisible);

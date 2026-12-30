@@ -22,6 +22,7 @@ export interface Pending {
   /** The index the conversation's next event had when it was sent from the chat: the agent's
    * message with the prompt is at or after it. */
   after?: number;
+  conversation?: string;
 }
 
 type Listener = (m: ServerMsg) => void;
@@ -44,6 +45,7 @@ export interface Delivered {
   at: number;
   /** As the prompt's own `after`. */
   after?: number;
+  conversation?: string;
 }
 
 function clientId(): string {
@@ -87,6 +89,9 @@ class Conn {
   private pongWaiters: (() => void)[] = [];
   /** When each unconfirmed prompt was last sent, on this page. */
   private sentAt = new Map<number, number>();
+  private deliveredCache: Delivered[] | null = null;
+  private msgSeq = 0;
+  private deliveredAckSeq = new Map<number, number>();
   /** The key to subscribe to the server's notifications with: unknown until connected, null
    * when the server has none. */
   pushKey: string | null | undefined = undefined;
@@ -164,9 +169,10 @@ class Conn {
   }
 
   private received(m: ServerMsg) {
+    this.msgSeq++;
     clearTimeout(this.probeTimer);
     this.heardAt = performance.now();
-    if (m.t === "ack" && m.client === this.client) this.acked(m.seq, m.ok, m.error);
+    if (m.t === "ack" && m.client === this.client) this.acked(m.seq, m.ok, m.error, m.conversation);
     if (m.t === "withdrawn" && m.client === this.client) this.forget(m.seq);
     if (m.t === "pong") for (const w of this.pongWaiters.splice(0)) w();
     if (m.t === "locked") this.lockOut();
@@ -352,6 +358,9 @@ class Conn {
     window.addEventListener("pageshow", (e) => {
       if (e.persisted) this.probe();
     });
+    window.addEventListener("storage", (e) => {
+      if (e.key === DELIVERED_KEY || e.key === null) this.deliveredCache = null;
+    });
   }
 
   private setOnline(v: boolean) {
@@ -403,14 +412,33 @@ class Conn {
     for (const l of this.outboxListeners) l(items);
   }
 
+  get messageSeq(): number {
+    return this.msgSeq;
+  }
+
+  ackSeqOf(seq: number): number {
+    return this.deliveredAckSeq.get(seq) ?? 0;
+  }
+
   /** The prompts typed into agents that their conversations do not show yet. */
   delivered(): Delivered[] {
-    try {
-      const all = JSON.parse(localStorage.getItem(DELIVERED_KEY) ?? "[]") as Delivered[];
-      return all.filter((d) => Date.now() - d.at < DELIVERED_MAX_MS);
-    } catch {
-      return [];
+    if (this.deliveredCache === null) {
+      try {
+        this.deliveredCache = JSON.parse(localStorage.getItem(DELIVERED_KEY) ?? "[]") as Delivered[];
+      } catch {
+        this.deliveredCache = [];
+      }
     }
+    const now = Date.now();
+    const fresh = this.deliveredCache.filter((d) => now - d.at < DELIVERED_MAX_MS);
+    if (fresh.length !== this.deliveredCache.length) {
+      for (const d of this.deliveredCache) {
+        if (now - d.at >= DELIVERED_MAX_MS) this.deliveredAckSeq.delete(d.seq);
+      }
+      this.deliveredCache = fresh;
+    }
+    if (this.deliveredCache.length === 0) return [];
+    return [...this.deliveredCache];
   }
 
   /** Stops showing delivered prompts: their conversation has them, or will not. */
@@ -422,7 +450,12 @@ class Conn {
   }
 
   private saveDelivered(items: Delivered[]) {
+    this.deliveredCache = items;
     localStorage.setItem(DELIVERED_KEY, JSON.stringify(items));
+    const kept = new Set(items.map((d) => d.seq));
+    for (const seq of this.deliveredAckSeq.keys()) {
+      if (!kept.has(seq)) this.deliveredAckSeq.delete(seq);
+    }
   }
 
   /** Calls `l` whenever the queue of unconfirmed prompts, or the delivered ones, changes. */
@@ -433,10 +466,10 @@ class Conn {
   }
 
   /** Queues a prompt and sends it now if connected. */
-  prompt(pane: string, text: string, after?: number) {
+  prompt(pane: string, text: string, after?: number, conversation?: string) {
     const seq = Number(localStorage.getItem(SEQ_KEY) ?? "0") + 1;
     localStorage.setItem(SEQ_KEY, String(seq));
-    const p: Pending = { pane, seq, text, after, at: Date.now() };
+    const p: Pending = { pane, seq, text, after, at: Date.now(), ...(conversation !== undefined ? { conversation } : {}) };
     this.saveOutbox([...this.outbox(), p]);
     this.sendPrompt(p);
   }
@@ -476,13 +509,20 @@ class Conn {
     this.saveOutbox(this.outbox().filter((p) => p.seq !== seq));
   }
 
-  private acked(seq: number, ok: boolean, error: string | null) {
+  private acked(seq: number, ok: boolean, error: string | null, conversation?: string | null) {
     this.sentAt.delete(seq);
     const items = this.outbox();
     // Typed into the agent: shown on, as delivered, until its conversation has it.
     const p = items.find((x) => x.seq === seq);
     if (ok && p && !p.withdrawn) {
-      this.saveDelivered([...this.delivered().filter((d) => d.seq !== seq), { pane: p.pane, seq, text: p.text, at: Date.now(), after: p.after }]);
+      const conv = conversation ?? p.conversation;
+      const switched = Boolean(conversation && p.conversation && conversation !== p.conversation);
+      const after = switched ? undefined : p.after;
+      this.deliveredAckSeq.set(seq, this.msgSeq);
+      this.saveDelivered([
+        ...this.delivered().filter((d) => d.seq !== seq),
+        { pane: p.pane, seq, text: p.text, at: Date.now(), after, ...(conv ? { conversation: conv } : {}) },
+      ]);
     }
     this.saveOutbox(
       ok
