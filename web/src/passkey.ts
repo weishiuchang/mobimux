@@ -71,7 +71,7 @@ const HAS_PASSKEY = "mobimux.hasPasskey";
 
 /** One passkey step: its answer, or the server's reason for refusing it. */
 async function step(m: object): Promise<ServerMsg> {
-  const r = await conn.ask(m, ["auth_options", "auth_error", "unlocked"]);
+  const r = await conn.ask(m, ["auth_options", "auth_error", "unlocked", "auth_confirmed"]);
   if (r.t === "auth_error") throw new Error(r.text);
   return r;
 }
@@ -115,7 +115,8 @@ export async function getPasskey(options: { publicKey: unknown }, prf?: string):
 function trouble(e: unknown, unlocking: boolean): string {
   if (e instanceof DOMException) {
     if (e.name === "NotAllowedError") {
-      return unlocking ? "No passkey was given. If this device has none for mobimux, set it up below." : "Cancelled, or the passkey prompt timed out.";
+      if (!unlocking) return "Cancelled, or the passkey prompt timed out.";
+      return `No passkey was given.${inside ? "" : " If this device has none for mobimux, set it up below."}`;
     }
     if (e.name === "InvalidStateError") return "This device already has a passkey for mobimux.";
     if (e.name === "SecurityError") return "Passkeys do not work at this address. Open mobimux by its https name.";
@@ -170,6 +171,41 @@ async function unlock(): Promise<void> {
   const { credential, prf } = await getPasskey(start.options, start.prf);
   await step({ t: "auth_login_finish", id: start.id, credential, prf });
   localStorage.setItem(HAS_PASSKEY, "1");
+}
+
+/** What the server does only once the passkey is given again for it (`Guarded` in src/auth.rs). */
+export type GuardedAction =
+  | { do: "voice_enroll" }
+  | { do: "voice_delete"; id: string }
+  | { do: "voice_clear" }
+  | { do: "passkey_remove"; id: string }
+  | { do: "device_code" };
+
+/** Whether a prompt of `confirmPasskey` is open: the browser shows one at a time. */
+let confirming = false;
+
+/** Asks for the passkey again for one action on an unlocked page. The server then takes that
+ * action's message once, within a minute. */
+export async function confirmPasskey(action: GuardedAction): Promise<void> {
+  if (confirming) throw new Error("Answer the passkey prompt that is already open.");
+  confirming = true;
+  try {
+    const start = optionsOf(await step({ t: "auth_confirm_start", action }));
+    const { credential } = await getPasskey(start.options);
+    await step({ t: "auth_confirm_finish", id: start.id, credential });
+  } finally {
+    confirming = false;
+  }
+}
+
+/** Sends `m` once the passkey is given for `action`; says why when it is not. */
+export async function sendConfirmed(action: GuardedAction, m: object): Promise<void> {
+  try {
+    await confirmPasskey(action);
+    conn.send(m);
+  } catch (e) {
+    toast(e instanceof Error ? e.message : String(e), "error");
+  }
 }
 
 let screen: HTMLElement | null = null;

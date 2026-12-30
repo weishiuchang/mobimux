@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 
 use crate::actions;
 use crate::app::App;
-use crate::auth::{self, Access};
+use crate::auth::{self, Access, Guarded};
 use crate::channel::{self, Carrier, Device, DeviceKey, Frame, Opener, Peer};
 use crate::push;
 use crate::queue;
@@ -1038,6 +1038,15 @@ enum In {
     },
     /// Asks for a one-time code to set up another device.
     AuthCode,
+    /// Starts asking for the passkey again, for one guarded action on an unlocked page.
+    AuthConfirmStart {
+        action: auth::Guarded,
+    },
+    /// Finishes it: the action's own message is then taken once.
+    AuthConfirmFinish {
+        id: String,
+        credential: Box<webauthn_rs::prelude::PublicKeyCredential>,
+    },
     /// Locks this page's login now.
     AuthLock,
     /// Starts setting up a passkey on a locked page, with a setup code.
@@ -1347,8 +1356,7 @@ async fn locked_page(
             Ok(Some(options)) => send(options).await,
             Ok(None) => return true,
             Err(e) => {
-                let wait = e.downcast_ref::<auth::TooSoon>().is_some();
-                send(json!({"t": "auth_error", "text": e.to_string(), "wait": wait})).await;
+                send(auth_error(&e)).await;
             }
         }
     }
@@ -1408,6 +1416,7 @@ struct UnlockedTasks {
     handles: Vec<tokio::task::JoinHandle<()>>,
     /// The passkey prompts this page started to unlock the connections' vault.
     gateway_steps: Arc<Mutex<Vec<String>>>,
+    confirmations: auth::Confirmations,
 }
 
 impl UnlockedTasks {
@@ -1429,6 +1438,7 @@ impl UnlockedTasks {
             voice_read: None,
             handles: Vec::new(),
             gateway_steps: Arc::default(),
+            confirmations: auth::Confirmations::default(),
         }
     }
 
@@ -1734,6 +1744,16 @@ fn offer_prf(app: &App, key: &str, prf: &str) {
     }
 }
 
+/// A passkey step refused; `wait` when it is only too soon after failed tries.
+fn auth_error(e: &anyhow::Error) -> serde_json::Value {
+    let wait = e.downcast_ref::<auth::TooSoon>().is_some();
+    json!({"t": "auth_error", "text": e.to_string(), "wait": wait})
+}
+
+fn speaker_error(e: &anyhow::Error) -> serde_json::Value {
+    json!({"t": "voice.speaker_error", "text": e.to_string()})
+}
+
 /// The passkeys and lock rule, for the settings page.
 fn auth_state(app: &App, device: &str) -> serde_json::Value {
     json!({"t": "auth_state", "keys": app.auth.keys(device), "rule": app.auth.rule()})
@@ -1823,6 +1843,10 @@ async fn handle(
             });
         }
         In::VoiceSpeakerEnroll { label, pcm16 } => {
+            if let Err(e) = tasks.confirmations.take(&Guarded::VoiceEnroll) {
+                reply(speaker_error(&e)).await;
+                return;
+            }
             let Some(vc) = app.voice() else {
                 reply(json!({"t": "voice.speaker_error", "text": "Local voice daemon is not configured"})).await;
                 return;
@@ -1864,6 +1888,11 @@ async fn handle(
             });
         }
         In::VoiceSpeakerDelete { id } => {
+            let action = Guarded::VoiceDelete { id: id.clone() };
+            if let Err(e) = tasks.confirmations.take(&action) {
+                reply(speaker_error(&e)).await;
+                return;
+            }
             let app_c = app.clone();
             let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
             tasks.spawn_reply(async move {
@@ -1893,6 +1922,10 @@ async fn handle(
             });
         }
         In::VoiceSpeakerClear => {
+            if let Err(e) = tasks.confirmations.take(&Guarded::VoiceClear) {
+                reply(speaker_error(&e)).await;
+                return;
+            }
             let app_c = app.clone();
             let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
             tasks.spawn_reply(async move {
@@ -2176,9 +2209,10 @@ async fn handle(
         }
         In::AuthKeys => reply(auth_state(app, device)).await,
         In::AuthRemove { id } => {
-            let removed = app
-                .gateway
-                .check_passkey_removal(&id)
+            let removed = tasks
+                .confirmations
+                .take(&Guarded::PasskeyRemove { id: id.clone() })
+                .and_then(|()| app.gateway.check_passkey_removal(&id))
                 .and_then(|()| app.auth.remove(&id));
             match removed {
                 Ok(()) => app.gateway.forget_passkey(&id),
@@ -2192,10 +2226,41 @@ async fn handle(
             }
             reply(auth_state(app, device)).await;
         }
-        In::AuthCode => match app.auth.new_code() {
-            Ok(code) => reply(json!({"t": "auth_code", "code": code})).await,
-            Err(e) => reply(failed(e)).await,
+        In::AuthCode => {
+            let code = tasks
+                .confirmations
+                .take(&Guarded::DeviceCode)
+                .and_then(|()| app.auth.new_code());
+            match code {
+                Ok(code) => reply(json!({"t": "auth_code", "code": code})).await,
+                Err(e) => reply(failed(e)).await,
+            }
+        }
+        In::AuthConfirmStart { action } => match app.auth.login_start(&peer.who(), &peer.origin) {
+            Ok((id, options)) => {
+                tasks.confirmations.ask(id.clone(), action);
+                reply(json!({"t": "auth_options", "id": id, "options": options})).await;
+            }
+            Err(e) => reply(auth_error(&e)).await,
         },
+        In::AuthConfirmFinish { id, credential } => {
+            let confirmed = tasks
+                .confirmations
+                .answered(&id)
+                .ok_or_else(|| anyhow::anyhow!(STEP_ENDED))
+                .and_then(|action| {
+                    app.auth
+                        .login_finish(&peer.who(), &peer.origin, &id, &credential, device)?;
+                    Ok(action)
+                });
+            match confirmed {
+                Ok(action) => {
+                    tasks.confirmations.confirm(action);
+                    reply(json!({"t": "auth_confirmed"})).await;
+                }
+                Err(e) => reply(auth_error(&e)).await,
+            }
+        }
         In::PageError { text } => {
             let text: String = text.chars().take(1000).collect();
             tracing::warn!(%text, "error in a page");

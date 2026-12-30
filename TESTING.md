@@ -621,7 +621,7 @@ the old one.
     `voice/tests/test_draft.py` covers replies started early: used without asking the LLM again, never
     acted on or spoken before the utterance ends, dropped on more words, a change in the agent or
     another speaker band, not made for words that code answers, the longer wait after an unfinished
-    sentence, and reading the context ahead only while Engaged.
+    sentence, and reading the context ahead once on attaching and otherwise only while Engaged.
     `voice/tests/test_clock.py` covers Jarvis's alarms and timers: reading Alarm Sync's status,
     lengths, times and days from spoken words, details taken from speech rather than the model,
     targets that must fit the words, silencing versus switching off, labels kept inside their
@@ -631,7 +631,7 @@ the old one.
     nothing whatever the model writes, and other words reaching the agent. After changing its prompt or the model, also try about 60 phrasings against the real
     model (plan only, make no calls): none may plan a call the words did not ask for.
     `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
-    `voice/tests/test_mlx_engines.py` (MLX `_PromptKvCache` pinned/dynamic prefix reuse, compact
+    `voice/tests/test_mlx_engines.py` (macOS only, skipped elsewhere: MLX `_PromptKvCache` pinned/dynamic prefix reuse, compact
     slicing, byte/entry eviction, non-trimmable fallback, cancellation commits, and interleaved
     event/clock protection), `voice/tests/test_installers.py` (installer bash syntax, `--no-ui` /
     `--cache-ram 512` flags, and automatic stale-model/cache cleanup on both platforms),
@@ -675,7 +675,8 @@ the old one.
     `wakelock.test.ts` verifies unsupported reporting, bounded backoff re-acquisition on unexpected
     OS `release` events, stable-hold budget reset, focus/gesture recovery after rejection,
     in-flight sentinel release on early `release()`, and zero leftover timers or listeners;
-    `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping configuration, release/reset,
+    `jarvis.test.ts` verifies that the output starts only once the microphone is open and that
+    chimes start ahead of the audio thread; `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping configuration, release/reset,
     pending-`play()` race cancellation, autoplay rejection safety, headless no-op behavior, and
     the opt-in `notifyJarvisAudioReleased` / `cancelJarvisReleaseNotification` lifecycle
     (per-device storage, permission/enable gating, tagged silent ServiceWorker notification +
@@ -1371,7 +1372,14 @@ second card; `/settings` is a panel and adds
   page out of sight and back; last-seen times saved at SIGTERM. Unit tests (`channel.rs`): a new
   device's channel says locked and answers anything but a passkey step with `locked`; a finish
   for a step another channel started is refused; a wrong code makes a right one wait; options
-  come for a right code from another address.
+  come for a right code from another address; an unlocked page without a fresh confirmation is refused
+  a setup code, removing a passkey, and adding, deleting or resetting voice samples. `auth.rs`: a
+  confirmation allows only its own action, once, and not when old.
+- Asking for the passkey again, in a browser with two virtual authenticators and a stand-in voice
+  service: Add another device, removing the other device's passkey, Record sample, deleting a sample
+  and Reset voiceprint each ask once and then work; with the authenticator refusing
+  (`WebAuthn.setUserVerified` false), each says no passkey was given, and no code shows, the passkey
+  stays and nothing records.
 - End-to-end encryption, unit tests: `web/src/noise.test.ts` (`npm test`) and `secure.rs` produce
   the same bytes for `noise.vector.json` (handshake and a message each way); long messages go in
   pieces; a changed byte does not open; a handshake for another identity key is closed unanswered;

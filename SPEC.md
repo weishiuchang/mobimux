@@ -1409,8 +1409,9 @@ An aside asks about one reply without steering the main conversation.
     while waiting for your activation word or reply—automatically re-acquiring it if the browser
     or OS drops it while the tab stays visible, and noting inside the Jarvis sheet whether the
     screen is being kept awake or if the browser or battery saver blocked it—and claims media
-    audio focus so background music pauses while Jarvis listens. Hiding the tab, locking mobimux,
-    muting, or ending Jarvis tears down the microphone, audio focus, and Screen Wake Lock
+    audio focus so background music pauses while Jarvis listens. mobimux plays nothing until the
+    microphone is open, because a phone that changes its sound path while something plays can
+    crack loudly. Hiding the tab, locking mobimux, muting, or ending Jarvis tears down the microphone, audio focus, and Screen Wake Lock
     immediately.     An opt-in per-device setting in **Settings → Jarvis** can also post a silent local
     notification (**Jarvis audio released**, with body **Jarvis muted** or **Jarvis ended**)
     whenever you explicitly tap **Mute** or **End** while Jarvis was holding audio, clearing it
@@ -1489,6 +1490,8 @@ An aside asks about one reply without steering the main conversation.
       as **options one and three** or **small and large**, staying on the step until you say
       **next** or **submit**), and form navigation (**next**, **submit**, **back**, **cancel**),
       while rejecting conditional or unmatched attempts without speaking a false confirmation.
+    - Attaching Jarvis to a session, in **Standby** too, gets it ready for that session once, so the
+      first request is answered as fast as later ones.
     - Jarvis starts on its reply as soon as the user goes quiet, and uses it only if they say no
       more and nothing it depends on changes: until the request is over, nothing is sent, spoken or
       shown. A request that stops where a sentence cannot (**tell the agent to…**, **the**, **um**)
@@ -2134,6 +2137,12 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
     then 1, 2, 3, 5, 8… (at most 15 minutes) after each further failure; the lock screen says how
     long. A success starts it over. Through the relay, where tries can come from any address on
     the internet, 10 wrong codes in all also end every code made so far.
+  - An unlocked page asks for the passkey again before anything that changes who gets in or whose
+    voice counts as the owner's, so a phone left unlocked is not enough: **Add another device**,
+    removing a passkey (from Settings or Connected devices), and in Voice recognition **Record
+    sample** (before it records), deleting a sample, and **Reset voiceprint**. Each time counts for
+    that one action, started within a minute. Without the passkey nothing changes, and the page
+    says so.
   - Removing a device's passkey locks it out within half a minute. The last passkey cannot be
     removed.
   - A passkey belongs to the address it was made at (the host name, not the port). A new port

@@ -188,6 +188,13 @@ pub mod tests {
         (msg1, state)
     }
 
+    /// The name the server knows device key `private` by.
+    pub fn device_of(private: &[u8; 32]) -> String {
+        use base64::Engine;
+        let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(*private);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public.as_bytes())
+    }
+
     /// The page's end of a handshake, finished with mobimux's answer: its payload and the channel.
     pub fn finish(mut state: snow::HandshakeState, msg2: &[u8]) -> (serde_json::Value, Channel) {
         let mut buf = vec![0u8; 65_535];

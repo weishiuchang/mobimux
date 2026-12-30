@@ -820,6 +820,7 @@ export type ServerMsg =
   | { t: "auth_error"; text: string; wait: boolean }
   | { t: "auth_state"; keys: PasskeyInfo[]; rule: LockRule }
   | { t: "auth_code"; code: string }
+  | { t: "auth_confirmed" }
   /** Files and folders completing `text`, a word typed in `pane`'s composer. */
   | { t: "completions"; pane: string | null; text: string; items: { text: string; dir: boolean }[] }
   /** Full details for an expanded subprocess row, or why they could not be read. */

@@ -193,6 +193,12 @@ export async function clearCustomChime(): Promise<void> {
   }
 }
 
+/** The earliest time a tone can be set to start and still be ahead of the audio thread, which
+ * renders up to `baseLatency` at a time. One that starts late skips its fade-in and clicks. */
+function soon(ctx: AudioContext): number {
+  return ctx.currentTime + (ctx.baseLatency || 0.02) + 0.01;
+}
+
 function scheduleTone(
   ctx: AudioContext,
   freq: number,
@@ -240,7 +246,7 @@ function scheduleTone(
 }
 
 function playSynthWake(ctx: AudioContext, preset: Exclude<WakeSoundPreset, "off" | "custom">): number {
-  const t = ctx.currentTime + 0.005;
+  const t = soon(ctx);
   if (preset === "star_trek") {
     // Crisp ~130 ms ascending two-note communicator chirp (D6 -> A6).
     scheduleTone(ctx, 1174.66, t, 0.06, 0.24, "sine", 0.18);
@@ -355,7 +361,7 @@ export function playHeardPip(sharedCtx?: AudioContext | null, force = false): vo
   if (!ctx || ctx.state === "closed") return;
   const run = () => {
     if ((ctx.state as AudioContextState) === "closed") return;
-    const t = ctx.currentTime + 0.004;
+    const t = soon(ctx);
     scheduleTone(ctx, 740.0, t, 0.045, 0.12, "sine", 0.03);
     if (ownCtx) window.setTimeout(() => void ctx.close().catch(() => {}), 140);
   };
@@ -381,7 +387,7 @@ export function playStandbyTone(sharedCtx?: AudioContext | null, force = false):
   if (!ctx || ctx.state === "closed") return;
   const run = () => {
     if ((ctx.state as AudioContextState) === "closed") return;
-    const t = ctx.currentTime + 0.005;
+    const t = soon(ctx);
     scheduleTone(ctx, 880.0, t, 0.05, 0.13, "sine", 0.06);
     scheduleTone(ctx, 587.33, t + 0.052, 0.06, 0.12, "sine", 0.04);
     if (ownCtx) window.setTimeout(() => void ctx.close().catch(() => {}), 220);

@@ -10,9 +10,9 @@ from types import ModuleType
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-MACOS_INSTALLER = ROOT / "voice" / "install-macos.sh"
-LINUX_INSTALLER = ROOT / "voice" / "install-linux.sh"
+VOICE = Path(__file__).resolve().parents[1]
+MACOS_INSTALLER = VOICE / "install-macos.sh"
+LINUX_INSTALLER = VOICE / "install-linux.sh"
 ACTIVE_MODELS = ["vad/model", "stt/model", "llm/model", "tts/model", "speaker/model"]
 
 

@@ -64,6 +64,12 @@ relay's name), so a passkey belongs to the name the page was opened at, which mu
 - **Unlock**: `start_passkey_authentication` with every passkey set up, user verification required.
   The page uses `PublicKeyCredential.parseCreationOptionsFromJSON` / `parseRequestOptionsFromJSON`
   and `toJSON()`, so it needs no base64 code of its own.
+- **Again, for guarded actions**: an unlocked page asks for the passkey once more
+  (`auth_confirm_start {action}`, `auth_confirm_finish {id, credential}` → `auth_confirmed`) before
+  a setup code, removing a passkey, or adding, deleting or resetting voice samples. The server
+  refuses those messages without it. A confirmation is for the one action named when it started
+  (which passkey, which sample), works once, within 60 seconds, on that page's channel only, and
+  ends when the page locks or disconnects.
 - **PRF, for connections** ([MCP.md](MCP.md)): set up asks for the `prf` extension (a security key
   gives PRF output only for a passkey made with it), and an unlock evaluates it on the input the
   server sends as `auth_options.prf`. The output goes beside the credential as `prf`, never inside
@@ -158,7 +164,8 @@ Not covered:
   would give the agents, and so a shell as the owner, to anyone. On the tailnet the same flaw is
   open only to the tailnet's own devices. Floods of requests are not limited beyond the per-source
   waits.
-- The phone in someone's hand while still unlocked.
+- The phone in someone's hand while still unlocked: they reach the agents, but cannot add or remove
+  a device or change the voiceprint without the owner's passkey.
 - **Notifications** show the start of an agent's message on the phone's lock screen, whatever the
   passkey lock says; turn them off, or hide notification content in Android's settings.
 - **A permission prompt's Yes / No buttons** in a notification: Android may run a notification

@@ -417,6 +417,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unlocked_page_needs_the_passkey_again_for_guarded_actions() {
+        let (app, dir) = app("guarded");
+        let (mut page, hello) =
+            Page::open(&app, peer("10.0.0.1"), json!({"kind": "page", "msgs": []})).await;
+        assert_eq!(hello["locked"], true);
+        drop(page);
+        app.auth
+            .unlock_for_test(&secure::tests::device_of(&[5u8; 32]));
+        let sample = app
+            .voiceprints
+            .add_sample("model", "Mine", 2000, vec![1.0; 192])
+            .unwrap();
+        (page, _) = Page::open(&app, peer("10.0.0.1"), json!({"kind": "page", "msgs": []})).await;
+        let refusals = [
+            json!({"t": "voice_speaker_enroll", "label": "Theirs", "pcm16": ""}),
+            json!({"t": "voice_speaker_delete", "id": sample.id}),
+            json!({"t": "voice_speaker_clear"}),
+            json!({"t": "auth_remove", "id": "test-key"}),
+            json!({"t": "auth_code"}),
+            // Nor does a finish for a prompt this page did not start confirm anything.
+            json!({"t": "auth_confirm_finish", "id": "nope", "credential": {"id": "x", "rawId": "eA", "response": {"authenticatorData": "eA", "clientDataJSON": "eA", "signature": "eA"}, "type": "public-key", "extensions": {}}}),
+        ];
+        for msg in refusals {
+            page.send(JSON, msg.to_string().as_bytes()).await;
+            let answer = loop {
+                let m = page.json().await;
+                assert_ne!(m["t"], "auth_code", "{m}");
+                let refused = ["error", "voice.speaker_error", "auth_error"];
+                if refused.iter().any(|t| m["t"] == *t) {
+                    break m;
+                }
+            };
+            let text = answer["text"].as_str().unwrap();
+            assert!(text.contains("passkey"), "{msg}: {answer}");
+        }
+        assert!(app.voiceprints.profile_for_daemon().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn passkeys_are_never_set_up_from_funnel() {
         let (app, dir) = app("funnel");
         let code = app.auth.new_code().unwrap();

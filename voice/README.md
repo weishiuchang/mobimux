@@ -4,8 +4,8 @@ Optional companion service for mobimux's Jarvis voice assistant and local Read a
 Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs four local voice models (voice
 detection, speech recognition, a small concierge model and speech synthesis) plus an optional
 speaker-verification model that loads only when enrollment or verification needs it. Everything
-runs on the same machine as mobimux, so Jarvis can listen for a wake word with zero GPU work in
-Standby, you can talk over it to interrupt, and replies and questions are summarized for your
+runs on the same machine as mobimux, so Jarvis can listen for a wake word with almost no GPU work
+in Standby, you can talk over it to interrupt, and replies and questions are summarized for your
 ears. Your voice goes to that machine only, never to a cloud speech service.
 
 `mobimux` does not require it: without `--voice-url`, per-reply Read aloud uses the browser's own

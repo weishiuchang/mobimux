@@ -369,13 +369,14 @@ function makeAudioContext(latencyHint: AudioContextLatencyCategory = "playback")
   }
 }
 
-/** Creates and begins resuming an AudioContext synchronously inside a user tap gesture so a
- * subsequent lazy-loaded Jarvis overlay never stalls on browser autoplay rules. */
+/** Creates an AudioContext synchronously inside a user tap gesture, so browser autoplay rules allow
+ * the lazy-loaded Jarvis overlay to start it. It stays suspended until the microphone is open (see
+ * `VoiceAudioTransport.start`). */
 export function createUnlockedAudioContext(halfDuplex: boolean): AudioContext | null {
   if (typeof window === "undefined") return null;
   try {
     const ctx = makeAudioContext(halfDuplex ? "playback" : "interactive");
-    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    void ctx.suspend().catch(() => {});
     return ctx;
   } catch {
     return null;
@@ -689,6 +690,9 @@ export class VoiceAudioTransport {
         ? preUnlockedCtx
         : makeAudioContext(this.halfDuplex ? "playback" : "interactive");
     this.ctx = ctx;
+    // Opening an echo-cancelled microphone moves a phone's sound to its call path. An output that
+    // is already playing then is cut over with a loud crack, so it starts only afterwards.
+    await ctx.suspend().catch(() => {});
     const savedSink = voiceOutputDeviceId();
     if (savedSink) {
       await applyAudioOutput(ctx, savedSink);
@@ -696,14 +700,6 @@ export class VoiceAudioTransport {
         this.ctx = null;
         void ctx.close().catch(() => {});
         return;
-      }
-    }
-    if (ctx.state === "suspended") {
-      try {
-        await resumeAudioContext(ctx);
-      } catch (e) {
-        this.stop();
-        throw e;
       }
     }
     if (this.closed) {

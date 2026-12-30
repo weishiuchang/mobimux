@@ -13,6 +13,7 @@ from mobimux_voice.concierge import sounds_unfinished
 from mobimux_voice.draft import ReplyDraft
 import mobimux_voice.server as voice_server
 from test_clock import _Voice
+from test_concierge import _ConciergeFakeEngines
 
 RUN = "ACTION: send_prompt\nSAY: Asking."
 
@@ -178,6 +179,22 @@ def test_an_unfinished_sentence_gets_longer_to_go_on(monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(voice_server, "UNFINISHED_END_SILENCE_MS", 0)
         _hear(v, 0)
         assert v.until("action")["text"] == "tell the agent to"
+
+
+def test_attaching_in_standby_reads_the_context_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_ConciergeFakeEngines, "reuses_prompts", True)
+    with _Voice(["my computer crashed"], ["ACTION:", "ACTION:"], initial_mode="standby", last_reply="One.") as v:
+        _wait(lambda: len(v.engines.llm_calls) == 1)
+        # Neither talk in the room nor the agent's next reply wakes the GPU again.
+        for _ in range(3):
+            _hear(v, 50)
+            time.sleep(0.02)
+        v.ws.send_json({"t": "event", "kind": "reply", "text": "Two.", "state": "idle"})
+        time.sleep(0.05)
+        assert len(v.engines.llm_calls) == 1
+        v.ws.send_json({"t": "set_session", "pane": "default:1", "session_name": "docs", "last_reply": "Three."})
+        _wait(lambda: len(v.engines.llm_calls) == 2)
+        assert "Three." in v.engines.llm_calls[1][1]["content"]
 
 
 def test_the_context_is_read_ahead_once_engaged_and_again_when_it_changes(monkeypatch: pytest.MonkeyPatch) -> None:

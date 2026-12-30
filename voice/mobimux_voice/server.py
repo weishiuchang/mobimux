@@ -746,6 +746,8 @@ class _SessionRuntime:
         if not bool(msg.get("keep_sleep_after_reply", False)):
             self._sleep_after_reply = False
             self._pending_agent_turn = False
+        if self._gen_task is None or self._gen_task.done():
+            self._read_context_ahead(attaching=True)
 
     def handle_set_sessions(self, msg: dict[str, Any]) -> None:
         raw = msg.get("sessions")
@@ -1231,10 +1233,13 @@ class _SessionRuntime:
         if draft is not None:
             draft.cancel()
 
-    def _read_context_ahead(self) -> None:
+    def _read_context_ahead(self, *, attaching: bool = False) -> None:
         """Has the LLM read everything the next turn's prompt holds before the user's words, so the
-        turn waits only for those. Does nothing if it has read the same already."""
-        if self._closed or self._jarvis_mode != "engaged" or not self.engines.reuses_prompts:
+        turn waits only for those. Does nothing if it has read the same already, or in Standby,
+        except once on `attaching` to a session: the first request is then as quick as the rest."""
+        if self._closed or not self.engines.reuses_prompts:
+            return
+        if self._jarvis_mode != "engaged" and not attaching:
             return
         messages = build_user_messages(self.snapshot, "")
         if messages == self._read_ahead_key:
@@ -2569,6 +2574,7 @@ def create_app(
             )
             await runtime.send({"t": "ready"})
             await runtime._emit_state(runtime._phase)
+            runtime._read_context_ahead(attaching=True)
             while True:
                 msg = json.loads(await ws.receive_text())
                 t = msg.get("t")

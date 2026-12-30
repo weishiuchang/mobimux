@@ -24,6 +24,7 @@ import {
   setJarvisReleaseNotifyEnabled,
 } from "./jarvisstate";
 import { modelSelect } from "./modelselect";
+import { confirmPasskey, type GuardedAction } from "./passkey";
 import { pathCompletion } from "./pathcomplete";
 import { confirmSheet, openSheet } from "./sheet";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
@@ -77,7 +78,7 @@ const SPEAKER_PROMPTS = [
   "Could you read that message back to me one more time, a little more slowly?",
 ];
 
-type SpeakerOperation = "enroll" | "test" | "delete" | "clear";
+type SpeakerOperation = "confirm" | "enroll" | "test" | "delete" | "clear";
 type ActiveClip = { recorder: VoiceClipRecorder; kind: "enroll" | "test"; maxMs: number };
 type SpeakerTested = Extract<ServerMsg, { t: "voice.speaker_tested" }>;
 
@@ -103,7 +104,7 @@ class SpeakerRecognitionSettings {
   );
   private elapsed = h("span", { class: "jv-speaker-elapsed" });
   private recordingBox = h("div", { class: "jv-speaker-recording", hidden: true }, this.levelMeter, this.elapsed);
-  private recordBtn = h("button", { type: "button", class: "primary", onclick: () => this.toggleRecording("enroll") }, "Record sample") as HTMLButtonElement;
+  private recordBtn = h("button", { type: "button", class: "primary", onclick: () => void this.recordSample() }, "Record sample") as HTMLButtonElement;
   private testBtn = h("button", { type: "button", onclick: () => this.toggleRecording("test") }, "Test my voice") as HTMLButtonElement;
   private result = h("div", { class: "jv-speaker-result", role: "status", hidden: true });
   private samples = h("div", { class: "jv-speaker-samples" });
@@ -113,7 +114,7 @@ class SpeakerRecognitionSettings {
       type: "button",
       class: "jv-speaker-reset",
       onclick: () =>
-        confirmSheet("Reset voiceprint?", "Delete every enrolled sample and the stored voiceprint?", "Reset voiceprint", () => this.clearVoiceprint()),
+        confirmSheet("Reset voiceprint?", "Delete every enrolled sample and the stored voiceprint?", "Reset voiceprint", () => void this.clearVoiceprint()),
     },
     "Reset voiceprint",
   ) as HTMLButtonElement;
@@ -267,7 +268,7 @@ class SpeakerRecognitionSettings {
               class: "jv-speaker-delete",
               title: `Delete ${sample.label}`,
               "aria-label": `Delete ${sample.label}`,
-              onclick: () => this.deleteSample(sample.id),
+              onclick: () => void this.deleteSample(sample.id),
             },
             "✕",
           ),
@@ -314,8 +315,34 @@ class SpeakerRecognitionSettings {
     this.setResult(m.status === "unavailable" ? "Verification offline" : `Uncertain — try another sample${elapsed}`, m.status);
   }
 
-  private deleteSample(id: string) {
-    if (this.busy || this.active || !conn.online) return;
+  /** Asks for the passkey again before a change to the voiceprint. False when it was not given, or
+   * the sheet closed or the connection dropped meanwhile. */
+  private async confirmed(action: GuardedAction): Promise<boolean> {
+    if (this.busy || this.active || this.finishing || !conn.online || !this.open) return false;
+    this.busy = "confirm";
+    this.setResult("Confirm with your passkey…");
+    this.syncButtons();
+    let error: string | null = null;
+    try {
+      await confirmPasskey(action);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    // A lost connection or a lock has already ended this, and said so.
+    if (this.busy !== "confirm") return false;
+    this.clearBusy();
+    this.setResult(error, "error");
+    return error === null && this.open && conn.online;
+  }
+
+  /** Records a sample, or stops the one being recorded. The passkey comes first, so a refusal
+   * wastes no recording. */
+  private async recordSample() {
+    if (this.active || (await this.confirmed({ do: "voice_enroll" }))) this.toggleRecording("enroll");
+  }
+
+  private async deleteSample(id: string) {
+    if (!(await this.confirmed({ do: "voice_delete", id }))) return;
     this.busy = "delete";
     this.deletingSampleId = id;
     this.setResult(null);
@@ -323,8 +350,8 @@ class SpeakerRecognitionSettings {
     conn.send({ t: "voice_speaker_delete", id });
   }
 
-  private clearVoiceprint() {
-    if (this.busy || this.active || !conn.online || !this.open) return;
+  private async clearVoiceprint() {
+    if (!(await this.confirmed({ do: "voice_clear" }))) return;
     this.busy = "clear";
     this.setResult(null);
     this.syncButtons();

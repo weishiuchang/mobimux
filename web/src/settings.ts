@@ -8,7 +8,7 @@ import { shortKey } from "./devices";
 import { clearable, copyField, h, onLongPress, switchRow, toast } from "./dom";
 import { BELL_PREF_ROW, blocked, DEFAULT_PREFS, disable, enable, onSubscriptionChange, PREF_ROWS, prefsSummary, sessionLabel, subscription, unsupported } from "./notifications";
 import { addServer, here, removeServer, serverUrl, servers, switchTo } from "./servers";
-import { lockNow } from "./passkey";
+import { lockNow, sendConfirmed } from "./passkey";
 import { askText, confirmSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, setTextPx, textPx } from "./textsize";
 import { sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewSummary } from "./chatview";
@@ -690,7 +690,7 @@ export function settingsView(root: HTMLElement): () => void {
             ? searchItem(h("p", { class: "hint" }, "To remove this passkey, add another device first: mobimux always needs one."), "Only passkey remove another device")
             : "",
           searchItem(
-            h("button", { class: "wide", onclick: () => conn.send({ t: "auth_code" }) }, "Add another device"),
+            h("button", { class: "wide", onclick: () => void sendConfirmed({ do: "device_code" }, { t: "auth_code" }) }, "Add another device"),
             "Add another device passkey",
           ),
         ),
@@ -705,7 +705,7 @@ export function settingsView(root: HTMLElement): () => void {
       `Remove ${k.name}?`,
       `${k.this ? "This device" : "That device"} will need a new setup code to get in again.`,
       "Remove",
-      () => conn.send({ t: "auth_remove", id: k.id }),
+      () => void sendConfirmed({ do: "passkey_remove", id: k.id }, { t: "auth_remove", id: k.id }),
     );
   }
 

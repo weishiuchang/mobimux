@@ -6,11 +6,13 @@ from dataclasses import dataclass
 import threading
 from typing import Any, Iterator
 
-import mlx.core as mx
+import pytest
 
 from mobimux_voice.clock import CLOCK_SYSTEM_PROMPT
 from mobimux_voice.concierge import EVENT_SYSTEM_PROMPT, USER_SYSTEM_PROMPT
 from mobimux_voice.mlx_engines import MlxVoiceEngines, _PromptKvCache
+
+mx = pytest.importorskip("mlx.core")
 
 
 class _FakeKVCache:

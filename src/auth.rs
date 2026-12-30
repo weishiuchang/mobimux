@@ -33,6 +33,8 @@ use crate::store::write_private;
 const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long a passkey prompt may take.
 const CEREMONY_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a confirmed action may take to follow: long enough to record a voice sample.
+const CONFIRM_TTL: Duration = Duration::from_secs(60);
 /// Unfinished passkey prompts kept at once, and from one address; the oldest go first.
 const MAX_CEREMONIES: usize = 32;
 const CEREMONIES_PER_SOURCE: usize = 3;
@@ -110,6 +112,54 @@ enum Ceremony {
     /// Setting up a passkey, with the hash of the code that allowed it.
     Register(PasskeyRegistration, String),
     Login(PasskeyAuthentication),
+}
+
+/// What an unlocked page must ask for the passkey again to do: each changes who gets in, or whose
+/// voice counts as the owner's.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum Guarded {
+    VoiceEnroll,
+    VoiceDelete { id: String },
+    VoiceClear,
+    PasskeyRemove { id: String },
+    DeviceCode,
+}
+
+/// The guarded action one unlocked page is confirming, and the one it has confirmed. Kept with the
+/// page's unlocked phase, so both end when it locks or closes.
+#[derive(Default)]
+pub struct Confirmations {
+    asked: Option<(String, Guarded)>,
+    confirmed: Option<(Guarded, Instant)>,
+}
+
+impl Confirmations {
+    /// Remembers which action passkey prompt `step` is for, in place of an unfinished one.
+    pub fn ask(&mut self, step: String, action: Guarded) {
+        self.asked = Some((step, action));
+    }
+
+    /// Gives the action that prompt `step` of this page was for, once.
+    pub fn answered(&mut self, step: &str) -> Option<Guarded> {
+        self.asked
+            .take_if(|(asked, _)| asked == step)
+            .map(|(_, action)| action)
+    }
+
+    /// Allows `action` once, for `CONFIRM_TTL`, now that the passkey was given for it.
+    pub fn confirm(&mut self, action: Guarded) {
+        self.confirmed = Some((action, Instant::now() + CONFIRM_TTL));
+    }
+
+    /// Uses up the confirmation of `action`; refused when there is none.
+    pub fn take(&mut self, action: &Guarded) -> Result<()> {
+        self.confirmed
+            .take_if(|(confirmed, _)| confirmed == action)
+            .filter(|(_, until)| *until > Instant::now())
+            .map(|_| ())
+            .context("Confirm this with your passkey first.")
+    }
 }
 
 /// Whether a device may reach the agents.
@@ -806,6 +856,27 @@ mod tests {
         assert!(auth.check_code(&typed, true).is_ok());
         assert!(auth.check_code(&typed, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirmation_allows_its_own_action_once() {
+        let remove = |id: &str| Guarded::PasskeyRemove { id: id.into() };
+        let mut c = Confirmations::default();
+        assert!(c.take(&Guarded::DeviceCode).is_err());
+        // Only the prompt this page started, and only once.
+        c.ask("step".into(), remove("a"));
+        assert_eq!(c.answered("other"), None);
+        assert_eq!(c.answered("step"), Some(remove("a")));
+        assert_eq!(c.answered("step"), None);
+        // Not for another passkey or action; then once for its own.
+        c.confirm(remove("a"));
+        assert!(c.take(&remove("b")).is_err());
+        assert!(c.take(&Guarded::VoiceClear).is_err());
+        assert!(c.take(&remove("a")).is_ok());
+        assert!(c.take(&remove("a")).is_err());
+        // Not once it is old.
+        c.confirmed = Some((Guarded::VoiceEnroll, Instant::now()));
+        assert!(c.take(&Guarded::VoiceEnroll).is_err());
     }
 
     #[test]

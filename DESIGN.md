@@ -1348,6 +1348,12 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   the passkey's PRF output, opens the connections' vault), answering
   `auth_error {text, wait}` or `unlocked`, and `locked` to anything else; unlocked, it re-checks
   every 20 s and on `visible {on: true}`, and on locking sends `locked` and is back to the steps.
+  Unlocked, `auth_confirm_start {action}` → `auth_options`, then `auth_confirm_finish {id,
+  credential}` → `auth_confirmed`, lets that page send the action's own message once within 60 s
+  (`Guarded` and `Confirmations` in `auth.rs`, kept in the page's `UnlockedTasks`, so a lock or a
+  dropped connection ends them): `auth_code`, `auth_remove`, `voice_speaker_enroll`,
+  `voice_speaker_delete` and `voice_speaker_clear` are refused otherwise. The page asks through
+  `confirmPasskey` / `sendConfirmed` in `passkey.ts`.
   The relying party is the page's `Origin` host. `/upload`, `/file` and `/answer` answer 401
   without an unlocked `Device`. Every ceremony step is a try by its source (tailnet login, else
   client address); failures set Fibonacci waits (`wait: true`), unfinished ceremonies are capped
@@ -2057,11 +2063,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     finished utterance's own speaker verdict. Words that code answers (stop, sleep, dialogs,
     switching, the clock) are not drafted, nor is anything heard while Jarvis speaks.
   - Both engines reuse prompts they have read (`reuses_prompts = True`: llama.cpp and MLX
-    `_PromptKvCache`), so the context before the user's words is read on waking, after each turn,
-    and when speech starts if it has changed. When a new agent reply arrives (or before the first
-    turn), pre-reading warms the cache before the user finishes speaking; on follow-up turns with
-    unchanged agent state, anchoring `<untrusted_agent_context>` in the history turn that first
-    carried it avoids re-evaluating it at all. Standby still uses no GPU.
+    `_PromptKvCache`), so the context before the user's words is read once on attaching to a session
+    (in Standby too), then, while Engaged, on waking, after each turn, and when speech starts, if it
+    has changed. When a new agent reply arrives (or before the first turn), pre-reading warms the
+    cache before the user finishes speaking; on follow-up turns with unchanged agent state,
+    anchoring `<untrusted_agent_context>` in the history turn that first carried it avoids
+    re-evaluating it at all. Apart from the read on attaching, Standby uses no GPU.
   - An utterance ends after 650 ms of quiet, or 1,100 ms when `sounds_unfinished` finds its last word
     needs more after it. The draft is under way meanwhile, so the longer wait costs little.
   - Measured on the GTX 1650, from the end of speech to the first audio (650 ms of it the wait for the
@@ -2127,8 +2134,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `<ActivationWord> / Stand by` (`formatWakeButtonLabel`), tap-only **Mute / Unmute / Resume**,
     **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android Echo-cancelled
     full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
-  - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and
-    0 GPU compute on Linux CUDA; models remain resident), uses sensitive Silero VAD thresholds
+  - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and,
+    after one read of the session's context on attaching, 0 GPU compute on Linux CUDA; models
+    remain resident), uses sensitive Silero VAD thresholds
     (`VAD_START_PROB = 0.15`, `VAD_END_PROB = 0.10` when silent; raised to
     `PLAYBACK_VAD_START_PROB = 0.35`, `PLAYBACK_VAD_END_PROB = 0.20` only while speaker playback is
     active so low-level AEC residual does not hold STT open) with a 400 ms PCM16 pre-roll ring buffer
@@ -2232,7 +2240,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `AudioFocusHolder` (`audiofocus.ts`) loops a same-origin sub-audible 15 Hz `-57 dBFS` WAV
     (`/jarvis-focus.wav`, 3,244 B under existing `default-src 'self'` CSP, above Chromium's
     `-70 dBFS` audibility threshold) so Android Chrome claims `AUDIOFOCUS_GAIN` and pauses
-    background music while Jarvis listens. Locking, hiding the tab, muting, or ending Jarvis
+    background music while Jarvis listens. Android moves sound to its call path when an
+    echo-cancelled microphone opens, and an output playing then can crack, so
+    `VoiceAudioTransport.start` keeps its `AudioContext` suspended until `getUserMedia` answers and
+    the focus is taken after that (a restart that already holds it keeps it). Chimes are set to
+    start `baseLatency` + 10 ms ahead (`soon` in `jarvischime.ts`): one set later than the audio
+    thread has rendered skips its fade-in and clicks. Locking, hiding the tab, muting, or ending Jarvis
     releases both the wake lock and audio focus immediately. When the per-device opt-in
     `mobimux.jarvis.releaseNotify` (stored via `jarvisstate.ts` so `audiofocus.ts` stays in the
     lazy Jarvis chunk) is enabled and notification permission is granted, explicitly tapping

@@ -848,11 +848,14 @@ export function createJarvisOverlay(): JarvisOverlayController {
       return;
     }
 
+    const heldFocus = audioFocus.active;
     stopAudioAndBackend(Boolean(sid));
     starting = true;
     lastError = "";
     stopActiveReadAloud();
-    audioFocus.acquire();
+    // A restart keeps the focus, so music does not come back for a moment. A first start takes it
+    // only once the microphone is open: sound playing as it opens cracks.
+    if (heldFocus) audioFocus.acquire();
     cancelJarvisReleaseNotification();
     // Request Screen Wake Lock synchronously within the tap gesture so Android/mobile browsers
     // do not reject after the async getUserMedia/AudioWorklet startup completes.
@@ -920,6 +923,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       return;
     }
 
+    if (!heldFocus) audioFocus.acquire();
     audio = transport;
     sid = nextSid;
     starting = false;

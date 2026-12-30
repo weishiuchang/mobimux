@@ -4,6 +4,7 @@
 
 import { conn } from "./conn";
 import { duration, h } from "./dom";
+import { sendConfirmed } from "./passkey";
 import { confirmSheet } from "./sheet";
 import type { DeviceConn, ServerMsg } from "./types";
 
@@ -94,8 +95,7 @@ export function devicesView(root: HTMLElement): () => void {
             `Every device that unlocked with it is locked out within 20 seconds and needs a new setup code to get in again.${mine ? " That includes this device." : ""}`,
             "Remove passkey",
             () => {
-              conn.send({ t: "auth_remove", id: key });
-              window.setTimeout(ask, 500);
+              void sendConfirmed({ do: "passkey_remove", id: key }, { t: "auth_remove", id: key }).then(() => window.setTimeout(ask, 500));
             },
           ),
       },

@@ -33,6 +33,7 @@ function fakeAudioContext() {
   const ctx = {
     state: "running",
     currentTime: 10.0,
+    baseLatency: 0.05,
     destination: {},
     createGain() {
       return {
@@ -295,6 +296,8 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     const fundamentals = tones.filter((t) => t.type === "sine").map((t) => Math.round(t.freq));
     assert.deepEqual(fundamentals, [1175, 1760]);
     assert.ok(tones.every((t) => t.stopAt > t.startAt));
+    // Ahead of a block already being rendered (50 ms here), or the fade-in is skipped and it clicks.
+    assert.ok(tones.every((t) => t.startAt > ctx.currentTime + ctx.baseLatency));
   });
 
   it("plays soft_bell, two_tone, silent off, and descending standby tone", async () => {
@@ -365,6 +368,7 @@ describe("jarvischime Web Audio synthesis & limits", () => {
       sampleRate: 48000,
       currentTime: 0,
       destination: {},
+      async suspend() {},
       async resume() {},
       async close() {
         ctxClosed = true;
@@ -400,6 +404,7 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     try {
       const transport = new VoiceAudioTransport("earpiece");
       const startPromise = transport.start(() => {});
+      await new Promise((r) => setTimeout(r));
       // Lock / hide / mute arrives while getUserMedia is still awaiting.
       transport.stop();
       resolveGum({
@@ -421,22 +426,22 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     }
   });
 
-  it("VoiceAudioTransport.start() stops captured mic tracks if resumeAudioContext fails after getUserMedia", async () => {
+  it("VoiceAudioTransport.start() starts the output only once the mic is open, and stops the mic if it cannot", async () => {
     let trackStopped = false;
     let ctxClosed = false;
-    let resumeCalls = 0;
+    const order: string[] = [];
 
     const fakeCtx = {
-      state: "suspended",
+      state: "running",
       sampleRate: 48000,
       currentTime: 0,
       destination: {},
+      async suspend() {
+        order.push("suspend");
+        this.state = "suspended";
+      },
       async resume() {
-        resumeCalls += 1;
-        if (resumeCalls === 1) {
-          // Pre-capture resume succeeds; then browser suspends again before post-capture resume.
-          return;
-        }
+        order.push("resume");
         throw new Error("AudioContext resume blocked");
       },
       async close() {
@@ -462,8 +467,9 @@ describe("jarvischime Web Audio synthesis & limits", () => {
       value: {
         userAgent: "TestDesktop",
         mediaDevices: {
-          getUserMedia: async () =>
-            ({
+          getUserMedia: async () => {
+            order.push("mic");
+            return {
               getTracks: () => [
                 {
                   stop() {
@@ -471,7 +477,8 @@ describe("jarvischime Web Audio synthesis & limits", () => {
                   },
                 } as unknown as MediaStreamTrack,
               ],
-            }) as unknown as MediaStream,
+            } as unknown as MediaStream;
+          },
         },
       },
     });
@@ -479,6 +486,7 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     try {
       const transport = new VoiceAudioTransport("earpiece");
       await assert.rejects(() => transport.start(() => {}), /AudioContext resume blocked/);
+      assert.deepEqual(order, ["suspend", "mic", "resume"]);
       assert.equal(trackStopped, true);
       assert.equal(ctxClosed, true);
       assert.equal(transport.audioContext, null);
