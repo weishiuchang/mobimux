@@ -6,8 +6,8 @@
 //! tool, and a log of every call. Agents never see a credential. Design: MCP.md.
 //!
 //! Kept in the state folder: `gateway.json` (connections, accounts and the agents' own MCP servers,
-//! nothing secret), `vault.json` (sealed secrets) and `gateway-log.jsonl` (the last calls, no
-//! content), all 0600.
+//! nothing secret), `vault.json` (sealed secrets), `gateway-log.jsonl` (the last calls, no
+//! content) and `voice-gates.json` (active voice approval gates, no audio), all 0600.
 
 pub mod drive;
 pub mod google;
@@ -398,6 +398,8 @@ pub struct Caller {
     pub agent: String,
     /// The session's name, as the tree shows it.
     pub session: Option<String>,
+    pub identity: Option<crate::connector::AgentIdentity>,
+    pub(crate) pane: Option<String>,
 }
 
 /// A call waiting for the owner's answer.
@@ -412,6 +414,9 @@ pub struct PendingInfo {
     pub class: Class,
     /// The arguments, each cut short: whom it goes to first.
     pub args: Vec<Arg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_gate_reason: Option<String>,
+    pub allow_always: bool,
 }
 
 /// One of a waiting call's arguments, as the approval sheet shows it.
@@ -502,6 +507,49 @@ pub struct Entry {
     pub ms: u64,
 }
 
+#[derive(Clone)]
+struct VoiceGate {
+    generation: u64,
+    reason: String,
+    armed_at: Instant,
+    saw_working: bool,
+    armed_while_working: bool,
+    delivery_pending: bool,
+    initial_prompt: bool,
+    origin_pane: Option<String>,
+    idle_since: Option<Instant>,
+    pending_ttl: Duration,
+    previous: Option<Box<VoiceGate>>,
+}
+
+impl VoiceGate {
+    fn new(generation: u64, reason: String) -> Self {
+        Self {
+            generation,
+            reason,
+            armed_at: Instant::now(),
+            saw_working: false,
+            armed_while_working: false,
+            delivery_pending: false,
+            initial_prompt: false,
+            origin_pane: None,
+            idle_since: None,
+            pending_ttl: Duration::from_secs(15),
+            previous: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedVoiceGate {
+    identity: crate::connector::AgentIdentity,
+    reason: String,
+    #[serde(default)]
+    saw_working: bool,
+    #[serde(default)]
+    armed_while_working: bool,
+}
+
 struct Inner {
     data: Data,
     vault: vault::Vault,
@@ -509,6 +557,11 @@ struct Inner {
     tokens: HashMap<String, (Zeroizing<String>, Instant)>,
     /// Open sessions with remote servers, by connection.
     sessions: HashMap<String, remote::Session>,
+    voice_gates: HashMap<crate::connector::AgentIdentity, VoiceGate>,
+    pending_pane_gates: HashMap<String, VoiceGate>,
+    starting_voice_gates: HashMap<u64, VoiceGate>,
+    next_voice_gate_gen: u64,
+    voice_gate_writes: u64,
     pending: BTreeMap<String, Pending>,
     flows: HashMap<String, Flow>,
     log: VecDeque<Entry>,
@@ -527,6 +580,13 @@ struct Inner {
     log_out: LogOut,
 }
 
+impl Inner {
+    fn new_voice_gate(&mut self, reason: String) -> VoiceGate {
+        self.next_voice_gate_gen += 1;
+        VoiceGate::new(self.next_voice_gate_gen, reason)
+    }
+}
+
 /// What [`Gateway::append_log`] leaves to write once the lock is let go.
 #[derive(Default)]
 enum LogOut {
@@ -538,6 +598,7 @@ enum LogOut {
 
 pub struct Gateway {
     path: PathBuf,
+    voice_gates_path: PathBuf,
     log_path: PathBuf,
     http: reqwest::Client,
     plugins: Vec<Arc<dyn AgentPlugin>>,
@@ -557,6 +618,8 @@ pub struct Gateway {
     listing: Arc<tokio::sync::Mutex<()>>,
     /// The last save of `gateway.json` written; held while writing it.
     written: Mutex<u64>,
+    /// The last save of `voice-gates.json` written; held while writing it.
+    voice_gates_written: Mutex<u64>,
     /// Held while writing the log.
     log_file: Mutex<()>,
 }
@@ -780,6 +843,16 @@ pub struct GoogleSetup {
     pub services: GoogleChoices,
 }
 
+struct AskRequest<'a> {
+    caller: &'a Caller,
+    conn: &'a str,
+    tool: &'a str,
+    class: Class,
+    args: &'a Value,
+    voice_gate_reason: Option<String>,
+    allow_always: bool,
+}
+
 impl Gateway {
     /// Opens the gateway's files in `dir`; the vault starts locked.
     pub fn open(
@@ -798,6 +871,34 @@ impl Gateway {
                 }
             })
             .unwrap_or_default();
+        let voice_gates_path = dir.join("voice-gates.json");
+        let saved_voice_gates: Vec<SavedVoiceGate> =
+            match std::fs::read_to_string(&voice_gates_path) {
+                Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "{} is unreadable ({e}); no saved voice gates",
+                        voice_gates_path.display()
+                    );
+                    Vec::new()
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    tracing::warn!(
+                        "could not read {} ({e}); no saved voice gates",
+                        voice_gates_path.display()
+                    );
+                    Vec::new()
+                }
+            };
+        let mut next_voice_gate_gen = 0;
+        let mut voice_gates = HashMap::new();
+        for saved in saved_voice_gates {
+            next_voice_gate_gen += 1;
+            let mut gate = VoiceGate::new(next_voice_gate_gen, saved.reason);
+            gate.saw_working = saved.saw_working;
+            gate.armed_while_working = saved.armed_while_working;
+            voice_gates.insert(saved.identity, gate);
+        }
         let log_path = dir.join("gateway-log.jsonl");
         let mut log: VecDeque<Entry> = std::fs::read_to_string(&log_path)
             .unwrap_or_default()
@@ -830,6 +931,7 @@ impl Gateway {
             .unwrap_or_default();
         Arc::new(Gateway {
             path,
+            voice_gates_path,
             log_path,
             http,
             plugins,
@@ -839,6 +941,11 @@ impl Gateway {
                 vault: vault::Vault::open(dir),
                 tokens: HashMap::new(),
                 sessions: HashMap::new(),
+                voice_gates,
+                pending_pane_gates: HashMap::new(),
+                starting_voice_gates: HashMap::new(),
+                next_voice_gate_gen,
+                voice_gate_writes: 0,
                 pending: BTreeMap::new(),
                 flows: HashMap::new(),
                 log,
@@ -856,6 +963,7 @@ impl Gateway {
             refreshing: tokio::sync::Mutex::new(()),
             listing: Arc::new(tokio::sync::Mutex::new(())),
             written: Mutex::new(0),
+            voice_gates_written: Mutex::new(0),
             log_file: Mutex::new(()),
         })
     }
@@ -871,6 +979,382 @@ impl Gateway {
 
     fn bump(&self) {
         self.changed.send_modify(|c| c.generation += 1);
+    }
+
+    pub fn arm_voice_gate(
+        &self,
+        identity: crate::connector::AgentIdentity,
+        reason: String,
+        currently_working: bool,
+    ) -> u64 {
+        let mut inner = self.lock();
+        let previous = inner.voice_gates.remove(&identity);
+        let mut gate = inner.new_voice_gate(reason);
+        let generation = gate.generation;
+        gate.delivery_pending = true;
+        gate.armed_while_working = currently_working;
+        if let Some(mut previous) = previous {
+            previous.previous = None;
+            gate.previous = Some(Box::new(previous));
+        }
+        inner.voice_gates.insert(identity, gate);
+        self.save_voice_gates(inner);
+        generation
+    }
+
+    fn rollback_gate_generation(
+        &self,
+        identity: Option<&crate::connector::AgentIdentity>,
+        pane: Option<&str>,
+        generation: u64,
+    ) {
+        fn restore<K: Eq + std::hash::Hash>(gates: &mut HashMap<K, VoiceGate>, key: K) {
+            let Some(mut gate) = gates.remove(&key) else {
+                return;
+            };
+            if let Some(previous) = gate.previous.take() {
+                gates.insert(key, *previous);
+            }
+        }
+
+        let mut inner = self.lock();
+        let voice_key = identity
+            .filter(|identity| {
+                inner
+                    .voice_gates
+                    .get(*identity)
+                    .is_some_and(|gate| gate.generation == generation)
+            })
+            .cloned()
+            .or_else(|| {
+                inner
+                    .voice_gates
+                    .iter()
+                    .find(|(_, gate)| gate.generation == generation)
+                    .map(|(identity, _)| identity.clone())
+            });
+        if let Some(identity) = voice_key {
+            restore(&mut inner.voice_gates, identity);
+            self.save_voice_gates(inner);
+            return;
+        }
+        let pane_key = pane
+            .filter(|pane| {
+                inner
+                    .pending_pane_gates
+                    .get(*pane)
+                    .is_some_and(|gate| gate.generation == generation)
+            })
+            .map(str::to_string)
+            .or_else(|| {
+                inner
+                    .pending_pane_gates
+                    .iter()
+                    .find(|(_, gate)| gate.generation == generation)
+                    .map(|(pane, _)| pane.clone())
+            });
+        if let Some(pane) = pane_key {
+            restore(&mut inner.pending_pane_gates, pane);
+        }
+    }
+
+    pub fn rollback_voice_gate(&self, identity: &crate::connector::AgentIdentity, generation: u64) {
+        self.rollback_gate_generation(Some(identity), None, generation);
+    }
+
+    pub fn arm_pending_pane_gate(&self, pane: String, reason: String) -> u64 {
+        let mut inner = self.lock();
+        let previous = inner.pending_pane_gates.remove(&pane);
+        let mut gate = inner.new_voice_gate(reason);
+        let generation = gate.generation;
+        gate.delivery_pending = true;
+        gate.origin_pane = Some(pane.clone());
+        if let Some(mut previous) = previous {
+            previous.previous = None;
+            gate.previous = Some(Box::new(previous));
+        }
+        inner.pending_pane_gates.insert(pane, gate);
+        generation
+    }
+
+    pub fn rollback_pending_pane_gate(&self, pane: &str, generation: u64) {
+        self.rollback_gate_generation(None, Some(pane), generation);
+    }
+
+    pub fn confirm_voice_gate(&self, generation: u64) {
+        let mut inner = self.lock();
+        let identity = inner
+            .voice_gates
+            .iter()
+            .find(|(_, gate)| gate.generation == generation)
+            .map(|(identity, _)| identity.clone());
+        if let Some(identity) = identity {
+            let gate = inner
+                .voice_gates
+                .get_mut(&identity)
+                .expect("the matching voice gate remains under the lock");
+            gate.delivery_pending = false;
+            gate.armed_at = Instant::now();
+            self.save_voice_gates(inner);
+        } else if let Some(gate) = inner
+            .pending_pane_gates
+            .values_mut()
+            .find(|gate| gate.generation == generation)
+        {
+            gate.delivery_pending = false;
+            gate.armed_at = Instant::now();
+        }
+    }
+
+    pub fn arm_starting_voice_gate(&self, reason: String) -> u64 {
+        let mut inner = self.lock();
+        let gate = inner.new_voice_gate(reason);
+        let generation = gate.generation;
+        inner.starting_voice_gates.insert(generation, gate);
+        generation
+    }
+
+    pub fn resolve_starting_voice_gate(
+        &self,
+        id: u64,
+        pane: Option<String>,
+        initial_prompt_pending: bool,
+    ) {
+        let mut inner = self.lock();
+        let Some(mut gate) = inner.starting_voice_gates.remove(&id) else {
+            return;
+        };
+        if let Some(pane) = pane {
+            let previous = inner.pending_pane_gates.remove(&pane);
+            gate.pending_ttl = Duration::from_secs(45);
+            gate.delivery_pending = initial_prompt_pending;
+            gate.initial_prompt = initial_prompt_pending;
+            gate.origin_pane = Some(pane.clone());
+            gate.armed_at = Instant::now();
+            if let Some(mut previous) = previous {
+                previous.previous = None;
+                gate.previous = Some(Box::new(previous));
+            }
+            inner.pending_pane_gates.insert(pane, gate);
+        }
+    }
+
+    pub fn settle_initial_prompt_voice_gate(
+        &self,
+        pane: &str,
+        identity: Option<&crate::connector::AgentIdentity>,
+        delivered: bool,
+    ) {
+        fn awaiting_delivery(gate: &VoiceGate) -> bool {
+            gate.initial_prompt && gate.delivery_pending
+        }
+
+        let mut inner = self.lock();
+        let voice_key = identity
+            .filter(|identity| {
+                inner
+                    .voice_gates
+                    .get(*identity)
+                    .is_some_and(awaiting_delivery)
+            })
+            .cloned()
+            .or_else(|| {
+                inner
+                    .voice_gates
+                    .iter()
+                    .find(|(_, gate)| {
+                        awaiting_delivery(gate) && gate.origin_pane.as_deref() == Some(pane)
+                    })
+                    .map(|(identity, _)| identity.clone())
+            });
+        if let Some(identity) = voice_key {
+            if delivered {
+                let gate = inner
+                    .voice_gates
+                    .get_mut(&identity)
+                    .expect("the matching initial-prompt gate remains under the lock");
+                gate.delivery_pending = false;
+                gate.initial_prompt = false;
+                gate.armed_at = Instant::now();
+            } else if let Some(mut gate) = inner.voice_gates.remove(&identity)
+                && let Some(previous) = gate.previous.take()
+            {
+                inner.voice_gates.insert(identity, *previous);
+            }
+            self.save_voice_gates(inner);
+            return;
+        }
+        if inner
+            .pending_pane_gates
+            .get(pane)
+            .is_some_and(awaiting_delivery)
+        {
+            if delivered {
+                let gate = inner
+                    .pending_pane_gates
+                    .get_mut(pane)
+                    .expect("the matching pending gate remains under the lock");
+                gate.delivery_pending = false;
+                gate.initial_prompt = false;
+                gate.armed_at = Instant::now();
+            } else if let Some(mut gate) = inner.pending_pane_gates.remove(pane)
+                && let Some(previous) = gate.previous.take()
+            {
+                inner.pending_pane_gates.insert(pane.to_string(), *previous);
+            }
+        }
+    }
+
+    pub fn clear_voice_gate(&self, identity: &crate::connector::AgentIdentity) {
+        let mut inner = self.lock();
+        if inner.voice_gates.remove(identity).is_some() {
+            self.save_voice_gates(inner);
+        }
+    }
+
+    pub fn clear_pane_voice_gate(&self, pane: &str) {
+        self.lock().pending_pane_gates.remove(pane);
+    }
+
+    pub fn has_active_voice_gates(&self) -> bool {
+        let inner = self.lock();
+        !inner.voice_gates.is_empty()
+            || !inner.pending_pane_gates.is_empty()
+            || !inner.starting_voice_gates.is_empty()
+    }
+
+    pub fn observe_agents(&self, panes: &HashMap<String, crate::connector::Session>) {
+        let mut inner = self.lock();
+        if inner.voice_gates.is_empty()
+            && inner.pending_pane_gates.is_empty()
+            && inner.starting_voice_gates.is_empty()
+        {
+            return;
+        }
+
+        let now = Instant::now();
+        let mut voice_gates_changed = false;
+        for (pane, mut gate) in std::mem::take(&mut inner.pending_pane_gates) {
+            match panes.get(&pane) {
+                Some(session) => {
+                    if let Some(agent) = &session.agent {
+                        if inner
+                            .voice_gates
+                            .get(&agent.identity)
+                            .is_none_or(|current| gate.generation >= current.generation)
+                        {
+                            let previous = inner.voice_gates.remove(&agent.identity);
+                            if let Some(mut previous) = previous {
+                                previous.previous = None;
+                                gate.previous = Some(Box::new(previous));
+                            }
+                            inner.voice_gates.insert(agent.identity.clone(), gate);
+                            voice_gates_changed = true;
+                        }
+                    } else if gate.armed_at.elapsed() < gate.pending_ttl {
+                        inner.pending_pane_gates.insert(pane, gate);
+                    }
+                }
+                None if gate.armed_at.elapsed() < gate.pending_ttl => {
+                    inner.pending_pane_gates.insert(pane, gate);
+                }
+                None => {}
+            }
+        }
+        inner
+            .starting_voice_gates
+            .retain(|_, gate| gate.armed_at.elapsed() < Duration::from_secs(30));
+
+        let live: HashMap<_, _> = panes
+            .values()
+            .filter_map(|session| {
+                session
+                    .agent
+                    .as_ref()
+                    .map(|agent| (&agent.identity, agent.state))
+            })
+            .collect();
+        inner.voice_gates.retain(|identity, gate| {
+            let keep = match live.get(identity).copied() {
+                None => false,
+                Some(_) if gate.delivery_pending => {
+                    gate.armed_at.elapsed() < Duration::from_secs(45)
+                }
+                Some(crate::connector::State::Working) => {
+                    if gate.armed_while_working && gate.idle_since.is_some() {
+                        gate.armed_while_working = false;
+                        gate.idle_since = None;
+                        voice_gates_changed = true;
+                        if !gate.saw_working {
+                            gate.saw_working = true;
+                        }
+                    } else if !gate.armed_while_working {
+                        if !gate.saw_working {
+                            gate.saw_working = true;
+                            voice_gates_changed = true;
+                        }
+                        gate.idle_since = None;
+                    }
+                    true
+                }
+                Some(crate::connector::State::Asking) => {
+                    gate.idle_since = None;
+                    true
+                }
+                Some(crate::connector::State::Idle) if gate.armed_while_working => {
+                    let idle_since = *gate.idle_since.get_or_insert(now);
+                    now.saturating_duration_since(idle_since) < Duration::from_secs(5)
+                }
+                Some(crate::connector::State::Idle) => {
+                    !gate.saw_working && gate.armed_at.elapsed() < Duration::from_secs(15)
+                }
+            };
+            if !keep {
+                voice_gates_changed = true;
+            }
+            keep
+        });
+        if voice_gates_changed {
+            self.save_voice_gates(inner);
+        }
+    }
+
+    fn save_voice_gates(&self, mut inner: MutexGuard<'_, Inner>) {
+        inner.voice_gate_writes += 1;
+        let seq = inner.voice_gate_writes;
+        let gates: Vec<SavedVoiceGate> = inner
+            .voice_gates
+            .iter()
+            .map(|(identity, gate)| SavedVoiceGate {
+                identity: identity.clone(),
+                reason: gate.reason.clone(),
+                saw_working: gate.saw_working,
+                armed_while_working: gate.armed_while_working,
+            })
+            .collect();
+        drop(inner);
+        let mut written = self
+            .voice_gates_written
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq <= *written {
+            return;
+        }
+        let result = if gates.is_empty() {
+            match std::fs::remove_file(&self.voice_gates_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e).context("removing voice gates"),
+            }
+        } else {
+            serde_json::to_vec_pretty(&gates)
+                .context("serializing voice gates")
+                .and_then(|bytes| write_private(&self.voice_gates_path, &bytes))
+        };
+        match result {
+            Ok(()) => *written = seq,
+            Err(e) => tracing::warn!("could not save active voice gates: {e:#}"),
+        }
     }
 
     /// Saves and tells pages; with `tools`, MCP sessions too. The file is written after the lock
@@ -2164,7 +2648,14 @@ impl Gateway {
                     Err(e) => return Err(refuse("failed", Some(class), e)),
                 }
             }
-            match conn.grant(class) {
+            let base_grant = conn.grant(class);
+            let voice_gate_reason = self.voice_gate_reason(caller);
+            let effective_grant = if base_grant == Grant::Allowed && voice_gate_reason.is_some() {
+                Grant::Ask
+            } else {
+                base_grant
+            };
+            match effective_grant {
                 Grant::Allowed => {}
                 Grant::Ask if answered == Some(class) => {}
                 Grant::Denied => {
@@ -2188,12 +2679,26 @@ impl Gateway {
                             ),
                         ));
                     }
+                    let allow_always = base_grant != Grant::Allowed;
                     match self
-                        .ask(caller, &conn.name, tool, class, &args, progress)
+                        .ask(
+                            AskRequest {
+                                caller,
+                                conn: &conn.name,
+                                tool,
+                                class,
+                                args: &args,
+                                voice_gate_reason,
+                                allow_always,
+                            },
+                            progress,
+                        )
                         .await
                     {
                         Some(Answer::Allow) => {
-                            if let Err(e) = self.set_grant(&conn.name, class, Grant::Allowed) {
+                            if base_grant != Grant::Allowed
+                                && let Err(e) = self.set_grant(&conn.name, class, Grant::Allowed)
+                            {
                                 tracing::warn!("could not save the grant: {e:#}");
                             }
                         }
@@ -2243,6 +2748,39 @@ impl Gateway {
         }
     }
 
+    pub(crate) fn voice_gate_reason(&self, caller: &Caller) -> Option<String> {
+        let inner = self.lock();
+        if let Some(reason) = caller.identity.as_ref().and_then(|identity| {
+            inner
+                .voice_gates
+                .get(identity)
+                .map(|gate| gate.reason.clone())
+        }) {
+            return Some(reason);
+        }
+        if let Some(reason) = caller.pane.as_ref().and_then(|pane| {
+            inner
+                .pending_pane_gates
+                .get(pane)
+                .map(|gate| gate.reason.clone())
+        }) {
+            return Some(reason);
+        }
+        if !inner.starting_voice_gates.is_empty() {
+            return Some("Voice-started session initializing; confirm this call".into());
+        }
+        if caller.identity.is_none()
+            && (!inner.voice_gates.is_empty()
+                || !inner.pending_pane_gates.is_empty()
+                || !inner.starting_voice_gates.is_empty())
+        {
+            return Some(
+                "Voice verification active; caller session could not be identified".into(),
+            );
+        }
+        None
+    }
+
     /// The connection a call goes to, as it stands now, and the tool's class.
     fn target(&self, caller: &Caller, conn_name: &str, tool: &str) -> Result<(Target, Class)> {
         let inner = self.lock();
@@ -2272,24 +2810,22 @@ impl Gateway {
     /// Waits for the owner's answer to a call in a class that asks.
     async fn ask(
         &self,
-        caller: &Caller,
-        conn: &str,
-        tool: &str,
-        class: Class,
-        args: &Value,
+        req: AskRequest<'_>,
         progress: &(dyn Fn(&str) + Send + Sync),
     ) -> Option<Answer> {
         let id = oauth::random_text(12).ok()?;
-        let shown = shown_args(args);
+        let shown = shown_args(req.args);
         let info = PendingInfo {
             id: id.clone(),
             at: now(),
-            agent: caller.agent.clone(),
-            session: caller.session.clone(),
-            connection: conn.to_string(),
-            tool: tool.to_string(),
-            class,
+            agent: req.caller.agent.clone(),
+            session: req.caller.session.clone(),
+            connection: req.conn.to_string(),
+            tool: req.tool.to_string(),
+            class: req.class,
             args: shown,
+            voice_gate_reason: req.voice_gate_reason,
+            allow_always: req.allow_always,
         };
         let (tx, rx) = oneshot::channel();
         // One push for a burst of calls: each shows on the page in turn.
@@ -2310,12 +2846,14 @@ impl Gateway {
         let _guard = PendingGuard { gw: self, id };
         self.bump();
         if push {
-            let who = caller.session.as_deref().unwrap_or("An agent");
+            let who = req.caller.session.as_deref().unwrap_or("An agent");
             self.notify(
-                &caller.agent,
+                &req.caller.agent,
                 &format!(
-                    "{who} wants {conn}: {} ({tool}). Tap to answer.",
-                    class.name()
+                    "{who} wants {}: {} ({}). Tap to answer.",
+                    req.conn,
+                    req.class.name(),
+                    req.tool
                 ),
             );
         }

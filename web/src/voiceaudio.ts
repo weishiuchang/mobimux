@@ -398,6 +398,224 @@ async function resumeAudioContext(ctx: AudioContext): Promise<void> {
 }
 
 const WORKLET_PATH = "/voice-worklet.js";
+const MAX_CLIP_SAMPLES = TARGET_IN_RATE * 8;
+const MAX_CLIP_MS = (MAX_CLIP_SAMPLES / TARGET_IN_RATE) * 1000;
+
+export interface VoiceClipRecorderOptions {
+  onLevel: (level: number) => void;
+  onTick: (elapsedMs: number) => void;
+  onAutoStop: () => void;
+  maxMs?: number;
+}
+
+export interface VoiceClip {
+  pcm16: string;
+  durationMs: number;
+}
+
+/** One bounded microphone clip for voice enrollment or speaker verification. */
+export class VoiceClipRecorder {
+  private generation = 0;
+  private running = false;
+  private ctx: AudioContext | null = null;
+  private stream: MediaStream | null = null;
+  private source: MediaStreamAudioSourceNode | null = null;
+  private captureNode: AudioNode | null = null;
+  private muteGain: GainNode | null = null;
+  private chunks: Int16Array[] = [];
+  private sampleCount = 0;
+  private startedAt = 0;
+  private maxTimer: ReturnType<typeof setTimeout> | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
+  private options: VoiceClipRecorderOptions | null = null;
+  private stopResult: Promise<VoiceClip> | null = null;
+
+  private current(generation: number): boolean {
+    return this.running && this.generation === generation;
+  }
+
+  private clearTimers() {
+    if (this.maxTimer !== null) clearTimeout(this.maxTimer);
+    if (this.tickTimer !== null) clearInterval(this.tickTimer);
+    this.maxTimer = null;
+    this.tickTimer = null;
+  }
+
+  private detachAudio() {
+    try {
+      this.captureNode?.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+    try {
+      this.source?.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+    try {
+      this.muteGain?.disconnect();
+    } catch {
+      // Already disconnected.
+    }
+    this.captureNode = null;
+    this.source = null;
+    this.muteGain = null;
+    if (this.stream) {
+      for (const track of this.stream.getTracks()) track.stop();
+      this.stream = null;
+    }
+  }
+
+  async start({ onLevel, onTick, onAutoStop, maxMs = 5000 }: VoiceClipRecorderOptions): Promise<void> {
+    this.abort();
+    const generation = this.generation;
+    this.options = { onLevel, onTick, onAutoStop, maxMs };
+    this.running = true;
+    this.chunks = [];
+    this.sampleCount = 0;
+    this.stopResult = null;
+    onLevel(0);
+    onTick(0);
+
+    try {
+      const ctx = makeAudioContext("interactive");
+      this.ctx = ctx;
+      if (ctx.state === "suspended") await resumeAudioContext(ctx);
+      if (!this.current(generation)) return;
+
+      const capture = audioConstraintsForRoute(isAndroidDevice(), voiceAudioRoute());
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: capture.constraints });
+      if (!this.current(generation)) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
+      this.stream = stream;
+      if (ctx.state === "suspended") await resumeAudioContext(ctx);
+      if (!this.current(generation)) return;
+      const src = ctx.createMediaStreamSource(stream);
+      this.source = src;
+
+      const agc = new MicAutoGain(
+        capture.halfDuplex
+          ? { idleGain: 4.0, maxGain: 16.0, targetRms: 0.16 }
+          : { idleGain: 2.5, maxGain: 10.0, targetRms: 0.16 },
+      );
+      let lastLevelAt = -Infinity;
+      let lastLevel = 0;
+      const pushFloat = (samples: Float32Array) => {
+        if (!this.current(generation)) return;
+        const { fromGain, toGain, level } = agc.step(samples);
+        const now = performance.now();
+        if ((level !== 0 || lastLevel !== 0) && (now - lastLevelAt >= 80 || level === 0)) {
+          this.options?.onLevel(level);
+          lastLevelAt = now;
+          lastLevel = level;
+        }
+        const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate, fromGain, toGain);
+        const remaining = MAX_CLIP_SAMPLES - this.sampleCount;
+        if (remaining <= 0 || !pcm.length) return;
+        const bounded = pcm.length > remaining ? pcm.subarray(0, remaining) : pcm;
+        this.chunks.push(bounded);
+        this.sampleCount += bounded.length;
+      };
+
+      let attachedWorklet = false;
+      if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
+        try {
+          await ctx.audioWorklet.addModule(WORKLET_PATH);
+          if (!this.current(generation)) return;
+          const worklet = new AudioWorkletNode(ctx, "mobimux-pcm-capture");
+          worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+            if (ev.data instanceof Float32Array) pushFloat(ev.data);
+          };
+          const mute = ctx.createGain();
+          mute.gain.value = 0;
+          src.connect(worklet);
+          worklet.connect(mute);
+          mute.connect(ctx.destination);
+          this.captureNode = worklet;
+          this.muteGain = mute;
+          attachedWorklet = true;
+        } catch {
+          if (!this.current(generation)) return;
+        }
+      }
+      if (!attachedWorklet) {
+        const proc = ctx.createScriptProcessor(2048, 1, 1);
+        proc.onaudioprocess = (ev) => pushFloat(ev.inputBuffer.getChannelData(0));
+        const mute = ctx.createGain();
+        mute.gain.value = 0;
+        src.connect(proc);
+        proc.connect(mute);
+        mute.connect(ctx.destination);
+        this.captureNode = proc;
+        this.muteGain = mute;
+      }
+
+      this.startedAt = performance.now();
+      const limitMs = Math.max(1, Math.min(MAX_CLIP_MS, Number.isFinite(maxMs) ? maxMs : 5000));
+      this.tickTimer = setInterval(() => {
+        if (this.current(generation)) this.options?.onTick(Math.max(0, performance.now() - this.startedAt));
+      }, 100);
+      this.maxTimer = setTimeout(() => {
+        if (!this.current(generation)) return;
+        const notify = this.options?.onAutoStop;
+        void this.stop().then(() => {
+          if (this.generation === generation) notify?.();
+        });
+      }, limitMs);
+    } catch (error) {
+      if (this.current(generation)) {
+        this.abort();
+        throw error;
+      }
+    }
+  }
+
+  stop(): Promise<VoiceClip> {
+    if (this.stopResult) return this.stopResult;
+    this.running = false;
+    this.clearTimers();
+    this.options = null;
+    const chunks = this.chunks;
+    const sampleCount = this.sampleCount;
+    this.chunks = [];
+    this.sampleCount = 0;
+    this.detachAudio();
+    const ctx = this.ctx;
+    this.ctx = null;
+
+    const pcm = new Int16Array(sampleCount);
+    let offset = 0;
+    for (const chunk of chunks) {
+      pcm.set(chunk, offset);
+      offset += chunk.length;
+    }
+    const result = (async () => {
+      if (ctx) await ctx.close().catch(() => {});
+      return {
+        pcm16: int16ToBase64(pcm),
+        durationMs: Math.round((sampleCount / TARGET_IN_RATE) * 1000),
+      };
+    })();
+    this.stopResult = result;
+    return result;
+  }
+
+  abort(): void {
+    this.generation++;
+    this.running = false;
+    this.clearTimers();
+    this.options = null;
+    this.chunks = [];
+    this.sampleCount = 0;
+    this.stopResult = null;
+    this.detachAudio();
+    const ctx = this.ctx;
+    this.ctx = null;
+    if (ctx) void ctx.close().catch(() => {});
+  }
+}
 
 /** Browser audio transport for one active local voice concierge session. */
 export class VoiceAudioTransport {

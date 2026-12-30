@@ -24,13 +24,14 @@ import {
 } from "./jarvisstate";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
-import { openSheet } from "./sheet";
+import { confirmSheet, openSheet } from "./sheet";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { currentTree } from "./tree";
-import type { JarvisSettings, ServerMsg } from "./types";
+import type { JarvisSettings, ServerMsg, TreeSpeaker } from "./types";
 import {
   isAndroidDevice,
   playPcm16Preview,
+  VoiceClipRecorder,
   setVoiceAudioRoute,
   stopPcm16Preview,
   unlockPreviewAudio,
@@ -65,6 +66,373 @@ function parsePhraseList(raw: string): string[] {
     .split(/[\n,]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+const SPEAKER_PROMPTS = [
+  "Please remind me to water the plants when I get home this evening.",
+  "I think the train leaves at half past nine, so we should meet outside the station.",
+  "The kitchen smells wonderful tonight; did you use basil and roasted garlic in the sauce?",
+  "Tomorrow morning, I want to walk by the lake before the shops get busy.",
+  "Could you read that message back to me one more time, a little more slowly?",
+];
+
+type SpeakerOperation = "enroll" | "test" | "delete" | "clear";
+type ActiveClip = { recorder: VoiceClipRecorder; kind: "enroll" | "test"; maxMs: number };
+type SpeakerTested = Extract<ServerMsg, { t: "voice.speaker_tested" }>;
+
+class SpeakerRecognitionSettings {
+  readonly el: HTMLElement;
+  readonly enabledInput: HTMLInputElement;
+  readonly thresholdInput: HTMLInputElement;
+
+  private open = true;
+  private busy: SpeakerOperation | null = null;
+  private active: ActiveClip | null = null;
+  private finishing = false;
+  private deletingSampleId: string | null = null;
+  private promptIndex = 0;
+  private statusBox = h("div", { class: "jv-speaker-status", role: "status" });
+  private promptText = h("p", { class: "jv-speaker-prompt-text" }, SPEAKER_PROMPTS[0]);
+  private promptNext = h("button", { type: "button", class: "link jv-speaker-prompt-next", onclick: () => this.rotatePrompt() }, "Another sentence") as HTMLButtonElement;
+  private levelFill = h("span", { class: "jv-speaker-level-fill" });
+  private levelMeter = h(
+    "div",
+    { class: "jv-speaker-level", role: "meter", "aria-label": "Microphone level", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": 0 },
+    this.levelFill,
+  );
+  private elapsed = h("span", { class: "jv-speaker-elapsed" });
+  private recordingBox = h("div", { class: "jv-speaker-recording", hidden: true }, this.levelMeter, this.elapsed);
+  private recordBtn = h("button", { type: "button", class: "primary", onclick: () => this.toggleRecording("enroll") }, "Record sample") as HTMLButtonElement;
+  private testBtn = h("button", { type: "button", onclick: () => this.toggleRecording("test") }, "Test my voice") as HTMLButtonElement;
+  private result = h("div", { class: "jv-speaker-result", role: "status", hidden: true });
+  private samples = h("div", { class: "jv-speaker-samples" });
+  private resetBtn = h(
+    "button",
+    {
+      type: "button",
+      class: "jv-speaker-reset",
+      onclick: () =>
+        confirmSheet("Reset voiceprint?", "Delete every enrolled sample and the stored voiceprint?", "Reset voiceprint", () => this.clearVoiceprint()),
+    },
+    "Reset voiceprint",
+  ) as HTMLButtonElement;
+
+  private onVisibility = () => {
+    if (document.visibilityState === "hidden") this.abortRecording();
+  };
+  private offLock = conn.onLocked(() => {
+    this.clearBusy();
+    this.abortRecording();
+    this.setResult(null);
+  });
+  private offStatus = conn.onStatus((online) => {
+    if (!online) {
+      this.abortRecording();
+      if (this.busy) this.setResult("Connection lost — try again when mobimux is back online.", "error");
+      this.clearBusy();
+    }
+    this.syncButtons();
+  });
+
+  constructor(cfg: JarvisSettings) {
+    this.enabledInput = h("input", {
+      type: "checkbox",
+      checked: cfg.speaker_gate_enabled ?? true,
+    }) as HTMLInputElement;
+    this.thresholdInput = h("input", {
+      type: "number",
+      min: "30",
+      max: "95",
+      step: "5",
+      value: String(cfg.speaker_gate_threshold ?? 70),
+      "aria-label": "Minimum speaker confidence (%)",
+    }) as HTMLInputElement;
+    const syncGate = () => {
+      this.thresholdInput.disabled = !this.enabledInput.checked;
+    };
+    this.enabledInput.addEventListener("change", syncGate);
+    syncGate();
+
+    this.el = h(
+      "section",
+      { class: "jv-speaker" },
+      h("h3", null, "Voice recognition"),
+      h("p", { class: "hint" }, "Enroll a few short clips so Jarvis can tell your voice from other speakers."),
+      this.statusBox,
+      h("div", { class: "jv-speaker-prompt" }, h("span", { class: "jv-speaker-prompt-label" }, "Read aloud"), this.promptText, this.promptNext),
+      this.recordingBox,
+      h("div", { class: "jv-speaker-actions" }, this.recordBtn, this.testBtn),
+      this.result,
+      this.samples,
+      this.resetBtn,
+      h(
+        "label",
+        { class: "check-row" },
+        this.enabledInput,
+        h("span", null, "Gate MCP connections & permission prompts on low speaker confidence"),
+      ),
+      h("label", null, "Minimum confidence (%)", this.thresholdInput),
+      h("p", { class: "hint" }, "Low-confidence spoken requests need approval before connections or permission prompts can proceed."),
+    );
+    document.addEventListener("visibilitychange", this.onVisibility);
+    this.handleTree();
+  }
+
+  private speaker(): TreeSpeaker | undefined {
+    return currentTree()?.voice?.speaker;
+  }
+
+  private rotatePrompt() {
+    this.promptIndex = (this.promptIndex + 1) % SPEAKER_PROMPTS.length;
+    this.promptText.textContent = SPEAKER_PROMPTS[this.promptIndex];
+  }
+
+  private setResult(
+    text: string | null,
+    kind: "high" | "medium" | "low" | "uncertain" | "unavailable" | "info" | "error" = "info",
+  ) {
+    this.result.hidden = !text;
+    this.result.className = `jv-speaker-result is-${kind}`;
+    this.result.textContent = text ?? "";
+  }
+
+  private clearBusy() {
+    this.busy = null;
+    this.deletingSampleId = null;
+    this.syncButtons();
+  }
+
+  private syncStatus(speaker: TreeSpeaker | undefined) {
+    let text: string;
+    let warning = false;
+    if (speaker?.corrupt) {
+      text = "Voiceprint corrupt — reset it and enroll again.";
+      warning = true;
+    } else if (speaker?.model_mismatch) {
+      text = "Speaker model changed — reset the voiceprint and enroll again.";
+      warning = true;
+    } else if (!speaker?.ready) {
+      text = "Speaker model offline";
+      warning = true;
+    } else if (!speaker.enrolled) {
+      text = "Not enrolled — record a few short samples.";
+    } else {
+      const count = speaker.samples.length;
+      text = `Enrolled · ${count} sample${count === 1 ? "" : "s"}`;
+    }
+    this.statusBox.textContent = text;
+    this.statusBox.classList.toggle("is-warning", warning);
+  }
+
+  private syncButtons() {
+    const speaker = this.speaker();
+    const active = this.active;
+    const idle = this.open && conn.online && !this.busy && !this.finishing && !active;
+    const modelReady = Boolean(speaker?.ready && !speaker.model_mismatch && !speaker.corrupt);
+    this.recordBtn.disabled = active?.kind === "enroll" ? this.finishing : !(idle && modelReady);
+    this.testBtn.disabled = active?.kind === "test" ? this.finishing : !(idle && modelReady && speaker?.enrolled);
+    this.recordBtn.textContent = active?.kind === "enroll" ? "Stop" : this.busy === "enroll" ? "Saving…" : "Record sample";
+    this.testBtn.textContent = active?.kind === "test" ? "Stop" : this.busy === "test" ? "Testing…" : "Test my voice";
+    this.recordingBox.hidden = !active;
+    this.promptNext.disabled = Boolean(active) || this.finishing;
+    this.resetBtn.hidden = !(speaker?.enrolled || speaker?.corrupt);
+    this.resetBtn.disabled = !idle;
+    this.resetBtn.textContent = this.busy === "clear" ? "Resetting…" : "Reset voiceprint";
+    for (const button of this.samples.querySelectorAll<HTMLButtonElement>("button")) button.disabled = !idle;
+  }
+
+  handleTree() {
+    const speaker = this.speaker();
+    if (this.busy === "delete" && this.deletingSampleId && !speaker?.samples.some((s) => s.id === this.deletingSampleId)) {
+      this.clearBusy();
+      this.setResult("Sample deleted.");
+    }
+    if (this.busy === "clear" && speaker && !speaker.enrolled && !speaker.corrupt) {
+      this.clearBusy();
+      this.setResult("Voiceprint reset.");
+    }
+    this.syncStatus(speaker);
+    this.samples.replaceChildren(
+      ...(speaker?.samples ?? []).map((sample) =>
+        h(
+          "div",
+          { class: "jv-speaker-sample" },
+          h("span", { class: "jv-speaker-sample-label" }, sample.label),
+          h("span", { class: "jv-speaker-sample-duration" }, `${(sample.duration_ms / 1000).toFixed(1)}s`),
+          h(
+            "button",
+            {
+              type: "button",
+              class: "jv-speaker-delete",
+              title: `Delete ${sample.label}`,
+              "aria-label": `Delete ${sample.label}`,
+              onclick: () => this.deleteSample(sample.id),
+            },
+            "✕",
+          ),
+        ),
+      ),
+    );
+    this.syncButtons();
+  }
+
+  handleMessage(m: ServerMsg): boolean {
+    if (m.t === "voice.speaker_enrolled") {
+      this.clearBusy();
+      this.setResult(`${m.sample.label} enrolled · ${(m.sample.duration_ms / 1000).toFixed(1)}s`, "high");
+      return true;
+    }
+    if (m.t === "voice.speaker_tested") {
+      this.clearBusy();
+      this.showTestResult(m);
+      return true;
+    }
+    if (m.t === "voice.speaker_error") {
+      this.clearBusy();
+      this.setResult(m.text, "error");
+      return true;
+    }
+    return false;
+  }
+
+  private showTestResult(m: SpeakerTested) {
+    if (m.reason && /too[ _-]short/i.test(m.reason)) {
+      this.setResult("Too short — speak a little longer", "uncertain");
+      return;
+    }
+    if (m.reason) {
+      this.setResult(m.reason, m.status === "unavailable" ? "unavailable" : "uncertain");
+      return;
+    }
+    const elapsed = m.duration_ms > 0 ? ` · ${(m.duration_ms / 1000).toFixed(1)}s` : "";
+    if (m.confidence !== null) {
+      const label = m.status === "low" ? "Low match" : "Match";
+      this.setResult(`${label}: ${Math.round(m.confidence)}% (${m.status})${elapsed}`, m.status);
+      return;
+    }
+    this.setResult(m.status === "unavailable" ? "Verification offline" : `Uncertain — try another sample${elapsed}`, m.status);
+  }
+
+  private deleteSample(id: string) {
+    if (this.busy || this.active || !conn.online) return;
+    this.busy = "delete";
+    this.deletingSampleId = id;
+    this.setResult(null);
+    this.syncButtons();
+    conn.send({ t: "voice_speaker_delete", id });
+  }
+
+  private clearVoiceprint() {
+    if (this.busy || this.active || !conn.online || !this.open) return;
+    this.busy = "clear";
+    this.setResult(null);
+    this.syncButtons();
+    conn.send({ t: "voice_speaker_clear" });
+  }
+
+  private setLevel(level: number) {
+    const bounded = Math.max(0, Math.min(1, level));
+    this.levelFill.style.transform = `scaleX(${bounded})`;
+    this.levelMeter.setAttribute("aria-valuenow", String(Math.round(bounded * 100)));
+  }
+
+  private setElapsed(ms: number) {
+    if (!this.active) return;
+    this.elapsed.textContent = `${(ms / 1000).toFixed(1)}s / ${(this.active.maxMs / 1000).toFixed(1)}s`;
+  }
+
+  private toggleRecording(kind: "enroll" | "test") {
+    if (this.active) {
+      if (this.active.kind === kind) void this.finishRecording(this.active);
+      return;
+    }
+    const speaker = this.speaker();
+    if (
+      !this.open ||
+      !conn.online ||
+      this.busy ||
+      this.finishing ||
+      !speaker?.ready ||
+      speaker.model_mismatch ||
+      speaker.corrupt ||
+      (kind === "test" && !speaker.enrolled)
+    ) {
+      return;
+    }
+
+    const maxMs = kind === "enroll" ? 5000 : 4000;
+    const recorder = new VoiceClipRecorder();
+    const active: ActiveClip = { recorder, kind, maxMs };
+    this.active = active;
+    this.setResult(null);
+    this.setLevel(0);
+    this.setElapsed(0);
+    this.syncButtons();
+    void recorder
+      .start({
+        maxMs,
+        onLevel: (level) => {
+          if (this.active === active) this.setLevel(level);
+        },
+        onTick: (elapsed) => {
+          if (this.active === active) this.setElapsed(elapsed);
+        },
+        onAutoStop: () => {
+          if (this.active === active) void this.finishRecording(active);
+        },
+      })
+      .catch((e: unknown) => {
+        if (this.active !== active) return;
+        this.active = null;
+        recorder.abort();
+        this.setResult(e instanceof Error ? e.message : "Could not use the microphone", "error");
+        this.syncButtons();
+      });
+  }
+
+  private async finishRecording(active: ActiveClip) {
+    if (this.finishing || this.active !== active) return;
+    this.finishing = true;
+    this.syncButtons();
+    try {
+      const clip = await active.recorder.stop();
+      if (this.active !== active || !this.open || document.visibilityState === "hidden" || !conn.online) return;
+      this.active = null;
+      this.busy = active.kind;
+      this.rotatePrompt();
+      this.syncButtons();
+      if (active.kind === "enroll") {
+        const label = `Sample ${(this.speaker()?.samples.length ?? 0) + 1}`;
+        conn.send({ t: "voice_speaker_enroll", label, pcm16: clip.pcm16 });
+      } else {
+        conn.send({ t: "voice_speaker_test", pcm16: clip.pcm16 });
+      }
+    } catch (e) {
+      if (this.active === active) this.active = null;
+      this.clearBusy();
+      this.setResult(e instanceof Error ? e.message : "Could not save the recording", "error");
+    } finally {
+      this.finishing = false;
+      this.syncButtons();
+    }
+  }
+
+  private abortRecording() {
+    const active = this.active;
+    this.active = null;
+    this.finishing = false;
+    active?.recorder.abort();
+    this.setLevel(0);
+    this.syncButtons();
+  }
+
+  dispose() {
+    this.open = false;
+    this.abortRecording();
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    this.offLock();
+    this.offStatus();
+  }
 }
 
 /** Opens the unified Jarvis & voice settings sheet. */
@@ -227,6 +595,7 @@ export function openJarvisSettings(onClosed?: () => void) {
 
   // Full Jarvis + Voice settings when `--voice-url` is configured.
   const cfg = activeJarvisSettings(initialTree);
+  const speakerRecognition = new SpeakerRecognitionSettings(cfg);
   const agents = initialTree?.agents ?? [];
   const allLabels = initialTree?.labels ?? [];
 
@@ -467,8 +836,10 @@ export function openJarvisSettings(onClosed?: () => void) {
   const offMsg = conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
       syncVoiceSection();
+      speakerRecognition.handleTree();
       return;
     }
+    if (speakerRecognition.handleMessage(m)) return;
     if (m.t === "models" && m.req === modelReq) {
       picker.setModels(m.models, chosenModel);
       picker.setDisabled(false);
@@ -532,6 +903,7 @@ export function openJarvisSettings(onClosed?: () => void) {
         const sleep_phrases = parsePhraseList(sleepInput.value);
         const checkin_secs = Number(checkinInput.value);
         const chatter_cap_secs = Number(chatterInput.value);
+        const speaker_gate_threshold = Number(speakerRecognition.thresholdInput.value);
 
         if (wake_phrases.length < 1 || wake_phrases.length > 8) {
           errEl.textContent = "Enter 1 to 8 wake phrases.";
@@ -553,6 +925,11 @@ export function openJarvisSettings(onClosed?: () => void) {
           errEl.hidden = false;
           return;
         }
+        if (!Number.isInteger(speaker_gate_threshold) || speaker_gate_threshold < 30 || speaker_gate_threshold > 95) {
+          errEl.textContent = "Minimum confidence must be 30–95%.";
+          errEl.hidden = false;
+          return;
+        }
         const agent = agentSel.value.trim();
         const dir = dirInput.value.trim();
         if (agent && !dir) {
@@ -565,6 +942,8 @@ export function openJarvisSettings(onClosed?: () => void) {
           sleep_phrases,
           checkin_secs,
           chatter_cap_secs,
+          speaker_gate_enabled: speakerRecognition.enabledInput.checked,
+          speaker_gate_threshold,
           start: agent
             ? {
                 agent,
@@ -583,6 +962,7 @@ export function openJarvisSettings(onClosed?: () => void) {
     fallbackNote,
     voiceHint,
     voiceLabel,
+    speakerRecognition.el,
     h("label", null, "Wake phrases (comma or line separated)", clearable(wakeInput)),
     h("label", null, "Sleep phrases (comma or line separated)", clearable(sleepInput)),
     h(
@@ -632,6 +1012,7 @@ export function openJarvisSettings(onClosed?: () => void) {
     offLockPreview();
     document.removeEventListener("visibilitychange", onHide);
     stopPcm16Preview();
+    speakerRecognition.dispose();
     completion.stop();
     onClosed?.();
   });

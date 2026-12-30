@@ -21,6 +21,7 @@ VAD_MODEL="${MOBIMUX_VOICE_VAD_MODEL:-mlx-community/silero-vad}"
 STT_MODEL="${MOBIMUX_VOICE_STT_MODEL:-nvidia/nemotron-speech-streaming-en-0.6b}"
 LLM_MODEL="${MOBIMUX_VOICE_LLM_MODEL:-mlx-community/Qwen3-4B-Instruct-2507-4bit}"
 TTS_MODEL="${MOBIMUX_VOICE_TTS_MODEL:-mlx-community/pocket-tts}"
+SPEAKER_MODEL="${MOBIMUX_VOICE_SPEAKER_MODEL:-aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX}"
 
 export UV_CACHE_DIR="$VOICE_ROOT/uv-cache"
 export UV_PYTHON_INSTALL_DIR="$VOICE_ROOT/python"
@@ -57,12 +58,12 @@ echo "==> Creating isolated Python 3.12 venv under $VENV"
 echo "==> Installing mobimux-voice + MLX dependencies"
 "$UV_BIN" pip install --python "$VENV/bin/python" --editable "$SCRIPT_DIR[dev]"
 
-echo "==> Pre-downloading the 4 ungated MLX models into $HF_HOME"
-"$VENV/bin/python" - "$VAD_MODEL" "$STT_MODEL" "$LLM_MODEL" "$TTS_MODEL" <<'PY'
+echo "==> Pre-downloading the 4 core ungated MLX models and speaker model into $HF_HOME"
+"$VENV/bin/python" - "$VAD_MODEL" "$STT_MODEL" "$LLM_MODEL" "$TTS_MODEL" "$SPEAKER_MODEL" <<'PY'
 import sys
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download, snapshot_download
 
-vad, stt, llm, tts = sys.argv[1:5]
+vad, stt, llm, tts, speaker = sys.argv[1:6]
 for repo, ignore in [
     (vad, None),
     (stt, ["*.nemo", "*.gguf"]),
@@ -71,7 +72,9 @@ for repo, ignore in [
 ]:
     print(f"  -> {repo}", flush=True)
     snapshot_download(repo_id=repo, ignore_patterns=ignore)
-print("All 4 models downloaded cleanly.")
+print(f"  -> {speaker}", flush=True)
+hf_hub_download(speaker, "model.safetensors")
+print("All models downloaded cleanly.")
 PY
 
 echo "==> Writing LaunchAgent $PLIST"
@@ -108,6 +111,8 @@ cat > "$PLIST" <<PLIST
     <string>$LLM_MODEL</string>
     <key>MOBIMUX_VOICE_TTS_MODEL</key>
     <string>$TTS_MODEL</string>
+    <key>MOBIMUX_VOICE_SPEAKER_MODEL</key>
+    <string>$SPEAKER_MODEL</string>
     <key>MOBIMUX_VOICE_TOKEN_FILE</key>
     <string>$TOKEN_FILE</string>
     <key>MOBIMUX_VOICE_LOG_FILE</key>
@@ -130,7 +135,7 @@ done
 launchctl bootstrap "gui/$UID_NUM" "$PLIST"
 launchctl kickstart -k "gui/$UID_NUM/mobimux-voice"
 
-echo "==> Waiting for http://127.0.0.1:$PORT/health (loading 4 MLX models into memory)..."
+echo "==> Waiting for http://127.0.0.1:$PORT/health (loading MLX models into memory)..."
 for _ in $(seq 1 180); do
   # Pass the Authorization header via curl's stdin config so the token never appears in argv/ps.
   if resp="$(printf 'header = "Authorization: Bearer %s"\n' "$(cat "$TOKEN_FILE")" | curl -fsS -K - "http://127.0.0.1:$PORT/health" 2>/dev/null)"; then

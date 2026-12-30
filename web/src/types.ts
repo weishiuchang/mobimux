@@ -325,11 +325,30 @@ interface Server {
   sessions: Session[];
 }
 
+export type SpeakerStatus = "high" | "medium" | "low" | "uncertain" | "unavailable";
+
+export interface VoiceSampleSummary {
+  id: string;
+  label: string;
+  created_at: number;
+  duration_ms: number;
+}
+
+export interface TreeSpeaker {
+  ready: boolean;
+  model: string;
+  enrolled: boolean;
+  model_mismatch: boolean;
+  corrupt: boolean;
+  samples: VoiceSampleSummary[];
+}
+
 export interface TreeVoice {
   kind?: "local" | "hosted";
   ready: boolean;
   voices: string[];
   default_voice: string;
+  speaker?: TreeSpeaker;
 }
 
 export interface Tree {
@@ -382,6 +401,8 @@ export interface JarvisSettings {
   checkin_secs: number;
   chatter_cap_secs: number;
   start: JarvisStartProfile | null;
+  speaker_gate_enabled?: boolean;
+  speaker_gate_threshold?: number;
 }
 
 export interface Settings {
@@ -812,6 +833,9 @@ export type ServerMsg =
   | { t: "voice.error"; sid?: number; text: string }
   | { t: "voice.test_audio"; sample_rate: number; pcm16: string }
   | { t: "voice.test_error"; text: string }
+  | { t: "voice.speaker_enrolled"; sample: VoiceSampleSummary }
+  | { t: "voice.speaker_tested"; status: SpeakerStatus; confidence: number | null; duration_ms: number; reason: string | null }
+  | { t: "voice.speaker_error"; text: string }
   | { t: "voice.read_audio"; id: number; sample_rate: number; pcm16: string }
   | { t: "voice.read_end"; id: number }
   | { t: "voice.read_error"; id: number; text: string }
@@ -888,6 +912,8 @@ export interface GatewayPending {
   connection: string;
   tool: string;
   class: ToolClass;
+  voice_gate_reason?: string | null;
+  allow_always?: boolean;
   /** Its arguments, whom it reaches first, each cut short (`cut`). */
   args: { name: string; value: string; cut: boolean }[];
 }

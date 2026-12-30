@@ -41,6 +41,7 @@ mod uploads;
 mod usage;
 mod views;
 mod voice;
+mod voiceprint;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

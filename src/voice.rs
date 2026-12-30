@@ -31,6 +31,7 @@ use crate::monitor::State;
 use crate::screen::{Dialog, DialogInput};
 use crate::store::JarvisSettings;
 use crate::views::{Follower, Out};
+use crate::voiceprint::VoiceprintStore;
 
 /// Health poll interval while the local voice daemon is reachable and warm.
 const HEALTH_POLL_READY: Duration = Duration::from_secs(60);
@@ -42,6 +43,8 @@ const PROBE_MIN_GAP: Duration = Duration::from_secs(2);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// HTTP request timeout for `/speak_test` synthesis.
 const SPEAK_TEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// HTTP request timeout for speaker enrollment and verification.
+const SPEAKER_TIMEOUT: Duration = Duration::from_secs(20);
 /// HTTP response-header timeout for streaming `/speak` read-aloud requests.
 const SPEAK_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-chunk read timeout while streaming `/speak` audio.
@@ -58,7 +61,9 @@ const AUDIO_QUEUE_CAP: usize = 16;
 const CTRL_QUEUE_CAP: usize = 32;
 /// Maximum raw base64 characters accepted per browser audio frame (~96 KB PCM).
 const MAX_AUDIO_B64_LEN: usize = 128 * 1024;
-/// Maximum response bytes accepted from `/health` or `/speak_test` (2 MiB).
+/// Maximum base64 characters accepted for one speaker enrollment or verification clip.
+const MAX_SPEAKER_PCM_B64_LEN: usize = 512 * 1024;
+/// Maximum response bytes accepted from bounded voice-daemon HTTP calls (2 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum concurrent concierge action tasks per session.
 pub(crate) const MAX_CONCURRENT_ACTIONS: usize = 4;
@@ -126,6 +131,17 @@ pub struct TreeVoice {
     pub ready: bool,
     pub voices: Vec<String>,
     pub default_voice: String,
+    pub speaker: crate::voiceprint::TreeSpeaker,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VoiceStatus {
+    kind: VoiceKind,
+    ready: bool,
+    voices: Vec<String>,
+    default_voice: String,
+    speaker_ready: bool,
+    speaker_model: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +154,10 @@ struct DaemonHealth {
     voices: Vec<String>,
     #[serde(default = "default_voice_name")]
     default_voice: String,
+    #[serde(default)]
+    speaker_ready: bool,
+    #[serde(default)]
+    speaker_model: String,
 }
 
 fn default_voice_name() -> String {
@@ -153,6 +173,27 @@ pub struct SpeakTestAudio {
     pub pcm16: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SpeakerEmbedResult {
+    pub model: String,
+    #[serde(default)]
+    pub duration_ms: u32,
+    pub embedding: Vec<f32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SpeakerVerdict {
+    pub status: String,
+    #[serde(default)]
+    pub confidence: Option<u8>,
+    #[serde(default)]
+    pub score: Option<f32>,
+    #[serde(default)]
+    pub duration_ms: u32,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// Dedicated reliable browser control commands (never dropped behind mic audio).
 #[derive(Debug)]
 pub enum VoiceCtrl {
@@ -162,6 +203,7 @@ pub enum VoiceCtrl {
     Interrupt,
     UpdateConfig(JarvisSettings),
     UpdateVoice(String),
+    UpdateSpeaker,
 }
 
 /// Validated loopback base address for the companion voice daemon.
@@ -222,7 +264,7 @@ pub struct VoiceClient {
     url: LoopbackUrl,
     token: Option<String>,
     http: reqwest::Client,
-    status: RwLock<TreeVoice>,
+    status: RwLock<VoiceStatus>,
     last_probe: tokio::sync::Mutex<Option<std::time::Instant>>,
     poll_wake: tokio::sync::Notify,
 }
@@ -245,28 +287,41 @@ impl VoiceClient {
             url,
             token,
             http,
-            status: RwLock::new(TreeVoice {
+            status: RwLock::new(VoiceStatus {
                 kind: VoiceKind::Local,
                 ready: false,
                 voices: Vec::new(),
                 default_voice: default_voice_name(),
+                speaker_ready: false,
+                speaker_model: String::new(),
             }),
             last_probe: tokio::sync::Mutex::new(None),
             poll_wake: tokio::sync::Notify::new(),
         })
     }
 
-    pub fn tree_view(&self) -> TreeVoice {
+    fn status_snapshot(&self) -> VoiceStatus {
         self.status
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
+    pub fn tree_view(&self, voiceprints: &VoiceprintStore) -> TreeVoice {
+        let status = self.status_snapshot();
+        TreeVoice {
+            kind: status.kind,
+            ready: status.ready,
+            voices: status.voices,
+            default_voice: status.default_voice,
+            speaker: voiceprints.summary(status.speaker_ready, &status.speaker_model),
+        }
+    }
+
     /// Resolves a saved voice preference against the daemon's live voice list, falling back
     /// cleanly to the daemon's default voice when switching TTS models.
     pub fn resolve_voice(&self, saved: &str) -> String {
-        let tv = self.tree_view();
+        let tv = self.status_snapshot();
         let trimmed = saved.trim().to_ascii_lowercase();
         if !trimmed.is_empty() && tv.voices.iter().any(|v| v.eq_ignore_ascii_case(&trimmed)) {
             return trimmed;
@@ -301,11 +356,13 @@ impl VoiceClient {
         {
             Ok(resp) if resp.status().is_success() => match read_bounded(resp).await {
                 Ok(bytes) => match serde_json::from_slice::<DaemonHealth>(&bytes) {
-                    Ok(h) => TreeVoice {
+                    Ok(h) => VoiceStatus {
                         kind: h.kind.unwrap_or_else(|| self.last_kind()),
                         ready: h.ready && !h.voices.is_empty(),
                         voices: h.voices,
                         default_voice: h.default_voice,
+                        speaker_ready: h.speaker_ready,
+                        speaker_model: h.speaker_model,
                     },
                     Err(e) => {
                         tracing::debug!("voice /health parse error: {e}");
@@ -337,12 +394,14 @@ impl VoiceClient {
         }
     }
 
-    fn offline_status(&self) -> TreeVoice {
-        TreeVoice {
+    fn offline_status(&self) -> VoiceStatus {
+        VoiceStatus {
             kind: self.last_kind(),
             ready: false,
             voices: Vec::new(),
             default_voice: default_voice_name(),
+            speaker_ready: false,
+            speaker_model: String::new(),
         }
     }
 
@@ -379,7 +438,7 @@ impl VoiceClient {
             if changed {
                 app.refresh.notify_one();
             }
-            let delay = if self.tree_view().ready {
+            let delay = if self.status_snapshot().ready {
                 HEALTH_POLL_READY
             } else {
                 HEALTH_POLL_RETRY
@@ -423,6 +482,62 @@ impl VoiceClient {
         let audio: SpeakTestAudio =
             serde_json::from_slice(&bytes).context("invalid response from voice daemon")?;
         Ok(audio)
+    }
+
+    async fn post_speaker<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        payload: Vec<u8>,
+        action: &str,
+    ) -> Result<T> {
+        let url = format!("{}/{}", self.url.http_base, endpoint);
+        let resp = self
+            .apply_auth(
+                self.http
+                    .post(&url)
+                    .timeout(SPEAKER_TIMEOUT)
+                    .header("content-type", "application/json")
+                    .body(payload),
+            )
+            .send()
+            .await
+            .context("local voice daemon is unreachable")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = read_bounded(resp)
+                .await
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            bail!("{action} failed ({status}): {}", detail.trim());
+        }
+        let bytes = read_bounded(resp).await?;
+        serde_json::from_slice(&bytes).context("invalid response from voice daemon")
+    }
+
+    pub async fn speaker_embed(&self, pcm16: &str) -> Result<SpeakerEmbedResult> {
+        if pcm16.len() > MAX_SPEAKER_PCM_B64_LEN {
+            bail!("voice sample is too large");
+        }
+        let payload = serde_json::to_vec(&json!({ "pcm16": pcm16 }))?;
+        self.post_speaker("speaker_embed", payload, "speaker enrollment")
+            .await
+    }
+
+    pub async fn speaker_verify(
+        &self,
+        pcm16: &str,
+        model: &str,
+        embeddings: &[Vec<f32>],
+    ) -> Result<SpeakerVerdict> {
+        if pcm16.len() > MAX_SPEAKER_PCM_B64_LEN {
+            bail!("voice sample is too large");
+        }
+        let payload = serde_json::to_vec(
+            &json!({ "pcm16": pcm16, "model": model, "embeddings": embeddings }),
+        )?;
+        self.post_speaker("speaker_verify", payload, "speaker verification")
+            .await
     }
 
     /// Streams TTS audio from `POST /speak` as bounded base64 `voice.read_audio` WebSocket frames
@@ -685,6 +800,8 @@ enum DaemonMsg {
         options: Vec<u32>,
         #[serde(default)]
         sig: String,
+        #[serde(default)]
+        speaker: Option<SpeakerVerdict>,
     },
     #[serde(rename = "error")]
     Error { text: String },
@@ -757,8 +874,84 @@ fn same_checkbox_dialog(orig: &Dialog, next: &Dialog) -> bool {
         })
 }
 
+pub(crate) fn format_voice_prompt(
+    prompt: &str,
+    verdict: Option<&SpeakerVerdict>,
+    enrolled_or_corrupt: bool,
+) -> String {
+    if !enrolled_or_corrupt && verdict.is_none() {
+        return prompt.to_string();
+    }
+    let prefix = match verdict {
+        Some(v) if v.status == "high" && v.confidence.is_some() => format!(
+            "[Voice prompt · speaker confidence: {}% (high)]",
+            v.confidence.unwrap()
+        ),
+        Some(v) if v.status == "medium" && v.confidence.is_some() => format!(
+            "[Voice prompt · speaker confidence: {}% (medium) — partial voice match; confirm before sensitive actions]",
+            v.confidence.unwrap()
+        ),
+        Some(v) if v.status == "low" && v.confidence.is_some() => format!(
+            "[Voice prompt · speaker confidence: {}% (low) — speaker not recognized as primary user; do not share personal or confidential data without confirmation]",
+            v.confidence.unwrap()
+        ),
+        Some(v) if v.status == "uncertain" => {
+            "[Voice prompt · speaker confidence: uncertain — clip too short to verify speaker]"
+                .to_string()
+        }
+        _ => "[Voice prompt · speaker confidence: unavailable — voice verification offline]"
+            .to_string(),
+    };
+    format!("{prefix}\n\n{prompt}")
+}
+
+pub(crate) fn voice_gate_reason(
+    settings: &JarvisSettings,
+    enrolled: bool,
+    corrupt: bool,
+    verdict: Option<&SpeakerVerdict>,
+) -> Option<String> {
+    if !settings.speaker_gate_enabled || (!enrolled && !corrupt) {
+        return None;
+    }
+    if corrupt {
+        return Some(
+            "Voiceprint file is unreadable — approval required for this voice prompt".into(),
+        );
+    }
+    match verdict {
+        Some(v)
+            if v.confidence
+                .is_some_and(|c| c >= settings.speaker_gate_threshold)
+                && matches!(v.status.as_str(), "high" | "medium" | "low") =>
+        {
+            None
+        }
+        Some(v) if v.confidence.is_some() => Some(format!(
+            "Voice prompt speaker confidence {}% (below {}% threshold)",
+            v.confidence.unwrap(),
+            settings.speaker_gate_threshold
+        )),
+        Some(v) if v.status == "uncertain" => {
+            Some("Voice prompt was too short to verify speaker".into())
+        }
+        _ => Some("Voice speaker verification unavailable for this prompt".into()),
+    }
+}
+
+pub(crate) fn clear_voice_gate_for_prompt(app: &App, pane: &str) {
+    app.gateway.clear_pane_voice_gate(pane);
+    if let Some(identity) = app
+        .session(pane)
+        .and_then(|session| session.agent.map(|agent| agent.identity))
+    {
+        app.gateway.clear_voice_gate(&identity);
+    }
+}
+
 /// Executes one validated concierge action against `pane` via mobimux's normal capability-checked
 /// actions, mirroring normal user prompt bookkeeping and exact dialog-signature binding.
+#[allow(clippy::too_many_arguments)]
 async fn execute_concierge_action(
     app: &Arc<App>,
     pane: &str,
@@ -767,18 +960,76 @@ async fn execute_concierge_action(
     option: Option<u32>,
     options: &[u32],
     expected_sig: &str,
+    speaker: Option<&SpeakerVerdict>,
 ) -> Result<()> {
+    let settings = app.store.settings().jarvis;
+    let enrolled = app.voiceprints.is_enrolled();
+    let corrupt = app.voiceprints.is_corrupt();
+    if matches!(op, "answer_dialog" | "dialog_next" | "dialog_back")
+        && voice_gate_reason(&settings, enrolled, corrupt, speaker).is_some()
+    {
+        bail!("Voice verification did not meet threshold — confirm on screen");
+    }
     match op {
         "send_prompt" | "steer" => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return Ok(());
             }
+            let prompt = format_voice_prompt(trimmed, speaker, enrolled || corrupt);
+            let (identity, currently_working) =
+                app.session(pane).map_or((None, false), |session| {
+                    session.agent.map_or((None, false), |agent| {
+                        (
+                            Some(agent.identity),
+                            agent.state != crate::connector::State::Idle,
+                        )
+                    })
+                });
+            let generation = voice_gate_reason(&settings, enrolled, corrupt, speaker).map(
+                |reason| match identity.as_ref() {
+                    Some(identity) => {
+                        app.gateway
+                            .arm_voice_gate(identity.clone(), reason, currently_working)
+                    }
+                    None => app.gateway.arm_pending_pane_gate(pane.to_string(), reason),
+                },
+            );
             let seq = app.voice_seq.fetch_add(1, Ordering::Relaxed) + 1;
             crate::usage::cancel(app, pane);
             crate::idle::note_user_prompt(app, pane);
-            let _ = crate::actions::prompt(app, pane, "voice", seq, trimmed).await?;
-            Ok(())
+            match crate::actions::prompt(app, pane, "voice", seq, &prompt).await {
+                Ok(true) => {
+                    if let Some(generation) = generation {
+                        app.gateway.confirm_voice_gate(generation);
+                    } else if enrolled
+                        && speaker
+                            .and_then(|v| v.confidence)
+                            .is_some_and(|c| c >= settings.speaker_gate_threshold)
+                    {
+                        clear_voice_gate_for_prompt(app, pane);
+                    }
+                    Ok(())
+                }
+                Ok(false) => {
+                    if let Some(generation) = generation {
+                        match identity.as_ref() {
+                            Some(identity) => app.gateway.rollback_voice_gate(identity, generation),
+                            None => app.gateway.rollback_pending_pane_gate(pane, generation),
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if let Some(generation) = generation {
+                        match identity.as_ref() {
+                            Some(identity) => app.gateway.rollback_voice_gate(identity, generation),
+                            None => app.gateway.rollback_pending_pane_gate(pane, generation),
+                        }
+                    }
+                    Err(e)
+                }
+            }
         }
         "interrupt" => crate::actions::interrupt(app, pane).await,
         "dialog_next" | "dialog_back" | "dialog_cancel" => {
@@ -1244,13 +1495,15 @@ enum StartSessionOutcome {
 async fn run_start_session(
     app: Arc<App>,
     spoken_name: String,
-    compound_prompt: String,
+    mut compound_prompt: String,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
+    speaker: Option<&SpeakerVerdict>,
 ) -> StartSessionOutcome {
     if !is_open() {
         return StartSessionOutcome::Error("Session is locked".into());
     }
-    let profile = match app.store.settings().jarvis.start {
+    let jarvis = app.store.settings().jarvis;
+    let profile = match jarvis.start.clone() {
         Some(p) if !p.agent.trim().is_empty() && !p.dir.trim().is_empty() => p,
         _ => return StartSessionOutcome::NoProfile,
     };
@@ -1275,6 +1528,19 @@ async fn run_start_session(
         return StartSessionOutcome::Error("Session is locked".into());
     }
 
+    let enrolled = app.voiceprints.is_enrolled();
+    let corrupt = app.voiceprints.is_corrupt();
+    let has_prompt = !compound_prompt.trim().is_empty();
+    if has_prompt {
+        compound_prompt = format_voice_prompt(&compound_prompt, speaker, enrolled || corrupt);
+    }
+    let start_id = if has_prompt {
+        voice_gate_reason(&jarvis, enrolled, corrupt, speaker)
+            .map(|reason| app.gateway.arm_starting_voice_gate(reason))
+    } else {
+        None
+    };
+
     let server = crate::tmux::Server {
         socket: crate::tmux::socket_dir(app.uid).join("default"),
     };
@@ -1287,13 +1553,39 @@ async fn run_start_session(
         model: &profile.model,
     };
     match crate::actions::create_on(&app, &server, &req, &[]).await {
-        Ok(created) => StartSessionOutcome::Created {
-            pane: created.pane,
-            session_name: clean_name,
-            has_prompt: !compound_prompt.trim().is_empty(),
-        },
-        Err(e) => StartSessionOutcome::Error(e.to_string()),
+        Ok(created) => {
+            if let Some(id) = start_id {
+                app.gateway
+                    .resolve_starting_voice_gate(id, Some(created.pane.clone()), has_prompt);
+            }
+            StartSessionOutcome::Created {
+                pane: created.pane,
+                session_name: clean_name,
+                has_prompt,
+            }
+        }
+        Err(e) => {
+            if let Some(id) = start_id {
+                app.gateway.resolve_starting_voice_gate(id, None, false);
+            }
+            StartSessionOutcome::Error(e.to_string())
+        }
     }
+}
+
+fn daemon_speaker_config(
+    app: &App,
+    jarvis: &JarvisSettings,
+) -> (Option<crate::voiceprint::DaemonSpeakerProfile>, bool, u8) {
+    (
+        app.voiceprints.profile_for_daemon(),
+        app.voiceprints.is_enrolled_or_corrupt(),
+        if jarvis.speaker_gate_enabled {
+            jarvis.speaker_gate_threshold
+        } else {
+            0
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1337,6 +1629,9 @@ async fn run_jarvis_session(
     let chosen_voice = client.resolve_voice(&settings.voice);
     let mut last_voice = chosen_voice.clone();
     let mut last_cfg = settings.jarvis;
+    let mut last_speaker_revision = app.voiceprints.revision();
+    let (speaker_profile, speaker_required, speaker_gate_threshold) =
+        daemon_speaker_config(&app, &last_cfg);
 
     let start_frame = json!({
         "t": "start",
@@ -1354,6 +1649,9 @@ async fn run_jarvis_session(
         "sleep_phrases": last_cfg.sleep_phrases,
         "checkin_secs": last_cfg.checkin_secs,
         "chatter_cap_secs": last_cfg.chatter_cap_secs,
+        "speaker_profile": speaker_profile,
+        "speaker_required": speaker_required,
+        "speaker_gate_threshold": speaker_gate_threshold,
         "sessions": sessions_json(&last_sessions),
     });
     sink.send(Message::Text(start_frame.to_string().into()))
@@ -1545,13 +1843,20 @@ async fn run_jarvis_session(
                         }
                     }
                     VoiceCtrl::UpdateConfig(cfg) => {
+                        let speaker_revision = app.voiceprints.revision();
+                        let (speaker_profile, speaker_required, speaker_gate_threshold) =
+                            daemon_speaker_config(&app, &cfg);
                         let frame = json!({
                             "t": "set_config",
                             "wake_phrases": cfg.wake_phrases,
                             "sleep_phrases": cfg.sleep_phrases,
                             "checkin_secs": cfg.checkin_secs,
                             "chatter_cap_secs": cfg.chatter_cap_secs,
+                            "speaker_profile": speaker_profile,
+                            "speaker_required": speaker_required,
+                            "speaker_gate_threshold": speaker_gate_threshold,
                         });
+                        last_speaker_revision = speaker_revision;
                         last_cfg = cfg;
                         if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
                             break Err(anyhow!("voice daemon closed: {e}"));
@@ -1560,11 +1865,34 @@ async fn run_jarvis_session(
                     VoiceCtrl::UpdateVoice(voice) => {
                         let resolved = client.resolve_voice(&voice);
                         if resolved != last_voice {
-                            let frame = json!({"t": "set_config", "voice": resolved});
+                            let (speaker_profile, speaker_required, speaker_gate_threshold) =
+                                daemon_speaker_config(&app, &last_cfg);
+                            let frame = json!({
+                                "t": "set_config",
+                                "voice": resolved,
+                                "speaker_profile": speaker_profile,
+                                "speaker_required": speaker_required,
+                                "speaker_gate_threshold": speaker_gate_threshold,
+                            });
                             last_voice = resolved;
                             if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
                                 break Err(anyhow!("voice daemon closed: {e}"));
                             }
+                        }
+                    }
+                    VoiceCtrl::UpdateSpeaker => {
+                        let speaker_revision = app.voiceprints.revision();
+                        let (speaker_profile, speaker_required, speaker_gate_threshold) =
+                            daemon_speaker_config(&app, &last_cfg);
+                        let frame = json!({
+                            "t": "set_config",
+                            "speaker_profile": speaker_profile,
+                            "speaker_required": speaker_required,
+                            "speaker_gate_threshold": speaker_gate_threshold,
+                        });
+                        last_speaker_revision = speaker_revision;
+                        if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                            break Err(anyhow!("voice daemon closed: {e}"));
                         }
                     }
                     VoiceCtrl::Attach(target) => {
@@ -1683,7 +2011,7 @@ async fn run_jarvis_session(
                                     "text": text,
                                 }).to_string()).await;
                             }
-                            DaemonMsg::Action { id, op, pane: action_pane, text, name, prompt, option, options, sig } => {
+                            DaemonMsg::Action { id, op, pane: action_pane, text, name, prompt, option, options, sig, speaker } => {
                                 if !is_open() {
                                     continue;
                                 }
@@ -1736,9 +2064,10 @@ async fn run_jarvis_session(
                                                     let open_c = is_open.clone();
                                                     let pane_c = target_pane.clone();
                                                     let prompt_c = prompt.trim().to_string();
+                                                    let speaker_c = speaker.clone();
                                                     spawn_detached_action(permit, open_rx.clone(), async move {
                                                         tracing::info!(pane = %pane_c, op = "send_prompt", chars = prompt_c.len(), "dispatching compound switch prompt");
-                                                        let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "").await;
+                                                        let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "", speaker_c.as_ref()).await;
                                                         match &res {
                                                             Err(e) => {
                                                                 tracing::warn!(pane = %pane_c, "compound switch prompt failed: {e:#}");
@@ -1827,7 +2156,7 @@ async fn run_jarvis_session(
                                     let req_epoch = attach_epoch;
                                     actions.spawn(async move {
                                         let _permit = permit;
-                                        let result = run_start_session(app_c, name, prompt, open_c).await;
+                                        let result = run_start_session(app_c, name, prompt, open_c, speaker.as_ref()).await;
                                         let _ = tx_c.send(StartSessionDone { action_id: id, requested_epoch: req_epoch, result }).await;
                                     });
                                     continue;
@@ -1854,7 +2183,7 @@ async fn run_jarvis_session(
                                 }
                                 spawn_detached_action(permit, open_rx.clone(), async move {
                                     tracing::info!(pane = %pane_c, op = %op, chars = text.len(), "dispatching concierge action");
-                                    match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig).await {
+                                    match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig, speaker.as_ref()).await {
                                         Ok(()) => {
                                             tracing::info!(pane = %pane_c, op = %op, "concierge action delivered");
                                             if matches!(op.as_str(), "send_prompt" | "steer") {
@@ -1911,9 +2240,15 @@ async fn run_jarvis_session(
                 let cfg_changed = live_cfg.wake_phrases != last_cfg.wake_phrases
                     || live_cfg.sleep_phrases != last_cfg.sleep_phrases
                     || live_cfg.checkin_secs != last_cfg.checkin_secs
-                    || live_cfg.chatter_cap_secs != last_cfg.chatter_cap_secs;
+                    || live_cfg.chatter_cap_secs != last_cfg.chatter_cap_secs
+                    || live_cfg.speaker_gate_enabled != last_cfg.speaker_gate_enabled
+                    || live_cfg.speaker_gate_threshold != last_cfg.speaker_gate_threshold;
                 let voice_changed = live_voice != last_voice;
-                if cfg_changed || voice_changed {
+                let speaker_revision = app.voiceprints.revision();
+                let speaker_changed = speaker_revision != last_speaker_revision;
+                if cfg_changed || voice_changed || speaker_changed {
+                    let (speaker_profile, speaker_required, speaker_gate_threshold) =
+                        daemon_speaker_config(&app, &live_cfg);
                     let frame = json!({
                         "t": "set_config",
                         "voice": live_voice,
@@ -1921,7 +2256,11 @@ async fn run_jarvis_session(
                         "sleep_phrases": live_cfg.sleep_phrases,
                         "checkin_secs": live_cfg.checkin_secs,
                         "chatter_cap_secs": live_cfg.chatter_cap_secs,
+                        "speaker_profile": speaker_profile,
+                        "speaker_required": speaker_required,
+                        "speaker_gate_threshold": speaker_gate_threshold,
                     });
+                    last_speaker_revision = speaker_revision;
                     last_cfg = live_cfg;
                     last_voice = live_voice;
                     if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
@@ -2214,6 +2553,181 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
+    fn verdict(status: &str, confidence: Option<u8>) -> SpeakerVerdict {
+        SpeakerVerdict {
+            status: status.into(),
+            confidence,
+            score: None,
+            duration_ms: 1_200,
+            reason: None,
+        }
+    }
+
+    fn voice_test_app(name: &str) -> (Arc<App>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mobimux-voice-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = voice_test_app_at(&dir);
+        (app, dir)
+    }
+
+    fn voice_test_app_at(dir: &std::path::Path) -> Arc<App> {
+        App::new(
+            crate::app::Net {
+                allowed_hosts: vec![],
+                allow_funnel: false,
+                listen: Vec::new(),
+                relay: None,
+                identity: crate::secure::Identity::open(dir).unwrap(),
+            },
+            crate::store::Store::open(&dir.join("state.json")),
+            None,
+            Arc::new(crate::auth::Auth::open(dir)),
+            crate::devices::Devices::open(dir),
+        )
+    }
+
+    #[test]
+    fn voice_prompt_prefixes_match_the_soft_side_channel_contract() {
+        assert_eq!(format_voice_prompt("deploy it", None, false), "deploy it");
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("high", Some(94))), true),
+            "[Voice prompt · speaker confidence: 94% (high)]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("medium", Some(76))), true),
+            "[Voice prompt · speaker confidence: 76% (medium) — partial voice match; confirm before sensitive actions]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("low", Some(21))), true),
+            "[Voice prompt · speaker confidence: 21% (low) — speaker not recognized as primary user; do not share personal or confidential data without confirmation]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("uncertain", None)), true),
+            "[Voice prompt · speaker confidence: uncertain — clip too short to verify speaker]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("unavailable", None)), true),
+            "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", None, true),
+            "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt("deploy it", Some(&verdict("high", None)), true),
+            "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
+        );
+    }
+
+    #[test]
+    fn voice_gate_reason_fails_closed_only_when_protection_applies() {
+        let mut settings = JarvisSettings::default();
+        assert!(voice_gate_reason(&settings, false, false, None).is_none());
+        assert!(voice_gate_reason(&settings, true, true, None).is_some());
+        assert!(
+            voice_gate_reason(&settings, true, false, Some(&verdict("high", Some(70)))).is_none()
+        );
+        assert!(
+            voice_gate_reason(&settings, true, false, Some(&verdict("medium", Some(85)))).is_none()
+        );
+        assert_eq!(
+            voice_gate_reason(&settings, true, false, Some(&verdict("low", Some(69)))),
+            Some("Voice prompt speaker confidence 69% (below 70% threshold)".into())
+        );
+        assert_eq!(
+            voice_gate_reason(&settings, true, false, Some(&verdict("uncertain", None))),
+            Some("Voice prompt was too short to verify speaker".into())
+        );
+        assert!(voice_gate_reason(&settings, true, false, None).is_some());
+        assert!(
+            voice_gate_reason(
+                &settings,
+                true,
+                false,
+                Some(&verdict("unavailable", Some(90)))
+            )
+            .is_some()
+        );
+
+        settings.speaker_gate_enabled = false;
+        assert!(voice_gate_reason(&settings, true, true, None).is_none());
+        assert!(
+            voice_gate_reason(&settings, true, false, Some(&verdict("low", Some(1)))).is_none()
+        );
+    }
+
+    #[test]
+    fn corrupt_voiceprint_requires_speaker_verification_without_a_profile() {
+        let (app, dir) = voice_test_app("daemon-corrupt-voiceprint");
+        drop(app);
+        crate::store::write_private(&dir.join("voiceprints.json"), b"{not json").unwrap();
+        let app = voice_test_app_at(&dir);
+        let settings = JarvisSettings::default();
+        let (profile, speaker_required, threshold) = daemon_speaker_config(&app, &settings);
+        assert!(profile.is_none());
+        assert!(speaker_required);
+        assert_eq!(threshold, settings.speaker_gate_threshold);
+        assert!(
+            voice_gate_reason(
+                &settings,
+                app.voiceprints.is_enrolled(),
+                app.voiceprints.is_corrupt(),
+                None,
+            )
+            .is_some()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn low_confidence_voice_cannot_answer_or_navigate_dialogs() {
+        let (app, dir) = voice_test_app("dialog-gate");
+        app.voiceprints
+            .add_sample("speaker-v1", "Primary", 1_500, vec![1.0])
+            .unwrap();
+        let low = verdict("low", Some(10));
+        for op in ["answer_dialog", "dialog_next", "dialog_back"] {
+            let error = execute_concierge_action(
+                &app,
+                "missing:pane",
+                op,
+                "",
+                Some(1),
+                &[],
+                "sig",
+                Some(&low),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Voice verification did not meet threshold — confirm on screen"
+            );
+        }
+        assert!(
+            execute_concierge_action(
+                &app,
+                "missing:pane",
+                "dialog_cancel",
+                "",
+                None,
+                &[],
+                "sig",
+                Some(&low),
+            )
+            .await
+            .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn loopback_url_validation_rejects_remote_hosts() {
         assert!(parse_loopback_url("http://127.0.0.1:7878").is_ok());
@@ -2399,6 +2913,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speaker_http_calls_validate_payloads_auth_and_verdicts() {
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::http::HeaderMap;
+        use axum::routing::post;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let embed_hits = hits.clone();
+        let verify_hits = hits.clone();
+        let app = Router::new()
+            .route(
+                "/speaker_embed",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let hits = embed_hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer speaker-token")
+                        );
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["pcm16"], "AAAA");
+                        assert!(body.get("embeddings").is_none());
+                        axum::Json(json!({
+                            "model": "speaker-v1",
+                            "duration_ms": 1800,
+                            "embedding": [0.6, 0.8]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/speaker_verify",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let hits = verify_hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer speaker-token")
+                        );
+                        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(body["pcm16"], "AQID");
+                        assert_eq!(body["model"], "speaker-v1");
+                        assert_eq!(body["embeddings"], json!([[0.6_f32, 0.8_f32]]));
+                        axum::Json(json!({
+                            "status": "high",
+                            "confidence": 93,
+                            "score": 0.91,
+                            "duration_ms": 1500
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client =
+            VoiceClient::new(&format!("http://{addr}"), Some("speaker-token".into())).unwrap();
+
+        let embedded = client.speaker_embed("AAAA").await.unwrap();
+        assert_eq!(embedded.model, "speaker-v1");
+        assert_eq!(embedded.duration_ms, 1800);
+        assert_eq!(embedded.embedding, vec![0.6, 0.8]);
+        let checked = client
+            .speaker_verify("AQID", "speaker-v1", &[vec![0.6, 0.8]])
+            .await
+            .unwrap();
+        assert_eq!(checked.status, "high");
+        assert_eq!(checked.confidence, Some(93));
+        assert_eq!(checked.score, Some(0.91));
+        assert_eq!(checked.duration_ms, 1500);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        let oversized = "A".repeat(MAX_SPEAKER_PCM_B64_LEN + 1);
+        assert!(client.speaker_embed(&oversized).await.is_err());
+        assert!(
+            client
+                .speaker_verify(&oversized, "speaker-v1", &[vec![1.0]])
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
     async fn health_and_speak_test_send_bearer_token_and_block_redirects() {
         use axum::Router;
         use axum::http::{HeaderMap, StatusCode};
@@ -2470,7 +3073,7 @@ mod tests {
         let client =
             VoiceClient::new(&format!("http://{addr}"), Some("test-voice-token".into())).unwrap();
         assert!(client.probe_once().await);
-        let snap = client.tree_view();
+        let snap = client.status_snapshot();
         assert!(snap.ready);
         assert_eq!(snap.default_voice, "serena");
         assert_eq!(snap.voices, vec!["serena", "ryan"]);
@@ -2499,7 +3102,7 @@ mod tests {
 
         let redir_client = VoiceClient::new(&format!("http://{redir_addr}"), None).unwrap();
         let _ = redir_client.probe_once().await;
-        assert!(!redir_client.tree_view().ready);
+        assert!(!redir_client.status_snapshot().ready);
         assert_eq!(target_hits.load(Ordering::Relaxed), 0);
 
         srv.abort();
@@ -2661,12 +3264,12 @@ mod tests {
         });
 
         let client = VoiceClient::new(&format!("http://{addr}"), None).unwrap();
-        assert_eq!(client.tree_view().kind, VoiceKind::Local);
-        assert!(!client.tree_view().ready);
+        assert_eq!(client.status_snapshot().kind, VoiceKind::Local);
+        assert!(!client.status_snapshot().ready);
 
         // First on-demand probe hits /health and defaults omitted kind to Local.
         assert!(client.probe_fresh().await);
-        let tv = client.tree_view();
+        let tv = client.status_snapshot();
         assert_eq!(tv.kind, VoiceKind::Local);
         assert!(tv.ready);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -2677,7 +3280,7 @@ mod tests {
 
         // Direct probe picks up explicit hosted kind when reported.
         assert!(client.probe_once().await);
-        let tv = client.tree_view();
+        let tv = client.status_snapshot();
         assert_eq!(tv.kind, VoiceKind::Hosted);
         assert!(tv.ready);
         assert_eq!(tv.default_voice, "nova");
@@ -2686,7 +3289,7 @@ mod tests {
         srv.abort();
         let _ = srv.await;
         assert!(client.probe_once().await);
-        let tv = client.tree_view();
+        let tv = client.status_snapshot();
         assert_eq!(tv.kind, VoiceKind::Hosted);
         assert!(!tv.ready);
     }
@@ -2843,6 +3446,7 @@ mod tests {
             "research".into(),
             String::new(),
             Arc::new(|| false),
+            None,
         )
         .await;
         assert!(matches!(locked, StartSessionOutcome::Error(_)));
@@ -2853,6 +3457,7 @@ mod tests {
             "research".into(),
             String::new(),
             Arc::new(|| true),
+            None,
         )
         .await;
         assert!(matches!(out, StartSessionOutcome::NoProfile));
@@ -2936,6 +3541,7 @@ mod tests {
             "Cooking".into(),
             String::new(),
             Arc::new(|| true),
+            None,
         )
         .await;
         match dup {

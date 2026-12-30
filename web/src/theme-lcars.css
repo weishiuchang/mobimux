@@ -77,7 +77,8 @@
 :root[data-theme="lcars"] .card { box-shadow: inset 0 3px 0 var(--lcars-lilac); }
 :root[data-theme="lcars"] .card h2,
 :root[data-theme="lcars"] .card h3,
-:root[data-theme="lcars"] .sheet h2 {
+:root[data-theme="lcars"] .sheet h2,
+:root[data-theme="lcars"] .jv-speaker h3 {
   color: var(--lcars-peach);
   letter-spacing: .08em;
   text-transform: uppercase;
@@ -102,6 +103,8 @@
   .sort-btn,
   .fontbar button,
   .sheet-actions button,
+  .jv-speaker-actions button,
+  .jv-speaker-reset,
   button.primary,
   .button.primary,
   .sheet .wide.primary,

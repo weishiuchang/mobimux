@@ -17,6 +17,7 @@ import {
   voiceAudioRoute,
   voiceOutputDeviceId,
   VoiceReadPlayer,
+  VoiceClipRecorder,
 } from "./voiceaudio.ts";
 
 describe("voiceaudio PCM helpers", () => {
@@ -291,6 +292,106 @@ describe("voiceaudio PCM helpers", () => {
     for (let i = 2; i < 8; i++) started[i].ended();
     assert.equal(finished, 1);
     assert.equal(closed, true);
+  });
+
+  it("VoiceClipRecorder auto-stops, returns 16 kHz PCM, and closes its microphone and AudioContext", async () => {
+    let trackStopped = false;
+    let ctxClosed = false;
+    const processor = {
+      onaudioprocess: null as null | ((ev: { inputBuffer: { getChannelData: (channel: number) => Float32Array } }) => void),
+      connect() {},
+      disconnect() {},
+    };
+    const fakeCtx = {
+      state: "running",
+      sampleRate: 16000,
+      currentTime: 0,
+      destination: {},
+      async close() {
+        ctxClosed = true;
+      },
+      createMediaStreamSource() {
+        return { connect() {}, disconnect() {} };
+      },
+      createScriptProcessor() {
+        return processor;
+      },
+      createGain() {
+        return { gain: { value: 1 }, connect() {}, disconnect() {} };
+      },
+    };
+    const stream = {
+      getTracks: () => [{ stop: () => (trackStopped = true) } as unknown as MediaStreamTrack],
+    } as unknown as MediaStream;
+    const origWindow = globalThis.window;
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { AudioContext: function FakeCtor() { return fakeCtx; } },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { userAgent: "TestDesktop", mediaDevices: { getUserMedia: async () => stream } },
+    });
+
+    try {
+      const recorder = new VoiceClipRecorder();
+      let autoStopped!: () => void;
+      const stopped = new Promise<void>((resolve) => (autoStopped = resolve));
+      await recorder.start({
+        maxMs: 20,
+        onLevel: () => {},
+        onTick: () => {},
+        onAutoStop: autoStopped,
+      });
+      processor.onaudioprocess?.({ inputBuffer: { getChannelData: () => new Float32Array(160).fill(0.25) } });
+      await stopped;
+      const clip = await recorder.stop();
+      assert.equal(clip.durationMs, 10);
+      assert.equal(base64ToInt16(clip.pcm16).length, 160);
+      assert.ok(base64ToInt16(clip.pcm16).every((sample) => sample > 0));
+      assert.equal(trackStopped, true);
+      assert.equal(ctxClosed, true);
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
+      if (origNavigator) Object.defineProperty(globalThis, "navigator", origNavigator);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
+  });
+
+  it("VoiceClipRecorder.abort() stops a microphone that arrives after startup was cancelled", async () => {
+    let resolveGum!: (stream: MediaStream) => void;
+    let trackStopped = false;
+    let ctxClosed = false;
+    const fakeCtx = { state: "running", sampleRate: 48000, destination: {}, async close() { ctxClosed = true; } };
+    const origWindow = globalThis.window;
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { AudioContext: function FakeCtor() { return fakeCtx; } },
+    });
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        userAgent: "TestDesktop",
+        mediaDevices: { getUserMedia: () => new Promise<MediaStream>((resolve) => (resolveGum = resolve)) },
+      },
+    });
+    try {
+      const recorder = new VoiceClipRecorder();
+      const starting = recorder.start({ onLevel: () => {}, onTick: () => {}, onAutoStop: () => {} });
+      recorder.abort();
+      resolveGum({
+        getTracks: () => [{ stop: () => (trackStopped = true) } as unknown as MediaStreamTrack],
+      } as unknown as MediaStream);
+      await starting;
+      assert.equal(trackStopped, true);
+      assert.equal(ctxClosed, true);
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow });
+      if (origNavigator) Object.defineProperty(globalThis, "navigator", origNavigator);
+      else delete (globalThis as { navigator?: unknown }).navigator;
+    }
   });
 
   it("enumerates audio outputs with System default first and falls back when a saved sink disappears", async () => {

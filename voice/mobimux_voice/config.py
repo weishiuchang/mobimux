@@ -104,6 +104,7 @@ class MlxConfig:
     stt_model: str = "nvidia/nemotron-speech-streaming-en-0.6b"
     llm_model: str = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
     tts_model: str = "mlx-community/pocket-tts"
+    speaker_model: str = "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
     default_voice: str = "eponine"
     stt_delay_ms: int = 160
     tts_streaming_interval: float = 0.25
@@ -117,6 +118,7 @@ class MlxConfig:
             stt_model=_env("MOBIMUX_VOICE_STT_MODEL", d.stt_model),
             llm_model=_env("MOBIMUX_VOICE_LLM_MODEL", d.llm_model),
             tts_model=_env("MOBIMUX_VOICE_TTS_MODEL", d.tts_model),
+            speaker_model=_env("MOBIMUX_VOICE_SPEAKER_MODEL", d.speaker_model),
             default_voice=_env("MOBIMUX_VOICE_DEFAULT_VOICE", d.default_voice).lower(),
             stt_delay_ms=int(_env("MOBIMUX_VOICE_STT_DELAY_MS", str(d.stt_delay_ms))),
             tts_streaming_interval=float(
@@ -134,7 +136,8 @@ class CudaConfig:
     """Models and tuning for the Linux engines: VAD and STT on the CPU, Kokoro TTS on an NVIDIA
     GPU with the CPU as fallback, and the concierge LLM in a llama.cpp server.
 
-    Models are file or folder names under `models_dir`, in its `vad`, `stt` and `tts` folders.
+    Models are file or folder names under `models_dir`, in its `vad`, `stt`, `tts` and `speaker`
+    folders.
     The LLM is the llama.cpp server's own, and the engines report the model it says it serves.
 
     `llm_key` is the llama.cpp server's API key, read from the file `MOBIMUX_VOICE_LLM_KEY_FILE`
@@ -153,6 +156,7 @@ class CudaConfig:
     llm_url: str = "http://mobimux-llm:8080"
     llm_key: str | None = field(default=None, repr=False)
     tts_model: str = "kokoro-v1.0.onnx"
+    speaker_model: str = "nemo_en_speakerverification_speakernet.onnx"
     default_voice: str = "af_heart"
     stt_threads: int = 4
     tts_gpu_mem_mb: int = 720
@@ -170,6 +174,7 @@ class CudaConfig:
             llm_url=_env("MOBIMUX_VOICE_LLM_URL", d.llm_url).rstrip("/"),
             llm_key=_read_secret_file("MOBIMUX_VOICE_LLM_KEY_FILE"),
             tts_model=_env("MOBIMUX_VOICE_TTS_MODEL", d.tts_model),
+            speaker_model=_env("MOBIMUX_VOICE_SPEAKER_MODEL", d.speaker_model),
             default_voice=_env("MOBIMUX_VOICE_DEFAULT_VOICE", d.default_voice).lower(),
             stt_threads=_env_int("MOBIMUX_VOICE_STT_THREADS", d.stt_threads, 1, 64),
             tts_gpu_mem_mb=_env_int("MOBIMUX_VOICE_TTS_GPU_MEM_MB", d.tts_gpu_mem_mb, 64, 65536),

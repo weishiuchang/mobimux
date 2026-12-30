@@ -6,11 +6,13 @@ the official llama.cpp CUDA server for the concierge LLM.
 - LLM (GPU): Official ghcr.io/ggml-org/llama.cpp:server-cuda serving Qwen3-4B-Instruct-2507 Q4_K_M.
 - TTS (GPU): Kokoro-82M ONNX on ONNX Runtime CUDA (bounded arena, ~265 ms per sentence), split
   into runs that fit the arena, with the same model on the CPU for any run the GPU cannot finish.
+- Speaker verification (CPU, optional): sherpa-onnx SpeakerNet embeddings.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import json
 import logging
 from pathlib import Path
@@ -291,6 +293,7 @@ class CudaVoiceEngines:
         http: httpx.Client,
         llm_stream_client: Callable[[], httpx.Client],
         llm_model: str,
+        speaker_extractor: Any | None = None,
     ) -> None:
         """Creates the engines from loaded models.
 
@@ -319,6 +322,16 @@ class CudaVoiceEngines:
         self._http = http
         self._llm_stream_client = llm_stream_client
         self.llm_model = llm_model
+        self._speaker_extractor = speaker_extractor
+        self._speaker_path = _resolve_model_path(Path(cfg.models_dir), "speaker", cfg.speaker_model)
+        self._speaker_lock = threading.Lock()
+        self._speaker_load_failed = False
+        self.speaker_ready = speaker_extractor is not None or (
+            bool(cfg.speaker_model)
+            and importlib.util.find_spec("sherpa_onnx") is not None
+            and self._speaker_path.is_file()
+        )
+        self.speaker_model = cfg.speaker_model if self.speaker_ready else ""
         # phonemizer keeps one espeak backend per thread, costing ~13 ms to set up, so text is
         # phonemized on one thread for the daemon's life.
         self._phonemizer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="phonemize")
@@ -645,6 +658,58 @@ class CudaVoiceEngines:
 
     def new_stt(self) -> SttStream:
         return _SherpaSttStream(self._stt_rec)
+
+    def _load_speaker_extractor(self) -> Any | None:
+        if self._speaker_extractor is not None:
+            return self._speaker_extractor
+        if not self.speaker_ready or self._speaker_load_failed:
+            return None
+        with self._speaker_lock:
+            if self._speaker_extractor is not None:
+                return self._speaker_extractor
+            if not self.speaker_ready or self._speaker_load_failed:
+                return None
+            try:
+                import sherpa_onnx
+
+                config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                    model=sherpa_onnx.SpeakerEmbeddingModelConfig(
+                        model=str(self._speaker_path), num_threads=2, provider="cpu"
+                    )
+                )
+                speaker = sherpa_onnx.SpeakerEmbeddingExtractor(config)
+                if not speaker:
+                    raise RuntimeError(f"could not load {self._speaker_path}")
+                self._speaker_extractor = speaker
+                log.info("Loaded speaker verification model %s (CPU)", self._speaker_path)
+                return speaker
+            except Exception as exc:
+                log.warning("Speaker verification unavailable: %s", exc)
+                self._speaker_load_failed = True
+                self.speaker_ready = False
+                self.speaker_model = ""
+                return None
+
+    def warm_speaker(self) -> None:
+        self._load_speaker_extractor()
+
+    def extract_speaker_embedding(self, pcm16: bytes) -> list[float] | None:
+        speaker = self._load_speaker_extractor()
+        if speaker is None:
+            return None
+        usable = len(pcm16) & ~1
+        samples = np.frombuffer(pcm16[:usable], dtype="<i2").astype(np.float32) / 32768.0
+        try:
+            stream = speaker.create_stream()
+            stream.accept_waveform(DEFAULT_SAMPLE_RATE_IN, samples)
+            embedding = np.asarray(speaker.compute(stream), dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(embedding))
+            if embedding.size == 0 or norm <= 1e-12 or not np.all(np.isfinite(embedding)):
+                return None
+            return (embedding / norm).tolist()
+        except Exception as exc:
+            log.warning("Speaker embedding extraction failed: %s", exc)
+            return None
 
     def stream_llm(
         self,

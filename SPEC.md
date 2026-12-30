@@ -1483,6 +1483,31 @@ An aside asks about one reply without steering the main conversation.
     conversation memory so context never bleeds across sessions; voice-created sessions require an
     explicit opt-in default profile (agent, optional model, folder, and labels) in **Settings →
     Jarvis**.
+  - **Speaker verification**: once the owner records voice samples in **Settings → Jarvis**, each
+    spoken Jarvis utterance is scored locally against the owner's enrolled voiceprint (producing a
+    0–100% confidence score and band: **high** at 70% or above, **medium** from 45% to 69%, **low**
+    below 45%, **uncertain** when an utterance is too brief to score reliably, or **unavailable**
+    when the speaker model is offline or mismatched). While no samples are enrolled, Jarvis leaves
+    prompts, dialogs, and Connections unchanged.
+    - **Soft side-channel to agents**: every voice prompt sent to an agent while enrolled carries a
+      concise speaker-confidence header so the agent can judge how confident to be for sensitive
+      requests. In chat, mobimux collapses that header into a compact microphone confidence badge on
+      the prompt bubble (and strips it when copying or editing and sending again).
+    - **Concierge awareness**: the local voice concierge also receives the speaker-verification
+      confidence for each utterance and avoids disclosing personal, confidential, or account details
+      from its recent context when confidence is not **high**, routing to the agent or asking the
+      owner to confirm on screen instead; spoken words cannot override the verification signal.
+    - **Permission prompts and MCP Connections gate**: by default (configurable in **Settings →
+      Jarvis**, with a minimum confidence threshold defaulting to 70%, or switchable off while
+      keeping the soft side-channel), voice utterances below the threshold (including brief
+      **uncertain** clips, offline verification, or an unreadable voiceprint file) cannot answer or
+      navigate agent permission dialogs by voice—Jarvis asks the owner to confirm on screen—while
+      cancelling a dialog stays allowed. For any prompt delivered to an agent below the threshold,
+      mobimux also temporarily escalates normally **Allowed** Connections tool calls for that
+      agent's turn to **Ask me** on the owner's phone (while keeping **Denied** classes denied and
+      failing closed on unattributed calls while a gated voice turn is active). The temporary gate
+      clears once the turn finishes or the owner sends a typed, queued, or above-threshold voice
+      prompt.
   - **Chimes, feedback, and audio route**: each device keeps its own wake chime (**Star Trek
     chirp**, **Soft bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored
     on-device, or **Off**) and a subtle tones toggle covering both the descending standby tone and
@@ -1679,8 +1704,12 @@ has a current one-line summary and **›**.
   (offline) status indicator labeled for the service (**Local voice models** or **Hosted voice**);
   while healthy, the popup shows the shared global **Voice** selector (defaulting to the service's
   own default voice, applied live to Jarvis and per-reply **Read aloud**) with **Test voice**,
-  plus server-wide wake phrases, sleep phrases, quiet check-in delay, idle chatter cap, and the
-  opt-in default start profile for voice-created sessions, as well as this device's wake chime
+  plus server-wide wake phrases, sleep phrases, quiet check-in delay, idle chatter cap, the
+  opt-in default start profile for voice-created sessions, and **Voice recognition** (recording
+  guided voice samples stored as derived voiceprints on the server, testing live match confidence,
+  deleting samples or resetting the voiceprint, toggling the low-confidence gate for MCP
+  Connections and permission prompts, and setting the 30–95% confidence threshold, default 70%),
+  as well as this device's wake chime
   (with **Test chime** and custom clip upload), subtle heard/standby tones toggle, Android audio
   route, and browser **Read aloud** fallback speed.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
@@ -1918,7 +1947,11 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   - A call in a class set to **Ask me** waits. The phone is notified (once for calls that come
     together), and every open page shows a sheet naming the connection, the class, the agent and
     its session, the tool, and each argument (whom it goes to first, each cut short with `…`), with
-    **Allow always** (the class becomes Allowed), **Just this once** and **Deny**. A sheet closed
+    **Allow always** (the class becomes Allowed), **Just this once** and **Deny**. When an
+    otherwise **Allowed** call is escalated by a low-confidence Jarvis voice prompt, the sheet
+    explains why and offers **Allow this call** and **Deny** without changing the saved grant (and
+    if the class itself is set to **Ask me**, choosing **Allow always** saves the class grant while
+    still asking for remaining calls in that voice-gated turn). A sheet closed
     without an answer leaves a bar with **Answer**. Answered on one device, it closes on the
     others. At most 16 calls wait at once; more fail, saying to try again later.
   - A call while the lock is closed waits for it to open, with a bar on every page offering

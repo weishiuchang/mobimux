@@ -123,6 +123,7 @@ let closeSheet: (() => Promise<void>) | null = null;
 function showApproval(p: GatewayPending) {
   sheetFor = p.id;
   const who = p.session ? `${p.agent} in ${p.session}` : p.agent;
+  const allowAlways = p.allow_always !== false;
   const answer = (a: "allow" | "once" | "deny") => {
     void close().then(() =>
       ask({ op: "answer", id: p.id, answer: a }).catch((e: Error) => toast(e.message, "error")),
@@ -131,6 +132,7 @@ function showApproval(p: GatewayPending) {
   const close = openSheet(
     h("h2", null, `${p.connection}: ${className(p.class)}`),
     h("p", { class: "sheet-text" }, `${who} wants to run ${p.tool}.`),
+    p.voice_gate_reason ? h("p", { class: "gateway-voice-gate", role: "alert" }, p.voice_gate_reason) : null,
     p.args.length
       ? h(
           "dl",
@@ -138,13 +140,21 @@ function showApproval(p: GatewayPending) {
           ...p.args.flatMap((a) => [h("dt", null, a.name), h("dd", null, a.cut ? `${a.value}…` : a.value)]),
         )
       : h("p", { class: "hint" }, "No arguments."),
-    h("p", { class: "hint" }, `Allow always lets every ${className(p.class).toLowerCase()} call on ${p.connection} run from now on.`),
+    allowAlways
+      ? h(
+          "p",
+          { class: "hint" },
+          `Allow always lets every ${className(p.class).toLowerCase()} call on ${p.connection} run from now on.${
+            p.voice_gate_reason ? " During this voice-gated turn, Allow always still requires approval for the rest of this turn." : ""
+          }`,
+        )
+      : null,
     h(
       "div",
       { class: "sheet-actions" },
       h("button", { class: "danger-btn", onclick: () => answer("deny") }, "Deny"),
-      h("button", { onclick: () => answer("once") }, "Just this once"),
-      h("button", { class: "primary", onclick: () => answer("allow") }, "Allow always"),
+      h("button", { class: allowAlways ? undefined : "primary", onclick: () => answer("once") }, allowAlways ? "Just this once" : "Allow this call"),
+      allowAlways ? h("button", { class: "primary", onclick: () => answer("allow") }, "Allow always") : null,
     ),
   );
   closeSheet = close;

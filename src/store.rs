@@ -396,6 +396,10 @@ pub struct JarvisSettings {
     pub checkin_secs: u16,
     #[serde(default = "default_jarvis_chatter_cap_secs")]
     pub chatter_cap_secs: u16,
+    #[serde(default = "default_speaker_gate_enabled")]
+    pub speaker_gate_enabled: bool,
+    #[serde(default = "default_speaker_gate_threshold")]
+    pub speaker_gate_threshold: u8,
     #[serde(default)]
     pub start: Option<JarvisStartProfile>,
 }
@@ -429,6 +433,14 @@ fn default_jarvis_chatter_cap_secs() -> u16 {
     240
 }
 
+fn default_speaker_gate_enabled() -> bool {
+    true
+}
+
+fn default_speaker_gate_threshold() -> u8 {
+    70
+}
+
 impl Default for JarvisSettings {
     fn default() -> Self {
         JarvisSettings {
@@ -436,6 +448,8 @@ impl Default for JarvisSettings {
             sleep_phrases: default_jarvis_sleep_phrases(),
             checkin_secs: default_jarvis_checkin_secs(),
             chatter_cap_secs: default_jarvis_chatter_cap_secs(),
+            speaker_gate_enabled: default_speaker_gate_enabled(),
+            speaker_gate_threshold: default_speaker_gate_threshold(),
             start: None,
         }
     }
@@ -488,6 +502,9 @@ pub fn validate_jarvis(cfg: &JarvisSettings, valid_agents: &[&str]) -> Result<Ja
     if !(60..=600).contains(&cfg.chatter_cap_secs) {
         bail!("Idle chatter cap must be between 60 and 600 seconds");
     }
+    if !(30..=95).contains(&cfg.speaker_gate_threshold) {
+        bail!("Speaker gate threshold must be between 30 and 95 percent");
+    }
 
     let start = match &cfg.start {
         None => None,
@@ -532,6 +549,8 @@ pub fn validate_jarvis(cfg: &JarvisSettings, valid_agents: &[&str]) -> Result<Ja
         sleep_phrases,
         checkin_secs: cfg.checkin_secs,
         chatter_cap_secs: cfg.chatter_cap_secs,
+        speaker_gate_enabled: cfg.speaker_gate_enabled,
+        speaker_gate_threshold: cfg.speaker_gate_threshold,
         start,
     })
 }
@@ -1583,6 +1602,11 @@ mod tests {
         assert_eq!(def.wake_phrases, vec!["computer"]);
         assert_eq!(def.checkin_secs, 45);
         assert_eq!(def.chatter_cap_secs, 240);
+        assert!(def.speaker_gate_enabled);
+        assert_eq!(def.speaker_gate_threshold, 70);
+        let legacy: JarvisSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.speaker_gate_enabled);
+        assert_eq!(legacy.speaker_gate_threshold, 70);
         assert!(def.start.is_none());
 
         let agents = ["agent-a", "agent-b"];
@@ -1607,6 +1631,12 @@ mod tests {
         assert!(s.set_jarvis(&bad, &agents).is_err());
 
         let mut bad = def.clone();
+        bad.speaker_gate_threshold = 29;
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+        bad.speaker_gate_threshold = 96;
+        assert!(s.set_jarvis(&bad, &agents).is_err());
+
+        let mut bad = def.clone();
         bad.start = Some(JarvisStartProfile {
             agent: "shell".into(),
             model: String::new(),
@@ -1620,6 +1650,8 @@ mod tests {
             sleep_phrases: vec!["thank you".into(), "that's all".into()],
             checkin_secs: 0,
             chatter_cap_secs: 180,
+            speaker_gate_enabled: false,
+            speaker_gate_threshold: 82,
             start: Some(JarvisStartProfile {
                 agent: "agent-a".into(),
                 model: "fast-model".into(),
@@ -1640,6 +1672,8 @@ mod tests {
         let reloaded = Store::open(&dir.join("state.json")).settings().jarvis;
         assert_eq!(reloaded.checkin_secs, 0);
         assert_eq!(reloaded.chatter_cap_secs, 180);
+        assert!(!reloaded.speaker_gate_enabled);
+        assert_eq!(reloaded.speaker_gate_threshold, 82);
         assert_eq!(reloaded.start.as_ref().unwrap().labels, vec!["kitchen"]);
 
         s.delete_label("kitchen").unwrap();

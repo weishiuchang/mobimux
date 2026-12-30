@@ -17,6 +17,7 @@ _ENV = (
     "MOBIMUX_VOICE_TOKEN_FILE",
     "MOBIMUX_VOICE_ALLOW_CONTAINER_BIND",
     "MOBIMUX_VOICE_LLM_KEY_FILE",
+    "MOBIMUX_VOICE_SPEAKER_MODEL",
 )
 
 
@@ -35,6 +36,7 @@ def test_linux_settings_come_from_the_environment(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("MOBIMUX_VOICE_LLM_URL", "http://llm:8080/")
     monkeypatch.setenv("MOBIMUX_VOICE_LLM_KEY_FILE", str(key))
     monkeypatch.setenv("MOBIMUX_VOICE_DEFAULT_VOICE", "BF_EMMA")
+    monkeypatch.setenv("MOBIMUX_VOICE_SPEAKER_MODEL", "custom-speaker.onnx")
 
     cfg = VoiceConfig.from_env()
 
@@ -44,6 +46,7 @@ def test_linux_settings_come_from_the_environment(monkeypatch: pytest.MonkeyPatc
     assert cfg.engine.llm_url == "http://llm:8080"
     assert cfg.engine.llm_key == "k3y"
     assert cfg.engine.default_voice == "bf_emma"
+    assert cfg.engine.speaker_model == "custom-speaker.onnx"
     assert cfg.engine.models()["tts"] == "kokoro-v1.0.onnx"
 
 
@@ -102,6 +105,11 @@ def test_binding_all_addresses_needs_a_container_a_token_and_the_opt_in(monkeypa
         VoiceConfig.from_env()
 
 
+def test_speaker_model_defaults_follow_the_platform() -> None:
+    assert MlxConfig().speaker_model == "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
+    assert CudaConfig().speaker_model == "nemo_en_speakerverification_speakernet.onnx"
+
+
 def test_loopback_binds_need_no_opt_in() -> None:
     assert VoiceConfig.from_env().host == "127.0.0.1"
 
@@ -109,5 +117,7 @@ def test_loopback_binds_need_no_opt_in() -> None:
 def test_engine_settings_follow_the_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     assert isinstance(VoiceConfig().engine, MlxConfig)
+    monkeypatch.setenv("MOBIMUX_VOICE_SPEAKER_MODEL", "custom/speaker-mlx")
+    assert VoiceConfig.from_env().engine.speaker_model == "custom/speaker-mlx"
     monkeypatch.setattr(sys, "platform", "linux")
     assert isinstance(VoiceConfig().engine, CudaConfig)

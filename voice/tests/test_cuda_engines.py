@@ -109,6 +109,7 @@ def _engines(
     stream_client: Callable[[], httpx.Client] | None = None,
     max_phonemes: int = 100,
     default_voice: str = "af_heart",
+    speaker_extractor: Any | None = None,
 ) -> CudaVoiceEngines:
     llama = llama or _Llama()
     return CudaVoiceEngines(
@@ -120,6 +121,7 @@ def _engines(
         http=llama.client(),
         llm_stream_client=stream_client or llama.client,
         llm_model="served.gguf",
+        speaker_extractor=speaker_extractor,
     )
 
 
@@ -231,6 +233,45 @@ def test_voices_follow_the_curated_order_and_fall_back_to_an_available_default()
     eng = _engines(default_voice="eponine")
     assert eng.voices == ["af_heart", "bf_emma"]
     assert eng.default_voice == "af_heart"
+    assert eng.speaker_ready is False
+    assert eng.speaker_model == ""
+    assert eng.extract_speaker_embedding(b"\x00\x00") is None
+
+
+class _SpeakerStream:
+    def __init__(self) -> None:
+        self.sample_rate = 0
+        self.samples = np.zeros(0, dtype=np.float32)
+
+    def accept_waveform(self, sample_rate: int, samples: np.ndarray) -> None:
+        self.sample_rate = sample_rate
+        self.samples = samples
+
+
+class _SpeakerExtractor:
+    def __init__(self) -> None:
+        self.stream = _SpeakerStream()
+
+    def create_stream(self) -> _SpeakerStream:
+        return self.stream
+
+    def compute(self, stream: _SpeakerStream) -> list[float]:
+        assert stream is self.stream
+        return [3.0, 4.0]
+
+
+def test_speaker_embedding_runs_on_cpu_audio_and_is_unit_normalized() -> None:
+    speaker = _SpeakerExtractor()
+    eng = _engines(speaker_extractor=speaker)
+
+    embedding = eng.extract_speaker_embedding(np.full(16000, 1000, dtype="<i2").tobytes())
+
+    assert embedding == pytest.approx([0.6, 0.8])
+    assert eng.speaker_ready is True
+    assert eng.speaker_model == "nemo_en_speakerverification_speakernet.onnx"
+    assert speaker.stream.sample_rate == 16000
+    assert speaker.stream.samples.shape == (16000,)
+    assert speaker.stream.samples.dtype == np.float32
 
 
 # Voice detection and speech recognition

@@ -59,6 +59,8 @@ export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
   checkin_secs: 45,
   chatter_cap_secs: 240,
   start: null,
+  speaker_gate_enabled: true,
+  speaker_gate_threshold: 70,
 };
 
 /** Returns active Jarvis settings with defaults filled in when omitted. */
@@ -71,6 +73,8 @@ export function activeJarvisSettings(tree: Tree | null | undefined): JarvisSetti
     checkin_secs: raw.checkin_secs ?? DEFAULT_JARVIS_SETTINGS.checkin_secs,
     chatter_cap_secs: raw.chatter_cap_secs ?? DEFAULT_JARVIS_SETTINGS.chatter_cap_secs,
     start: raw.start ?? null,
+    speaker_gate_enabled: raw.speaker_gate_enabled ?? DEFAULT_JARVIS_SETTINGS.speaker_gate_enabled,
+    speaker_gate_threshold: raw.speaker_gate_threshold ?? DEFAULT_JARVIS_SETTINGS.speaker_gate_threshold,
   };
 }
 
@@ -150,12 +154,17 @@ export function jarvisRowSummary(
   if (st) {
     const c = activeJarvisSettings(tree);
     const wake = c.wake_phrases[0] ?? "computer";
+    const voiceprint = voice?.speaker?.corrupt
+      ? " · Voiceprint corrupt"
+      : voice?.speaker?.model_mismatch
+        ? " · Voice model mismatch"
+        : "";
     if (st.healthy) {
       const picked = activeServiceVoice(voice, tree?.settings.voice);
       const voicePart = picked ? `${st.source} · ${formatVoiceName(picked)}` : `${st.source} · Healthy`;
-      return `${voicePart} · Wake: "${wake}"`;
+      return `${voicePart}${voiceprint} · Wake: "${wake}"`;
     }
-    return `${st.source} · Offline · Wake: "${wake}"`;
+    return `${st.source} · Offline${voiceprint} · Wake: "${wake}"`;
   }
   return browserAvailable ? `Read aloud · ${rate.toFixed(1)}×` : "Not available in this browser";
 }
@@ -181,6 +190,10 @@ export function jarvisSettingsSearchItems(
           {
             label: "Jarvis",
             text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled notify audio released routine automation music resume`,
+          },
+          {
+            label: "Voice recognition",
+            text: `Voice recognition voiceprint speaker verification enroll record sample test my voice MCP gate minimum confidence threshold ${c.speaker_gate_threshold}`,
           },
         ]
       : []),

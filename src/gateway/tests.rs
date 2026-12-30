@@ -208,7 +208,50 @@ fn caller() -> Caller {
     Caller {
         agent: "agent-a".into(),
         session: Some("work".into()),
+        identity: None,
+        pane: None,
     }
+}
+
+fn process_identity(pid: u32) -> crate::connector::AgentIdentity {
+    crate::connector::AgentIdentity::Process { pid, start: 1 }
+}
+
+fn identified_caller(identity: crate::connector::AgentIdentity) -> Caller {
+    Caller {
+        identity: Some(identity),
+        ..caller()
+    }
+}
+
+fn spawn_call(gw: &Arc<Gateway>, caller: &Caller, tool: &str) -> tokio::task::JoinHandle<Value> {
+    let gw = gw.clone();
+    let caller = caller.clone();
+    let tool = tool.to_string();
+    tokio::spawn(async move { gw.call(&caller, &tool, json!({}), &nothing).await })
+}
+
+async fn wait_for_pending(gw: &Gateway) -> Value {
+    assert!(
+        until(Duration::from_secs(5), async || !gw.brief()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty())
+        .await
+    );
+    gw.brief()["pending"][0].clone()
+}
+
+async fn ready_to_call(base: &str) -> (Arc<Gateway>, PathBuf) {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    assert_eq!(
+        gw.add_remote("mail", "Test mail", &format!("{base}/open"), None, REDIRECT)
+            .await
+            .unwrap(),
+        None
+    );
+    (gw, dir)
 }
 
 /// Adds the stand-in server as connection `mail` and signs in to it.
@@ -417,6 +460,519 @@ async fn signs_in_and_calls_within_the_grants() {
     assert!(gw.tools_for("agent-a").is_empty());
     let r = gw.call(&caller(), "mail_search", json!({}), &nothing).await;
     assert_eq!(r["isError"], true);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_allowed_call_with_a_voice_gate_asks_for_each_call() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call(&base).await;
+    let identity = process_identity(41);
+    let caller = identified_caller(identity.clone());
+    let reason = "Voice verification required for this turn.";
+    gw.arm_voice_gate(identity, reason.into(), false);
+
+    for expected_calls in 1..=2 {
+        let call = spawn_call(&gw, &caller, "mail_search");
+        let pending = wait_for_pending(&gw).await;
+        assert_eq!(pending["voice_gate_reason"], json!(reason));
+        assert_eq!(pending["allow_always"], false);
+        gw.answer(pending["id"].as_str().unwrap(), Answer::Once)
+            .unwrap();
+        assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+        assert_eq!(fake.lock().unwrap().calls.len(), expected_calls);
+    }
+    assert!(!gw.log(LOG_KEEP).to_string().contains(reason));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn allowing_the_base_grant_does_not_clear_a_voice_gate() {
+    let (_fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call(&base).await;
+    gw.set_grant("mail", Class::Read, Grant::Ask).unwrap();
+    let identity = process_identity(42);
+    let caller = identified_caller(identity.clone());
+    gw.arm_voice_gate(identity, "Verify this turn".into(), false);
+
+    let call = spawn_call(&gw, &caller, "mail_search");
+    let pending = wait_for_pending(&gw).await;
+    assert_eq!(pending["voice_gate_reason"], "Verify this turn");
+    assert_eq!(pending["allow_always"], true);
+    gw.answer(pending["id"].as_str().unwrap(), Answer::Allow)
+        .unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+    assert_eq!(
+        gw.lock().data.connections[0]
+            .grants
+            .get(&Class::Read)
+            .copied()
+            .unwrap_or_default(),
+        Grant::Allowed
+    );
+
+    let call = spawn_call(&gw, &caller, "mail_search");
+    let pending = wait_for_pending(&gw).await;
+    assert_eq!(pending["voice_gate_reason"], "Verify this turn");
+    assert_eq!(pending["allow_always"], false);
+    gw.answer(pending["id"].as_str().unwrap(), Answer::Once)
+        .unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+    assert!(gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_voice_gate_never_overrides_a_denied_grant() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call(&base).await;
+    gw.set_grant("mail", Class::Read, Grant::Denied).unwrap();
+    let identity = process_identity(43);
+    let caller = identified_caller(identity.clone());
+    gw.arm_voice_gate(identity, "Verify this turn".into(), false);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        gw.call(&caller, "mail_search", json!({}), &nothing),
+    )
+    .await
+    .expect("a denied call does not ask");
+    assert_eq!(result["isError"], true);
+    assert!(fake.lock().unwrap().calls.is_empty());
+    assert!(gw.brief()["pending"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_unidentified_caller_fails_closed_while_a_voice_gate_is_active() {
+    let (_fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call(&base).await;
+    gw.arm_voice_gate(process_identity(44), "Another caller's turn".into(), false);
+
+    let call = spawn_call(&gw, &caller(), "mail_search");
+    let pending = wait_for_pending(&gw).await;
+    assert_eq!(
+        pending["voice_gate_reason"],
+        "Voice verification active; caller session could not be identified"
+    );
+    assert_eq!(pending["allow_always"], false);
+    gw.answer(pending["id"].as_str().unwrap(), Answer::Once)
+        .unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn observed_session(
+    pane: &str,
+    identity: &crate::connector::AgentIdentity,
+    state: crate::connector::State,
+) -> crate::connector::Session {
+    let process = identity.process().expect("a process identity");
+    crate::connector::Session {
+        key: pane.into(),
+        connector: Arc::new(crate::connector::Tmux::new()),
+        info: crate::connector::SessionInfo {
+            id: pane.into(),
+            name: "work".into(),
+            created: 0,
+            owned: false,
+            archived: false,
+            cwd: None,
+            caps: crate::connector::Capabilities::read_only(),
+            labels_key: pane.into(),
+            followups: Default::default(),
+            idle: Default::default(),
+            followup: None,
+            aside: None,
+        },
+        location: crate::connector::Location::Process,
+        agent: Some(crate::connector::Agent::local(
+            crate::agents::registry().pop().unwrap(),
+            process,
+            Default::default(),
+            state,
+        )),
+    }
+}
+
+#[test]
+fn voice_gate_rollback_restores_displaced_gates_across_both_maps() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(45);
+
+    let old = gw.arm_voice_gate(identity.clone(), "old".into(), false);
+    let current = gw.arm_voice_gate(identity.clone(), "current".into(), false);
+    gw.rollback_voice_gate(&identity, old);
+    assert_eq!(
+        gw.voice_gate_reason(&identified_caller(identity.clone()))
+            .as_deref(),
+        Some("current")
+    );
+    gw.rollback_voice_gate(&identity, current);
+    {
+        let inner = gw.lock();
+        assert_eq!(inner.voice_gates[&identity].generation, old);
+        assert_eq!(inner.voice_gates[&identity].reason, "old");
+        assert!(inner.voice_gates[&identity].previous.is_none());
+    }
+    gw.rollback_voice_gate(&identity, old);
+    assert!(!gw.has_active_voice_gates());
+
+    let old = gw.arm_pending_pane_gate("%45".into(), "old".into());
+    let current = gw.arm_pending_pane_gate("%45".into(), "current".into());
+    gw.rollback_pending_pane_gate("%45", old);
+    assert_eq!(gw.lock().pending_pane_gates["%45"].generation, current);
+    gw.rollback_pending_pane_gate("%45", current);
+    assert_eq!(gw.lock().pending_pane_gates["%45"].generation, old);
+    gw.rollback_pending_pane_gate("%45", old);
+    assert!(!gw.has_active_voice_gates());
+
+    let previous = gw.arm_voice_gate(identity.clone(), "previous".into(), false);
+    let migrated = gw.arm_pending_pane_gate("%45".into(), "migrated".into());
+    let panes = HashMap::from([(
+        "%45".into(),
+        observed_session("%45", &identity, crate::connector::State::Working),
+    )]);
+    gw.observe_agents(&panes);
+    assert!(gw.lock().pending_pane_gates.is_empty());
+    assert_eq!(gw.lock().voice_gates[&identity].generation, migrated);
+    gw.rollback_pending_pane_gate("%45", migrated);
+    assert_eq!(gw.lock().voice_gates[&identity].generation, previous);
+    assert_eq!(gw.lock().voice_gates[&identity].reason, "previous");
+
+    gw.clear_voice_gate(&identity);
+    assert!(!gw.has_active_voice_gates());
+    gw.arm_voice_gate(identity.clone(), "clear".into(), false);
+    gw.clear_voice_gate(&identity);
+    assert!(!gw.has_active_voice_gates());
+    gw.arm_pending_pane_gate("%45".into(), "clear".into());
+    gw.clear_pane_voice_gate("%45");
+    assert!(!gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn observing_agents_migrates_pane_gates_and_ends_completed_turns() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(46);
+    let generation = gw.arm_pending_pane_gate("%46".into(), "verify".into());
+    let mut panes = HashMap::from([(
+        "%46".into(),
+        observed_session("%46", &identity, crate::connector::State::Working),
+    )]);
+
+    gw.observe_agents(&panes);
+    {
+        let inner = gw.lock();
+        assert!(inner.pending_pane_gates.is_empty());
+        assert_eq!(inner.voice_gates[&identity].generation, generation);
+        assert!(inner.voice_gates[&identity].delivery_pending);
+        assert!(!inner.voice_gates[&identity].saw_working);
+    }
+    gw.confirm_voice_gate(generation);
+    gw.observe_agents(&panes);
+    assert!(gw.lock().voice_gates[&identity].saw_working);
+    panes.insert(
+        "%46".into(),
+        observed_session("%46", &identity, crate::connector::State::Asking),
+    );
+    gw.observe_agents(&panes);
+    assert!(gw.lock().voice_gates.contains_key(&identity));
+    panes.insert(
+        "%46".into(),
+        observed_session("%46", &identity, crate::connector::State::Idle),
+    );
+    gw.observe_agents(&panes);
+    assert!(!gw.has_active_voice_gates());
+
+    gw.arm_pending_pane_gate("%46".into(), "older".into());
+    let newer = gw.arm_voice_gate(identity.clone(), "newer".into(), false);
+    panes.insert(
+        "%46".into(),
+        observed_session("%46", &identity, crate::connector::State::Working),
+    );
+    gw.observe_agents(&panes);
+    {
+        let inner = gw.lock();
+        assert!(inner.pending_pane_gates.is_empty());
+        assert_eq!(inner.voice_gates[&identity].generation, newer);
+        assert_eq!(inner.voice_gates[&identity].reason, "newer");
+    }
+    gw.observe_agents(&HashMap::new());
+    assert!(!gw.has_active_voice_gates(), "a gone agent drops its gate");
+
+    gw.arm_pending_pane_gate("%gone".into(), "gone".into());
+    gw.lock()
+        .pending_pane_gates
+        .get_mut("%gone")
+        .unwrap()
+        .armed_at = Instant::now() - Duration::from_secs(16);
+    gw.observe_agents(&HashMap::new());
+    assert!(!gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn starting_voice_gates_fail_closed_then_resolve_to_the_new_pane() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let starting = gw.arm_starting_voice_gate("new session".into());
+    assert_eq!(
+        gw.voice_gate_reason(&caller()).as_deref(),
+        Some("Voice-started session initializing; confirm this call")
+    );
+
+    gw.resolve_starting_voice_gate(starting, Some("%47".into()), false);
+    assert!(gw.lock().starting_voice_gates.is_empty());
+    assert!(gw.lock().pending_pane_gates.contains_key("%47"));
+    let identity = process_identity(47);
+    let panes = HashMap::from([(
+        "%47".into(),
+        observed_session("%47", &identity, crate::connector::State::Working),
+    )]);
+    gw.observe_agents(&panes);
+    assert_eq!(
+        gw.voice_gate_reason(&identified_caller(identity.clone()))
+            .as_deref(),
+        Some("new session")
+    );
+
+    gw.clear_voice_gate(&identity);
+    let failed_start = gw.arm_starting_voice_gate("failed start".into());
+    gw.resolve_starting_voice_gate(failed_start, None, false);
+    assert!(!gw.has_active_voice_gates());
+    assert_eq!(gw.voice_gate_reason(&caller()), None);
+
+    let stale = gw.arm_starting_voice_gate("stale start".into());
+    gw.lock()
+        .starting_voice_gates
+        .get_mut(&stale)
+        .unwrap()
+        .armed_at = Instant::now() - Duration::from_secs(31);
+    gw.observe_agents(&HashMap::new());
+    assert!(!gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_gate_armed_while_working_waits_for_the_new_turn() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(48);
+    let generation = gw.arm_voice_gate(identity.clone(), "steer".into(), true);
+    gw.confirm_voice_gate(generation);
+    let pane = "%48".to_string();
+    let mut panes = HashMap::from([(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Working),
+    )]);
+
+    gw.observe_agents(&panes);
+    {
+        let inner = gw.lock();
+        assert!(inner.voice_gates[&identity].armed_while_working);
+        assert!(!inner.voice_gates[&identity].saw_working);
+    }
+    panes.insert(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Idle),
+    );
+    gw.observe_agents(&panes);
+    assert!(gw.has_active_voice_gates());
+    assert!(gw.lock().voice_gates[&identity].idle_since.is_some());
+
+    panes.insert(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Working),
+    );
+    gw.observe_agents(&panes);
+    {
+        let inner = gw.lock();
+        assert!(!inner.voice_gates[&identity].armed_while_working);
+        assert!(inner.voice_gates[&identity].idle_since.is_none());
+        assert!(inner.voice_gates[&identity].saw_working);
+    }
+    panes.insert(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Idle),
+    );
+    gw.observe_agents(&panes);
+    assert!(!gw.has_active_voice_gates());
+
+    let generation = gw.arm_voice_gate(identity.clone(), "mid-turn".into(), true);
+    gw.confirm_voice_gate(generation);
+    panes.insert(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Working),
+    );
+    gw.observe_agents(&panes);
+    panes.insert(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Idle),
+    );
+    gw.observe_agents(&panes);
+    assert!(gw.has_active_voice_gates());
+    gw.lock().voice_gates.get_mut(&identity).unwrap().idle_since =
+        Some(Instant::now() - Duration::from_secs(6));
+    gw.observe_agents(&panes);
+    assert!(
+        !gw.has_active_voice_gates(),
+        "sustained idle without a new turn retires the gate"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_delayed_voice_started_agent_settles_or_rolls_back_its_initial_prompt_gate() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(49);
+    let pane = "%49".to_string();
+
+    let starting = gw.arm_starting_voice_gate("initial prompt".into());
+    gw.resolve_starting_voice_gate(starting, Some(pane.clone()), true);
+    gw.lock()
+        .pending_pane_gates
+        .get_mut(&pane)
+        .unwrap()
+        .armed_at = Instant::now() - Duration::from_secs(20);
+    let mut caller = identified_caller(identity.clone());
+    caller.pane = Some(pane.clone());
+    assert_eq!(
+        gw.voice_gate_reason(&caller).as_deref(),
+        Some("initial prompt")
+    );
+
+    let panes = HashMap::from([(
+        pane.clone(),
+        observed_session(&pane, &identity, crate::connector::State::Working),
+    )]);
+    gw.observe_agents(&panes);
+    {
+        let inner = gw.lock();
+        assert!(inner.pending_pane_gates.is_empty());
+        assert!(inner.voice_gates[&identity].initial_prompt);
+        assert!(inner.voice_gates[&identity].delivery_pending);
+        assert!(!inner.voice_gates[&identity].saw_working);
+    }
+    gw.settle_initial_prompt_voice_gate(&pane, Some(&identity), true);
+    {
+        let inner = gw.lock();
+        assert!(!inner.voice_gates[&identity].initial_prompt);
+        assert!(!inner.voice_gates[&identity].delivery_pending);
+    }
+    gw.observe_agents(&panes);
+    assert!(gw.lock().voice_gates[&identity].saw_working);
+    gw.clear_voice_gate(&identity);
+
+    let starting = gw.arm_starting_voice_gate("failed initial prompt".into());
+    gw.resolve_starting_voice_gate(starting, Some(pane.clone()), true);
+    gw.observe_agents(&panes);
+    assert!(gw.lock().voice_gates[&identity].delivery_pending);
+    gw.settle_initial_prompt_voice_gate(&pane, Some(&identity), false);
+    assert!(!gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_pending_gate_expires_on_a_shell_pane_after_its_ttl() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(50);
+    let pane = "%50".to_string();
+    gw.arm_pending_pane_gate(pane.clone(), "shell".into());
+    let mut shell = observed_session(&pane, &identity, crate::connector::State::Idle);
+    shell.agent = None;
+    let panes = HashMap::from([(pane.clone(), shell)]);
+    gw.observe_agents(&panes);
+    assert!(gw.lock().pending_pane_gates.contains_key(&pane));
+
+    gw.lock()
+        .pending_pane_gates
+        .get_mut(&pane)
+        .unwrap()
+        .armed_at = Instant::now() - Duration::from_secs(16);
+    gw.observe_agents(&panes);
+    assert!(!gw.has_active_voice_gates());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn identified_callers_hit_pending_and_starting_gates_before_observation() {
+    let dir = scratch();
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let identity = process_identity(51);
+    let pane = "%51".to_string();
+    gw.arm_pending_pane_gate(pane.clone(), "pending pane".into());
+    let identified = Caller {
+        pane: Some(pane.clone()),
+        ..identified_caller(identity)
+    };
+    assert_eq!(
+        gw.voice_gate_reason(&identified).as_deref(),
+        Some("pending pane")
+    );
+    gw.clear_pane_voice_gate(&pane);
+
+    let starting = gw.arm_starting_voice_gate("starting".into());
+    assert_eq!(
+        gw.voice_gate_reason(&identified).as_deref(),
+        Some("Voice-started session initializing; confirm this call")
+    );
+    assert_eq!(
+        gw.voice_gate_reason(&caller()).as_deref(),
+        Some("Voice-started session initializing; confirm this call")
+    );
+    gw.resolve_starting_voice_gate(starting, None, false);
+    assert_eq!(gw.voice_gate_reason(&identified), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn active_voice_gates_survive_reopening_and_their_file_is_removed_when_clear() {
+    let dir = scratch();
+    let identity = process_identity(52);
+    let path = dir.join("voice-gates.json");
+    let gateway_path = dir.join("gateway.json");
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    let generation = gw.arm_voice_gate(identity.clone(), "persisted".into(), true);
+    gw.confirm_voice_gate(generation);
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = saved[0].as_object().unwrap();
+    assert_eq!(fields.len(), 4);
+    assert_eq!(saved[0]["reason"], "persisted");
+    assert_eq!(saved[0]["saw_working"], false);
+    assert_eq!(saved[0]["armed_while_working"], true);
+    assert!(fields.contains_key("identity"));
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(gw);
+
+    let gw = Gateway::open(&dir, Vec::new(), None);
+    assert_eq!(
+        gw.voice_gate_reason(&identified_caller(identity.clone()))
+            .as_deref(),
+        Some("persisted")
+    );
+    {
+        let inner = gw.lock();
+        let gate = &inner.voice_gates[&identity];
+        assert!(!gate.delivery_pending);
+        assert!(!gate.initial_prompt);
+        assert!(gate.idle_since.is_none());
+        assert!(gate.origin_pane.is_none());
+        assert!(gate.previous.is_none());
+        assert!(gate.armed_while_working);
+    }
+    gw.clear_voice_gate(&identity);
+    assert!(!path.exists());
+    assert!(!gateway_path.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

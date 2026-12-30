@@ -1153,6 +1153,19 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 }
 .edit-bar-text { flex: 1; min-width: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .edited-mark { font-size: 0.8em; color: var(--dim); margin-bottom: 2px; }
+.prompt-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
+.prompt-badges .edited-mark { margin-bottom: 0; }
+.voice-badge {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 1px 7px;
+  border: 1px solid var(--line); border-radius: 99px; background: var(--panel2); color: var(--dim);
+  font-size: 0.75em; line-height: 1.5; font-weight: 600; white-space: nowrap;
+}
+.voice-badge .ico { width: 13px; height: 13px; flex: none; }
+.voice-badge.is-high { color: var(--ok); border-color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, var(--panel)); }
+.voice-badge.is-medium { color: var(--warn); border-color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
+.voice-badge.is-low { color: var(--bad); border-color: var(--bad); background: color-mix(in srgb, var(--bad) 16%, var(--panel)); }
+.voice-badge.is-uncertain { color: var(--warn); border-color: var(--warn); background: var(--panel); }
+.voice-badge.is-unavailable { color: var(--dim); border-style: dashed; background: var(--panel); }
 .aside-bar {
   flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 0.875rem;
   background: color-mix(in srgb, var(--accent) 14%, var(--panel)); border-bottom: 1px solid var(--line);
@@ -1197,6 +1210,11 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 }
 .gateway-bar[hidden] { display: none; }
 .gateway-bar button { padding: 6px 14px; border-radius: 10px; border: 1px solid var(--line); }
+.gateway-voice-gate {
+  margin: 0; padding: 10px 12px; border: 2px solid var(--warn); border-radius: 10px;
+  background: color-mix(in srgb, var(--warn) 13%, var(--panel)); color: var(--text);
+  font-size: 0.9375rem; font-weight: 600; overflow-wrap: anywhere;
+}
 .gateway-args {
   margin: 0; padding: 8px 10px; max-height: 40vh; overflow: auto; border-radius: 10px; background: var(--bg);
   user-select: text; -webkit-user-select: text;
@@ -1946,3 +1964,62 @@ header .jarvis-hdr-btn.on {
 .jv-settings-form .check-row input[type="checkbox"] { width: 18px; height: 18px; flex: none; margin: 0; }
 .jv-settings-form .check-list { display: flex; flex-wrap: wrap; gap: 10px; }
 .jv-settings-form .form-error { color: var(--bad); margin: 0; font-size: 0.875rem; }
+
+/* Speaker enrollment, verification clips, and connection gating. */
+.jv-speaker {
+  display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 12px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--bg);
+}
+.jv-speaker h3 { margin: 0; }
+.jv-speaker-status {
+  padding: 8px 10px; border-left: 3px solid var(--accent); border-radius: 6px;
+  background: var(--panel2); color: var(--text); font-size: 0.875rem;
+}
+.jv-speaker-status.is-warning { border-left-color: var(--bad); }
+.jv-speaker-prompt {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 10px 12px;
+  border: 1px dashed var(--accent); border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
+}
+.jv-speaker-prompt-label { color: var(--dim); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+.jv-speaker-prompt-text { margin: 0; color: var(--text); font-size: 0.9375rem; line-height: 1.45; }
+.jv-speaker-prompt-next { min-height: 32px; padding: 2px 0; border: 0; background: none; color: var(--accent); font-size: 0.875rem; }
+.jv-speaker-prompt-next:disabled { opacity: 0.45; }
+.jv-speaker-recording { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.jv-speaker-level {
+  flex: 1; height: 9px; overflow: hidden; border: 1px solid var(--line); border-radius: 99px; background: var(--panel2);
+}
+.jv-speaker-level-fill {
+  display: block; width: 100%; height: 100%; border-radius: inherit; background: var(--accent);
+  transform: scaleX(0); transform-origin: left center; transition: transform 70ms linear;
+}
+.jv-speaker-elapsed { flex: none; color: var(--dim); font: 0.8125rem var(--mono); font-variant-numeric: tabular-nums; }
+.jv-speaker-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.jv-speaker-actions button, .jv-speaker-reset {
+  min-height: 44px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel2); color: var(--text); font-size: 0.9375rem;
+}
+.jv-speaker-actions button.primary {
+  background: var(--accent); border-color: var(--accent); color: var(--on-accent);
+}
+.jv-speaker-actions button { flex: 1 1 140px; }
+.jv-speaker-actions button:disabled, .jv-speaker-reset:disabled, .jv-speaker-delete:disabled { opacity: 0.45; }
+.jv-speaker-result {
+  align-self: flex-start; max-width: 100%; padding: 5px 10px; border: 1px solid var(--line); border-radius: 99px;
+  background: var(--panel2); color: var(--text); font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere;
+}
+.jv-speaker-result.is-high { color: var(--ok); border-color: var(--ok); }
+.jv-speaker-result.is-medium, .jv-speaker-result.is-uncertain { color: var(--warn); border-color: var(--warn); }
+.jv-speaker-result.is-low, .jv-speaker-result.is-error { color: var(--bad); border-color: var(--bad); border-radius: 10px; }
+.jv-speaker-result.is-unavailable, .jv-speaker-result.is-info { color: var(--dim); }
+.jv-speaker-samples { display: flex; flex-direction: column; }
+.jv-speaker-samples:empty { display: none; }
+.jv-speaker-sample { display: flex; align-items: center; gap: 8px; min-height: 44px; border-top: 1px solid var(--line); }
+.jv-speaker-sample-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jv-speaker-sample-duration { flex: none; color: var(--dim); font: 0.8125rem var(--mono); font-variant-numeric: tabular-nums; }
+.jv-speaker-delete {
+  flex: none; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 8px;
+  background: none; color: var(--bad); font-size: 1rem;
+}
+.jv-speaker-delete:active { background: var(--panel2); }
+.jv-speaker-reset { align-self: flex-start; color: var(--bad); border-color: color-mix(in srgb, var(--bad) 65%, var(--line)); }

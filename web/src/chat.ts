@@ -26,6 +26,7 @@ import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen, type SpeechSegment } from "./speech";
 import { DictationSession, shiftCaret } from "./dictation";
 import { canPlayVoiceAudio, VoiceReadPlayer } from "./voiceaudio";
+import { splitVoicePrompt, voiceBadgeLabel } from "./voiceprompt";
 import { ensureMathLoaded, hasLoadedMath, mathExportCss, renderMarkdown, renderSharedMarkdown } from "./markdown";
 import { confirmSheet, menuSheet, openSheet } from "./sheet";
 import { DEFAULT_TEXT, previewTextPx, setTextPx, textPx } from "./textsize";
@@ -2195,17 +2196,32 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   // ---- prompts: shown with their files, and a long press to edit and send again ----
   function bubbleOf(prompt: string, when?: number): HTMLElement {
     const { text: whole, files: named } = splitAttachments(prompt);
-    const { text, replaces } = splitEdit(whole);
+    const { text: edited, replaces } = splitEdit(whole);
+    const { text, voice } = splitVoicePrompt(edited);
     return bubbleWrap(
-    when,
-    h(
-      "div",
-      { class: "bubble" },
-      replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
-      text || null,
-      named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
-    ),
-  );
+      when,
+      h(
+        "div",
+        { class: "bubble" },
+        replaces || voice
+          ? h(
+              "div",
+              { class: "prompt-badges" },
+              replaces ? h("div", { class: "edited-mark", title: `Replaces: ${replaces}` }, "✎ Edited") : null,
+              voice
+                ? h(
+                    "div",
+                    { class: `voice-badge is-${voice.status}`, title: voice.rawHeader },
+                    micIcon(),
+                    h("span", null, voiceBadgeLabel(voice)),
+                  )
+                : null,
+            )
+          : null,
+        text || null,
+        named.length ? h("div", { class: "sent-files" }, ...named.map((f) => sentFileChip(pane, f.path, f.name))) : null,
+      ),
+    );
   }
 
   /** The user's answers to the agent's questions: each question small, above its answer. */
@@ -2228,7 +2244,10 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       onLongPress(el, () =>
         menuSheet("Your message", [
           { label: "Edit and send again", run: () => editPrompt(prompt, { reached: true }) },
-          { label: "Copy", run: () => copyText(splitEdit(splitAttachments(prompt).text).text, "Message copied") },
+          {
+            label: "Copy",
+            run: () => copyText(splitVoicePrompt(splitEdit(splitAttachments(prompt).text).text).text, "Message copied"),
+          },
         ]),
       );
     }
@@ -2242,7 +2261,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     const fill = () => {
       taken?.();
       const { text: whole, files: named } = splitAttachments(prompt);
-      const { text, replaces } = splitEdit(whole);
+      const { text: edited, replaces } = splitEdit(whole);
+      const { text } = splitVoicePrompt(edited);
       input.value = text;
       dictation?.syncUserEdit(text);
       setDraft(pane, text);
@@ -3129,7 +3149,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       case "withdrawn":
         // It reached the agent before it could be taken back: the edit replaces it.
         if (m.client === conn.client && m.seq === withdrawing?.seq && m.typed && !editing && input.value.trim()) {
-          setEditing(quoteOf(splitEdit(splitAttachments(withdrawing.text).text).text));
+          setEditing(quoteOf(splitVoicePrompt(splitEdit(splitAttachments(withdrawing.text).text).text).text));
         }
         if (m.seq === withdrawing?.seq) withdrawing = null;
         break;

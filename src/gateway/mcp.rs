@@ -147,20 +147,30 @@ pub async fn serve(app: Arc<App>, dir: PathBuf) {
     }
 }
 
-/// The session an MCP server process runs under: its nearest agent's.
-fn session_of(app: &App, pid: u32) -> Option<String> {
+/// The session an MCP server process runs under: its nearest agent's, with its tmux pane when
+/// it has one.
+fn session_of(
+    app: &App,
+    pid: u32,
+) -> Option<(String, crate::connector::AgentIdentity, Option<String>)> {
     let ancestors = crate::procs::ancestors(pid);
-    let in_tmux = app.sessions().values().find_map(|s| {
+    let in_tmux = app.panes().values().find_map(|s| {
         let agent = s.agent.as_ref()?;
         let (p, _) = agent.identity.process()?;
-        ancestors.contains(&p).then(|| s.info.name.clone())
+        ancestors.contains(&p).then(|| {
+            (
+                s.info.name.clone(),
+                agent.identity.clone(),
+                Some(s.key.clone()),
+            )
+        })
     });
     in_tmux.or_else(|| {
         app.outside_all().values().find_map(|a| {
             let (p, _) = a.identity.process()?;
             ancestors
                 .contains(&p)
-                .then(|| crate::connector::outside_name(a))
+                .then(|| (crate::connector::outside_name(a), a.identity.clone(), None))
         })
     })
 }
@@ -176,7 +186,7 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
         .ok()
         .and_then(|v| v.get("agent").and_then(|a| a.as_str()).map(str::to_string))
         .unwrap_or_default();
-    let session = match pid {
+    let (session, identity, pane) = match pid {
         Some(pid) => {
             let app = app.clone();
             tokio::task::spawn_blocking(move || session_of(&app, pid))
@@ -185,8 +195,16 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
                 .flatten()
         }
         None => None,
+    }
+    .map_or((None, None, None), |(session, identity, pane)| {
+        (Some(session), Some(identity), pane)
+    });
+    let caller = Caller {
+        agent,
+        session,
+        identity,
+        pane,
     };
-    let caller = Caller { agent, session };
     let (out, mut rx) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
@@ -251,6 +269,7 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
             "tools/list" => response(&id, json!({"tools": gw.tools_for(&caller.agent)})),
             "tools/call" => {
                 let gw = gw.clone();
+                let app = app.clone();
                 let out = out.clone();
                 let caller = caller.clone();
                 let key = id.to_string();
@@ -259,6 +278,21 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
                     let Ok(_slot) = slots.acquire_owned().await else {
                         return;
                     };
+                    let mut caller = caller;
+                    if caller.identity.is_none()
+                        && gw.has_active_voice_gates()
+                        && let Some(pid) = pid
+                    {
+                        let found = tokio::task::spawn_blocking(move || session_of(&app, pid))
+                            .await
+                            .ok()
+                            .flatten();
+                        if let Some((session, identity, pane)) = found {
+                            caller.session = Some(session);
+                            caller.identity = Some(identity);
+                            caller.pane = pane;
+                        }
+                    }
                     let name = params
                         .get("name")
                         .and_then(|n| n.as_str())

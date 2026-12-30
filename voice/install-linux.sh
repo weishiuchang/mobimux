@@ -36,7 +36,8 @@ GROUP_ID="$(id -g)"
 # Model files, from their publishers' releases, with the checksums those publishers list.
 # Override per host with MOBIMUX_VOICE_LLM_MODEL (+ optional MOBIMUX_VOICE_LLM_URL and
 # MOBIMUX_VOICE_LLM_SHA256, or place the GGUF in $VOICE_ROOT/models/llm/), MOBIMUX_VOICE_LLM_CTX_SIZE,
-# MOBIMUX_VOICE_VAD_MODEL, MOBIMUX_VOICE_STT_MODEL, and MOBIMUX_VOICE_TTS_MODEL.
+# MOBIMUX_VOICE_VAD_MODEL, MOBIMUX_VOICE_STT_MODEL, MOBIMUX_VOICE_TTS_MODEL, and
+# MOBIMUX_VOICE_SPEAKER_MODEL.
 DEFAULT_VAD_NAME="silero_vad_v5.onnx"
 VAD_NAME="${MOBIMUX_VOICE_VAD_MODEL:-$DEFAULT_VAD_NAME}"
 VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx"
@@ -62,6 +63,10 @@ TTS_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-fil
 TTS_SHA256="beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a"
 VOICES_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
 VOICES_SHA256="bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
+DEFAULT_SPEAKER_NAME="nemo_en_speakerverification_speakernet.onnx"
+SPEAKER_MODEL="${MOBIMUX_VOICE_SPEAKER_MODEL:-$DEFAULT_SPEAKER_NAME}"
+SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_speakerverification_speakernet.onnx"
+SPEAKER_SHA256="d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23"
 
 safe_model_name() {  # safe_model_name <var_name> <value>
   if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ ]]; then
@@ -73,6 +78,7 @@ safe_model_name MOBIMUX_VOICE_VAD_MODEL "$VAD_NAME"
 safe_model_name MOBIMUX_VOICE_STT_MODEL "$STT_NAME"
 safe_model_name MOBIMUX_VOICE_LLM_MODEL "$LLM_NAME"
 safe_model_name MOBIMUX_VOICE_TTS_MODEL "$TTS_NAME"
+safe_model_name MOBIMUX_VOICE_SPEAKER_MODEL "$SPEAKER_MODEL"
 safe_model_name MOBIMUX_VOICE_DEFAULT_VOICE "$DEFAULT_VOICE"
 if [[ ! "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
   echo "MOBIMUX_VOICE_PORT must be an integer from 1 to 65535 (got: $PORT)" >&2
@@ -131,7 +137,7 @@ fetch() {  # fetch <url> <dest> <sha256>
   mv "$2.part" "$2"
 }
 
-mkdir -p "$VOICE_ROOT"/models/{vad,stt,llm,tts} "$VOICE_ROOT"/cuda-cache/{llm,voice}
+mkdir -p "$VOICE_ROOT"/models/{vad,stt,llm,tts,speaker} "$VOICE_ROOT"/cuda-cache/{llm,voice}
 
 # Generate the loopback bearer token mobimux sends the daemon, and the key the daemon sends the
 # LLM server, once each, and keep them across upgrades, readable by this user only.
@@ -142,7 +148,7 @@ for secret in "$TOKEN_FILE" "$LLM_KEY_FILE"; do
   chmod 600 "$secret"
 done
 
-echo "==> Downloading the 4 models into $VOICE_ROOT/models"
+echo "==> Downloading the 4 core models and speaker model into $VOICE_ROOT/models"
 if [ "$VAD_NAME" = "$DEFAULT_VAD_NAME" ]; then
   fetch "$VAD_URL" "$VOICE_ROOT/models/vad/$VAD_NAME" "$VAD_SHA256"
 elif [ ! -f "$VOICE_ROOT/models/vad/$VAD_NAME" ]; then
@@ -182,6 +188,12 @@ if [ "$TTS_NAME" = "$DEFAULT_TTS_NAME" ]; then
   fetch "$VOICES_URL" "$VOICE_ROOT/models/tts/voices-v1.0.bin" "$VOICES_SHA256"
 elif [ ! -f "$VOICE_ROOT/models/tts/$TTS_NAME" ]; then
   echo "Custom TTS model not found at $VOICE_ROOT/models/tts/$TTS_NAME" >&2
+  exit 1
+fi
+if [ "$SPEAKER_MODEL" = "$DEFAULT_SPEAKER_NAME" ]; then
+  fetch "$SPEAKER_URL" "$VOICE_ROOT/models/speaker/$SPEAKER_MODEL" "$SPEAKER_SHA256"
+elif [ ! -f "$VOICE_ROOT/models/speaker/$SPEAKER_MODEL" ]; then
+  echo "Custom speaker model not found at $VOICE_ROOT/models/speaker/$SPEAKER_MODEL" >&2
   exit 1
 fi
 
@@ -286,6 +298,7 @@ services:
       - "MOBIMUX_VOICE_VAD_MODEL=$VAD_NAME"
       - "MOBIMUX_VOICE_STT_MODEL=$STT_NAME"
       - "MOBIMUX_VOICE_TTS_MODEL=$TTS_NAME"
+      - "MOBIMUX_VOICE_SPEAKER_MODEL=$SPEAKER_MODEL"
       - MOBIMUX_VOICE_LLM_URL=http://mobimux-llm:8080
       - MOBIMUX_VOICE_LLM_KEY_FILE=/app/llm-key
       - "MOBIMUX_VOICE_DEFAULT_VOICE=$DEFAULT_VOICE"

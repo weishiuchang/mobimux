@@ -156,7 +156,8 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `uploads.rs` | files from the composer: safe unique names, private files, deleting old ones |
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `fswatch.rs` | event-driven single-file watching (`kqueue` on macOS, `inotify` on Linux) for active transcripts and atomically-replaced status receipts |
-| `voice.rs` | optional loopback client (`--voice-url`) for the local voice concierge daemon: `/health` probe, `/speak_test` preview, authenticated WebSocket audio/event bridge, and capability-checked concierge actions |
+| `voice.rs` | optional loopback client (`--voice-url`) for the local voice concierge daemon: `/health` probe, `/speak_test` preview, `/speaker_embed` and `/speaker_verify` voiceprint calls, authenticated WebSocket audio/event bridge, soft voice-confidence prompt formatting, and capability-checked concierge actions |
+| `voiceprint.rs` | private backend speaker-voiceprint store (`voiceprints.json`, `0600` inside `0700` state dir): derived L2-normalized embedding samples (never raw audio, never sent to browsers), model/dimension checks, corruption fail-closed tracking, mutation revisions, and non-blocking disk writes (`spawn_blocking`, serialized by a separate write lock without holding the data lock across `fsync`) |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
@@ -1235,7 +1236,19 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   `update_doc` calls with person mentions/comments or on a shared document (checked via Drive
   metadata from `granted_scopes`, failing closed if unverified, `google::docs_reaches_others`).
   Both local argument checks and dynamic checks resolve before `Grant::Ask` so shared writes prompt
-  at most once. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait ends;
+  at most once. `Gateway` also maintains per-agent voice gates keyed by stable `AgentIdentity`.
+  Active turn gates persist privately in `voice-gates.json` across restarts, and that file is
+  removed once empty. Short-lived pending-pane and starting-session gates cover a voice-started
+  session while it comes up. `Gateway::observe_agents` runs immediately after `App::set_scan` on
+  each monitor scan, migrating pending gates and clearing turn gates on completion; typed, queued,
+  or above-threshold voice prompts also clear them. `mcp::session` resolves display name,
+  `AgentIdentity`, and `Caller.pane` from the peer pid's ancestor walk (retrying on `tools/call`
+  when a gate is active and identity was not yet known), letting calls match a pending-pane gate
+  before its first scan migration. Under an active voice gate
+  (or for an unattributed caller while any voice gate is active, failing closed), `Grant::Allowed`
+  escalates to `Grant::Ask` for that turn with `PendingInfo.voice_gate_reason` and
+  `allow_always = false`, while `Grant::Denied` remains denied and `Answer::Allow` on a base-`Ask`
+  class persists the base grant without lifting the current turn's voice gate. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait ends;
   at most 16 at once, more are refused), with its arguments as `{name, value, cut}` (extracted
   Calendar attendees and Docs mentions/assignees first as `reaches`, then `to`, `cc`, `bcc`,
   `attendees`, `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32), sends a push (one a minute while
@@ -2075,9 +2088,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     on the single Metal thread. `VoiceAudioTransport.onPlayingChange` keeps the on-screen **Stop**
     button visible for the full worklet playback duration (and Android half-duplex uses a 200 ms
     post-playback mic tail).
-  - In Rust (`src/voice.rs`), `run_jarvis_session` is decoupled from chat views: it directly
+  - In Rust (`src/voice.rs`, `src/voiceprint.rs`), `run_jarvis_session` is decoupled from chat views: it directly
     tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
-    `app.chat_notify`, resolves spoken session names deterministically, creates voice-started
+    `app.chat_notify`, syncs enrolled voiceprint embeddings (stored privately in `voiceprints.json`
+    and never published in `tree.voice`), `speaker_gate_threshold`, and `speaker_required` over
+    `start`/`set_config`; the daemon loads its speaker model lazily only when enrollment or
+    verification needs it. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
+    badge by `web/src/voiceprompt.ts`) on enrolled voice prompts, arms/rolls back/clears per-agent
+    `Gateway` voice gates around `actions::prompt` and voice-started sessions, enforces defense-in-depth
+    refusal on below-threshold `answer_dialog`/`dialog_next`/`dialog_back` actions, resolves spoken session names deterministically, creates voice-started
     sessions only when `Store.settings.jarvis.start` is explicitly configured (via
     `actions::create_on`), dispatches committed concierge actions (`send_prompt`, `steer`,
     compound switch prompts, `answer_dialog`, `dialog_*`, `interrupt`) via detached tasks scoped to
@@ -2535,8 +2554,9 @@ web/                 frontend (Vite)
                      jarvisoverlay.ts (main-bundle persistent floating Jarvis overlay host),
                      jarvis.ts (lazy-loaded floating draggable orb and hoverover sheet),
                      jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
-                     jarvissettings.ts (unified Settings → Jarvis sheet and session-create handoff),
+                     jarvissettings.ts (unified Settings → Jarvis sheet, voiceprint enrollment/testing, and session-create handoff),
                      jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
+                     voiceprompt.ts (voice speaker-confidence prompt header parser and badge label, with voiceprompt.test.ts),
                      wakelock.ts (Screen Wake Lock lifecycle and OS-drop recovery, with wakelock.test.ts),
                      audiofocus.ts (same-origin sub-audible AudioFocus holder and optional silent
                      audio-release notification for device automation, with audiofocus.test.ts),

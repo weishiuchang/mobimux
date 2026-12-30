@@ -33,6 +33,8 @@ class VoiceEngines(Protocol):
     default_voice: str
     sample_rate_in: int
     sample_rate_out: int
+    speaker_ready: bool
+    speaker_model: str
 
     def is_ready(self) -> bool:
         """Checks whether every engine can serve a request now."""
@@ -43,6 +45,11 @@ class VoiceEngines(Protocol):
     def new_vad(self) -> VadStream: ...
 
     def new_stt(self) -> SttStream: ...
+
+    def extract_speaker_embedding(self, pcm16: bytes) -> list[float] | None: ...
+
+    def warm_speaker(self) -> None:
+        return None
 
     def stream_llm(
         self,

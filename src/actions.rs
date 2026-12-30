@@ -663,14 +663,22 @@ async fn deliver_first_prompt(
 ) -> Result<()> {
     let delivered = async {
         wait_for_agent(app, pane).await?;
-        prompt(app, pane, INITIAL_PROMPT_CLIENT, seq, text).await?;
-        Ok::<(), anyhow::Error>(())
+        let delivered = prompt(app, pane, INITIAL_PROMPT_CLIENT, seq, text).await?;
+        Ok::<bool, anyhow::Error>(delivered)
     }
     .await;
+    let identity = app
+        .session(pane)
+        .and_then(|session| session.agent.map(|agent| agent.identity));
+    app.gateway.settle_initial_prompt_voice_gate(
+        pane,
+        identity.as_ref(),
+        matches!(&delivered, Ok(true)),
+    );
     if delivered.is_err() && kill_on_failure {
         let _ = server.kill_session(session_id).await;
     }
-    delivered
+    delivered.map(|_| ())
 }
 
 /// Starts an agent (or a shell) through the connector that owns its kind of session.

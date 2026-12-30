@@ -2,10 +2,11 @@
 
 Optional companion service for mobimux's Jarvis voice assistant and local Read aloud, on an
 Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs four local voice models (voice
-detection, speech recognition, a small concierge model and speech synthesis) kept warm on the same
-machine as mobimux, so Jarvis can listen for a wake word with zero GPU work in Standby, you can
-talk over it to interrupt, and replies and questions are summarized for your ears. Your voice goes
-to that machine only, never to a cloud speech service.
+detection, speech recognition, a small concierge model and speech synthesis) plus an optional
+speaker-verification model that loads only when enrollment or verification needs it. Everything
+runs on the same machine as mobimux, so Jarvis can listen for a wake word with zero GPU work in
+Standby, you can talk over it to interrupt, and replies and questions are summarized for your
+ears. Your voice goes to that machine only, never to a cloud speech service.
 
 `mobimux` does not require it: without `--voice-url`, per-reply Read aloud uses the browser's own
 speech and composer dictation works as usual. If the service stops, Read aloud falls back to the
@@ -21,11 +22,13 @@ voice/install-macos.sh
 ```
 
 Models (all ungated): `mlx-community/silero-vad`, `nvidia/nemotron-speech-streaming-en-0.6b`,
-`mlx-community/Qwen3-4B-Instruct-2507-4bit` and `mlx-community/pocket-tts`. Speech is English
-only. The default voice is `eponine`; the others are `alba`, `fantine`, `cosette` and `azelma`
-(female) and `marius`, `javert` and `jean` (male). To use other models or another default voice,
+`mlx-community/Qwen3-4B-Instruct-2507-4bit`, `mlx-community/pocket-tts` and
+`aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX`. Speech is English only. The default voice is
+`eponine`; the others are `alba`, `fantine`, `cosette` and `azelma` (female) and `marius`,
+`javert` and `jean` (male). To use other models or another default voice,
 set `MOBIMUX_VOICE_VAD_MODEL`, `MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_LLM_MODEL`,
-`MOBIMUX_VOICE_TTS_MODEL` or `MOBIMUX_VOICE_DEFAULT_VOICE` before running the installer.
+`MOBIMUX_VOICE_TTS_MODEL`, `MOBIMUX_VOICE_SPEAKER_MODEL` or `MOBIMUX_VOICE_DEFAULT_VOICE` before
+running the installer.
 
 To uninstall:
 
@@ -51,14 +54,15 @@ version of mobimux, run the installer again to pick it up; it keeps the download
 token.
 
 Models: Silero VAD v5, NVIDIA's streaming FastConformer (English, via sherpa-onnx),
-Qwen3-4B-Instruct-2507 (Q4_K_M, served by the official `llama.cpp` CUDA image) and Kokoro-82M.
-Speech is English only. The default voice is `af_heart`; the others are `af_bella`, `af_sarah`,
-`af_nicole`, `af_sky`, `bf_emma` and `bf_isabella` (female) and `am_michael`, `am_fenrir` and
-`bm_george` (male). To use different models or settings on a host, set
+Qwen3-4B-Instruct-2507 (Q4_K_M, served by the official `llama.cpp` CUDA image), Kokoro-82M, and
+sherpa-onnx's SpeakerNet speaker-verification model on the CPU. Speech is English only. The
+default voice is `af_heart`; the others are `af_bella`, `af_sarah`, `af_nicole`, `af_sky`,
+`bf_emma` and `bf_isabella` (female) and `am_michael`, `am_fenrir` and `bm_george` (male). To use different models or settings on a host, set
 `MOBIMUX_VOICE_DEFAULT_VOICE`, `MOBIMUX_VOICE_LLM_MODEL` (either a GGUF already placed in
 `$MOBIMUX_VOICE_ROOT/models/llm/` or paired with `MOBIMUX_VOICE_LLM_URL` and
 `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, `MOBIMUX_VOICE_VAD_MODEL`,
-`MOBIMUX_VOICE_STT_MODEL` or `MOBIMUX_VOICE_TTS_MODEL` before running the installer.
+`MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_TTS_MODEL` or `MOBIMUX_VOICE_SPEAKER_MODEL` before
+running the installer.
 
 Limitations you may notice:
 
@@ -76,6 +80,26 @@ To uninstall:
 docker compose -p mobimux-voice down
 rm -rf ~/.local/share/mobimux-voice
 ```
+
+## Speaker verification
+
+`POST /speaker_embed` turns up to 10 seconds of base64-encoded 16 kHz PCM16 speech into an
+enrollment embedding, keeping voiced audio and requiring at least 800 ms of speech. Store up to 16
+embeddings from the same speaker and pass them with their model name as `speaker_profile` when
+starting or configuring a Jarvis session; a valid profile warms the optional model in the
+background. `POST /speaker_verify` scores audio against supplied embeddings; live turns also
+include their verdict on dispatched actions. `/health` reports whether the optional model is
+available and which model it is. A missing or failed speaker model does not stop the other voice
+features. Set `speaker_required` when verification is expected but `speaker_profile` must be null,
+such as when the voiceprint cannot be read. Turns then receive an unavailable verdict and dialog
+gating fails closed. A valid non-null profile always requires verification; when the flag is
+omitted, verification follows whether a valid profile is present.
+
+Set `speaker_gate_threshold` to 0 to disable dialog gating, or from 30 to 95 (default 70) to require
+that confidence before voice can answer, advance, or go back in a dialog. Cancelling always remains
+available. Below the threshold Jarvis asks you to confirm on screen; short or unavailable
+verification is blocked too. Unless the match is high-confidence, Jarvis avoids sharing private
+details aloud. These local similarity scores are an additional check, not proof of identity.
 
 ## Use it
 

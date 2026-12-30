@@ -556,10 +556,22 @@ the old one.
     spoken name sanitization, locked-session mutation refusal, explicit start-profile requirement,
     duplicate collision detection, hot pane retargeting over WS, auto-detach on pane exit,
     detached semaphore-bounded concierge action dispatch surviving session teardown while refusing
-    locked execution, and
-    attaching a freshly spawned pane before `app.tree` scans its agent; `monitor.rs` tests verify
+    locked execution,
+    attaching a freshly spawned pane before `app.tree` scans its agent, speaker HTTP `/speaker_embed`
+    and `/speaker_verify` auth/payload validation, soft voice-prompt prefix formatting, fail-closed
+    `voice_gate_reason` policy, corrupt-voiceprint concierge fail-closed daemon configuration
+    (`speaker_required` with no profile), and defense-in-depth dialog refusal on low speaker
+    confidence;
+    `voiceprint.rs` tests verify private `voiceprints.json` persistence, 16-sample caps, model and
+    dimension mismatch rejection, corruption fail-closed handling, embedding omission from browser
+    summaries, and no revision or file write when clearing an already-empty clean store;
+    `gateway::tests` verify Allowed→Ask voice-gate escalation, `allow_always` semantics, Denied
+    preservation, fail-closed unattributed callers, transactional rollback/clear generation matching,
+    starting/pending-pane gate migration, `Working -> Idle -> Working` turn tracking, voice starts
+    delayed past 15 s, shell-pane expiry, restart persistence of active gates in `voice-gates.json`
+    (and removal when empty), and turn-lifecycle cleanup in `observe_agents`; `monitor.rs` tests verify
     omitting `tree.voice` when `--voice-url` is absent; `store::tests::jarvis_settings_validate_persist_and_follow_labels`
-    verifies `JarvisSettings` defaults, validation bounds, persistence, and label rename/delete
+    verifies `JarvisSettings` defaults (including speaker-gate toggle and 30–95% threshold bounds), validation bounds, persistence, and label rename/delete
     propagation.
   - Python (`voice/tests/test_concierge.py`): verifies loopback Host/Origin, disabled
     `/docs`/`/openapi.json`, pre-body middleware auth, raw request-body byte caps (413 on oversized
@@ -605,8 +617,13 @@ the old one.
     `SentenceBuffer` chunking, quiet-worker tool silence, proactive dialog narration, audio-worker
     failure reporting, Nemotron `list[str]` token accumulation, GPU-thread VAD materialization, TTS
     speech gain/soft-limiting against mocked engines, and `/health` readiness following the engines'.
-    `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere) and
-    `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior and config
+    `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
+    `voice/tests/test_speaker.py` (embedding scoring, centroid+max-sample blending, VAD speech
+    trimming and 8 s cap, short-clip/unavailable/mismatch verdicts, fast-path stop/sleep skipping
+    speaker inference, and `/speaker_embed` + `/speaker_verify` HTTP endpoints), and
+    `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior, speaker verification
+    (including `<speaker_verification>` concierge prompt injection, `user_text` tag neutralization,
+    and dialog gating in `test_concierge.py`), and config
     validation. Run them on macOS with
     `~/.local/share/mobimux-voice/venv/bin/pytest voice/tests/`, and on Linux inside the daemon's
     container, which runs this checkout's `voice/` as `/src`:
@@ -625,6 +642,9 @@ the old one.
     and custom clip > 256 KiB rejection; `voicestatus.test.ts`
     verifies local healthy/offline, hosted healthy/offline, and unconfigured (no status) summaries;
     `voiceaudio.test.ts` verifies 48 kHz → 16 kHz PCM16 resampling (including smooth gain ramps),
+    `VoiceClipRecorder` bounded recording, level reporting, and track/context teardown,
+    `voiceprompt.test.ts` verifies exact `[Voice prompt · speaker confidence: …]` header parsing,
+    near-miss/malformed rejection, and compact chat badge labels,
     `MicAutoGain` adaptive whisper (`-56 dBFS`) boost, room-noise idle hold, loud-transient
     backoff and attack-chunk `peakCap` clamping, unity `1.0×` playback hold without corrupting
     `noiseRms`, bounded `[0, 1]` post-AGC meter level, and soft clipping guard, base64 little-endian

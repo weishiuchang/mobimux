@@ -225,6 +225,7 @@ pub async fn run(app: Arc<App>) {
                 .collect()
         };
         app.set_scan(sessions, panes, outside);
+        app.gateway.observe_agents(&app.sessions());
         for key in changed_chats {
             let _ = app.chat_notify.send(key);
         }
@@ -1041,7 +1042,7 @@ fn build_tree(
         instructions: app.store.instructions(),
         label_projects: app.store.label_projects(),
         settings: app.store.settings(),
-        voice: app.voice().map(|v| v.tree_view()),
+        voice: app.voice().map(|v| v.tree_view(&app.voiceprints)),
         recovery_offer: app
             .recovery
             .lock()

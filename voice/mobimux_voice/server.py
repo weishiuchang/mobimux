@@ -64,12 +64,22 @@ from .concierge import (
 )
 from .config import VoiceConfig, is_loopback_host_header
 from .engines import SttStream, VoiceEngines, load_engines
+from .speaker import (
+    MAX_SPEAKER_PCM_BYTES,
+    MIN_SPEAKER_AUDIO_MS,
+    SpeakerVerdict,
+    extract_voiced_pcm,
+    verify_utterance,
+)
 
 log = logging.getLogger("mobimux_voice")
 
 MAX_PCM_B64_CHARS = 128 * 1024  # ~96 KB raw (~3 s @ 16 kHz) per frame safety cap
 MAX_HTTP_REQ_BYTES = 32 * 1024  # 32 KiB raw JSON body limit before parsing (covers 8,000-char UTF-8)
 MAX_SPEAK_TEST_PCM_BYTES = 1_200_000  # ~25 s @ 24 kHz int16, well under Rust's 2 MiB response cap
+MAX_SPEAKER_HTTP_REQ_BYTES = 1024 * 1024
+MAX_SPEAKER_HTTP_PCM_BYTES = 16000 * 2 * 10
+SPEAKER_GATE_REPLY = "I could not verify your voice — please confirm on screen."
 MAX_SPEAK_STREAM_PCM_BYTES = 24 * 1024 * 1024  # ~8.7 min @ 24 kHz int16 read-aloud cap
 AUDIO_QUEUE_MAX = 16  # ~0.5-1.0 s of buffered mic chunks; drop oldest when overloaded
 VAD_START_PROB = 0.15
@@ -108,6 +118,15 @@ class SpeakTestReq(BaseModel):
 class SpeakReq(BaseModel):
     voice: str = Field(default="", max_length=64)
     text: str = Field(..., min_length=1, max_length=8000)
+
+
+class SpeakerEmbedReq(BaseModel):
+    pcm16: str
+
+
+class SpeakerVerifyReq(SpeakerEmbedReq):
+    model: str
+    embeddings: list[list[float]]
 
 
 def _split_sentences_safe(paragraph: str) -> list[str]:
@@ -210,6 +229,55 @@ async def _read_bounded_json(request: Request, model: type[BaseModel], limit: in
         return model.model_validate_json(bytes(buf))
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors())
+
+
+def _validated_speaker_embeddings(raw: Any) -> list[list[float]] | None:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= 16:
+        return None
+    embeddings: list[list[float]] = []
+    dimension: int | None = None
+    for values in raw:
+        if not isinstance(values, list) or not values:
+            return None
+        try:
+            vector = [float(value) for value in values]
+        except (TypeError, ValueError):
+            return None
+        if dimension is None:
+            dimension = len(vector)
+        if len(vector) != dimension or not all(math.isfinite(value) for value in vector):
+            return None
+        embeddings.append(vector)
+    return embeddings
+
+
+def _validated_speaker_profile(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or not isinstance(raw.get("model"), str):
+        return None
+    embeddings = _validated_speaker_embeddings(raw.get("embeddings"))
+    if embeddings is None:
+        return None
+    return {"model": raw["model"].strip(), "embeddings": embeddings}
+
+
+def _validated_speaker_gate_threshold(raw: Any, fallback: int) -> int:
+    try:
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+            raise ValueError
+        threshold = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    return threshold if threshold == 0 or 30 <= threshold <= 95 else fallback
+
+
+def _decode_speaker_pcm(encoded: str) -> bytes:
+    try:
+        pcm = base64.b64decode(encoded, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="pcm16 must be valid base64") from exc
+    if len(pcm) > MAX_SPEAKER_HTTP_PCM_BYTES:
+        raise HTTPException(status_code=413, detail="pcm16 must contain at most 10 seconds of audio")
+    return pcm[: len(pcm) & ~1]
 
 
 class _GuardedStreamingResponse(StreamingResponse):
@@ -324,6 +392,9 @@ class _SessionRuntime:
         sleep_phrases: list[str] | None = None,
         checkin_secs: float = 45.0,
         chatter_cap_secs: float = 240.0,
+        speaker_profile: dict[str, Any] | None = None,
+        speaker_required: bool | None = None,
+        speaker_gate_threshold: int = 70,
     ) -> None:
         self.ws = ws
         self.engines = engines
@@ -333,6 +404,11 @@ class _SessionRuntime:
         self._sleep_phrases = list(sleep_phrases) if sleep_phrases is not None else list(DEFAULT_SLEEP_PHRASES)
         self._checkin_secs = float(checkin_secs)
         self._chatter_cap_secs = float(chatter_cap_secs)
+        self._speaker_profile = _validated_speaker_profile(speaker_profile)
+        self._speaker_required = (
+            bool(self._speaker_profile) if speaker_required is None else bool(speaker_required)
+        ) or self._speaker_profile is not None
+        self._speaker_gate_threshold = _validated_speaker_gate_threshold(speaker_gate_threshold, 70)
         self._standby_stt_max_secs = STANDBY_STT_MAX_SECS
         self._checkin_window_secs = CHECKIN_WINDOW_SECS
 
@@ -342,6 +418,8 @@ class _SessionRuntime:
         self._in_speech = False
         self._utt_peak_rms_db: float = -96.0
         self._utt_peak_vad: float = 0.0
+        self._utt_pcm = bytearray()
+        self._utt_voiced_ms = 0
         self._last_speech_at = 0.0
         self._stt_started_at = 0.0
         self._partial_heard = ""
@@ -388,6 +466,7 @@ class _SessionRuntime:
             self._engaged_event.set()
         self._watchdog_task: asyncio.Task[None] = asyncio.create_task(self._watchdog())
         self._closed = False
+        self._schedule_speaker_warmup()
 
     async def send(self, payload: dict[str, Any]) -> None:
         if self._closed:
@@ -559,11 +638,26 @@ class _SessionRuntime:
         self._discard_stt()
         await self._enter_standby()
 
-    def _action_wire(self, action: ConciergeAction, pane: str | None = None) -> dict[str, Any]:
+    def _action_wire(
+        self,
+        action: ConciergeAction,
+        pane: str | None = None,
+        speaker: SpeakerVerdict | None = None,
+    ) -> dict[str, Any]:
         wire = action.to_wire()
         if action.op not in ("switch_session", "start_session", "none", "ignore", "sleep", "check_in"):
             wire["pane"] = self.snapshot.pane if pane is None else pane
+        if speaker is not None:
+            wire["speaker"] = speaker.to_wire()
         return wire
+
+    def _speaker_blocks_dialog(self, speaker: SpeakerVerdict | None, op: str) -> bool:
+        return (
+            op in ("answer_dialog", "dialog_next", "dialog_back")
+            and speaker is not None
+            and self._speaker_gate_threshold > 0
+            and (speaker.confidence is None or speaker.confidence < self._speaker_gate_threshold)
+        )
 
     async def _maybe_drain_sleep(self) -> bool:
         """Enters Standby once a deferred sleep phrase has no remaining dialog, turn, or speech."""
@@ -636,6 +730,34 @@ class _SessionRuntime:
                 self._chatter_cap_secs = max(0.2, float(msg["chatter_cap_secs"]))
             except (TypeError, ValueError):
                 pass
+        if "speaker_profile" in msg or "speaker_required" in msg:
+            if "speaker_profile" in msg:
+                self._speaker_profile = _validated_speaker_profile(msg["speaker_profile"])
+                if self._speaker_profile is None:
+                    self._utt_pcm.clear()
+                    self._utt_voiced_ms = 0
+            required = (
+                bool(self._speaker_profile)
+                if "speaker_required" not in msg
+                else bool(msg["speaker_required"])
+            )
+            self._speaker_required = self._speaker_profile is not None or required
+        if "speaker_gate_threshold" in msg:
+            self._speaker_gate_threshold = _validated_speaker_gate_threshold(
+                msg["speaker_gate_threshold"], self._speaker_gate_threshold
+            )
+        if "speaker_profile" in msg and self._speaker_profile is not None:
+            self._schedule_speaker_warmup()
+
+    def _schedule_speaker_warmup(self) -> None:
+        if self._speaker_profile is not None and self.engines.speaker_ready:
+            asyncio.create_task(self._warm_speaker())
+
+    async def _warm_speaker(self) -> None:
+        try:
+            await asyncio.to_thread(self.engines.warm_speaker)
+        except Exception as exc:
+            log.warning("Speaker warmup failed: %s", exc)
 
     def handle_action_result(self, msg: dict[str, Any]) -> None:
         raw_id = msg.get("id")
@@ -847,6 +969,18 @@ class _SessionRuntime:
             except Exception:
                 pass
 
+    def _append_utterance_audio(
+        self, pcm: bytes, probs: list[float] | None = None, speech_threshold: float = VAD_END_PROB
+    ) -> None:
+        if self._speaker_profile is None:
+            return
+        room = MAX_SPEAKER_PCM_BYTES - len(self._utt_pcm)
+        if room > 0:
+            usable = min(len(pcm), room) & ~1
+            self._utt_pcm.extend(pcm[:usable])
+        if probs is not None:
+            self._utt_voiced_ms += 32 * sum(probability >= speech_threshold for probability in probs)
+
     async def _process_audio_pcm(self, pcm: bytes) -> None:
         probs = await asyncio.to_thread(self._vad.feed_pcm16, pcm)
         if not probs:
@@ -857,11 +991,13 @@ class _SessionRuntime:
         in_playback_tail = self._playback_until > 0.0 and now < (self._playback_until + PLAYBACK_VAD_TAIL_S)
         vad_start_prob = PLAYBACK_VAD_START_PROB if (tts_playing or in_playback_tail) else VAD_START_PROB
         vad_end_prob = PLAYBACK_VAD_END_PROB if tts_playing else VAD_END_PROB
+        started_speech = False
 
         if max_prob >= vad_start_prob:
             self._last_speech_at = now
             if not self._in_speech:
                 self._in_speech = True
+                started_speech = True
                 self._utt_peak_rms_db = -96.0
                 self._utt_peak_vad = 0.0
                 self._stt_started_at = now
@@ -874,6 +1010,9 @@ class _SessionRuntime:
                 self._discard_stt()
                 self._stt = await asyncio.to_thread(self.engines.new_stt)
                 pre = self._pre_roll.take()
+                self._utt_pcm.clear()
+                self._utt_voiced_ms = 0
+                self._append_utterance_audio(pre)
                 if pre and self._stt is not None:
                     await asyncio.to_thread(self._stt.feed_pcm16, pre)
                 if self._jarvis_mode == "engaged" and not self._thinking_active:
@@ -884,6 +1023,9 @@ class _SessionRuntime:
             self._pre_roll.push(pcm)
 
         if self._in_speech:
+            self._append_utterance_audio(
+                pcm, probs, vad_start_prob if started_speech else vad_end_prob
+            )
             chunk_db = pcm16_rms_db(pcm)
             self._utt_peak_rms_db = max(self._utt_peak_rms_db, chunk_db)
             self._utt_peak_vad = max(self._utt_peak_vad, max_prob)
@@ -905,6 +1047,11 @@ class _SessionRuntime:
                     self._standby_stable_steps = 0
                     # `self._pre_roll` already includes `pcm` as its newest bytes.
                     feed_chunk = self._pre_roll.peek() or pcm
+                    self._utt_pcm.clear()
+                    self._utt_voiced_ms = 0
+                    self._append_utterance_audio(
+                        feed_chunk, probs if feed_chunk == pcm else None, vad_end_prob
+                    )
 
             partial = await asyncio.to_thread(self._stt.feed_pcm16, feed_chunk)
             if self._jarvis_mode == "standby":
@@ -1015,6 +1162,10 @@ class _SessionRuntime:
     async def _finish_utterance(self) -> None:
         rms_db = self._utt_peak_rms_db
         peak_vad = self._utt_peak_vad
+        utt_pcm = bytes(self._utt_pcm) if self._speaker_profile is not None else b""
+        utt_voiced_ms = self._utt_voiced_ms if self._speaker_profile is not None else 0
+        self._utt_pcm.clear()
+        self._utt_voiced_ms = 0
         self._utt_peak_rms_db = -96.0
         self._utt_peak_vad = 0.0
         self._in_speech = False
@@ -1093,6 +1244,32 @@ class _SessionRuntime:
                 await self._emit_state(self._idle_engaged_phase())
             return
 
+        speaker: SpeakerVerdict | None = None
+        speaker_computed = False
+
+        async def ensure_speaker() -> SpeakerVerdict | None:
+            nonlocal speaker, speaker_computed
+            if speaker_computed:
+                return speaker
+            speaker_computed = True
+            if not self._speaker_required:
+                return None
+            profile = self._speaker_profile
+            if profile is None:
+                speaker = SpeakerVerdict(
+                    status="unavailable", confidence=None, score=None, duration_ms=0
+                )
+                return speaker
+            speaker = await asyncio.to_thread(
+                verify_utterance,
+                self.engines,
+                utt_pcm,
+                utt_voiced_ms,
+                profile["embeddings"],
+                profile["model"],
+            )
+            return speaker
+
         # 2. Check-in response window ("Anything else I can help with?").
         if was_check_in:
             if is_checkin_decline(user_text):
@@ -1133,23 +1310,27 @@ class _SessionRuntime:
             self._pending_disambiguation = []
             self._pending_disambiguation_prompt = ""
             if chosen:
+                speaker = await ensure_speaker()
                 self._touch_activity()
                 if sleep_hit is None:
                     self._sleep_after_reply = False
                 await self._emit_state("thinking", heard=user_text)
-                self._start_generation(self._execute_session_action("switch_session", chosen, saved_prompt))
+                self._start_generation(
+                    self._execute_session_action("switch_session", chosen, saved_prompt, speaker=speaker)
+                )
                 return
 
         if self._pending_offer is not None:
             offer_kind, offer_target = self._pending_offer
             self._pending_offer = None
             if is_affirmative_offer_reply(user_text):
+                speaker = await ensure_speaker()
                 self._touch_activity()
                 if sleep_hit is None:
                     self._sleep_after_reply = False
                 op = "start_session" if offer_kind == "start" else "switch_session"
                 await self._emit_state("thinking", heard=user_text)
-                self._start_generation(self._execute_session_action(op, offer_target, ""))
+                self._start_generation(self._execute_session_action(op, offer_target, "", speaker=speaker))
                 return
             if is_negative_offer_reply(user_text):
                 self._touch_activity()
@@ -1193,14 +1374,18 @@ class _SessionRuntime:
                 return
 
         # 6. Fast-path deterministic dialog answer (keeps draining one-shot sleep_after_reply intact).
+        speaker = await ensure_speaker()
         if has_dialog and self.snapshot.can_answer:
             dialog_fast = fast_path_dialog_answer(user_text, self.snapshot.dialog)
             if dialog_fast is not None:
                 action, reply = dialog_fast
                 self._touch_activity()
                 await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
+                if self._speaker_blocks_dialog(speaker, action.op):
+                    self._start_generation(self._speak_plain_text(SPEAKER_GATE_REPLY))
+                    return
                 if action.op != "none":
-                    await self.send(self._action_wire(action))
+                    await self.send(self._action_wire(action, speaker=speaker))
                 self.snapshot.append_turn(user_text, action, reply)
                 if reply:
                     self._start_generation(self._speak_plain_text(reply))
@@ -1221,7 +1406,9 @@ class _SessionRuntime:
             if sleep_hit is None:
                 self._sleep_after_reply = False
             await self._emit_state("thinking", heard=user_text)
-            self._start_generation(self._execute_session_action("switch_session", sw[0], sw[1]))
+            self._start_generation(
+                self._execute_session_action("switch_session", sw[0], sw[1], speaker=speaker)
+            )
             return
 
         st = extract_start_session(user_text)
@@ -1230,7 +1417,9 @@ class _SessionRuntime:
             if sleep_hit is None:
                 self._sleep_after_reply = False
             await self._emit_state("thinking", heard=user_text)
-            self._start_generation(self._execute_session_action("start_session", st[0], st[1]))
+            self._start_generation(
+                self._execute_session_action("start_session", st[0], st[1], speaker=speaker)
+            )
             return
 
         # 8. Concierge LLM turn (room-chatter filtering + local Q&A + agent routing).
@@ -1251,6 +1440,7 @@ class _SessionRuntime:
                 was_check_in=was_check_in,
                 prev_checkin_deadline=prev_checkin_deadline,
                 addressed_directly=addressed_directly,
+                speaker=speaker,
             )
         )
 
@@ -1348,7 +1538,14 @@ class _SessionRuntime:
 
         await self._speak_sentences(_one(), cancel)
 
-    async def _execute_session_action(self, op: str, name: str, prompt: str) -> None:
+    async def _execute_session_action(
+        self,
+        op: str,
+        name: str,
+        prompt: str,
+        *,
+        speaker: SpeakerVerdict | None = None,
+    ) -> None:
         cancel = self._cancel_gen
         self._next_action_id += 1
         aid = self._next_action_id
@@ -1356,7 +1553,7 @@ class _SessionRuntime:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._action_waiters[aid] = fut
         action = ConciergeAction(op=op, name=name, text=prompt, action_id=aid)
-        await self.send(action.to_wire())
+        await self.send(self._action_wire(action, speaker=speaker))
         try:
             res = await asyncio.wait_for(fut, timeout=ACTION_RESULT_TIMEOUT_SECS)
         except TimeoutError:
@@ -1425,6 +1622,7 @@ class _SessionRuntime:
         was_check_in: bool,
         prev_checkin_deadline: float | None,
         addressed_directly: bool = False,
+        speaker: SpeakerVerdict | None = None,
     ) -> None:
         cancel = self._cancel_gen
         my_seq = self._gen_seq
@@ -1432,7 +1630,9 @@ class _SessionRuntime:
         source_pane = self.snapshot.pane
         t0 = time.monotonic()
         word_count = len(tokenize_words(user_text))
-        messages = build_user_messages(self.snapshot, user_text, addressed_directly=addressed_directly)
+        messages = build_user_messages(
+            self.snapshot, user_text, addressed_directly=addressed_directly, speaker=speaker
+        )
         parser = ActionStreamParser()
         sbuf = SentenceBuffer()
         emitted_action = False
@@ -1460,6 +1660,11 @@ class _SessionRuntime:
             )
             safe_action = safe
 
+            if self._speaker_blocks_dialog(speaker, safe.op):
+                safe_action = ConciergeAction(op="none")
+                override_msg = SPEAKER_GATE_REPLY
+                self._touch_activity()
+                return
             if safe.op == "ignore":
                 stop_early = "ignore"
                 return
@@ -1485,11 +1690,11 @@ class _SessionRuntime:
                 self._pending_agent_turn = True
                 self._pending_turn_idle_since = None
                 self._touch_activity()
-                await self.send(self._action_wire(safe, pane=source_pane))
+                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker))
                 return
             if safe.op != "none":
                 self._touch_activity()
-                await self.send(self._action_wire(safe, pane=source_pane))
+                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker))
                 return
             if addressed_directly and raw_action.op in ("ignore", "check_in"):
                 self._touch_activity()
@@ -1568,7 +1773,7 @@ class _SessionRuntime:
             if not from_trailing_sleep:
                 self._sleep_after_reply = False
             self._touch_activity()
-            await self.send(self._action_wire(safe_action, pane=source_pane))
+            await self.send(self._action_wire(safe_action, pane=source_pane, speaker=speaker))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.info(
             "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f",
@@ -1624,6 +1829,7 @@ class _SessionRuntime:
                 deferred_session_action.op,
                 deferred_session_action.name,
                 deferred_session_action.text,
+                speaker=speaker,
             )
             return
 
@@ -1738,6 +1944,8 @@ def create_app(
             "error": state["error"],
             "voices": eng.voices if eng else [],
             "default_voice": eng.default_voice if eng else config.engine.default_voice,
+            "speaker_ready": eng.speaker_ready if eng else False,
+            "speaker_model": eng.speaker_model if eng else "",
             "models": config.engine.models(),
             "engine": eng.status() if eng else {},
         }
@@ -1767,6 +1975,61 @@ def create_app(
             "sample_rate": eng.sample_rate_out,
             "pcm16": base64.b64encode(b"".join(chunks)).decode("ascii"),
         }
+
+    async def voiced_audio(eng: VoiceEngines, pcm: bytes) -> tuple[bytes, int]:
+        def extract() -> tuple[bytes, int]:
+            return extract_voiced_pcm(eng.new_vad(), pcm)
+
+        return await asyncio.to_thread(extract)
+
+    @app.post("/speaker_embed")
+    async def speaker_embed(request: Request) -> dict[str, Any]:
+        req: SpeakerEmbedReq = await _read_bounded_json(
+            request, SpeakerEmbedReq, limit=MAX_SPEAKER_HTTP_REQ_BYTES
+        )
+        eng: VoiceEngines | None = state["engines"]
+        if eng is None:
+            raise HTTPException(status_code=503, detail=state["error"] or "voice models still loading")
+        if not eng.speaker_ready:
+            raise HTTPException(status_code=503, detail="speaker verification model unavailable")
+        pcm = _decode_speaker_pcm(req.pcm16)
+        voiced_pcm, voiced_ms = await voiced_audio(eng, pcm)
+        if voiced_ms < MIN_SPEAKER_AUDIO_MS:
+            raise HTTPException(
+                status_code=400, detail="Speak for at least 1 second so your voice can be learned."
+            )
+        embedding = await asyncio.to_thread(eng.extract_speaker_embedding, voiced_pcm)
+        if embedding is None:
+            raise HTTPException(status_code=503, detail="speaker embedding extraction unavailable")
+        return {
+            "model": eng.speaker_model,
+            "dim": len(embedding),
+            "duration_ms": voiced_ms,
+            "embedding": embedding,
+        }
+
+    @app.post("/speaker_verify")
+    async def speaker_verify(request: Request) -> dict[str, Any]:
+        req: SpeakerVerifyReq = await _read_bounded_json(
+            request, SpeakerVerifyReq, limit=MAX_SPEAKER_HTTP_REQ_BYTES
+        )
+        eng: VoiceEngines | None = state["engines"]
+        if eng is None:
+            raise HTTPException(status_code=503, detail=state["error"] or "voice models still loading")
+        embeddings = _validated_speaker_embeddings(req.embeddings)
+        if embeddings is None:
+            raise HTTPException(
+                status_code=422,
+                detail="embeddings must contain 1 to 16 non-empty, finite vectors of equal length",
+            )
+        pcm = _decode_speaker_pcm(req.pcm16)
+        voiced_pcm, voiced_ms = await voiced_audio(eng, pcm)
+        verdict = await asyncio.to_thread(
+            verify_utterance, eng, voiced_pcm, voiced_ms, embeddings, req.model
+        )
+        if verdict is None:
+            raise HTTPException(status_code=422, detail="at least one enrolled embedding is required")
+        return {"model": eng.speaker_model, **verdict.to_wire()}
 
     @app.post("/speak")
     async def speak(request: Request) -> StreamingResponse:
@@ -1895,6 +2158,11 @@ def create_app(
                 sleep_phrases=sleep_phrases,
                 checkin_secs=checkin_secs,
                 chatter_cap_secs=chatter_cap_secs,
+                speaker_profile=(
+                    start.get("speaker_profile") if isinstance(start.get("speaker_profile"), dict) else None
+                ),
+                speaker_required=start.get("speaker_required"),
+                speaker_gate_threshold=start.get("speaker_gate_threshold", 70),
             )
             log.info(
                 "Jarvis session started: mode=%s attached=%s can_prompt=%s checkin_secs=%.0f chatter_cap_secs=%.0f",

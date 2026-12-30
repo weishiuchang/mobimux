@@ -500,6 +500,9 @@ pub fn run(app: &Arc<App>) {
         let app = app.clone();
         tokio::spawn(async move {
             let r = actions::prompt(&app, &s.pane, CLIENT, s.id, &s.text).await;
+            if matches!(&r, Ok(true)) {
+                crate::voice::clear_voice_gate_for_prompt(&app, &s.pane);
+            }
             if let Err(e) = &r {
                 tracing::warn!(pane = s.pane, "queued prompt not sent: {e:#}");
             }
@@ -530,7 +533,11 @@ pub async fn send_now(
     crate::usage::cancel(app, pane);
     crate::idle::note_user_prompt(app, pane);
     match actions::prompt(app, pane, CLIENT, id, &text).await {
-        Ok(_) => Ok(()),
+        Ok(true) => {
+            crate::voice::clear_voice_gate_for_prompt(app, pane);
+            Ok(())
+        }
+        Ok(false) => Ok(()),
         Err(e) => Err((e, Some(text))),
     }
 }

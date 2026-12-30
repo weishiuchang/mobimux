@@ -8,6 +8,7 @@ lets Silero VAD barge-in interleave cleanly between LLM tokens and TTS chunks.
 from __future__ import annotations
 
 from concurrent.futures import Future
+import importlib.util
 import itertools
 import logging
 from pathlib import Path
@@ -211,7 +212,7 @@ class _PriorityGpuExecutor:
 
 
 class MlxVoiceEngines:
-    """Loads and keeps warm all four Apple Silicon MLX models on one dedicated GPU thread."""
+    """Keeps the core Apple Silicon MLX models and optional speaker model on one GPU thread."""
 
     def __init__(self, cfg: MlxConfig) -> None:
         self.cfg = cfg
@@ -220,8 +221,12 @@ class MlxVoiceEngines:
         self._executor = _PriorityGpuExecutor(name="mlx-gpu")
         self.voices: list[str] = []
         self.default_voice: str = cfg.default_voice
+        self.speaker_ready = False
+        self.speaker_model = ""
+        self._speaker_model: Any | None = None
+        self._speaker_load_failed = False
 
-        # Load all 4 models on the single MLX GPU thread so every subsequent Metal stream
+        # Load all core models on the single MLX GPU thread so every subsequent Metal stream
         # belongs to this exact thread.
         self._run(self._load_all)
 
@@ -266,11 +271,18 @@ class MlxVoiceEngines:
                 pass
         except Exception as exc:  # pragma: no cover - defensive warmup guard
             log.warning("TTS warmup skipped: %s", exc)
+
+        self.speaker_ready = bool(cfg.speaker_model) and (
+            importlib.util.find_spec("mlx_audio.codec.models.ecapa_tdnn.speaker") is not None
+        )
+        self._speaker_load_failed = False
+        self.speaker_model = cfg.speaker_model if self.speaker_ready else ""
         log.info(
-            "All 4 MLX voice models warm (default_voice=%s, voices=%s, out_rate=%d)",
+            "Core MLX voice models warm (default_voice=%s, voices=%s, out_rate=%d, speaker_ready=%s)",
             self.default_voice,
             ",".join(self.voices),
             self.sample_rate_out,
+            self.speaker_ready,
         )
 
     def is_ready(self) -> bool:
@@ -286,6 +298,53 @@ class MlxVoiceEngines:
 
     def new_stt(self) -> SttStream:
         return _MlxSttStream(self._stt, self._run_hi, self.cfg.stt_delay_ms)
+
+    def _load_speaker_model(self) -> Any | None:
+        if self._speaker_model is not None:
+            return self._speaker_model
+        if not self.speaker_ready or self._speaker_load_failed:
+            return None
+        try:
+            from mlx_audio.codec.models.ecapa_tdnn.speaker import EcapaSpeakerEmbeddingExtractor
+
+            speaker = EcapaSpeakerEmbeddingExtractor.from_pretrained(self.cfg.speaker_model)
+            speaker.encode(np.zeros(DEFAULT_SAMPLE_RATE_IN, dtype=np.float32)).tolist()
+            self._speaker_model = speaker
+            log.info("Loaded speaker verification model %s", self.speaker_model)
+            return speaker
+        except Exception as exc:
+            log.warning("Speaker verification unavailable: %s", exc)
+            self._speaker_load_failed = True
+            self.speaker_ready = False
+            self.speaker_model = ""
+            return None
+
+    def warm_speaker(self) -> None:
+        if self.speaker_ready and self._speaker_model is None and not self._speaker_load_failed:
+            self._run(self._load_speaker_model)
+
+    def extract_speaker_embedding(self, pcm16: bytes) -> list[float] | None:
+        if not self.speaker_ready or self._speaker_load_failed:
+            return None
+        usable = len(pcm16) & ~1
+        samples = np.frombuffer(pcm16[:usable], dtype="<i2").astype(np.float32) / 32768.0
+
+        def _encode() -> list[float] | None:
+            speaker = self._load_speaker_model()
+            if speaker is None:
+                return None
+            embedding = speaker.encode(samples, sample_rate=DEFAULT_SAMPLE_RATE_IN).tolist()
+            values = np.asarray(embedding, dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(values))
+            if values.size == 0 or norm <= 1e-12 or not np.all(np.isfinite(values)):
+                return None
+            return (values / norm).tolist()
+
+        try:
+            return self._run(_encode)
+        except Exception as exc:
+            log.warning("Speaker embedding extraction failed: %s", exc)
+            return None
 
     def _step_llm(self, gen: Iterator[Any]) -> tuple[bool, str]:
         try:

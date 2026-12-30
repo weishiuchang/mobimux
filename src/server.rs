@@ -1074,6 +1074,17 @@ enum In {
     VoiceTest {
         voice: String,
     },
+    VoiceSpeakerEnroll {
+        label: String,
+        pcm16: String,
+    },
+    VoiceSpeakerDelete {
+        id: String,
+    },
+    VoiceSpeakerClear,
+    VoiceSpeakerTest {
+        pcm16: String,
+    },
     /// Triggers a rate-limited live health check for the configured voice service.
     VoiceProbe,
     /// One 16 kHz mono int16 PCM mic audio chunk (base64) for the active Jarvis voice session.
@@ -1811,6 +1822,132 @@ async fn handle(
                 }
             });
         }
+        In::VoiceSpeakerEnroll { label, pcm16 } => {
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.speaker_error", "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            let app_c = app.clone();
+            let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
+            tasks.spawn_reply(async move {
+                let result = match vc.speaker_embed(&pcm16).await {
+                    Ok(embedded) => {
+                        let voiceprints = app_c.voiceprints.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            voiceprints.add_sample(
+                                &embedded.model,
+                                &label,
+                                embedded.duration_ms,
+                                embedded.embedding,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(e) => Err(anyhow::anyhow!("speaker enrollment task failed: {e}")),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(sample) => {
+                        if let Some(ctrl) = speaker_ctrl {
+                            let _ = ctrl.try_send(crate::voice::VoiceCtrl::UpdateSpeaker);
+                        }
+                        app_c.refresh.notify_one();
+                        Some(json!({"t": "voice.speaker_enrolled", "sample": sample}).to_string())
+                    }
+                    Err(e) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
+        In::VoiceSpeakerDelete { id } => {
+            let app_c = app.clone();
+            let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
+            tasks.spawn_reply(async move {
+                let voiceprints = app_c.voiceprints.clone();
+                let result =
+                    match tokio::task::spawn_blocking(move || voiceprints.delete_sample(&id)).await
+                    {
+                        Ok(result) => result,
+                        Err(e) => Err(anyhow::anyhow!("voiceprint delete task failed: {e}")),
+                    };
+                match result {
+                    Ok(true) => {
+                        if let Some(ctrl) = speaker_ctrl {
+                            let _ = ctrl.try_send(crate::voice::VoiceCtrl::UpdateSpeaker);
+                        }
+                        app_c.refresh.notify_one();
+                        None
+                    }
+                    Ok(false) => Some(
+                        json!({"t": "voice.speaker_error", "text": "Voice sample not found"})
+                            .to_string(),
+                    ),
+                    Err(e) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
+        In::VoiceSpeakerClear => {
+            let app_c = app.clone();
+            let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
+            tasks.spawn_reply(async move {
+                let voiceprints = app_c.voiceprints.clone();
+                let result = match tokio::task::spawn_blocking(move || voiceprints.clear()).await {
+                    Ok(result) => result,
+                    Err(e) => Err(anyhow::anyhow!("voiceprint clear task failed: {e}")),
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(ctrl) = speaker_ctrl {
+                            let _ = ctrl.try_send(crate::voice::VoiceCtrl::UpdateSpeaker);
+                        }
+                        app_c.refresh.notify_one();
+                        None
+                    }
+                    Err(e) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
+        In::VoiceSpeakerTest { pcm16 } => {
+            let Some(profile) = app.voiceprints.profile_for_daemon() else {
+                reply(
+                    json!({"t": "voice.speaker_error", "text": "No usable voiceprint is enrolled"}),
+                )
+                .await;
+                return;
+            };
+            let Some(vc) = app.voice() else {
+                reply(json!({"t": "voice.speaker_error", "text": "Local voice daemon is not configured"})).await;
+                return;
+            };
+            tasks.spawn_reply(async move {
+                match vc
+                    .speaker_verify(&pcm16, &profile.model, &profile.embeddings)
+                    .await
+                {
+                    Ok(verdict) => Some(
+                        json!({
+                            "t": "voice.speaker_tested",
+                            "status": verdict.status,
+                            "confidence": verdict.confidence,
+                            "duration_ms": verdict.duration_ms,
+                            "reason": verdict.reason,
+                        })
+                        .to_string(),
+                    ),
+                    Err(e) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
         In::VoiceProbe => {
             let Some(vc) = app.voice() else {
                 return;
@@ -2123,6 +2260,9 @@ async fn handle(
             crate::usage::cancel(app, &pane);
             crate::idle::note_user_prompt(app, &pane);
             let r = actions::prompt(app, &pane, &client, seq, &text).await;
+            if matches!(&r, Ok(true)) {
+                crate::voice::clear_voice_gate_for_prompt(app, &pane);
+            }
             reply(json!({
                 "t": "ack",
                 "client": client,

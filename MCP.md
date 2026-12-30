@@ -219,6 +219,17 @@ every class to Allowed: the consent at Connect is the owner's approval. Nothing 
   `email`, `role`…) first: a long body must not push the recipient out of sight. The sheet offers
   Allow always (sets the class back to Allowed), Just this once, and Deny. At most 16 calls wait
   at once, so a looping agent cannot flood the phone.
+- **Temporary voice-verification gate.** When speaker verification is enrolled in Jarvis and its
+  gate is enabled, a voice prompt below the configured confidence threshold (or too brief,
+  offline, or with an unreadable voiceprint file) arms a per-agent overlay for that turn. While
+  armed, `Allowed` classes on that agent escalate to `Ask` (showing the voice-gate reason and
+  **Allow this call** / **Deny** without changing the durable grant), `Denied` stays `Denied`,
+  `Allow always` on a base-`Ask` class updates the durable grant without lifting the remaining
+  turn's gate, and any call whose caller process cannot be attributed to a session fails closed to
+  `Ask`. The overlay clears when the turn finishes or the owner sends a typed, queued, or
+  above-threshold voice prompt. Arming and clearing the temporary overlay never modify durable
+  grants in `gateway.json`; an active turn gate persists privately across a `mobimux` restart until
+  the turn finishes or a new owner prompt clears it.
 - **Denied.** The call fails at once, saying the owner has not allowed that class.
 - **Waiting.** While a call waits, mobimux sends a progress notification every 20 seconds, when the
   agent gave a progress token. That keeps pi's per-request timeout (60 s, reset by progress) from

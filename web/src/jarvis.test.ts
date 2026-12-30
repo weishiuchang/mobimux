@@ -163,6 +163,8 @@ describe("jarvisstate helpers", () => {
 
   it("fills defaults and summarizes merged Settings -> Jarvis row for configured and browser-only setups", () => {
     assert.deepEqual(activeJarvisSettings(null), DEFAULT_JARVIS_SETTINGS);
+    assert.equal(DEFAULT_JARVIS_SETTINGS.speaker_gate_enabled, true);
+    assert.equal(DEFAULT_JARVIS_SETTINGS.speaker_gate_threshold, 70);
     assert.equal(jarvisRowSummary(null, true, 1.1), "Read aloud · 1.1×");
     assert.equal(jarvisRowSummary(null, false, 1.0), "Not available in this browser");
 
@@ -180,11 +182,40 @@ describe("jarvisstate helpers", () => {
       },
     } as unknown as Tree;
     assert.equal(jarvisRowSummary(tree, true, 1.0), 'Local · Alba · Wake: "jarvis"');
+    const defaults = activeJarvisSettings(tree);
+    assert.equal(defaults.speaker_gate_enabled, true);
+    assert.equal(defaults.speaker_gate_threshold, 70);
+    const customGate = activeJarvisSettings({
+      ...tree,
+      settings: {
+        ...tree.settings,
+        jarvis: { ...defaults, speaker_gate_enabled: false, speaker_gate_threshold: 30 },
+      },
+    });
+    assert.equal(customGate.speaker_gate_enabled, false);
+    assert.equal(customGate.speaker_gate_threshold, 30);
+
     const items = jarvisSettingsSearchItems(tree, 1.0);
     const allText = items.map((i) => i.text).join(" ");
     assert.match(allText, /jarvis/);
     assert.match(allText, /Star Trek/);
     assert.match(allText, /read aloud/i);
+    assert.ok(items.some((i) => i.label === "Voice recognition"));
+    for (const term of ["voiceprint", "speaker verification", "record sample", "test my voice", "MCP gate", "confidence threshold 70"]) {
+      assert.ok(allText.includes(term), `missing search term: ${term}`);
+    }
+
+    tree.voice!.speaker = {
+      ready: true,
+      model: "speaker-v2",
+      enrolled: true,
+      model_mismatch: false,
+      corrupt: true,
+      samples: [],
+    };
+    assert.equal(jarvisRowSummary(tree, true, 1.0), 'Local · Alba · Voiceprint corrupt · Wake: "jarvis"');
+    tree.voice!.speaker = { ...tree.voice!.speaker!, corrupt: false, model_mismatch: true };
+    assert.equal(jarvisRowSummary(tree, true, 1.0), 'Local · Alba · Voice model mismatch · Wake: "jarvis"');
 
     const offlineTree = {
       voice: { kind: "local", ready: false, voices: [], default_voice: "eponine" },
