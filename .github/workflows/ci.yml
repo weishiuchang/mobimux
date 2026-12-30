@@ -1,5 +1,6 @@
-# Every push: check and test the backend and the frontend on Linux and macOS, and build binaries:
-# static ones for Linux (x86-64, arm64) and ones for macOS (Apple silicon, Intel).
+# Every push: check and test the backend and the frontend on Linux (and macOS when
+# ENABLE_MACOS_CI is "true"), and build binaries: static ones for Linux (x86-64, arm64) and, when
+# enabled, macOS (Apple silicon, Intel).
 #
 # A release tag (the version from Cargo.toml, e.g. 0.2.0, or 0.2.0-rc.1 for a pre-release) on a
 # commit that is on main also publishes a GitHub release with the archives and SHA256SUMS. A tag
@@ -35,15 +36,20 @@ env:
   # can't break CI.
   RUSTUP_TOOLCHAIN: "1.100"
   NODE_VERSION: "22"
+  # Set to "true" to run the macOS test and binary jobs; disabled while GitHub's hosted macOS
+  # arm64 runners frequently time out waiting for capacity.
+  ENABLE_MACOS_CI: "false"
 
 jobs:
-  # Decides whether this run is a release, and refuses a release tag that isn't on main or
-  # doesn't match the version. Every other job needs it, so a refusal stops them all.
+  # Decides whether this run is a release, forwards ENABLE_MACOS_CI for job-level conditionals
+  # (workflow env isn't available there), and refuses a release tag that isn't on main or doesn't
+  # match the version. Every other job needs it, so a refusal stops them all.
   gate:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.check.outputs.release }}
+      macos: ${{ steps.check.outputs.macos }}
 
     steps:
     - name: Checkout code
@@ -54,6 +60,11 @@ jobs:
     - name: Check the tag
       id: check
       run: |
+        if [ "$ENABLE_MACOS_CI" = true ]; then
+          echo "macos=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "macos=false" >> "$GITHUB_OUTPUT"
+        fi
         if [ "$GITHUB_REF_TYPE" != tag ]; then
           echo "release=false" >> "$GITHUB_OUTPUT"
           exit 0
@@ -74,7 +85,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(needs.gate.outputs.macos == 'true' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -220,6 +231,7 @@ jobs:
   # the check below enforces. Both architectures build on the arm64 runner.
   macos:
     needs: gate
+    if: needs.gate.outputs.macos == 'true'
     strategy:
       matrix:
         arch: [aarch64, x86_64]
@@ -293,7 +305,15 @@ jobs:
 
   release:
     needs: [gate, test, linux, macos]
-    if: needs.gate.outputs.release == 'true'
+    # !cancelled() overrides the implicit success() check so a skipped macos job does not skip
+    # releases; each required job's result is checked explicitly instead.
+    if: >-
+      !cancelled() &&
+      needs.gate.outputs.release == 'true' &&
+      needs.gate.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.linux.result == 'success' &&
+      (needs.macos.result == 'success' || (needs.gate.outputs.macos != 'true' && needs.macos.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: write

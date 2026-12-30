@@ -65,8 +65,9 @@ Shows coding agents running in tmux as web pages, with a chat mode built for pho
   Linux release builds use `--target x86_64-unknown-linux-musl` (aws-lc's C needs `musl-gcc`,
   from musl-tools) and must come out `static-pie linked`
   (`file target/x86_64-unknown-linux-musl/release/mobimux`). macOS builds natively
-  (`cargo build --release`); CI checks both, so platform code (`procs/macos.rs`, `system.rs`'s
-  macOS module) is checked there unless you cross-check it.
+  (`cargo build --release`); macOS CI jobs are gated by `ENABLE_MACOS_CI` in
+  `.github/workflows/ci.yml` (currently `"false"`), so check macOS platform code
+  (`procs/macos.rs`, `system.rs`'s macOS module) locally on macOS unless macOS CI is enabled.
 - Node 22 runs no TypeScript directly: the frontend is type-checked with `tsc` and built with Vite.
 
 ## Check
@@ -77,7 +78,7 @@ Before finishing any change:
 - On macOS, start the Linux container checks in TESTING.md's "Linux checks on macOS" first, then
   run the macOS and web checks while it builds, rather than adding a serial wait. macOS does not
   compile Linux-only `cfg` code, and its rustdoc can differ from CI's; the container catches those
-  failures before a push. It does not replace CI's macOS or release jobs.
+  failures before a push. It does not replace local macOS checks or CI's release jobs.
 - On non-trivial changes, opportunistically spawn 3 concurrent read-only reviewer agents while
   tests and builds run (when the harness supports subagents) rather than doing review serially
   afterward; skip subagent reviewers for trivial or small targeted edits:

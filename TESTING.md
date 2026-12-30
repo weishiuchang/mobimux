@@ -73,8 +73,9 @@ re-sign HTTPS; the temporary file lives under `~/temp` because some Docker VMs d
 `/tmp`, and the subshell removes it on exit. Named volumes keep the Linux target, Cargo registry
 and rustup downloads across runs, and `CARGO_TARGET_DIR` keeps Linux artifacts out of the macOS
 `target/`. On Apple silicon the container is ARM64 unless x86_64 emulation is selected; this
-check catches Linux compile, lint, test and rustdoc failures, but it does not replace CI's macOS
-test job or its x86_64/ARM64 release builds. The tmpfs `/tmp` keeps the socket tests off
+check catches Linux compile, lint, test and rustdoc failures, but it does not replace macOS
+testing (run locally while `ENABLE_MACOS_CI` is `"false"` in `.github/workflows/ci.yml`) or CI's
+x86_64/ARM64 release builds. The tmpfs `/tmp` keeps the socket tests off
 overlayfs, which can give a recreated socket the same inode and timestamps and make it look like
 the old one.
 
@@ -1540,7 +1541,8 @@ second card; `/settings` is a panel and adds
 
 ## Platforms
 
-- macOS, in CI on GitHub's macOS runner: the unit tests, among them this process found in the
+- macOS (locally, and in CI on GitHub's macOS runner when `ENABLE_MACOS_CI` is `"true"` in
+  `.github/workflows/ci.yml`): the unit tests, among them this process found in the
   process table with its parent, owner, folder and `PATH` as the system gives them, its start
   written exactly as `ps -o lstart=` prints it with `LC_ALL=C TZ=UTC`, and every status-page figure
   present and in range; release builds for both architectures that link only macOS's own libraries,

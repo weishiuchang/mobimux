@@ -2714,21 +2714,25 @@ web/                 frontend (Vite)
 `.github/workflows/ci.yml`, on every push, pull requests to main from forks, and release tags:
 
 - **gate**: a tag is a release only when it is on main and equals `[package] version` in
-  Cargo.toml (`0.2.0`, or `0.2.0-rc.1` for a pre-release); any other tag fails the run.
-- **test** (ubuntu-latest and macos-latest; format and docs on Linux only): the frontend first (`npm
-  ci`, `npm run check`, `npm test`, `npm run build`; the server embeds `web/dist`), the relay's
-  type check (`npm ci`, `npm run check` in `relay/`), tmux installed on the macOS runner for the
-  shell-prompt test, then `cargo fmt --check`,
-  clippy with `-D warnings`, `cargo test`, and `cargo doc` with `-D warnings`, all `--locked`.
+  Cargo.toml (`0.2.0`, or `0.2.0-rc.1` for a pre-release); any other tag fails the run. Also
+  forwards `ENABLE_MACOS_CI` (currently `"false"` while GitHub's hosted macOS arm64 runners
+  frequently time out waiting for capacity).
+- **test** (`ubuntu-latest`, plus `macos-latest` when `ENABLE_MACOS_CI` is `"true"`; format and
+  docs on Linux only): the frontend first (`npm ci`, `npm run check`, `npm test`,
+  `npm run build`; the server embeds `web/dist`), the relay's type check (`npm ci`,
+  `npm run check` in `relay/`), tmux installed on the macOS runner for the shell-prompt test,
+  then `cargo fmt --check`, clippy with `-D warnings`, `cargo test`, and `cargo doc` with
+  `-D warnings`, all `--locked`.
 - **linux**: static musl binaries on native runners, x86_64 (ubuntu-24.04) and aarch64
   (ubuntu-24.04-arm), with `musl-gcc` for aws-lc's C. Each must be static (`file`), answer
-  `--version`, and is packed as `mobimux-linux-<arch>.tar.gz` with LICENSE, README.md and
-  the pi extension as `pi-extension/`.
-- **macos**: both architectures on macos-latest (arm64), `MACOSX_DEPLOYMENT_TARGET` 11.0. Each may
-  link only macOS's own libraries (`otool -L`); the arm64 one must keep its ad-hoc signature
-  (`codesign --verify`) and answer `--version`. Packed as `mobimux-macos-<arch>.tar.gz`,
-  with the same files.
-- **release** (release tags only): the archives and `SHA256SUMS` as a GitHub release; a version
+  `--version`, and is packed as `mobimux-linux-<arch>.tar.gz` with LICENSE,
+  THIRD-PARTY-LICENSES.txt, README.md and the pi extension as `pi-extension/`.
+- **macos** (when `ENABLE_MACOS_CI` is `"true"`): both architectures on macos-latest (arm64),
+  `MACOSX_DEPLOYMENT_TARGET` 11.0. Each may link only macOS's own libraries (`otool -L`); the
+  arm64 one must keep its ad-hoc signature (`codesign --verify`) and answer `--version`. Packed
+  as `mobimux-macos-<arch>.tar.gz`, with the same files.
+- **release** (release tags only): publishes the built archives and `SHA256SUMS` as a GitHub
+  release (allowing `macos` to be `skipped` when `ENABLE_MACOS_CI` is not `"true"`); a version
   with a `-` is a pre-release.
 
 Rust is pinned to the MSRV (`rust-version` in Cargo.toml, 1.100) through `RUSTUP_TOOLCHAIN`, over
