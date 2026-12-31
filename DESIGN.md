@@ -1333,7 +1333,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
 - **The page** ([web/src/connections.ts](web/src/connections.ts) on every page,
   [web/src/connectionsPage.ts](web/src/connectionsPage.ts) loaded when `#/connections` opens):
   the approval sheet (`approval-sheet`, a card in the middle), one at a time, and the bar on every
-  page; it takes
+  page (`gateway-bar`, whose height `--gateway-h` ends `#app` and the layers over it above it), for
+  calls waiting for an answer or for the vault; it takes
   `/oauth/callback?code&state` from the address before routing (replacing it with
   `/#/connections`) and hands it over once the page is in. The service worker leaves
   `/oauth/callback` to the network, so the code is never cached. A new passkey must be
@@ -1367,7 +1368,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   `channel::Device` carries the device key into the router for sealed requests.
 - **Passkey lock** ([src/auth.rs](src/auth.rs), [web/src/passkey.ts](web/src/passkey.ts); design
   and threats in [AUTH.md](AUTH.md)): webauthn-rs passkeys and logins by device key in
-  `<state>/auth.json` (0600). A page's channel answers the handshake with `hello {…, locked}`;
+  `<state>/auth.json` (0600). `Auth::open` zeroes every login's `verified`, so a start locks every
+  device. A page's channel answers the handshake with `hello {…, locked}`;
   locked, it serves only `auth_register_start {code}` → `auth_options {id, options}`,
   `auth_register_finish {id, name, credential}`, `auth_login_start` → `auth_options`,
   `auth_login_finish {id, credential, prf?}` (a finish only for a step this channel started; `prf`,
@@ -1547,7 +1549,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   the page's start or a `visibilitychange` to visible, ended early by a `pointerdown` or `keydown`),
   and on a `visibilitychange` to visible when already out of date. A reload made by itself is
   recorded in `sessionStorage` (`mobimux.reloadedFor`, the `build` and `script` that made the page
-  out of date), and the same update does not do it twice. Otherwise it appends a fixed bar to `body`
+  out of date), and the same update does not do it twice; from then on `reloading()` is true, and
+  the lock screen starts no passkey prompt. Otherwise it appends a fixed bar to `body`
   (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
   `body.has-update` and `--update-h` (its height, again on `resize`), which moves `#app`, the
   session page and full-screen boxes down; a tap asks the service worker to update and reloads.

@@ -1209,6 +1209,8 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
   background: color-mix(in srgb, var(--warn) 18%, var(--panel2)); border-top: 3px solid var(--warn);
   font-size: 1.0625rem; font-weight: 600;
 }
+body.has-gateway-bar :is(#app, .session-page, .fullscreen, .sheet-backdrop) { bottom: var(--gateway-h, 0px); }
+body.has-gateway-bar .fab { bottom: calc(22px + var(--gateway-h, 0px)); }
 .gateway-bar[hidden] { display: none; }
 .gateway-bar button { padding: 6px 14px; border-radius: 10px; border: 1px solid var(--line); }
 .gateway-voice-gate {

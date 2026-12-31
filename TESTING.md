@@ -1361,7 +1361,8 @@ second card; `/settings` is a panel and adds
   `visibilitychange` dispatched for leaving and coming back: touched after 10 s, then restarted: no
   reload, the bar; coming back: reloaded, no bar. Restarted while away, then back: reloaded without
   a tap. Restarted while away and found by the socket's own retry more than 10 s after opening: the
-  bar, no reload, until back: reloaded. No page errors.
+  bar, no reload, until back: reloaded. With a passkey, coming back after the restart: one reload
+  and one passkey prompt in all. No page errors.
 
 ## Notifications
 
@@ -1415,7 +1416,8 @@ second card; `/settings` is a panel and adds
   after it, typed in lower case, sets the device up; Lock now shows the lock screen without asking,
   and Unlock gets back in on the same WebSocket (the page opens no second one); removing the second
   device's passkey locks it out; the server refuses to remove the last. Each lock rule, with the
-  page out of sight and back; last-seen times saved at SIGTERM. Unit tests (`channel.rs`): a new
+  page out of sight and back; a restart locks an open page, and unlocking it goes on where it was,
+  with what was typed; last-seen times saved at SIGTERM. Unit tests (`channel.rs`): a new
   device's channel says locked and answers anything but a passkey step with `locked`; a finish
   for a step another channel started is refused; a wrong code makes a right one wait; options
   come for a right code from another address; an unlocked page without a fresh confirmation is refused
@@ -1567,7 +1569,8 @@ second card; `/settings` is a panel and adds
   with no link to follow, its choices and **Don't allow**, and that the setting for unanswered calls
   is not used, in a card in the middle at phone and desktop widths; a tap as it opens does nothing,
   and closing it leaves the bar with **Answer**; Recent calls lists the calls without their
-  arguments; after a restart a call waits, the bar offers **Unlock**, and
+  arguments; after a restart the page is locked, and its unlock opens the vault too; with the vault
+  still locked (a passkey without PRF) a call waits, the bar, above the message box, says so, and
   the call finishes once it is used; after another restart, Lock now and Unlock with the passkey
   open the vault too. No page errors.
 - With Alarm Sync's MCP server on the home network (the owner, once, asked before anything

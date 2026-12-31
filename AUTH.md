@@ -111,6 +111,8 @@ sends `visible {on}` on `visibilitychange`).
 | `away` | a page is in sight, or less than 15 minutes since one was |
 | `open` | a page is in sight, or less than a minute since one was (a moment to switch apps) |
 
+Whatever the rule, every login is locked when mobimux starts: `verified` is set to 0.
+
 **Lock now** sets `verified` to 0. On the lock screen, a browser that has got in with a passkey
 before is asked for the fingerprint at once; after Lock now, and on a device that never had one, it
 waits for a tap (and a new device sees **Set up this device** open).

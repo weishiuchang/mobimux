@@ -12,6 +12,12 @@ const OPENING_MS = 10_000;
  * it shows the bar instead of reloading again. */
 const RELOADED_KEY = "mobimux.reloadedFor";
 
+let leaving = false;
+
+/** Whether the page is about to reload by itself: a passkey asked for now would be asked for again
+ * by the page that follows. */
+export const reloading = () => leaving;
+
 /** Moves onto an update as mobimux opens, else shows the reload bar. Called once, at start. */
 export function watchForUpdate() {
   let opening = false;
@@ -39,6 +45,7 @@ async function reload(auto: boolean) {
   if (auto) {
     if (sessionStorage.getItem(RELOADED_KEY) === conn.updateTarget) return showBar();
     sessionStorage.setItem(RELOADED_KEY, conn.updateTarget);
+    leaving = true;
   }
   // Fetch the new service worker too, so the reload gets the new files.
   await navigator.serviceWorker

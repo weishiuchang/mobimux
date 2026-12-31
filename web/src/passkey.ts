@@ -9,6 +9,7 @@ import { lockIcon } from "./icons";
 import { syncModalIsolation } from "./zoom";
 import { pin, pinFromLink } from "./keys";
 import type { ServerMsg } from "./types";
+import { reloading } from "./update";
 
 /** A setup code from the link `mobimux enroll` prints as a QR code (`#/setup/<code>/<key>`),
  * until the lock screen takes it. */
@@ -210,7 +211,8 @@ export async function sendConfirmed(action: GuardedAction, m: object): Promise<v
 
 let screen: HTMLElement | null = null;
 
-/** Covers the page until it is unlocked. `ask` starts the fingerprint prompt at once. */
+/** Covers the page until it is unlocked. `ask` starts the fingerprint prompt at once, unless the
+ * page is about to reload: the next one asks. */
 function showLock(ask: boolean) {
   if (screen) return;
   const note = h("p", { class: "lock-note", role: "status" });
@@ -309,7 +311,7 @@ function showLock(ask: boolean) {
   else if (linkedCode) {
     fillLock(linkedCode);
     linkedCode = "";
-  } else if (ask && known && document.visibilityState === "visible") void run(unlock);
+  } else if (ask && known && !reloading() && document.visibilityState === "visible") void run(unlock);
   else unlockBtn.focus();
 }
 

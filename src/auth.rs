@@ -93,7 +93,7 @@ struct Login {
     device: String,
     /// The passkey it was made with.
     key: String,
-    /// When the fingerprint was last given for it; 0 once locked by hand.
+    /// When the fingerprint was last given for it; 0 once locked by hand, or by a start.
     verified: u64,
     last_seen: u64,
 }
@@ -276,7 +276,7 @@ impl Auth {
     /// Opens `auth.json` in `dir`, or starts empty.
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("auth.json");
-        let data = std::fs::read_to_string(&path)
+        let mut data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| match serde_json::from_str::<Data>(&s) {
                 Ok(d) => Some(d),
@@ -286,6 +286,11 @@ impl Auth {
                 }
             })
             .unwrap_or_default();
+        // A start locks every device: the unlock that follows also opens the connections' vault,
+        // whose key was only in memory.
+        for login in &mut data.device_logins {
+            login.verified = 0;
+        }
         Auth {
             path,
             data: Mutex::new(data),
@@ -943,6 +948,22 @@ mod tests {
         assert!(auth.login_start("me", "https://box.tail1.ts.net").is_err());
         assert!(auth.party("http://127.0.0.1:7820").is_err());
         assert!(auth.party("https://box.tail1.ts.net:8443").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_locks_every_device() {
+        let dir = std::env::temp_dir().join(format!("mobimux-auth-start-{}", std::process::id()));
+        let auth = Auth::open(&dir);
+        let unlocked = |auth: &Auth| {
+            let data = lock(&auth.data);
+            let login = &data.device_logins[0];
+            data.lock.unlocked(login, true, now())
+        };
+        lock(&auth.data).device_logins.push(login(now(), now()));
+        assert!(unlocked(&auth));
+        auth.save(&lock(&auth.data)).unwrap();
+        assert!(!unlocked(&Auth::open(&dir)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

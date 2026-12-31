@@ -119,6 +119,11 @@ export function onGatewayBrief(l: () => void): () => void {
 
 const bar = h("div", { class: "gateway-bar", role: "status", hidden: true });
 document.body.append(bar);
+// The page ends where the bar starts, so that it covers nothing.
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--gateway-h", `${bar.offsetHeight}px`);
+  document.body.classList.toggle("has-gateway-bar", !bar.hidden);
+}).observe(bar);
 /** Calls the owner put off answering (the sheet closed without an answer). */
 const putOff = new Set<string>();
 let sheetFor: string | null = null;

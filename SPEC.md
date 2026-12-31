@@ -1988,7 +1988,8 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   owner submits their first connection that signs in, by asking for the passkey once (opening and
   cancelling an add sheet on a machine with no connections never creates the lock). After that,
   unlocking mobimux with a passkey also opens the lock, and a passkey used while it is open can open
-  it from then on. It locks again whenever mobimux restarts; the page's **Unlock** (or submitting an add or sign-in action) opens it
+  it from then on. It locks again whenever mobimux restarts, as mobimux itself does, so one unlock
+  opens both. The Connections page's **Unlock** (or submitting an add or sign-in action) opens it
   without locking mobimux. A passkey that gives no such secret unlocks mobimux but not its
   connections, and the page says how to replace it: from another device, remove it and add this
   device again. The only passkey that opens the lock cannot be removed while a connection needs it:
@@ -2102,8 +2103,9 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
     nothing is sent. A call in a class set to **Ask me** asks for that first, so it can ask twice. A
     question mobimux cannot show (one with details to fill in) fails the call, with nothing done.
   - An agent whose call the owner refused is told not to try it again or another way unless asked.
-  - A call while the lock is closed waits for it to open, with a bar on every page offering
-    **Unlock**.
+  - A call while the lock is closed waits for it to open, and an unlocked page says so in a bar with
+    **Unlock** (its passkey may not have opened the lock). No bar covers anything: the page ends
+    above it.
   - **Approvals** sets, for all connections, what happens to a call the owner does not answer:
     **Allow it once** (as it comes) or **Don't allow it**, after 30 seconds, 1 minute (as it comes),
     2, 5 or 10 minutes. A change holds for calls that ask from then on. A call allowed this way
@@ -2222,7 +2224,8 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   unlocked with it: fingerprint, face or screen lock. A fresh install shows only the lock screen.
   - It locks again by the user's choice: once a day (the default), after 15 minutes with mobimux
     closed or out of sight, or every time mobimux is opened (a minute's grace for switching apps).
-    **Lock now** in Settings locks at once.
+    **Lock now** in Settings locks at once. Whatever the choice, every device locks when mobimux
+    restarts.
   - A locked page shows only a lock screen: **Unlock** asks for the fingerprint (at once, on a
     device that unlocked before), and **Set up this device** takes a one-time code. Nothing of the
     user's (conversations, sessions, settings) reaches a locked page, and it cannot upload. Once it
@@ -2362,7 +2365,9 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   the next opening reloads by itself. The bar shows on every page (the home page, chats, the
   terminal, settings, status, sharing), stays as the user moves between them, and sits over anything
   open (the session page, sheets, a full-screen table), which moves down below it rather than under
-  it. A tap reloads the page onto the new build. A reload keeps what the composer holds. If a reload made by itself still leaves the page out of date (the new
+  it. A tap reloads the page onto the new build. A reload keeps what the composer holds. A locked
+  page that is about to reload by itself leaves asking for the fingerprint to the page that follows,
+  so an update asks once. If a reload made by itself still leaves the page out of date (the new
   build could not be fetched), it does not reload by itself again for that update: the bar shows.
 
 ## Not yet
