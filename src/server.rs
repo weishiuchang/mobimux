@@ -710,6 +710,24 @@ enum In {
     Interrupt {
         pane: String,
     },
+    /// The screen this page shows `pane`'s chat on, for the agent that designs its board.
+    Screen {
+        pane: String,
+        #[serde(flatten)]
+        report: crate::boards::screens::Report,
+    },
+    /// Moves through, ticks or closes a session's board.
+    Board {
+        pane: String,
+        id: u64,
+        #[serde(flatten)]
+        act: crate::boards::Act,
+    },
+    /// Sends the agent the words on a button of its board.
+    BoardAsk {
+        pane: String,
+        text: String,
+    },
     /// Stops one of the agent's background tasks.
     TaskStop {
         pane: String,
@@ -1504,6 +1522,7 @@ struct UnlockedTasks {
     /// The passkey prompts this page started to unlock the connections' vault.
     gateway_steps: Arc<Mutex<Vec<String>>>,
     confirmations: auth::Confirmations,
+    seat: crate::boards::screens::Seat,
 }
 
 impl UnlockedTasks {
@@ -1526,6 +1545,7 @@ impl UnlockedTasks {
             handles: Vec::new(),
             gateway_steps: Arc::default(),
             confirmations: auth::Confirmations::default(),
+            seat: app.boards.screens.seat(device),
         }
     }
 
@@ -1782,6 +1802,9 @@ async fn unlocked_page(
                     }
                 }
                 visible = on;
+                if !on {
+                    tasks.seat.leave(None);
+                }
             }
             In::AuthLock => {
                 if let Err(e) = app.auth.lock_now(device) {
@@ -1791,6 +1814,7 @@ async fn unlocked_page(
             }
             req => handle(app, peer, device, out, &mut view, &mut tasks, req).await,
         }
+        tasks.seat.jarvis(tasks.voice.is_some());
     };
     tasks.abort_all();
     if visible {
@@ -1878,6 +1902,8 @@ async fn handle(
     let failed = |e: anyhow::Error| json!({"t": "error", "text": e.to_string()});
     match req {
         In::Chat { pane, sub } => {
+            // A subagent's page has no board.
+            tasks.seat.leave(sub.is_none().then_some(pane.as_str()));
             if let Some(v) = view.take() {
                 v.task.abort();
             }
@@ -1888,6 +1914,7 @@ async fn handle(
             });
         }
         In::Term { pane } => {
+            tasks.seat.leave(None);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
@@ -1897,6 +1924,7 @@ async fn handle(
             });
         }
         In::Unview => {
+            tasks.seat.leave(None);
             if let Some(v) = view.take() {
                 v.task.abort();
             }
@@ -2208,6 +2236,7 @@ async fn handle(
                 vc,
                 pane,
                 engaged,
+                tasks.seat.id(),
                 sid,
                 out.clone(),
                 Arc::new(move || guard.is_open()),
@@ -2468,6 +2497,18 @@ async fn handle(
                 reply(failed(e)).await;
             }
         }
+        In::Screen { pane, report } => tasks.seat.report(pane, report),
+        In::Board { pane, id, act } => {
+            app.boards.act(&pane, id, act);
+        }
+        In::BoardAsk { pane, text } => {
+            tasks.seat.prompted(&pane);
+            crate::usage::cancel(app, &pane);
+            crate::idle::note_user_prompt(app, &pane);
+            if let Err(e) = actions::board_ask(app, &pane, &text).await {
+                reply(failed(e)).await;
+            }
+        }
         In::TaskStop { pane, task } => {
             if let Err(e) = actions::stop_task(app, &pane, &task).await {
                 reply(failed(e)).await;
@@ -2490,6 +2531,7 @@ async fn handle(
             seq,
             text,
         } => {
+            tasks.seat.prompted(&pane);
             crate::usage::cancel(app, &pane);
             crate::idle::note_user_prompt(app, &pane);
             let conversation = app.conversation_id(&pane);
@@ -2509,6 +2551,7 @@ async fn handle(
             .await;
         }
         In::QueueAdd { pane, text } => {
+            tasks.seat.prompted(&pane);
             let added = match app.pane(&pane) {
                 Some(rec) => app.queues().add(&pane, &rec, &text),
                 None => Err(anyhow::anyhow!("That pane has closed")),

@@ -22,6 +22,7 @@ import {
 } from "./sessionstate";
 import { type ChatView, sessionViews, setSessionView, setViewDefaults, VIEW_ROWS, viewDefaults, viewOf, viewSummary } from "./chatview";
 import { asideIcon, chevronDownIcon, chevronsUpIcon, chevronUpIcon, clipIcon, dotIcon, fileIcon, gearIcon, micIcon, shareIcon, speakerIcon, stopIcon } from "./icons";
+import { boardPanel } from "./board";
 import { pathCompletion } from "./pathcomplete";
 import { canSpeak, pronounce, speak, speakable, stopSpeaking } from "./speak";
 import { canListen, listen, type SpeechSegment } from "./speech";
@@ -751,7 +752,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         grow();
         setDraft(pane, input.value);
       });
-  root.append(header, findBar, asideBar, h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps), panelBox, dialogBox, automationBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), composer, footerBox);
+  const board = sub ? null : boardPanel(pane);
+  if (board) ctxBtn.after(board.reopen);
+  root.append(header, findBar, asideBar, ...(board ? [board.bar] : []), h("div", { class: "chat-wrap" }, scroller, upJumps, downJumps, ...(board ? [board.el] : [])), panelBox, dialogBox, automationBox, alertBox, editBar, filesBox, quickBox, ...(completion ? [completion.box] : []), composer, footerBox);
   applyView();
 
   const scrollerOf = () => scroller;
@@ -3224,6 +3227,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
           renderNotify();
         }
         break;
+      case "chat.board":
+        if (forThisView(m)) board?.update(m.board);
+        break;
       case "chat.suggest":
         if (!forThisView(m)) break;
         suggestions = m.items;
@@ -3283,6 +3289,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   });
   const offOutbox = conn.onOutbox(renderPending);
   const offStatus = conn.onStatus((online) => {
+    if (online) board?.report();
     renderPending(conn.outbox());
     renderTyping();
     if (!online && activeReadId) stopReading(false);
@@ -3344,6 +3351,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     clearTimeout(deliveredTimer);
     clearTimeout(scrollJumps);
     clearInterval(automationTicker);
+    board?.stop();
     document.removeEventListener("visibilitychange", onVisible);
     off();
     offOutbox();

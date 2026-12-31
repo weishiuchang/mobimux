@@ -149,6 +149,8 @@ the old one.
   pi subagent runner arguments are recognized, a process can be ended only when it is a live
   descendant of the pane, not the pane or its agent, a launcher between the pane and its agent
   is not listed as a subprocess (`ancestor_pids` includes the agent, its wrappers and the pane),
+  mobimux's own helper is not listed, survives End subs and ends with the session
+  (`mobimuxs_own_helper_is_not_a_subprocess_of_the_agent`),
   a zombie is not a live process, `process_info` returns full arguments and identity for a live
   descendant and rejects a process outside the pane. Tests that wait for a process to exit,
   a pasted prompt to arrive, git state to change or a shell prompt to appear poll for the
@@ -1165,6 +1167,41 @@ second card; `/settings` is a panel and adds
   session ends its aside; ending the aside leaves the main session running and deletes its scratch
   folder. On the home page, swiping an aside's row left shows End, then Confirm removes only that
   aside; a long press offers Open aside and Delete aside. An aside's end button is a red ✕.
+
+## Boards
+
+- `boards/` tests cover the words, ends of the steps, updates that keep the step, ticks and toggles,
+  what an agent can mark, point at and rearrange, refused content, an old page or another agent,
+  saving, the length of what agents are told, and which screen is in use. `voice/tests/test_board.py` covers whole-utterance
+  matching, Standby staying Standby, the wake phrase with a board word, Jarvis's own words, and the
+  control words no board can take.
+- On a test server, with a stand-in agent that runs `mobimux mcp` as its child, and a phone (412×860,
+  dark) and a tablet (1280×800, light) both on its chat:
+  - Before a board, `board_read` gives the phone's room; `board_show` with a canvas answers with its
+    drawn size there, names what was removed, and lists under `to_fix` tiny, faint and cut-off text
+    and small or nameless buttons; a sound canvas, in light and dark, lists none.
+  - A canvas's **Next**, toggles and values, and two quick taps on a steps view's **Next** (two steps),
+    hold after the server answers and show on both; HTML in a list item shows as typed.
+  - A `data-ask` button shows its text for two seconds, then types it after **From the board:**;
+    **Cancel** stops it. With a permission question on the agent's screen, nothing is typed. A prompt from the phone makes it the
+    screen in use, the next from the tablet moves that there; turning the tablet changes its size;
+    closing it leaves it named as off.
+  - Put aside on the phone, `set` and `mark` leave it aside; `focus` brings it back, scrolls and flashes.
+  - A hostile canvas (scripts, handlers, links, a frame, a popover, a form, an image map, outside images,
+    `url()` of `/file` in a style, an attribute, a variable and with escapes, `:host` with
+    `!important`, a huge `position: fixed` box): nothing runs, no address is fetched, and the
+    board's own buttons and the composer are still on top.
+  - A reload shows the same step; **✕** closes it on both and the agent's next update is refused;
+    the header's board button, there only then, opens it on both at the same step.
+- Look at it on both, in `split` and `single`, and with little height, as with the keyboard open: a
+  step's text is not covered by the buttons.
+- With a real agent (this costs money, so only when the prompts changed): asked for a recipe, a trip
+  or a comparison with no mention of a board, it puts up a canvas of its own design unasked; told
+  "done with that", it moves the board without being asked to; prompted from the other device, it
+  redesigns for it.
+- On the real tablet, with music playing in Standby: **next**, **back**, **ingredients**, **step two**, and
+  **\<wake phrase\>, next**; talk in the room does not move it, and a step that contains the wake
+  phrase does not wake Jarvis.
 
 ## Files
 

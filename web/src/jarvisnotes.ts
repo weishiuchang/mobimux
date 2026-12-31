@@ -53,6 +53,7 @@ export function noteText(note: JarvisNote): string {
     case "did":
       if (why === "switch_session") return `Asked to switch to ${words}`;
       if (why === "start_session") return `Asked to start ${words}`;
+      if (why === "board") return `Moved the board: ${words}`;
       return DID[why] ?? why;
     default:
       return PLAIN[note.kind] ?? note.kind;

@@ -75,6 +75,7 @@ from .concierge import (
     match_stop_after_wake,
     match_sleep_phrase,
     match_tail_wake_barge,
+    match_board_phrase,
     match_wake_phrase,
     dialog_answer_as_prompt,
     says_stop,
@@ -128,6 +129,8 @@ MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway 
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
 CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
 ACTION_RESULT_TIMEOUT_SECS = 20.0
+MAX_BOARD_PHRASES = 512
+BOARD_RESULT_TIMEOUT_SECS = 3.0
 CLOCK_RESULT_TIMEOUT_SECS = 50.0  # Past mobimux's own limit on a call, which can wait for an approval.
 CLOCK_SLOW_SECS = 2.5  # Phones can take ten seconds to confirm: say something meanwhile.
 CLOCK_CALLS_AT_ONCE = 3  # One fewer than mobimux runs, so a new request still gets its status.
@@ -504,6 +507,10 @@ class _SessionRuntime:
         # Whether mobimux offers Jarvis a connection with the owner's alarms and timers.
         self._clock = clock
         self._clock_memory = ClockMemory()
+        # What the attached session's board answers to, each a whole utterance.
+        self._board_phrases: frozenset[str] = frozenset()
+        # The generation that reads the board aloud: he is listened to over it even in Standby.
+        self._board_reading: threading.Event | None = None
         self._next_action_id = 0
         self._attach_epoch = 0
         self._action_waiters: dict[int, asyncio.Future[dict[str, Any]]] = {}
@@ -783,6 +790,7 @@ class _SessionRuntime:
         self.snapshot.can_interrupt = bool(msg.get("can_interrupt", attached))
         # Wipe per-session voice history cleanly so context never bleeds across sessions.
         self.snapshot.clear_session_context()
+        self._board_phrases = frozenset()
         self.snapshot.dialog = msg.get("dialog") if isinstance(msg.get("dialog"), dict) else None
         self.snapshot.last_reply = str(msg.get("last_reply") or "")
         self._pending_offer = None
@@ -795,6 +803,11 @@ class _SessionRuntime:
             self._pending_agent_turn = False
         if self._gen_task is None or self._gen_task.done():
             self._read_context_ahead(attaching=True)
+
+    def handle_set_board(self, msg: dict[str, Any]) -> None:
+        raw = msg.get("phrases")
+        phrases = raw[:MAX_BOARD_PHRASES] if isinstance(raw, list) else []
+        self._board_phrases = frozenset(p for p in phrases if isinstance(p, str))
 
     def handle_set_sessions(self, msg: dict[str, Any]) -> None:
         raw = msg.get("sessions")
@@ -1121,7 +1134,7 @@ class _SessionRuntime:
                 self._partial_heard = ""
                 self._drop_draft()
                 self._discard_stt()
-        if over and self._jarvis_mode == "standby":
+        if over and self._jarvis_mode == "standby" and self._board_reading is None:
             return  # A last word after a goodbye must not wake him.
         probs = await asyncio.to_thread(self._vad.feed_pcm16, pcm)
         if not probs:
@@ -1217,7 +1230,7 @@ class _SessionRuntime:
                     is_final=False,
                     anywhere=True,
                 )
-                if wake is not None:
+                if wake is not None and not is_tts_echo(wake.phrase, self._echo_words):
                     log.info(
                         "Jarvis wake: rms_db=%.1f peak_vad=%.2f",
                         self._utt_peak_rms_db,
@@ -1412,6 +1425,7 @@ class _SessionRuntime:
             or extract_switch_session(text) is not None
             or extract_start_session(text) is not None
             or self._clock_request(text) is not None
+            or self._board_phrase(text) is not None
         ):
             return None
         return text, addressed_directly
@@ -1521,7 +1535,10 @@ class _SessionRuntime:
             if not final_text:
                 return
             stripped = strip_wake_phrase(final_text, self._wake_phrases, anywhere=True)
-            if stripped is None:
+            if stripped is None or is_tts_echo(stripped[0], self._echo_words):
+                phrase = self._board_phrase(final_text)
+                if phrase is not None:
+                    self._start_generation(self._run_board(phrase))
                 return
             log.info("Jarvis wake: rms_db=%.1f peak_vad=%.2f", rms_db, peak_vad)
             self._learn_user_level(rms_db)
@@ -1532,7 +1549,7 @@ class _SessionRuntime:
                 # Wake + pause ("Computer."): enter Engaged without invoking the LLM.
                 return
             user_text = remainder
-            addressed_directly = True
+            addressed_directly = woke_now = True
         else:
             if not final_text:
                 log.info("Jarvis empty utterance: rms_db=%.1f peak_vad=%.2f", rms_db, peak_vad)
@@ -1598,6 +1615,16 @@ class _SessionRuntime:
             speaker_computed = True
             speaker = await self._verify_speaker(utt_pcm, utt_voiced_ms)
             return speaker
+
+        phrase = None
+        if not has_open_dialog and not self._pending_disambiguation:
+            phrase = self._board_phrase(user_text)
+        if phrase is not None:
+            self._touch_activity()
+            # Woken only for this ("Computer, next"), he goes back to Standby after it.
+            self._sleep_after_reply |= woke_now
+            self._start_generation(self._run_board(phrase))
+            return
 
         # 2. Check-in response window ("Anything else I can help with?").
         if was_check_in:
@@ -1970,20 +1997,71 @@ class _SessionRuntime:
             return completed, memory
         return (user_text, memory) if named or may_follow_up(user_text, memory) else None
 
+    async def _run_board(self, phrase: str) -> None:
+        """Has mobimux move the attached session's board, and reads out what it answers. In Standby
+        he stays there, so the user's music plays on."""
+        cancel = self._board_reading = self._cancel_gen
+        try:
+            result = await self._ask_mobimux(
+                {"t": "board", "pane": self.snapshot.pane, "phrase": phrase}, BOARD_RESULT_TIMEOUT_SECS
+            )
+            text = ""
+            if result.get("status") == "ok":
+                await self._note("did", phrase, "board")
+                text = str(result.get("text") or "")
+            if text:
+                await self._speak_plain_text(text)
+                await self._playback_over(cancel)
+            elif time.monotonic() < self._playback_until:
+                self._playback_until = 0.0  # The step before is no longer what the board shows.
+                await self.send({"t": "interrupt_audio"})
+            if cancel.is_set():
+                return
+            if self._jarvis_mode == "standby":
+                await self._emit_state("standby", heard="", spoken="")
+                return
+            self._touch_activity()  # A long reading is not the user being quiet.
+            if not text:
+                await self._emit_state(self._idle_engaged_phase())
+        finally:
+            if self._board_reading is cancel:
+                self._board_reading = None
+
+    def _board_phrase(self, text: str) -> str | None:
+        """Gets the board phrase the user said, unless Jarvis may have said it, or it is one of the
+        words that control Jarvis himself, which no board can take over."""
+        phrase = match_board_phrase(text, self._board_phrases)
+        if (
+            phrase is None
+            or is_tts_echo(phrase, self._echo_words)
+            or match_wake_phrase(phrase, self._wake_phrases, is_final=True) is not None
+            or match_sleep_phrase(phrase, self._sleep_phrases) is not None
+            or match_fast_stop(phrase, was_speaking=True)
+            or is_checkin_decline(phrase)
+            or is_affirmative_offer_reply(phrase)
+            or is_negative_offer_reply(phrase)
+        ):
+            return None
+        return phrase
+
     async def _clock_call(
         self, tool: str, args: dict[str, str], speaker: SpeakerVerdict | None
     ) -> dict[str, Any]:
         """Has mobimux run one alarm or timer tool, and returns its answer."""
+        frame: dict[str, Any] = {"t": "clock", "tool": tool, "args": args}
+        if speaker is not None:
+            frame["speaker"] = speaker.to_wire()
+        return await self._ask_mobimux(frame, CLOCK_RESULT_TIMEOUT_SECS)
+
+    async def _ask_mobimux(self, frame: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Sends mobimux a request and returns its `action_result`."""
         self._next_action_id += 1
         aid = self._next_action_id
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._action_waiters[aid] = fut
-        frame: dict[str, Any] = {"t": "clock", "id": aid, "tool": tool, "args": args}
-        if speaker is not None:
-            frame["speaker"] = speaker.to_wire()
         try:
-            await self.send(frame)
-            return await asyncio.wait_for(fut, timeout=CLOCK_RESULT_TIMEOUT_SECS)
+            await self.send({**frame, "id": aid})
+            return await asyncio.wait_for(fut, timeout=timeout)
         except TimeoutError:
             return {"status": "timeout"}
         finally:
@@ -2770,6 +2848,8 @@ def create_app(
                     await runtime.handle_set_session(msg)
                 elif t == "set_sessions":
                     runtime.handle_set_sessions(msg)
+                elif t == "set_board":
+                    runtime.handle_set_board(msg)
                 elif t == "set_config":
                     runtime.handle_set_config(msg)
                 elif t == "action_result":

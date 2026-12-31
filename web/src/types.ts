@@ -775,6 +775,34 @@ export interface TurnUsage {
   cost: number | null;
 }
 
+/** A page an agent filled for its session: plain text only. */
+export interface Board {
+  id: number;
+  title: string;
+  views: BoardView[];
+  /** auto: two views side by side where they fit; split: every view at once; single: one. */
+  layout: "auto" | "single" | "split";
+  /** The view shown. */
+  view: number;
+  /** Where the agent last pointed: an item's number, or a `data-id`; `n` grows each time. */
+  focus: { view: number; target: string; n: number } | null;
+  /** Grows each time the agent or the user's words move it. */
+  opened: number;
+  /** Off every screen until opened again. */
+  closed: boolean;
+}
+
+export interface BoardView {
+  name: string;
+  type: "checklist" | "steps" | "canvas";
+  items: { text: string; detail?: string; done?: boolean }[];
+  /** The step or stop the user is at. */
+  at: number;
+  /** The agent's own design; `html`, only sent once for a `rev`, is untrusted: boardCanvas alone
+   * may draw it. */
+  canvas?: { html: string | null; rev: number; on: string[]; values: Record<string, string> };
+}
+
 export type ServerMsg =
   | Tree
   | ChatMeta
@@ -789,6 +817,8 @@ export type ServerMsg =
   | { t: "devices"; this: number; live: DeviceConn[]; past: DeviceConn[]; keys: string[] }
   /** Suggested next prompts for the latest turn; empty while none. */
   | { t: "chat.suggest"; pane: string; sub: string | null; items: string[] }
+  /** The session's board; null when it has none. */
+  | { t: "chat.board"; pane: string; sub: string | null; board: Board | null }
   /** A prompt not queued, or a queued one not sent: its text goes back to the composer. */
   | { t: "queue.failed"; pane: string; text: string | null; error: string }
   /** A queued prompt taken back. */

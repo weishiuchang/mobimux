@@ -238,6 +238,36 @@ async fn confirm_submit(plugin: Arc<dyn AgentPlugin>, server: Server, pane: Stri
     }
 }
 
+/// The most characters a board's button sends.
+const ASK_MAX: usize = 300;
+
+/// Sends the agent the words on a button of its own board, marked as such. The agent drew the
+/// button, so it is no approval: it never reaches an open question, whose chosen answer the
+/// prompt's Enter would give, and it does not count as typed for the voice gate.
+pub async fn board_ask(app: &Arc<App>, key: &str, text: &str) -> Result<()> {
+    const ASKING: &str = "The agent is asking a question: answer that first";
+    let rec = session(app, key)?;
+    let agent = rec.agent.as_ref().context("No agent runs in that pane")?;
+    let tmux = rec.tmux().context("That session is not in tmux")?;
+    let plugin = agent.plugin.clone().context("No agent runs in that pane")?;
+    let screen = tmux.server.screen_text(&tmux.pane.pane_id).await?;
+    if agent.state == State::Asking || plugin.dialog(&screen).is_some() {
+        bail!(ASKING);
+    }
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: String = words
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(ASK_MAX)
+        .collect();
+    let seq = app
+        .voice_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    prompt(app, key, "board", seq, &format!("From the board: {words}")).await?;
+    Ok(())
+}
+
 /// Gives `input` to the question the session is waiting on, through its connector.
 pub async fn answer(app: &Arc<App>, key: &str, input: DialogInput<'_>, sig: &str) -> Result<()> {
     let rec = session(app, key)?;
@@ -1028,8 +1058,9 @@ fn tmux_close_scope(
 
 /// Ends the OS processes under `panes`, leaving the panes and their agents running: direct
 /// children of each pane and of its agent, each with its own subtree. The pane's own process is
-/// never signalled; when it wraps an agent, that agent is spared too.
-fn end_process_tree(panes: &[PaneRec]) -> usize {
+/// never signalled; when it wraps an agent, that agent is spared too. An agent that stays open
+/// (`closing` is false) keeps mobimux's own helper, or it would lose the owner's connections.
+fn end_process_tree(panes: &[PaneRec], closing: bool) -> usize {
     let table = ProcTable::scan();
     let mut roots = Vec::new();
     for rec in panes {
@@ -1051,6 +1082,9 @@ fn end_process_tree(panes: &[PaneRec]) -> usize {
                     .filter(|p| p.ppid == agent)
                     .map(|p| p.pid),
             );
+        }
+        if !closing {
+            direct.retain(|pid| !table.get(*pid).is_some_and(procs::is_own_helper));
         }
         roots.extend(direct);
     }
@@ -1088,7 +1122,7 @@ fn asides_to_end(panes: &[PaneRec], all: &HashMap<String, PaneRec>) -> Vec<PaneR
 }
 
 /// Ends subprocesses and follow-up reviewer/remediation sessions in `target_panes`, and, when
-/// `asides` is set, the asides of those panes and of those reviewer sessions. All panes, reviewers
+/// `closing` is set, the asides of those panes and of those reviewer sessions. All panes, reviewers
 /// and asides come from one coherent `all_sessions` snapshot. When `whole_session` is false (a
 /// nested pane or one pane of a multi-pane shell session), only that pane's own subprocesses,
 /// asides and reviewers are touched. Returns how many processes and sessions ended.
@@ -1098,10 +1132,10 @@ async fn end_session_tree(
     target_panes: &[PaneRec],
     whole_session: bool,
     all_sessions: &HashMap<String, Session>,
-    asides: bool,
+    closing: bool,
 ) -> usize {
-    let mut ended = end_process_tree(target_panes);
-    if asides {
+    let mut ended = end_process_tree(target_panes, closing);
+    if closing {
         ended += end_asides(app, target_panes, all_sessions).await;
     }
     let mut subagents = HashSet::new();
@@ -1130,10 +1164,10 @@ async fn end_session_tree(
             .cloned()
             .collect();
         if let Some(rec) = rev_panes.first() {
-            if asides {
+            if closing {
                 ended += end_asides(app, &rev_panes, all_sessions).await;
             }
-            ended += end_process_tree(&rev_panes);
+            ended += end_process_tree(&rev_panes, true);
             if rec
                 .tmux_pane()
                 .server
@@ -3300,6 +3334,101 @@ mod tests {
         assert!(!turn.contains("later"));
         assert!(selected_turn(&events, 1).is_ok());
         assert!(selected_turn(&events, 2).is_err());
+    }
+
+    /// The stand-in helper is a copy of bash named `mobimux`, started as `mobimux mcp`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mobimuxs_own_helper_is_not_a_subprocess_of_the_agent() {
+        use crate::connector::{Agent, State, Tmux};
+
+        let dir = PathBuf::from(format!("/tmp/mobimux-test-helper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy("/bin/bash", dir.join("mobimux")).unwrap();
+        std::fs::write(dir.join("mcp"), "read -r _ <> wait\n").unwrap();
+        let server = Server {
+            socket: dir.join("s"),
+        };
+        let main = server
+            .new_owned_session(
+                "main",
+                &dir,
+                &[
+                    "bash".into(),
+                    "-c".into(),
+                    "mkfifo wait; ./mobimux mcp & sleep 301 & exec bash".into(),
+                ],
+                &[],
+                &[],
+            )
+            .await
+            .unwrap();
+        let info = server.panes().await.unwrap().remove(0);
+        let root = info.pane_pid;
+        let child = |name: &str| {
+            ProcTable::scan()
+                .subtree(root)
+                .into_iter()
+                .find(|p| p.ppid == root && p.comm == name)
+                .map(|p| p.pid)
+        };
+        assert!(
+            crate::testutil::until(Duration::from_secs(10), async || {
+                child("mobimux").is_some() && child("sleep").is_some()
+            })
+            .await
+        );
+        let helper = child("mobimux").unwrap();
+
+        let app = test_app(&dir);
+        let key = crate::monitor::pane_key(&server, &main.pane);
+        let agent = Agent::local(
+            app.plugins[0].clone(),
+            (root, 0),
+            crate::agents::Located::default(),
+            State::Idle,
+        );
+        let rec = crate::connector::tmux::session(
+            Arc::new(Tmux::new()),
+            key.clone(),
+            server.clone(),
+            info,
+            Some(agent),
+        );
+        let listed = || {
+            crate::connector::tmux::subprocess_rows(&app, &ProcTable::scan(), &rec)
+                .0
+                .into_iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>()
+        };
+        assert!(listed().contains(&child("sleep").unwrap()));
+        assert!(!listed().contains(&helper));
+
+        app.set_scan(
+            HashMap::from([(key.clone(), rec.clone())]),
+            HashMap::from([(key.clone(), rec.clone())]),
+            HashMap::new(),
+        );
+        assert_eq!(end_subprocesses(&app, &key).await.unwrap(), 1);
+        assert!(
+            crate::testutil::until(Duration::from_secs(10), async || child("sleep").is_none())
+                .await
+        );
+        assert_eq!(child("mobimux"), Some(helper), "the helper keeps running");
+        assert!(listed().is_empty(), "so the row offers End");
+
+        kill(&app, &key).await.unwrap();
+        assert!(
+            crate::testutil::until(Duration::from_secs(10), async || {
+                !ProcTable::scan().all().any(|p| p.pid == helper)
+            })
+            .await,
+            "ending the session ends the helper too"
+        );
+        let _ = server.run(&["kill-server"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

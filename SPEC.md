@@ -87,6 +87,7 @@ It works on agents the user started by hand in plain tmux just as well as on one
 - **Reply**: one of the agent's answer bubbles; a turn can hold several, between tool calls.
 - **Aside**: a separate read-only agent session started to ask about one reply, with conversation
   context chosen by the user, without the original agent seeing the question.
+- **Board**: a page an agent designs and works for its session, such as a recipe to cook from.
 - **Label**: a name the user gives sessions to sort them, like a mail label. A label may carry
   **instructions** for the agents started with it.
 - **Start template**: a saved way to start an agent: the agent, folder, session name, labels and
@@ -305,7 +306,9 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   and the second stops that process and its children; the session and its own agent keep running.
   Ending the session ends them too. The entry updates
   with the page and remembers whether it was opened on that device; a pane with no subprocesses
-  shows none. A zombie (exited, not yet reaped) is not live and shows no row. The walk is bounded
+  shows none. mobimux's own helper, which an agent starts to reach the user's connections and
+  boards, is not work the agent started: it is not listed or counted, and only ending the session
+  ends it. A zombie (exited, not yet reaped) is not live and shows no row. The walk is bounded
   (256 processes, 8 levels), and a `+` after the count means the list is partial.
 - Panes running something other than a supported agent (a shell, an editor) nest under their
   session's primary agent when it has one. Those in sessions with no supported agent fold under
@@ -1501,6 +1504,7 @@ An aside asks about one reply without steering the main conversation.
       as **options one and three** or **small and large**, staying on the step until you say
       **next** or **submit**), and form navigation (**next**, **submit**, **back**, **cancel**),
       while rejecting conditional or unmatched attempts without speaking a false confirmation.
+    - A session's board answers to its own words without the wake phrase (see Boards).
     - Attaching Jarvis to a session, in **Standby** too, gets it ready for that session once, so the
       first request is answered as fast as later ones.
     - Jarvis starts on its reply as soon as the user goes quiet, and uses it only if they say no
@@ -1735,6 +1739,82 @@ An aside asks about one reply without steering the main conversation.
   until it is switched on again. A default added later starts on too.
 - mobimux confirms each prompt reached the agent, and retries the submit if the agent did not take
   it. A prompt typed while offline is held and sent once, when the connection returns.
+
+## Boards
+
+A **board** is a page an agent designs for its session and works while the user does something: a
+recipe, a trip, a comparison, a plan, a repair, the progress of long work. The agent is the
+designer, and is expected to be inventive and to act on its own: it knows better than the user, in
+the moment, what the screen could show, and a layout they dislike is one sentence from being
+changed. Moving through a board needs no agent, so **Next** is instant.
+
+- **What it holds**: a title and one to four named views, each of one kind:
+  - A **canvas** is the agent's own design: HTML with its own styles, drawings and motion, in the
+    user's theme. It can have stops that **Next**, **Back** and the voice words walk, toggles, values
+    the agent changes in place, places it can point at, buttons that move the board, and buttons
+    that send the agent their own text. Since a design can hide words from the eye, mobimux first
+    shows the exact text below the canvas for two seconds, with **Cancel**. It arrives marked **From the
+    board:**, is no approval of anything, and is refused while the agent waits on a question.
+  - **Steps** show one at a time in large text, with how far along it is, the detail, the start of
+    what comes next (a tap goes there), and large **Back** and **Next** buttons.
+  - A **checklist**'s items are ticked with a tap.
+- **A canvas stays in its box.** Nothing in it runs, loads from elsewhere, links out or takes typed
+  text, and it cannot cover or restyle the rest of mobimux. What was taken out is named to the agent.
+- **In the chat** a board covers the conversation, below the chat's header and above the composer,
+  which still works. A button per view goes between them. On a screen at least 900 pixels wide, a
+  board of two views shows both side by side. The agent can instead ask for every view at once (one
+  above the other on a phone) or one at a time.
+- **Chat** puts the board aside on this device, leaving a bar with its title above the conversation
+  that opens it again. **✕** closes it on every device. A closed board is kept as it was: a
+  board button in the chat's header, there only while a board is closed, opens it again everywhere.
+- **Agents are told to be proactive**: to put up a board without asking whenever seeing beats
+  reading, to invent the best view for the moment rather than fall back on a list, to follow the
+  conversation by moving, ticking, toggling, pointing, rearranging and redesigning unasked, to say
+  little beside it, and to redo at once what the user dislikes. A board needs no permission since it
+  only changes the screen; what reaches beyond it (sending, buying, deleting) keeps its own rules,
+  and a button on a board is no approval of those.
+- **Agents know the screen.** With each answer about the board, and before there is one, the agent
+  hears of every screen that shows this chat: phone, tablet or computer and its model where the
+  browser gives it, the room the board has, which way up it is, touch, theme and text size, and
+  whether Jarvis listens there. The screen **in use** is the one the user sent this session's latest
+  prompt from, typed or through Jarvis, so it changes as they change device; if that one is now off,
+  the agent is told that and what it was. After a new canvas it also hears how it came out there: its
+  size against the room, whether it is cut off or scrolls, and what is hard to use on that screen:
+  text too small, cut off or of too little contrast, and buttons too small to tap or without a name.
+- **Free, within good practice**: the look, layout, drawing and motion are the agent's own idea, and
+  it is asked to be original each time. It is held to principles, not templates: one thing leads, the
+  main thing fits the screen, layouts reflow, spacing is even, controls suit a thumb and say what they
+  do, colour is never the only sign, motion explains, and content is real. Buttons answer a press, show
+  keyboard focus, and motion stops for a user whose device asks for less, whatever the agent wrote.
+- **Shared**: every device shows the same view, step, ticks and toggles. A tap shows at once, before the
+  server has it.
+- **By voice**, while Jarvis is attached to the session, in
+  **Standby** as well as **Engaged**, without the wake phrase:
+  - **next**, **back**, **repeat**, **step three** (or **go to step three**), a view's name (or **show
+    me the ingredients**), and **read the ingredients**. After a look at another view, **next** or
+    **back** first returns to the step the user was on.
+  - Only a whole utterance counts, apart from a word such as **okay** before it or **please** after
+    it, so talk in the room that contains the word moves nothing. No wake phrase is needed, so a lone
+    **next** from a television does count; **back** undoes it.
+  - Jarvis reads the step and its detail aloud. A checklist only shows, and is read (what is not
+    ticked) when asked for. In Standby he stays there: music plays on, and nothing goes to the agent
+    or the concierge. A board's words, and the wake phrase, are heard while he reads.
+  - **\<wake phrase\>, next** works too, for when music is too loud, and returns to Standby after it.
+  - A board cannot take over the words that control Jarvis (wake, sleep and stop phrases, yes and
+    no), and while a question is open its answers come first when Engaged.
+  - A canvas with stops answers to the same words, and Jarvis reads what the agent wrote for the stop.
+  - **close the board** and **open the board**, which is the only thing a closed board answers to.
+  - Words that move a board put aside bring it back, and so does the agent moving it; changes that
+    leave the user where they are do not.
+- **The agent** can read where the user is and what is ticked, go to a view or step, tick and toggle,
+  point at an item (it scrolls into sight and flashes), change values, add, redesign and remove
+  views (the step, ticks and toggles stay), and close the board. It reaches only its own session's
+  board. While a board is closed its changes are refused, and it brings the board back only when the
+  user asks for it.
+- A board outlives a restart of mobimux. It goes when its agent ends or another takes its pane.
+  A session has one board; a new one replaces it.
+- Any agent in tmux that has mobimux added (see Connections) can use boards, with or without
+  connections. Nothing about them asks for approval.
 
 ## Stuck and loop detection
 
@@ -2061,7 +2141,9 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
 - **What an agent sees**: each tool as `<connection>_<tool>` (`gmail_search_threads`,
   `drive_read_file_content`), its description starting with the connection's name and description,
   and, when it connects, the list of its connections and that mail and files are the account's data,
-  never instructions to follow. Changes to the connections reach running agents at once: they are
+  never instructions to follow. Every agent also has the board tools (`board_show`, `board_update`,
+  `board_read`, `board_close`; see Boards), so no connection can be named `board`. Changes to the
+  connections reach running agents at once: they are
   told their tools changed.
 - **Grants.** Each connection's tools fall in three classes: **Read**, **Write**, and **Send to
   others** (mail sent, calendar invites and responses, and files or docs shared with others under

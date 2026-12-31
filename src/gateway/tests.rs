@@ -2012,7 +2012,15 @@ async fn serves_agents_and_carries_on_across_restarts() {
     assert_eq!(list["id"], 4);
     assert_eq!(
         names(list["result"]["tools"].as_array().unwrap()),
-        ["docs_search", "docs_label", "docs_send_mail"]
+        [
+            "board_show",
+            "board_update",
+            "board_read",
+            "board_close",
+            "docs_search",
+            "docs_label",
+            "docs_send_mail"
+        ]
     );
     let call = agent
         .ask(

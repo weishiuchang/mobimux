@@ -717,6 +717,7 @@ pub fn start_jarvis_session(
     client: Arc<VoiceClient>,
     initial_pane: Option<String>,
     engaged: bool,
+    seat: u64,
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -731,6 +732,7 @@ pub fn start_jarvis_session(
             client,
             initial_pane,
             engaged,
+            seat,
             sid,
             out.clone(),
             is_open.clone(),
@@ -827,6 +829,13 @@ enum DaemonMsg {
         args: BTreeMap<String, String>,
         #[serde(default)]
         speaker: Option<SpeakerVerdict>,
+    },
+    /// Words for the attached session's board, answered by `action_result` with what to say.
+    #[serde(rename = "board")]
+    Board {
+        id: u64,
+        pane: String,
+        phrase: String,
     },
     /// Something Jarvis heard, decided or said, for the history.
     #[serde(rename = "note")]
@@ -1672,6 +1681,7 @@ async fn run_jarvis_session(
     client: Arc<VoiceClient>,
     initial_pane: Option<String>,
     engaged: bool,
+    seat: u64,
     sid: u64,
     out: Out,
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -1756,6 +1766,9 @@ async fn run_jarvis_session(
 
     let mut tree_rx = app.tree.subscribe();
     let mut chat_rx = app.chat_notify.subscribe();
+    let mut boards_rx = app.boards.changed.subscribe();
+    let mut last_board = (attach_epoch, u64::MAX);
+    let mut last_phrases: Vec<String> = Vec::new();
     let (start_done_tx, mut start_done_rx) = mpsc::channel::<StartSessionDone>(8);
     // Calls outlive a stopped Jarvis, so a timer asked for is still set; their answers are dropped.
     let (clock_done_tx, mut clock_done_rx) = mpsc::channel::<String>(MAX_CONCURRENT_ACTIONS);
@@ -1773,6 +1786,28 @@ async fn run_jarvis_session(
                 .send(Message::Text(json!({"t": "stop"}).to_string().into()))
                 .await;
             break Ok(());
+        }
+
+        // Sent again only when the phrases themselves differ: a step or a tick changes none.
+        let board_seen = (attach_epoch, *boards_rx.borrow_and_update());
+        if board_seen != last_board {
+            let phrases = snap
+                .pane
+                .as_deref()
+                .map(|p| app.boards.phrases(p))
+                .unwrap_or_default();
+            // The daemon drops them itself whenever a session is attached.
+            if board_seen.0 != last_board.0 {
+                last_phrases.clear();
+            }
+            if phrases != last_phrases {
+                let frame = json!({"t": "set_board", "phrases": phrases});
+                if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                    break Err(anyhow!("voice daemon closed: {e}"));
+                }
+                last_phrases = phrases;
+            }
+            last_board = board_seen;
         }
 
         let wait_transcript = async {
@@ -2178,6 +2213,7 @@ async fn run_jarvis_session(
                                                     let speaker_c = speaker.clone();
                                                     spawn_detached_action(permit, open_rx.clone(), async move {
                                                         tracing::info!(pane = %pane_c, op = "send_prompt", chars = prompt_c.len(), "dispatching compound switch prompt");
+                                                        app_c.boards.screens.prompted(seat, &pane_c);
                                                         let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "", speaker_c.as_ref()).await;
                                                         match &res {
                                                             Err(e) => {
@@ -2294,6 +2330,9 @@ async fn run_jarvis_session(
                                 }
                                 spawn_detached_action(permit, open_rx.clone(), async move {
                                     tracing::info!(pane = %pane_c, op = %op, chars = text.len(), "dispatching concierge action");
+                                    if matches!(op.as_str(), "send_prompt" | "steer") {
+                                        app_c.boards.screens.prompted(seat, &pane_c);
+                                    }
                                     match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig, speaker.as_ref()).await {
                                         Ok(()) => {
                                             tracing::info!(pane = %pane_c, op = %op, "concierge action delivered");
@@ -2359,6 +2398,18 @@ async fn run_jarvis_session(
                                     };
                                     let _ = done.send(frame).await;
                                 });
+                            }
+                            DaemonMsg::Board { id, pane, phrase } => {
+                                // Words said just before another session was attached move no board.
+                                let here = snap.pane.as_deref() == Some(pane.as_str());
+                                let said = here.then(|| app.boards.said(&pane, &phrase));
+                                let frame = match said {
+                                    Some(Ok(text)) => json!({"t": "action_result", "id": id, "status": "ok", "text": text}),
+                                    _ => json!({"t": "action_result", "id": id, "status": "error"}),
+                                };
+                                if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                                    break Err(anyhow!("voice daemon closed: {e}"));
+                                }
                             }
                             DaemonMsg::Error { text } => {
                                 break Err(anyhow!("{text}"));
@@ -2429,6 +2480,7 @@ async fn run_jarvis_session(
                 app.refresh.notify_one();
                 poll_attached = true;
             }
+            Ok(()) = boards_rx.changed() => {}
             notified = chat_rx.recv() => {
                 if let Ok(changed_key) = notified
                     && snap.pane.as_deref() == Some(changed_key.as_str())
@@ -3882,6 +3934,7 @@ mod tests {
             client,
             Some("default:0".into()),
             true,
+            1,
             42,
             browser_tx,
             Arc::new(|| true),
@@ -3925,6 +3978,34 @@ mod tests {
         assert_eq!(set_b["pane"], "default:1");
         assert_eq!(set_b["session_name"], "beta");
         assert_eq!(set_b["last_reply"], "Beta reply");
+        // Attached again, even to the same session, the daemon is told the board's words again.
+        let me = crate::connector::AgentIdentity::Process { pid: 1, start: 1 };
+        let board = json!({"title": "Soup", "views": [
+            {"name": "Steps", "type": "steps", "items": ["Chop.", "Fry."]}]});
+        app.boards
+            .call("default:1", &me, "board_show", board)
+            .unwrap();
+        for again in [false, true] {
+            if again {
+                active
+                    .ctrl_tx
+                    .send(VoiceCtrl::Attach(Some("default:1".into())))
+                    .await
+                    .unwrap();
+                let frame = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame["t"], "set_session");
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(3), daemon_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame["t"], "set_board");
+            let phrases = frame["phrases"].as_array().unwrap();
+            assert!(phrases.contains(&json!("next")));
+        }
 
         let mut saw_attached_b = false;
         for _ in 0..10 {

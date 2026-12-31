@@ -360,12 +360,12 @@ class _Voice:
         self.socket.__exit__(None, None, None)
         self.client.__exit__(None, None, None)
 
-    def say(self) -> None:
+    def say(self, *, over: bool = False) -> None:
         # Paced: the daemon drops the oldest audio when it comes faster than it can hear.
         for byte, times in ((50, 2), (0, 12)):
             pcm = base64.b64encode(bytes([byte, 0] * 512)).decode("ascii")
             for _ in range(times):
-                self.ws.send_json({"t": "audio", "pcm16": pcm})
+                self.ws.send_json({"t": "audio", "pcm16": pcm, "over": over})
                 time.sleep(0.01)
 
     def until(self, *kinds: str) -> dict:

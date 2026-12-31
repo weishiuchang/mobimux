@@ -179,6 +179,11 @@ pub async fn chat(
     let mut status_watch: Option<(PathBuf, crate::fswatch::FileWatch)> = None;
     let mut status_proc: Option<(String, u32, u64)> = None;
     let mut cached_status_path: Option<PathBuf> = None;
+    // The board last sent. None until the first, so a page that reconnects learns of one closed.
+    let mut last_board: Option<Option<crate::boards::Board>> = None;
+    // The boards' count of changes when this one was last looked at.
+    let mut last_boards: Option<u64> = None;
+    let mut sent_canvases = Vec::new();
 
     loop {
         // A session is found by its connector key; an agent outside tmux is read only.
@@ -367,6 +372,19 @@ pub async fn chat(
         } else {
             None
         };
+
+        let boards_now = *app.boards.changed.borrow();
+        if sub.is_none() && last_boards != Some(boards_now) {
+            last_boards = Some(boards_now);
+            let board = app.boards.board(&key);
+            if last_board.as_ref() != Some(&board) {
+                let m = json!({"t": "chat.board", "pane": key, "sub": sub, "board": board.as_ref().map(|b| b.for_page(&mut sent_canvases))});
+                if out.send(m.to_string()).await.is_err() {
+                    return;
+                }
+                last_board = Some(board);
+            }
+        }
 
         let watch_transcript = path.clone();
         // Resolve the receipt path once per (harness, pid, start) so steady-state ticks never

@@ -665,7 +665,11 @@ pub(crate) async fn scan(
 /// The pane process's descendants, labeled where mobimux recognizes them. Only direct children
 /// of the agent have their arguments read, and only up to `MAX_INSPECT_CHILDREN`, so a busy
 /// process tree does not make every scan expensive.
-fn subprocess_rows(app: &App, table: &ProcTable, rec: &Session) -> (Vec<TreeProcess>, bool) {
+pub(crate) fn subprocess_rows(
+    app: &App,
+    table: &ProcTable,
+    rec: &Session,
+) -> (Vec<TreeProcess>, bool) {
     let (walk, truncated) = table.subtree_with_depth(rec.tmux_pane().pane.pane_pid);
     let agent = rec.agent.as_ref();
     // A wrapper that launched the agent (a shell script, npm, a supervisor) is not work the
@@ -678,7 +682,7 @@ fn subprocess_rows(app: &App, table: &ProcTable, rec: &Session) -> (Vec<TreeProc
     let mut inspected = 0;
     let mut rows = Vec::new();
     for (p, depth) in walk.into_iter().skip(1) {
-        if launchers.contains(&p.pid) {
+        if launchers.contains(&p.pid) || procs::is_own_helper(p) {
             continue;
         }
         let direct = agent.is_some_and(|a| a.process().is_some_and(|proc| p.ppid == proc.0));

@@ -1,0 +1,33 @@
+Puts a board on the owner's screen, in place of this session's board if it has one. Use it unasked.
+
+VIEWS (1 to 4, each one tap or spoken word away)
+- canvas: your own HTML, <style> and inline SVG. The default choice.
+- steps: one step at a time in large text, read aloud. Good beside a canvas or a checklist.
+- checklist: things to tick.
+
+CANVAS
+No scripts, links, forms, fonts or images from an address: they are removed, url() in CSS too. SVG, CSS animation, grid, emoji and data: images work. Inside CSS, write an SVG data: image percent-encoded (%3Csvg …), or the whole <style> is removed.
+These attributes make it live, for the owner's taps and for your board_update:
+- data-stop="1" (2, 3…): a part of the page that is a stop. "Next" and "back" walk the stops, scroll to them and read their item aloud: give one item per stop. The current one gets [data-now], earlier ones [data-past].
+- data-toggle="key" (40 characters at most) on a <button>: a tap flips it; [data-on] while on. You flip it with mark.
+- data-value="key": text you replace with set, without redrawing.
+- data-id="name": a place you can point at with focus.
+- <button data-do="next"> or "back"; <button data-view="Name"> goes to a view.
+- <button data-ask>: a tap sends you the button's visible text as "From the board: …". That is no approval of anything. Offer likely next requests: "Make it for four".
+Style the states: [data-now], [data-past], [data-on].
+
+THE IDEA IS YOURS. Metaphor, layout, drawing, colour, type, motion: be original, and make each board suit its subject rather than look like the last. No template, no wall of identical cards. These hold whatever you invent:
+- One thing leads. It is clear at a glance what matters now and what to do next; the rest is quieter, or a tap away. Show hierarchy with size, weight and space before boxes and lines.
+- Fill the room in use (board_read gives it; your canvas is 100cqw by 100cqh) and avoid scrolling for the main thing. Small screen: show less, not smaller. Large: show more and larger.
+- Other devices show it too: reflow from 340px to 1300px with grid, flex, minmax(), clamp() and @container (min-width: 800px), never fixed widths.
+- Even spacing from a few steps (.5em, 1em, 2em), aligned edges, generous margins.
+- The base font is already large: size in em, two or three sizes, 2em or more for what is read from across a room.
+- Thumbs: controls 48px or more, apart, main ones low on a phone. Say what each does ("Start timer", not "OK"). Every tap visibly changes something.
+- Colour carries meaning and is never the only sign: add a word, icon or shape. Theme, light or dark: var(--bg), --panel, --panel2, --line, --text, --dim, --accent with --on-accent, --ok with --on-ok, --warn, --bad; tint with color-mix(). Your own colours too, if readable (4.5:1).
+- Motion explains a change, briefly. Nothing blinks or distracts.
+- Plain, short words. Real content only; never invent data to fill space.
+Each show and update answers with what to fix on their screen. Fix it.
+
+EXAMPLE of the mechanism, not the ambition:
+<style>.t{display:grid;gap:1em;padding:1em}.s{padding:1em;border-radius:1em;background:var(--panel)}.s[data-now]{font-size:1.6em;outline:3px solid var(--accent)}.s[data-past]{opacity:.4}</style>
+<div class="t"><div class="s" data-stop="1">🧄 Garlic, 30 s</div><div class="s" data-stop="2">🍜 Noodles, 3 min</div><button data-ask>I burnt the garlic</button></div>

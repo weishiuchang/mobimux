@@ -77,6 +77,10 @@ impl ProcTable {
         self.procs.insert(p.pid, p);
     }
 
+    pub fn get(&self, pid: u32) -> Option<&Proc> {
+        self.procs.get(&pid)
+    }
+
     /// Every process.
     pub fn all(&self) -> impl Iterator<Item = &Proc> {
         self.procs.values()
@@ -215,6 +219,14 @@ pub fn args(pid: u32) -> Option<Vec<String>> {
 #[cfg(target_os = "macos")]
 pub fn command_line(pid: u32) -> Option<String> {
     platform::command_line(pid)
+}
+
+/// Whether this is mobimux's own helper: the `mobimux mcp` an agent starts to reach the owner's
+/// connections and boards. Every connected agent has one for as long as it runs, so it is not work
+/// the agent started. Arguments are read only for a process with mobimux's name.
+pub fn is_own_helper(p: &Proc) -> bool {
+    p.comm == env!("CARGO_PKG_NAME")
+        && args(p.pid).is_some_and(|args| args.get(1).is_some_and(|a| a == "mcp"))
 }
 
 /// Ends a process and what it started, with SIGTERM: its whole process group when it leads one,

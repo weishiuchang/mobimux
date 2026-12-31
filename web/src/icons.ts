@@ -99,6 +99,9 @@ export const asideIcon = () =>
     "M15.5 9.5h3a2 2 0 0 1 2 2v4.5a2 2 0 0 1-2 2v2.5l-3-2.5h-4a2 2 0 0 1-2-2v-1",
   ]);
 
+/** A board on its stand. */
+export const boardIcon = () => icon(["M3.5 4.5h17v11h-17z", "M12 15.5v4", "M8 20l4-4.5 4 4.5"]);
+
 /** A tag: labels. */
 export const tagIcon = () => icon(["M3 12V4h8l10 10 -8 8z"], [[7.5, 8.5, 1.5]]);
 

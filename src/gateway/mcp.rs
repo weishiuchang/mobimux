@@ -185,6 +185,23 @@ fn agent_named(hello: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Runs a board tool for the caller's own session.
+async fn board_call(app: &App, caller: &Caller, name: &str, args: Value) -> Value {
+    let (Some(pane), Some(identity)) = (&caller.pane, &caller.identity) else {
+        return super::error_result(
+            "A board shows in the chat of an agent running in tmux, and mobimux does not see this one there.",
+        );
+    };
+    let there = app.session(pane).and_then(|s| s.agent);
+    if there.is_none_or(|a| a.identity != *identity) {
+        return super::error_result("Another agent runs in this tmux pane now.");
+    }
+    match app.boards.answer(pane, identity, name, args).await {
+        Ok(text) => json!({"content": [{"type": "text", "text": text}]}),
+        Err(e) => super::error_result(format!("{e:#}")),
+    }
+}
+
 async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
     let (read, mut write) = stream.into_split();
     let mut lines = Lines::new(BufReader::new(read));
@@ -271,10 +288,21 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
         let reply = match method {
             "initialize" => response(
                 &id,
-                initialize_result(&params, &gw.instructions_for(&caller.agent)),
+                initialize_result(
+                    &params,
+                    &format!(
+                        "{}\n\n{}",
+                        crate::boards::INSTRUCTIONS,
+                        gw.instructions_for(&caller.agent)
+                    ),
+                ),
             ),
             "ping" => response(&id, json!({})),
-            "tools/list" => response(&id, json!({"tools": gw.tools_for(&caller.agent)})),
+            "tools/list" => {
+                let mut tools = crate::boards::tools(gw.tool_meta(&caller.agent));
+                tools.extend(gw.tools_for(&caller.agent));
+                response(&id, json!({"tools": tools}))
+            }
             "tools/call" => {
                 let gw = gw.clone();
                 let app = app.clone();
@@ -287,10 +315,19 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
                         return;
                     };
                     let mut caller = caller;
+                    let name = params
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let for_board = name
+                        .split_once('_')
+                        .is_some_and(|(to, _)| to == crate::boards::PREFIX);
                     if caller.identity.is_none()
-                        && gw.has_active_voice_gates()
+                        && (for_board || gw.has_active_voice_gates())
                         && let Some(pid) = pid
                     {
+                        let app = app.clone();
                         let found = tokio::task::spawn_blocking(move || session_of(&app, pid))
                             .await
                             .ok()
@@ -301,12 +338,12 @@ async fn session(app: Arc<App>, stream: UnixStream, pid: Option<u32>) {
                             caller.pane = pane;
                         }
                     }
-                    let name = params
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("")
-                        .to_string();
                     let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                    if for_board {
+                        let result = board_call(&app, &caller, &name, args).await;
+                        let _ = out.send(response(&id, result)).await;
+                        return;
+                    }
                     let token = params.pointer("/_meta/progressToken").cloned();
                     let count = AtomicU64::new(0);
                     let progress_out = out.clone();

@@ -50,6 +50,10 @@ impl AgentPlugin for Claude {
         Some(mcp::add(name, command))
     }
 
+    fn mcp_always_loaded(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"anthropic/alwaysLoad": true}))
+    }
+
     fn mcp_remove(&self, name: &str) -> Option<Vec<String>> {
         Some(mcp::remove(name))
     }

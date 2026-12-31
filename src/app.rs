@@ -41,6 +41,8 @@ pub struct App {
     pub refresh: Notify,
     /// Wakes open chat views immediately when a connector-backed session emits a streaming update.
     pub chat_notify: tokio::sync::broadcast::Sender<String>,
+    /// The pages agents fill for their sessions.
+    pub boards: crate::boards::Boards,
     /// What became of each browser's recent prompts: none is typed twice, or after it was taken
     /// back.
     pub prompts: Mutex<Ledger>,
@@ -189,6 +191,10 @@ impl App {
         let usage_file = store.path().with_file_name("usage-limits.json");
         let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
         let (chat_notify, _) = tokio::sync::broadcast::channel(128);
+        let boards = crate::boards::Boards::open(
+            &store.path().with_file_name("boards.json"),
+            chat_notify.clone(),
+        );
         let push = push.map(Arc::new);
         let jarvis_history = crate::jarvishistory::JarvisHistory::open(
             store.path().parent().unwrap_or(std::path::Path::new(".")),
@@ -214,6 +220,7 @@ impl App {
             tree,
             refresh: Notify::new(),
             chat_notify,
+            boards,
             prompts: Mutex::default(),
             instruction_keys: Mutex::new(None),
             // Saved beside the state file, so queued prompts outlive a restart.

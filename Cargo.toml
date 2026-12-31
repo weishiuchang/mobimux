@@ -28,7 +28,7 @@ rust-embed = "8"
 rustix = { version = "1.1.6", features = ["fs", "process", "system", "param", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 snow = { version = "0.10", default-features = false, features = ["std", "use-aes-gcm", "use-sha2", "use-curve25519", "use-getrandom"] }

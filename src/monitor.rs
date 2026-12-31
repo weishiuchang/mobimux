@@ -229,6 +229,9 @@ pub async fn run(app: Arc<App>) {
         };
         app.set_scan(sessions, panes, outside);
         app.gateway.observe_agents(&app.sessions());
+        let sessions = app.sessions();
+        app.boards
+            .observe(|pane| Some(sessions.get(pane)?.agent.as_ref()?.identity.clone()));
         for key in changed_chats {
             let _ = app.chat_notify.send(key);
         }

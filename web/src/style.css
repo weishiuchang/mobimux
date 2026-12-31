@@ -704,6 +704,83 @@ button.primary, .button.primary { background: var(--accent); border-color: var(-
   font-size: var(--chat-font); touch-action: pan-y;
 }
 .chat-empty { margin: 24px 16px; text-align: center; color: var(--dim); }
+
+/* The board covers the conversation; its text is sized to read from across a kitchen. */
+.board {
+  position: absolute; inset: 0; z-index: 6; overflow: hidden; display: flex; flex-direction: column;
+  background: var(--bg); font-size: calc(var(--chat-font) * 1.15);
+}
+.board[hidden], .board-bar[hidden], .board-tabs[hidden], .board-asking[hidden] { display: none; }
+.board-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 4px 16px; }
+.board-head h2 {
+  flex: 1; min-width: 0; margin: 0; font-size: 1.25em; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.board-aside { min-height: 40px; padding: 6px 14px; border-radius: 99px; border: 1px solid var(--line); background: var(--panel2); }
+.board-tabs { display: flex; gap: 8px; padding: 4px 16px 8px; overflow-x: auto; }
+.board-tabs button { flex: 1 0 auto; min-height: 44px; padding: 6px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); }
+.board-tabs button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.board-views { flex: 1; min-height: 0; display: flex; }
+.board-view { flex: 1; min-width: 0; overflow-y: auto; padding: 4px 16px 16px; display: none; }
+.board-view.on { display: block; }
+.board-name { display: none; margin: 4px 0 8px; font-size: 1em; color: var(--dim); }
+.board-list { list-style: none; margin: 0; padding: 0; }
+.board-item {
+  display: flex; align-items: flex-start; gap: 14px; width: 100%; min-height: 52px; padding: 12px 0;
+  border: 0; border-bottom: 1px solid var(--line); background: none; text-align: left; font-size: inherit;
+}
+.board-tick {
+  flex: none; width: 1.4em; height: 1.4em; border: 2px solid var(--dim); border-radius: 6px;
+  display: grid; place-items: center; line-height: 1; font-weight: 700;
+}
+.board-item[aria-checked="true"] .board-tick { background: var(--ok); border-color: var(--ok); color: var(--on-ok); }
+.board-item[aria-checked="true"] .board-text { color: var(--dim); text-decoration: line-through; }
+.board-text { min-width: 0; overflow-wrap: anywhere; }
+.board-detail { display: block; margin: .3em 0 0; font-size: .82em; line-height: 1.4; color: var(--dim); }
+.board-steps { min-height: 100%; display: flex; flex-direction: column; }
+.board-progress { width: 100%; height: 6px; accent-color: var(--accent); }
+.board-step { flex: 1; padding: 12px 0; }
+.board-count { font-size: .82em; font-weight: 600; color: var(--accent); }
+.board-now { margin: .3em 0 0; font-size: 1.55em; line-height: 1.35; overflow-wrap: anywhere; }
+.board-peek { width: 100%; margin-top: 1.4em; padding: 12px 0; border: 0; border-top: 1px solid var(--line); background: none; text-align: left; font-size: .9em; color: var(--dim); overflow-wrap: anywhere; }
+.board-peek span { font-weight: 600; }
+.board-moves { position: sticky; bottom: 0; display: grid; grid-template-columns: 1fr 2fr; gap: 10px; padding: 8px 0 0; background: var(--bg); }
+.board-moves button { min-height: 60px; border-radius: 14px; border: 1px solid var(--line); background: var(--panel2); font-size: 1.1em; font-weight: 600; }
+.board-moves .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.board-moves button:disabled { opacity: .4; }
+.board-asking { display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-top: 1px solid var(--line); background: var(--panel); overflow-wrap: anywhere; }
+.board-asking span { flex: 1; min-width: 0; }
+.board-asking button { flex: none; min-height: 48px; padding: 6px 20px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel2); }
+.board-bar { display: flex; align-items: center; gap: 4px; padding: 0 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.board-open { flex: 1; min-width: 0; min-height: 44px; display: flex; align-items: center; gap: 10px; padding: 4px 8px; border: 0; background: none; text-align: left; }
+.board-open-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.board-open-go { flex: none; color: var(--accent); }
+/* With the keyboard open there is no room to spare: the step's text comes first. */
+.board { container-type: size; }
+@container (max-height: 420px) {
+  .board-head { padding-block: 2px; }
+  .board-head h2 { font-size: 1em; -webkit-line-clamp: 1; }
+  .board-now { font-size: 1.25em; }
+  .board-moves { position: static; }
+  .board-moves button { min-height: 48px; }
+}
+/* Two views fit side by side on a tablet: the ingredients stay in sight beside the step. */
+.board[data-layout="split"] .board-tabs { display: none; }
+.board[data-layout="split"] .board-views { flex-direction: column; overflow-y: auto; }
+/* Each has a share of the height, so a canvas knows its room. */
+.board[data-layout="split"] .board-view { display: block; flex: 1 0 45%; border-top: 1px solid var(--line); }
+@media (min-width: 900px) {
+  .board-now { font-size: 2em; }
+  .board[data-layout="auto"][data-views="2"] .board-tabs { display: none; }
+  .board[data-layout="split"] .board-views { flex-direction: row; }
+  .board[data-layout="split"] .board-view { flex: 1; border-top: 0; }
+  .board[data-layout="auto"][data-views="2"] .board-view { display: block; }
+  .board:is([data-layout="split"], [data-layout="auto"][data-views="2"]) .board-view + .board-view { border-left: 1px solid var(--line); }
+  .board:is([data-layout="split"], [data-layout="auto"][data-views="2"]) .board-view:is(.steps, .canvas) { flex: 2; }
+  .board:is([data-layout="split"], [data-layout="auto"][data-views="2"]) .board-name { display: block; }
+}
+/* An agent's design cannot leave its box, whatever its styles say, and measures itself by it. */
+.board-view.canvas { padding: 0; contain: strict; container-type: size; }
 .earlier { display: block; margin: 4px auto 12px; background: var(--panel2); border: 0; border-radius: 99px; padding: 6px 14px; color: var(--dim); }
 .msg { display: flex; margin: 8px 0; }
 .msg.user { justify-content: flex-end; }

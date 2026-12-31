@@ -5,6 +5,7 @@ mod agents;
 mod app;
 mod auth;
 mod bell;
+mod boards;
 mod channel;
 mod complete;
 #[path = "connectors/mod.rs"]

@@ -24,8 +24,9 @@ self.addEventListener("activate", (e) => {
   );
 });
 
-/** What only a device that is in may ask for: sealed. */
-const SEALED = ["/file", "/render", "/upload", "/answer"];
+/** What only a device that is in may ask for: sealed. Not `/render`, which starts a browser: only
+ * the page's own code asks for that, never an image or a style in something it shows. */
+const SEALED = ["/file", "/upload", "/answer"];
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);

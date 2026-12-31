@@ -296,6 +296,12 @@ owner turns a connection on for it in Settings, Jarvis.
 - Its calls pass the same grants, approvals and log as any agent's. The voice service never holds
   a sign-in or an address.
 
+### Boards
+
+The socket also serves the `board_` tools (SPEC.md's Boards) to every agent. They reach no account:
+an agent can only draw on its own session's page, in a box its HTML cannot leave or run in, so they
+have no grants, approvals or log.
+
 ### The agents' own access comes first
 
 A connection is offered to an agent only where that agent has no route of its own to the same

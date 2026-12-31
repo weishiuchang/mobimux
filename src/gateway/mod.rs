@@ -1727,7 +1727,7 @@ impl Gateway {
                 "A connection's name is 1 to 24 lowercase letters and digits, starting with a letter."
             );
         }
-        if name == SERVER_NAME {
+        if name == SERVER_NAME || name == crate::boards::PREFIX {
             bail!("That name is mobimux's own.");
         }
         if data.connections.iter().any(|c| c.name == name) {
@@ -2671,6 +2671,11 @@ impl Gateway {
         out
     }
 
+    /// What the agent's plugin wants on the tools its model should always have at hand.
+    pub fn tool_meta(&self, agent: &str) -> Option<Value> {
+        self.plugin(agent).ok()?.mcp_always_loaded()
+    }
+
     /// What an agent's MCP client is told about the server when it connects.
     pub fn instructions_for(&self, agent: &str) -> String {
         let inner = self.lock();
@@ -2682,7 +2687,7 @@ impl Gateway {
             .map(|c| format!("- {} (tools named {}_…): {}", c.name, c.name, c.description))
             .collect();
         if listed.is_empty() {
-            return "mobimux offers no connections to this agent on this machine. The owner adds them in mobimux: Settings, Connections. Until then this server has no tools.".into();
+            return "mobimux offers no connections to this agent on this machine. The owner adds them in mobimux: Settings, Connections. Until then this server has only the board tools.".into();
         }
         format!(
             "The owner's accounts and devices, reached through mobimux on this machine:\n{}\n\

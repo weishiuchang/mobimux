@@ -39,7 +39,7 @@ phone / browser  ──HTTPS (tailscale serve)──▶  mobimux (one static bin
   live exactly as long as the session. Besides the store (labels and settings, which tmux cannot
   hold across reboots; see Store), mobimux writes only the passkey logins, its identity key
   (`identity.key`) and relay key (`pki/relay.pem`), the push key and subscribers, the last 10
-  connections (`devices.json`), queued prompts (`queues.json`), uploads, the suggestion runs' empty
+  connections (`devices.json`), queued prompts (`queues.json`), boards (`boards.json`), uploads, the suggestion runs' empty
   folder, ephemeral aside scratch folders (`aside-scratch/`, removed when each aside closes and on
   startup), the instructions files of running sessions (`agent-instructions/`, pruned when sessions
   end), pi's rename requests (`<pid>.rename` in the receipt folder, removed by the extension),
@@ -144,6 +144,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `notify.rs` | which agent changes make a notification |
 | `bell.rs` | shell terminal bells: the tmux `alert-bell[mobimux]` hook, its remembered sessions and private socket, and the note it makes |
 | `printed.rs` | what a command sent from a chat prints on the agent's screen and the agent keeps nowhere |
+| `boards/` | the pages agents design for their sessions: `mod.rs` (tools, words, state, file), `screens.rs` (the screens they show on), `instructions.txt` and `design.txt` (what agents are told) |
 | `queue.rs` | prompts queued for when an agent finishes its turn |
 | `followups.rs` | follow-up defaults, per-session choices, triggers, reviewer sessions, runs, post-actions and their notification |
 | `restore.rs` | plugin-backed past-session search, canonical live matching and anti-duplicate resume |
@@ -796,6 +797,64 @@ typed), `queue_send {pane, id}` (types it now; refused if the agent changed; a f
 the text in `queue.failed`), `queue_resume {pane}` (refused if the agent changed). `chat.meta`
 carries `queue: {items: [{id, text}], held} | null`.
 
+### Boards
+
+`boards/` holds one `Board` per pane, with the `AgentIdentity` that made it: `{id, title, views:
+[{name, type: canvas | checklist | steps, items: [{text, detail?, done?}], at, canvas?: {html, rev,
+on, values}}], layout, view, steps, focus, opened}`, checked and bounded on the way in
+(`ViewIn::check`; a canvas takes 64 KiB).
+
+- **Prompting** is `instructions.txt` (the server's instructions, before the connections) and
+  `design.txt` (`board_show`'s description). Claude Code cuts each at 4,096 characters; pi shows its
+  model only the instructions' first line, so that line stands alone. A test holds them to it. Claude
+  Code otherwise loads MCP tools only once searched for: `AgentPlugin::mcp_always_loaded` gives the
+  board tools the `_meta` that keeps them at hand.
+- **Canvases** (`web/src/boardcanvas.ts`) are the one place agent HTML is drawn as its own design. A
+  DOMPurify instance of its own drops scripts, links, image maps, fields, media, popovers and every
+  address but `#…` and `data:image/`. `boardstyle.ts` then parses its styles with CSSOM and takes out
+  what names any other address, escapes included: mobimux's own `/file` would load as the user, which
+  the CSP allows. The result goes into a shadow
+  root inside `.board-view.canvas`, whose `contain: strict` holds even `position: fixed` and
+  `:host` rules in, and is the size container for `cqw`/`cqh`. `data-` attributes are the interface: the
+  page listens on the shadow root and sets `data-now`, `data-past` and `data-on`. A `data-ask`
+  button's text goes as `board_ask {pane, text}` after its two seconds in the panel; `actions::board_ask`
+  reads the screen and refuses while a question is open, since the prompt's Enter would answer it, and
+  leaves the voice gate closed. State lives beside
+  the HTML, so a tap or `set` redraws nothing, and a page is sent the HTML of a `rev` once
+  (`Board::for_page`).
+- **Checks** (`web/src/boardcheck.ts`): with each report the page measures its canvases in sight (at
+  most 600 elements): text size, cut-off text, WCAG contrast where the background is a plain colour,
+  and button size and name. The agent gets them as `to_fix`.
+- **Screens** (`boards/screens.rs`): the page sends `screen {pane, device, width, height, touch, theme,
+  text, showing, canvases}` when its chat opens and 150 ms after its size, theme, sight or board
+  changes. Each connection holds a `Seat`, given up when it closes, hides or shows another chat. The
+  prompt handlers and Jarvis's prompts, by the `Seat` they came through, record the login a session was last
+  prompted from, which outlives a connection. Every board answer carries `Screens::told`; one that
+  puts up a new canvas waits up to 1.5 s for the screen in use to report it (`Screens::drawn`).
+
+- **Agents** reach it through the gateway's socket: `mcp::session` answers `board_*` itself
+  (`board_call`), before the connections, their grants and the log. The caller's pane comes from the
+  kernel's peer pid, looked up again if the agent was not known yet when it connected, and must
+  still hold that agent. The tools and `boards::INSTRUCTIONS` go to every agent.
+- **Pages** send `board {pane, id, op}` with `op` `open`, `close`, `view {view}`, `step {view, step}`,
+  `check {view, item, on}` or `toggle {view, key, on}`: absolute targets, so a repeat changes nothing, and for a board `id`, so an
+  old page cannot move a new board. The chat view task sends `chat.board {pane, sub, board | null}`
+  first and on each change; it looks only when `Boards::changed` (a `watch` count) moved. The page
+  (`web/src/board.ts`) applies a tap at once and takes the server's board again 800 ms after the
+  last one. `opened` counts moves by the agent and by words; a page that put the board aside remembers the count
+  and shows it again when it grows.
+- **Jarvis** gets `set_board {phrases}`: every phrase the attached board answers to, sent when they
+  change and after each `set_session`, which clears them. The daemon matches a whole utterance
+  (`match_board_phrase`) and sends `board {id, pane, phrase}`; mobimux moves the board
+  (`Boards::said`) and answers `action_result {id, status, text}` with what to read aloud. The
+  request runs as a generation, so hearing goes on. In Standby the daemon normally drops what it
+  hears over Jarvis; `_board_reading` lets it through while a board is read, and phrases that are
+  his own echo (`is_tts_echo`) neither move the board nor wake him. No words but a match leave the
+  daemon.
+- **Saved** whole to `boards.json` (`write_private`) 300 ms after a change by a thread that exists only while
+  there is something to write, so neither a tap nor the mic waits for the disk. `observe`, after each
+  monitor scan, drops a board whose pane holds another agent, or none for 10 s.
+
 ### Follow-ups
 
 `followups.rs` holds an `Engine` in `App`: the saved runs (`followups.json`, only runs still going
@@ -889,7 +948,9 @@ is not a live process, so the platform scans leave it out (Linux `/proc` state `
 sysinfo's zombie status). The pane process and its
 own agent are left out, as is every ancestor between the agent and the pane (`ancestor_pids`): a
 wrapper that launched the agent is not its subprocess, while the agent's own descendants and
-sibling work under the pane stay. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
+sibling work under the pane stay. mobimux's own `mobimux mcp` (`procs::is_own_helper`) is left out
+too: every connected agent has one, so counting it would offer
+End subs in place of End on every row. Each row carries pid, parent pid, depth, `comm`, and a kind: a plugin match is the
 pane's `agent` or a `subagent`; a direct child of the agent is a `tool`, or a `subagent` when its
 arguments name a pi runner, or a `task` when the plugin's `runs_task` matches one of the agent's
 background tasks. Only direct children have their arguments read (`procs::args`), at most
@@ -925,8 +986,8 @@ pane or one pane of a multi-pane shell session targets only that pane (its own s
 asides forked from its transcript, any reviewers whose `parent_pane` matches it, then `kill_pane`),
 so sibling panes and the parent agent session keep running. `end_process_tree` walks the target
 panes' direct children (and agent children), signalling each subtree while sparing the pane and its
-agent. **End subs** (`end_subprocesses`) runs that scoped tree without closing asides or killing
-the pane/session. Asides are found by matching their `AsideInfo.of` transcript against the target
+agent. **End subs** (`end_subprocesses`) runs that scoped tree without closing asides, ending
+`mobimux mcp` (the agent would lose its connections and boards) or killing the pane/session. Asides are found by matching their `AsideInfo.of` transcript against the target
 panes' transcripts on any tmux server. A session that is itself an aside or a reviewer has no such
 children, so ending it leaves its parent and siblings alone.
 
@@ -1467,7 +1528,9 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   picture is left. The loopback server serves only regular files whose canonical path stays
   inside the page's folder (folders get their `index.html`, a folder without its trailing slash
   redirects), at most 64 MB each. The page's scripts run in that browser, not in mobimux's page,
-  and its network requests come from the server. The service worker seals `/render` like `/file`.
+  and its network requests come from the server. Only the page's own
+  code asks for it, sealed: the service worker does not seal it, so no image or style in something the
+  page shows can start a browser.
 - Assets come from the embedded set only; paths without an extension get `index.html`. Hashed
   assets are cached as immutable, everything else `no-cache`. The build writes a Brotli (`.br`)
   and a gzip (`.gz`) copy of each script and style sheet (`precompress` in `vite.config.ts`, with
@@ -2784,7 +2847,7 @@ web/                 frontend (Vite)
                      sw.ts (service worker), tree.ts, rowgestures.ts
                      (swipe, hold to select, drag on home page rows), labels.ts (drawer,
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
-                     term.ts, aside.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
+                     term.ts, aside.ts, board.ts, boardcanvas.ts, boardcheck.ts, boardstyle.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
                      activity.ts (what the agent is doing, for the typing bubble, with activity.test.ts),
                      delivered.ts (delivered-prompt settlement and idle expiration, with delivered.test.ts),

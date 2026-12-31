@@ -28,6 +28,7 @@ DEFAULT_SLEEP_PHRASES: tuple[str, ...] = (
 )
 # At most one optional conversational filler word allowed immediately before a wake phrase.
 WAKE_LEAD_FILLERS = frozenset({"hey", "ok", "okay", "um", "uh"})
+BOARD_LEAD_FILLERS = frozenset({"ok", "okay", "alright", "right", "and", "so", "um", "uh"})
 SLEEP_LEAD_FILLERS = frozenset({"ok", "okay", "alright", "great", "perfect", "well", "all", "right"})
 # Preceding words (without clause punctuation) that make "thank you"/"thanks" a noun/object
 # instead of a closing dismissal (e.g. "write a thank you", "say thank you").
@@ -196,6 +197,18 @@ def strip_wake_phrase(
         return None
     remainder = text[hit.end_char :].lstrip(" ,.:;!?-—–\t\r\n").strip()
     return hit.phrase, remainder
+
+
+def match_board_phrase(text: str, phrases: frozenset[str]) -> str | None:
+    """Gets the board phrase that is the whole utterance, but for a filler before it or a "please"
+    after it. Part of a sentence never counts: these are heard without the wake phrase."""
+    words = _norm_phrase_words(text)
+    if len(words) > 1 and words[-1] == "please":
+        words.pop()
+    if len(words) > 1 and " ".join(words) not in phrases and words[0] in BOARD_LEAD_FILLERS:
+        words.pop(0)
+    said = " ".join(words)
+    return said if said in phrases else None
 
 
 @dataclass(frozen=True)

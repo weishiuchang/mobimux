@@ -355,6 +355,11 @@ pub trait AgentPlugin: Send + Sync {
     fn mcp_remove(&self, _name: &str) -> Option<Vec<String>> {
         None
     }
+    /// The `_meta` that has this agent give its model an MCP tool from the start, rather than only
+    /// once it searches for one. None when it has no such mark.
+    fn mcp_always_loaded(&self) -> Option<serde_json::Value> {
+        None
+    }
     /// The agent's own MCP servers, from its settings and its account. None when it takes none.
     fn mcp_servers(&self) -> McpServers<'_> {
         Box::pin(async { None })
