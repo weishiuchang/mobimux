@@ -72,8 +72,8 @@ const GOOGLE_SERVICES: GoogleServiceDef[] = [
     description: "The owner's personal Google Calendar.",
     hints: {
       read: "Look at calendars and events, and suggest times.",
-      write: "Make, change and delete events that involve no one else.",
-      outbound: "Invite people, answer invites, or change shared calendars and events.",
+      write: "Make, change and delete events on your main calendar that involve no one else.",
+      outbound: "Invite people, answer invites, or change events with others or on any other calendar.",
     },
     matches: (u) => u.kind === "remote" && sameUrl(u.url, "https://calendarmcp.googleapis.com/mcp/v1"),
   },

@@ -1,17 +1,12 @@
-//! Google Calendar and Docs outbound checks: a Calendar write that invites, removes or alters
-//! events with other people (or writes to a shared calendar, primary included), or a Docs update
-//! that mentions someone, posts/replies to a comment, or edits a shared document, reaches other
-//! people and is classified as `Outbound` whatever its tool's default class.
+//! Which Google Calendar and Docs writes reach other people, and so are `Outbound` whatever their
+//! tool's default class: a Calendar write on another calendar than the owner's main one, that adds
+//! or removes attendees, or on an event with other people; a Docs update that mentions someone,
+//! posts or replies to a comment, or edits a shared document.
 
-use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use url::Url;
 
-use super::oauth::read_limited;
+use super::remote;
 
-const CALENDAR_API: &str = "https://www.googleapis.com/calendar/v3";
-/// Maximum ACL pages inspected before failing closed as shared.
-const ACL_MAX_PAGES: usize = 20;
 /// Docs batchUpdate request keys that mention someone or post/reply to comments.
 const DOCS_OUTBOUND_REQUESTS: &[&str] = &[
     "insertPerson",
@@ -39,7 +34,7 @@ fn caller_attendees_reach_others(list: Option<&Value>, owner_email: Option<&str>
     })
 }
 
-/// Checks trusted Google Calendar API response attendees: compares email when present and honors
+/// Checks the attendees in Google's own answer: compares email when present and honors
 /// Google's `self: true` flag.
 fn api_attendees_reach_others(list: Option<&Value>, owner_email: Option<&str>) -> bool {
     let Some(items) = list.and_then(|v| v.as_array()) else {
@@ -59,25 +54,51 @@ fn api_attendees_reach_others(list: Option<&Value>, owner_email: Option<&str>) -
     })
 }
 
-/// Pure argument check for Google Calendar MCP writes: true when the call itself adds or removes
-/// other attendees without needing an extra API lookup.
+/// Whether a Calendar call's arguments name the owner's main calendar, as leaving it out does.
+fn on_main_calendar(args: &Value, owner_email: Option<&str>) -> bool {
+    match args.get("calendarId") {
+        None | Some(Value::Null) => true,
+        Some(id) => id.as_str().map(str::trim).is_some_and(|id| {
+            id.is_empty() || id.eq_ignore_ascii_case("primary") || same_email(id, owner_email)
+        }),
+    }
+}
+
+/// Whether a Calendar write's arguments alone say it reaches other people: it adds or removes other
+/// attendees, or is on another calendar than the owner's main one. Google's server does not say who
+/// sees a calendar, so any other counts as shared.
 pub(crate) fn calendar_args_reach_others(
     tool: &str,
     args: &Value,
     owner_email: Option<&str>,
 ) -> bool {
-    match tool {
-        "create_event" => {
-            caller_attendees_reach_others(args.get("attendees"), owner_email)
-                || caller_attendees_reach_others(args.get("attendeeEmails"), owner_email)
-        }
-        "update_event" => {
-            caller_attendees_reach_others(args.get("addedAttendees"), owner_email)
-                || caller_attendees_reach_others(args.get("addedAttendeeEmails"), owner_email)
-                || caller_attendees_reach_others(args.get("removedAttendeeEmails"), owner_email)
-        }
-        _ => false,
+    let attendees: &[&str] = match tool {
+        "create_event" => &["attendees", "attendeeEmails"],
+        "update_event" => &[
+            "addedAttendees",
+            "addedAttendeeEmails",
+            "removedAttendeeEmails",
+        ],
+        "delete_event" => &[],
+        _ => return false,
+    };
+    !on_main_calendar(args, owner_email)
+        || attendees
+            .iter()
+            .any(|key| caller_attendees_reach_others(args.get(key), owner_email))
+}
+
+/// The arguments that ask for the event a Calendar write changes; None when it changes none.
+pub(crate) fn changed_event(tool: &str, args: &Value) -> Option<Value> {
+    if !matches!(tool, "update_event" | "delete_event") {
+        return None;
     }
+    let mut ask = serde_json::Map::new();
+    ask.insert("eventId".into(), args.get("eventId")?.clone());
+    if let Some(calendar) = args.get("calendarId") {
+        ask.insert("calendarId".into(), calendar.clone());
+    }
+    Some(Value::Object(ask))
 }
 
 /// Pure argument check for Google Docs MCP writes: true when `requests` mentions a person or posts
@@ -140,223 +161,16 @@ pub(crate) fn extract_recipients(args: &Value) -> Vec<String> {
     out
 }
 
-fn safe_segment(seg: &str) -> Result<&str> {
-    if seg.is_empty()
-        || seg == "."
-        || seg == ".."
-        || seg.chars().any(|c| c == '/' || c == '\\' || c.is_control())
-    {
-        bail!("invalid Google Calendar identifier");
-    }
-    Ok(seg)
-}
-
-fn api_url(base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<Url> {
-    let mut u = Url::parse(base).context("bad Google API base")?;
-    {
-        let mut p = u
-            .path_segments_mut()
-            .map_err(|_| anyhow::anyhow!("bad Google API base"))?;
-        p.pop_if_empty();
-        for seg in segments {
-            p.push(safe_segment(seg)?);
-        }
-    }
-    if !query.is_empty() {
-        let mut q = u.query_pairs_mut();
-        for (k, v) in query {
-            q.append_pair(k, v);
-        }
-    }
-    Ok(u)
-}
-
-async fn calendar_get_json(http: &reqwest::Client, token: &str, url: Url) -> Result<Option<Value>> {
-    let resp = http
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .context("reaching Google Calendar")?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(super::remote::Unauthorized(None).into());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
-        let why = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/error/message")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| status.to_string());
-        bail!("Google Calendar refused: {why}");
-    }
-    let body = read_limited(resp, 256 * 1024).await?;
-    let v: Value = serde_json::from_slice(&body).context("Google Calendar's answer is not JSON")?;
-    Ok(Some(v))
-}
-
-/// Paginates through `calendars/{calendar_id}/acl` to check whether anyone other than the owner
-/// (or the secondary calendar's own self-entry) has access. Fails closed if pagination exceeds
-/// [`ACL_MAX_PAGES`].
-async fn acl_has_others(
-    http: &reqwest::Client,
-    token: &str,
-    api_base: &str,
-    calendar_id: &str,
-    owner_email: Option<&str>,
-) -> Result<bool> {
-    let mut page_token: Option<String> = None;
-    for _ in 0..ACL_MAX_PAGES {
-        let mut query = vec![("fields", "nextPageToken,items(scope)")];
-        if let Some(ref pt) = page_token {
-            query.push(("pageToken", pt.as_str()));
-        }
-        let url = api_url(api_base, &["calendars", calendar_id, "acl"], &query)?;
-        let Some(acl) = calendar_get_json(http, token, url).await? else {
-            return Ok(false);
-        };
-        let has_other = acl
-            .get("items")
-            .and_then(|v| v.as_array())
-            .is_some_and(|items| {
-                items.iter().any(|rule| {
-                    let scope = rule.get("scope");
-                    let kind = scope.and_then(|s| s.get("type")).and_then(|v| v.as_str());
-                    let val = scope.and_then(|s| s.get("value")).and_then(|v| v.as_str());
-                    match (kind, val) {
-                        (Some("user"), Some(v)) => {
-                            !same_email(v, owner_email)
-                                && !v.trim().eq_ignore_ascii_case(calendar_id)
-                        }
-                        _ => true,
-                    }
-                })
-            });
-        if has_other {
-            return Ok(true);
-        }
-        match acl
-            .get("nextPageToken")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(next) => page_token = Some(next.to_string()),
-            None => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-async fn event_has_others(
-    http: &reqwest::Client,
-    token: &str,
-    api_base: &str,
-    calendar_id: &str,
-    event_id: &str,
-    owner_email: Option<&str>,
-) -> Result<bool> {
-    let ev_url = api_url(
-        api_base,
-        &["calendars", calendar_id, "events", event_id],
-        &[("fields", "attendees(email,self),organizer(email,self)")],
-    )?;
-    let Some(ev) = calendar_get_json(http, token, ev_url).await? else {
-        return Ok(false);
+/// Whether an event, as `get_event` gives it, is the owner's alone: they organize it, and nobody
+/// else attends. Only a clear answer counts.
+pub(crate) fn only_owners_event(answer: &Value, owner_email: Option<&str>) -> bool {
+    let Some(event) = remote::structured(answer) else {
+        return false;
     };
-    if api_attendees_reach_others(ev.get("attendees"), owner_email) {
-        return Ok(true);
-    }
-    if let Some(org) = ev.get("organizer").and_then(|v| v.as_object())
-        && org.get("self").and_then(|v| v.as_bool()) != Some(true)
-    {
-        match org.get("email").and_then(|v| v.as_str()) {
-            Some(email)
-                if !same_email(email, owner_email)
-                    && !email.trim().eq_ignore_ascii_case(calendar_id) =>
-            {
-                return Ok(true);
-            }
-            _ => {}
-        }
-    }
-    Ok(false)
-}
-
-/// Whether a Google Calendar MCP write reaches other people (explicit attendees, a shared
-/// calendar—primary included—or an existing event with other attendees/organizer).
-pub async fn calendar_reaches_others(
-    http: &reqwest::Client,
-    token: &str,
-    owner_email: Option<&str>,
-    tool: &str,
-    args: &Value,
-) -> Result<bool> {
-    calendar_reaches_others_at(http, token, CALENDAR_API, owner_email, tool, args).await
-}
-
-pub(crate) async fn calendar_reaches_others_at(
-    http: &reqwest::Client,
-    token: &str,
-    api_base: &str,
-    owner_email: Option<&str>,
-    tool: &str,
-    args: &Value,
-) -> Result<bool> {
-    if !matches!(tool, "create_event" | "update_event" | "delete_event") {
-        return Ok(false);
-    }
-    if calendar_args_reach_others(tool, args, owner_email) {
-        return Ok(true);
-    }
-    let calendar_id = args
-        .get("calendarId")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("primary");
-    let event_id = matches!(tool, "update_event" | "delete_event")
-        .then(|| {
-            args.get("eventId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .flatten();
-
-    let entry_url = api_url(
-        api_base,
-        &["users", "me", "calendarList", calendar_id],
-        &[("fields", "accessRole")],
-    )?;
-    let entry = calendar_get_json(http, token, entry_url).await?;
-    let check_acl = match entry {
-        Some(ref e) if e.get("accessRole").and_then(|v| v.as_str()) != Some("owner") => {
-            return Ok(true);
-        }
-        Some(_) => true,
-        None => false,
-    };
-
-    match (check_acl, event_id) {
-        (true, Some(ev_id)) => {
-            let (acl, ev) = tokio::join!(
-                acl_has_others(http, token, api_base, calendar_id, owner_email),
-                event_has_others(http, token, api_base, calendar_id, ev_id, owner_email)
-            );
-            Ok(acl? || ev?)
-        }
-        (true, None) => acl_has_others(http, token, api_base, calendar_id, owner_email).await,
-        (false, Some(ev_id)) => {
-            event_has_others(http, token, api_base, calendar_id, ev_id, owner_email).await
-        }
-        (false, None) => Ok(false),
-    }
+    let organizer = &event["organizer"];
+    let own = organizer["self"] == true
+        || organizer["email"]
+            .as_str()
+            .is_some_and(|e| same_email(e, owner_email));
+    own && !api_attendees_reach_others(event.get("attendees"), owner_email)
 }

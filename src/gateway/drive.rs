@@ -11,6 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
+use super::remote;
+
 /// Google's tool behind `download`, which gives the content in its answer.
 const FETCH: &str = "download_file_content";
 /// The most of a file uploaded: its Base64, a third larger, goes in one message, and Google refuses
@@ -113,25 +115,10 @@ pub fn lands_in<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
 /// Whether a file's permissions, as `get_file_permissions` gives them, are its owner's alone. Only
 /// a clear answer counts.
 pub fn only_owner(answer: &Value) -> bool {
-    let list = structured(answer).and_then(|v| v.get("permissions").cloned());
+    let list = remote::structured(answer).and_then(|v| v.get("permissions").cloned());
     list.as_ref()
         .and_then(|l| l.as_array())
         .is_some_and(|l| !l.is_empty() && l.iter().all(|p| p["role"] == "owner"))
-}
-
-/// A tool's answer as data: its structured content, or the JSON in its text.
-fn structured(answer: &Value) -> Option<Value> {
-    if answer["isError"] == true {
-        return None;
-    }
-    if let Some(v) = answer.get("structuredContent").filter(|v| v.is_object()) {
-        return Some(v.clone());
-    }
-    answer["content"]
-        .as_array()?
-        .iter()
-        .filter_map(|c| c["text"].as_str())
-        .find_map(|t| serde_json::from_str(t).ok())
 }
 
 /// What one of mobimux's own tools asks of Google's server.
@@ -224,7 +211,7 @@ fn content(answer: &Value) -> Result<Vec<u8>> {
     let encoded = match blob {
         Some(b) => b,
         None => {
-            whole = structured(answer).context("Google's answer holds no file")?;
+            whole = remote::structured(answer).context("Google's answer holds no file")?;
             // An empty file's content is left out.
             whole["content"].as_str().unwrap_or("")
         }

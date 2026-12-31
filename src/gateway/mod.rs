@@ -2857,7 +2857,10 @@ impl Gateway {
                         None => false,
                     }),
                     Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
-                        self.calendar_reaches_others(&conn, tool, &args).await
+                        Ok(match google::changed_event(tool, &args) {
+                            Some(event) => self.event_has_others(&conn, url, &event).await,
+                            None => false,
+                        })
                     }
                     Upstream::Remote { url } if same_url(url, DOCS_MCP) => {
                         self.docs_reaches_others(&conn, tool, &args).await
@@ -3447,7 +3450,7 @@ impl Gateway {
         match upstream {
             Upstream::GoogleDrive => drive::lands_in(tool, args).is_some(),
             Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
-                matches!(tool, "create_event" | "update_event" | "delete_event")
+                google::changed_event(tool, args).is_some()
             }
             Upstream::Remote { url } if same_url(url, DOCS_MCP) => tool == "update_doc",
             Upstream::Remote { .. } => false,
@@ -3460,14 +3463,7 @@ impl Gateway {
         match &conn.upstream {
             Upstream::GoogleDrive => drive::args_reach_others(tool, args),
             Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
-                let owner_email = conn.account.as_deref().and_then(|id| {
-                    self.lock()
-                        .data
-                        .accounts
-                        .iter()
-                        .find(|a| a.id == id)
-                        .and_then(|a| a.email.clone())
-                });
+                let owner_email = self.owner_email(conn);
                 google::calendar_args_reach_others(tool, args, owner_email.as_deref())
             }
             Upstream::Remote { url } if same_url(url, DOCS_MCP) && tool == "update_doc" => {
@@ -3480,13 +3476,7 @@ impl Gateway {
     /// Whether people other than the owner see a file or folder in the Drive of the connection's
     /// account. When Google does not say, they may.
     async fn drive_shared(&self, conn: &Target, id: &str) -> bool {
-        let drive = Target {
-            name: conn.name.clone(),
-            account: conn.account.clone(),
-            upstream: Upstream::GoogleDrive,
-            grants: BTreeMap::new(),
-            header_args: Vec::new(),
-        };
+        let drive = conn.check(Upstream::GoogleDrive);
         let args = json!({"fileId": id});
         let answer = self
             .call_remote(&drive, &self.drive_mcp, "get_file_permissions", &args, None)
@@ -3501,64 +3491,31 @@ impl Gateway {
         }
     }
 
-    /// Whether a Google Calendar write invites/affects other attendees or targets a shared
-    /// calendar (primary included).
-    async fn calendar_reaches_others(
-        &self,
-        conn: &Target,
-        tool: &str,
-        args: &Value,
-    ) -> Result<bool> {
-        if !matches!(tool, "create_event" | "update_event" | "delete_event") {
-            return Ok(false);
-        }
-        let account = conn
-            .account
-            .as_deref()
-            .context("the connection has no account")?;
-        let owner_email = self
-            .lock()
-            .data
-            .accounts
-            .iter()
-            .find(|a| a.id == account)
-            .and_then(|a| a.email.clone());
-        if google::calendar_args_reach_others(tool, args, owner_email.as_deref()) {
-            return Ok(true);
-        }
-        let token = self.access_token(account).await?;
-        match google::calendar_reaches_others(
-            &self.http,
-            &token,
-            owner_email.as_deref(),
-            tool,
-            args,
-        )
-        .await
+    /// Whether people other than the owner are part of an event in the calendar behind `url`
+    /// (`event`: the arguments that ask for it). When Google does not say, they may be.
+    async fn event_has_others(&self, conn: &Target, url: &str, event: &Value) -> bool {
+        let calendar = conn.check(conn.upstream.clone());
+        match self
+            .call_remote(&calendar, url, "get_event", event, None)
+            .await
         {
-            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                self.forget_token(account);
-                let token = self.access_token(account).await?;
-                match google::calendar_reaches_others(
-                    &self.http,
-                    &token,
-                    owner_email.as_deref(),
-                    tool,
-                    args,
-                )
-                .await
-                {
-                    Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                        self.signed_out(account, None, "Google refused a fresh sign-in.");
-                        bail!(
-                            "Google refused the sign-in: the owner signs in again from mobimux, Settings, Connections."
-                        )
-                    }
-                    other => other,
-                }
+            Ok(remote::Called::Done(v)) => {
+                !google::only_owners_event(&v, self.owner_email(conn).as_deref())
             }
-            other => other,
+            Ok(remote::Called::Asks(_)) => true,
+            Err(e) => {
+                tracing::warn!("could not see who an event is with: {e:#}");
+                true
+            }
         }
+    }
+
+    /// The address of the account behind a connection, once known.
+    fn owner_email(&self, conn: &Target) -> Option<String> {
+        let id = conn.account.as_deref()?;
+        let inner = self.lock();
+        let account = inner.data.accounts.iter().find(|a| a.id == id)?;
+        account.email.clone()
     }
 
     /// Whether a Google Docs update mentions someone, posts/updates a comment, or edits a shared
@@ -3605,6 +3562,17 @@ struct Target {
 impl Target {
     fn grant(&self, class: Class) -> Grant {
         self.grants.get(&class).copied().unwrap_or_default()
+    }
+
+    /// Where mobimux itself asks, with the same account, before a call goes on.
+    fn check(&self, upstream: Upstream) -> Target {
+        Target {
+            name: self.name.clone(),
+            account: self.account.clone(),
+            upstream,
+            grants: BTreeMap::new(),
+            header_args: Vec::new(),
+        }
     }
 }
 

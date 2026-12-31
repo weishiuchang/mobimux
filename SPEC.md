@@ -2074,10 +2074,11 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   Drive call that puts something where others see it (a file made, copied or moved into a shared
   folder or shared drive, new content for a shared file), or that Google does not say is the owner's
   alone, a Calendar write that reaches other people (adding or removing attendees, writing on any
-  shared calendar—primary included—or changing or deleting an event with other attendees or another
-  organizer), or a Docs update that mentions someone, posts or replies to a comment, or edits a
-  shared document (or any document whose sharing cannot be verified) is Send to others, whatever its
-  tool's class.
+  calendar but the owner's main one, since Google's server does not say who sees a calendar, or
+  changing or deleting an event with other attendees or another organizer, or one Google does not
+  say is the owner's alone), or a Docs update that mentions someone, posts or replies to a comment,
+  or edits a shared document (or any document whose sharing cannot be verified) is Send to others,
+  whatever its tool's class.
   - A denied call fails at once, telling the agent the owner has not allowed that class.
   - A call in a class set to **Ask me** waits. The phone is notified (once for calls that come
     together, and once more for one still waiting after a minute, or halfway through a shorter

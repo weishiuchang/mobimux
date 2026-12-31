@@ -173,8 +173,10 @@ OAuth for any connection:
   (`list_calendars`, `list_events`, `get_event`, `search_events`, `suggest_time`, `create_event`,
   `update_event`, `delete_event`, `respond_to_event`). `respond_to_event` is always outbound;
   `create_event`, `update_event`, and `delete_event` are outbound when they add or remove other
-  attendees, write to any shared calendar (primary included, paginating ACLs), or change/delete an
-  existing event with other attendees or another organizer.
+  attendees, are on another calendar than the owner's main one, or change/delete an existing event
+  that `get_event` does not clearly say is the owner's alone. The server does not tell who sees a
+  calendar, so another calendar counts as shared, and the main one as the owner's: if they share it,
+  others see an event without guests that went as a Write.
 - **`docs`**: remote, `https://docsmcp.googleapis.com/mcp/v1`. Full structured read and write
   (`read_doc` including optional comments, `update_doc` via `documents.batchUpdate` for edits,
   styles, tables, tabs, headers/footers, comments, and suggestions; works on any document by ID,

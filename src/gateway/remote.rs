@@ -300,6 +300,21 @@ pub fn may_sign_in(url: &str) -> Result<()> {
     })
 }
 
+/// A tool's answer as data: its structured content, or the JSON in its text.
+pub fn structured(answer: &Value) -> Option<Value> {
+    if answer["isError"] == true {
+        return None;
+    }
+    if let Some(v) = answer.get("structuredContent").filter(|v| v.is_object()) {
+        return Some(v.clone());
+    }
+    answer["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .find_map(|t| serde_json::from_str(t).ok())
+}
+
 /// The server wants a (fresh) access token. Carries its `WWW-Authenticate` challenge.
 #[derive(Debug)]
 pub struct Unauthorized(pub Option<String>);

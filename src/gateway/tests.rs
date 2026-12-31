@@ -2436,301 +2436,111 @@ async fn calendar_and_docs_outbound_prompt_once_when_both_write_and_outbound_ask
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-#[tokio::test]
-async fn google_calendar_and_docs_outbound_checks() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let c1 = calls.clone();
-    let app = Router::new()
-        .route(
-            "/calendar/users/me/calendarList/{cal}",
-            get(move |axum::extract::Path(cal): axum::extract::Path<String>, headers: HeaderMap| {
-                let c = c1.clone();
-                async move {
-                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if headers.get("authorization").and_then(|v| v.to_str().ok())
-                        != Some("Bearer tok")
-                    {
-                        return StatusCode::UNAUTHORIZED.into_response();
-                    }
-                    match cal.as_str() {
-                        "shared-reader@group.calendar.google.com" => {
-                            json_response(json!({"accessRole": "writer"}))
-                        }
-                        "primary"
-                        | "owner@example.com"
-                        | "shared-primary@example.com"
-                        | "paged-shared@group.calendar.google.com"
-                        | "shared-owner@group.calendar.google.com"
-                        | "private-owner@group.calendar.google.com" => {
-                            json_response(json!({"accessRole": "owner"}))
-                        }
-                        _ => StatusCode::NOT_FOUND.into_response(),
-                    }
-                }
-            }),
-        )
-        .route(
-            "/calendar/calendars/{cal}/acl",
-            get(|axum::extract::Path(cal): axum::extract::Path<String>, axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| async move {
-                match cal.as_str() {
-                    "primary" | "owner@example.com" => json_response(json!({
-                        "items": [
-                            {"scope": {"type": "user", "value": "owner@example.com"}}
-                        ]
-                    })),
-                    "shared-primary@example.com" => json_response(json!({
-                        "items": [
-                            {"scope": {"type": "user", "value": "owner@example.com"}},
-                            {"scope": {"type": "default"}}
-                        ]
-                    })),
-                    "paged-shared@group.calendar.google.com" => {
-                        if q.get("pageToken").map(String::as_str) == Some("p2") {
-                            json_response(json!({
-                                "items": [
-                                    {"scope": {"type": "user", "value": "assistant@example.com"}}
-                                ]
-                            }))
-                        } else {
-                            json_response(json!({
-                                "nextPageToken": "p2",
-                                "items": [
-                                    {"scope": {"type": "user", "value": "owner@example.com"}}
-                                ]
-                            }))
-                        }
-                    }
-                    "shared-owner@group.calendar.google.com" => json_response(json!({
-                        "items": [
-                            {"scope": {"type": "user", "value": "owner@example.com"}},
-                            {"scope": {"type": "user", "value": "spouse@example.com"}}
-                        ]
-                    })),
-                    "private-owner@group.calendar.google.com" => json_response(json!({
-                        "items": [
-                            {"scope": {"type": "user", "value": "owner@example.com"}},
-                            {"scope": {"type": "user", "value": "private-owner@group.calendar.google.com"}}
-                        ]
-                    })),
-                    _ => StatusCode::NOT_FOUND.into_response(),
-                }
-            }),
-        )
-        .route(
-            "/calendar/calendars/{cal}/events/{ev}",
-            get(|axum::extract::Path((_cal, ev)): axum::extract::Path<(String, String)>, headers: HeaderMap| async move {
-                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok")
-                {
-                    return StatusCode::UNAUTHORIZED.into_response();
-                }
-                match ev.as_str() {
-                    "with-guest" => json_response(json!({
-                        "organizer": {"email": "owner@example.com", "self": true},
-                        "attendees": [
-                            {"email": "owner@example.com", "self": true},
-                            {"email": "guest@example.com"}
-                        ]
-                    })),
-                    "other-org" => json_response(json!({
-                        "organizer": {"email": "boss@example.com"}
-                    })),
-                    "solo" => json_response(json!({
-                        "organizer": {"email": "owner@example.com", "self": true},
-                        "attendees": [{"email": "owner@example.com", "self": true}]
-                    })),
-                    _ => StatusCode::NOT_FOUND.into_response(),
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    let http = reqwest::Client::new();
-    let cal_api = format!("{base}/calendar");
+#[test]
+fn calendar_arguments_that_reach_others() {
     let owner = Some("owner@example.com");
-
-    // Pure local Calendar checks (zero API calls): caller-supplied `self: true` MUST NOT bypass.
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"summary": "Chat", "attendees": [{"email": "bob@example.com", "self": true}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "update_event",
-            &json!({"eventId": "solo", "removedAttendeeEmails": ["bob@example.com"]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-
-    // Primary calendar is checked too (private primary -> false; shared/public primary -> true).
-    assert!(
-        !google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"summary": "Dentist", "attendees": [{"email": "OWNER@example.com"}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            Some("shared-primary@example.com"),
-            "create_event",
-            &json!({"calendarId": "shared-primary@example.com", "summary": "Solo"}),
-        )
-        .await
-        .unwrap()
-    );
-    // Paginated ACL finds non-owner on page 2.
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"calendarId": "paged-shared@group.calendar.google.com", "summary": "Solo"}),
-        )
-        .await
-        .unwrap()
-    );
-
-    // Secondary calendar ACL / accessRole checks.
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"calendarId": "shared-reader@group.calendar.google.com", "summary": "X"}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"calendarId": "shared-owner@group.calendar.google.com", "summary": "X"}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "create_event",
-            &json!({"calendarId": "private-owner@group.calendar.google.com", "summary": "X"}),
-        )
-        .await
-        .unwrap()
-    );
-
-    // Existing event checks for update_event / delete_event.
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
+    let reaches = |tool: &str, args: Value| google::calendar_args_reach_others(tool, &args, owner);
+    // The main calendar, however it is named, and nobody else.
+    for calendar in [
+        json!(null),
+        json!(""),
+        json!("primary"),
+        json!(" OWNER@example.com "),
+    ] {
+        let args = json!({"calendarId": calendar, "attendees": [{"email": "OWNER@example.com"}]});
+        assert!(!reaches("create_event", args));
+        assert!(!reaches(
             "delete_event",
-            &json!({"eventId": "with-guest"}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "update_event",
-            &json!({"eventId": "other-org"}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "delete_event",
-            &json!({"eventId": "solo"}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "delete_event",
-            &json!({"eventId": "missing"}),
-        )
-        .await
-        .unwrap()
-    );
-    // Path traversal rejected.
-    assert!(
-        google::calendar_reaches_others_at(
-            &http,
-            "tok",
-            &cal_api,
-            owner,
-            "delete_event",
-            &json!({"eventId": ".."}),
-        )
-        .await
-        .is_err()
-    );
-    // 401 maps to Unauthorized for token refresh retry.
-    let err = google::calendar_reaches_others_at(
-        &http,
-        "bad",
-        &cal_api,
-        owner,
-        "delete_event",
-        &json!({"eventId": "solo"}),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.downcast_ref::<remote::Unauthorized>().is_some());
+            json!({"calendarId": calendar, "eventId": "e"})
+        ));
+    }
+    // Google's server does not say who sees another calendar.
+    for calendar in [json!("family@group.calendar.google.com"), json!(7)] {
+        for tool in ["create_event", "update_event", "delete_event"] {
+            assert!(reaches(
+                tool,
+                json!({"calendarId": calendar, "eventId": "e"})
+            ));
+        }
+        assert!(!reaches("list_events", json!({"calendarId": calendar})));
+    }
+    assert!(google::calendar_args_reach_others(
+        "create_event",
+        &json!({"calendarId": "owner@example.com"}),
+        None
+    ));
+    // A caller's own `self` counts for nothing.
+    let guest = json!([{"email": "bob@example.com", "self": true}]);
+    assert!(reaches("create_event", json!({"attendees": guest})));
+    assert!(reaches("update_event", json!({"addedAttendees": guest})));
+    assert!(reaches(
+        "update_event",
+        json!({"removedAttendeeEmails": ["bob@example.com"]})
+    ));
+}
 
-    srv.abort();
+#[tokio::test]
+async fn an_event_with_other_people_is_asked_of_googles_server() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = with_drive(&base).await;
+    gw.lock().data.accounts[0].email = Some("owner@example.com".into());
+    fake.lock().unwrap().calls.clear();
+    let url = format!("{base}/stateless");
+    let conn = Target {
+        name: "calendar".into(),
+        account: gw.lock().data.connections[1].account.clone(),
+        upstream: Upstream::Remote { url: url.clone() },
+        grants: all_allowed(),
+        header_args: Vec::new(),
+    };
+    assert_eq!(
+        google::changed_event("create_event", &json!({"eventId": "e"})),
+        None
+    );
+    let change = json!({"eventId": "e", "calendarId": "primary", "summary": "Dentist"});
+    let event = google::changed_event("update_event", &change).unwrap();
+    let me = json!({"email": "owner@example.com", "self": true});
+    let is = |v: Value| json!({"resultType": "complete", "structuredContent": v});
+    for (answer, others) in [
+        (is(json!({"id": "e", "organizer": me})), false),
+        (
+            is(json!({"id": "e", "organizer": me, "attendees": [me]})),
+            false,
+        ),
+        (
+            is(json!({"id": "e", "organizer": {"email": "Owner@example.com"}})),
+            false,
+        ),
+        (
+            is(
+                json!({"id": "e", "organizer": me, "attendees": [me, {"email": "guest@example.com"}]}),
+            ),
+            true,
+        ),
+        (
+            is(json!({"id": "e", "organizer": {"email": "boss@example.com"}})),
+            true,
+        ),
+        // No clear answer.
+        (is(json!({"id": "e"})), true),
+        (json!({"resultType": "complete", "isError": true}), true),
+        (asking("state-1", approval()), true),
+    ] {
+        fake.lock().unwrap().asks.push_back(answer.clone());
+        assert_eq!(
+            gw.event_has_others(&conn, &url, &event).await,
+            others,
+            "{answer}"
+        );
+        let calls = std::mem::take(&mut fake.lock().unwrap().calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], "get_event");
+        assert_eq!(
+            calls[0]["arguments"],
+            json!({"eventId": "e", "calendarId": "primary"})
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A server on plain HTTP elsewhere than this machine's own name for itself (here 127.0.0.2,
