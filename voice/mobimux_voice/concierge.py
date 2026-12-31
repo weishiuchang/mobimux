@@ -635,6 +635,24 @@ def is_tts_echo(text: str, spoken_words: tuple[str, ...] | str) -> bool:
     return _contains_token_seq(spoken, heard)
 
 
+_LIKE_ECHO_RATIO = 0.6
+
+
+def is_like_tts_echo(text: str, spoken_words: tuple[str, ...]) -> bool:
+    """Whether every word in `text` is, or sounds like, one Jarvis said: "disorder" for "shorter".
+    Short words must be the same. Too loose to go by alone."""
+    heard = tokenize_words(text)
+    return bool(heard) and all(
+        w in spoken_words
+        or len(w) >= 5
+        and any(
+            len(s) >= 5 and SequenceMatcher(None, w, s, autojunk=False).ratio() >= _LIKE_ECHO_RATIO
+            for s in spoken_words
+        )
+        for w in heard
+    )
+
+
 def _is_ordered_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
     """True when every word in `needle` appears in `haystack` in the same relative order
     (catches AEC-fragmented TTS echoes where intermediate words were dropped)."""

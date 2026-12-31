@@ -13,6 +13,7 @@ import {
   setVoiceAudioRoute,
   setVoiceOutputDeviceId,
   isHeardOverPlayback,
+  mutedUntilAfterCut,
   softLimitSample,
   voiceAudioRoute,
   voiceOutputDeviceId,
@@ -75,6 +76,11 @@ describe("voiceaudio PCM helpers", () => {
     assert.equal(isHeardOverPlayback(true, 1, 1.0, 0.5), true);
     assert.equal(isHeardOverPlayback(true, 0, 2.0, 2.35), true);
     assert.equal(isHeardOverPlayback(true, 0, 2.4, 2.35), false);
+    // Cut short, he is heard for the same tail, however much was still queued; a reply that had
+    // ended by itself keeps the end it had.
+    assert.equal(mutedUntilAfterCut(true, 10, 25), 10.2);
+    assert.equal(mutedUntilAfterCut(false, 10, 10.1), 10.1);
+    assert.equal(mutedUntilAfterCut(false, 10, 4), 4);
 
     // Route selection switches Android between normal sound (half-duplex) and a call (AEC):
     const spk = audioConstraintsForRoute(true, "media");

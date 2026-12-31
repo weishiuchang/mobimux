@@ -2511,10 +2511,9 @@ async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
         ("delete_alarm", args("id", "a1b")),
         ("arm_alarm", args("id", "a1b")),
         ("start_timer", args("device", "Phone")),
-        (
-            "start_timer",
-            args("label", &"x".repeat(JARVIS_ARG_MAX + 1)),
-        ),
+        ("disarm_alarm", args("id", "a1b")),
+        ("start_timer", args("label", "Pasta")),
+        ("start_timer", args("name", &"x".repeat(JARVIS_ARG_MAX + 1))),
     ] {
         assert!(
             gw.call_for_jarvis(tool, &a, None).await.is_err(),
@@ -2543,7 +2542,7 @@ async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
     // The owner's grants hold for Jarvis as for any agent.
     gw.set_grant("alarms", Class::Write, Grant::Denied).unwrap();
     let r = gw
-        .call_for_jarvis("cancel_timer", &args("id", "a1b"), None)
+        .call_for_jarvis("cancel_timer", &args("name", "Pasta"), None)
         .await;
     assert_eq!(r.unwrap().unwrap()["isError"], true);
     assert_eq!(fake.lock().unwrap().calls.len(), before);

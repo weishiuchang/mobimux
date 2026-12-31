@@ -213,7 +213,7 @@ const MEASURE_EVERY = 16;
 const CONFIRM_EVERY = 4;
 /** How far either side of where it is expected the echo is looked for (64 ms). */
 const REACH = 1024;
-/** The same where nothing is known yet: over 1 s, for an echo up to 2 s late, twice a second. */
+/** The same where nothing is known yet: over 1 s, for an echo up to 2 s late, four times a second. */
 const WIDE_SPAN = 16384;
 const WIDE_REACH = 16384;
 const WIDE_EVERY = 16;

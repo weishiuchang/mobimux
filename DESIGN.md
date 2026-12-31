@@ -2081,13 +2081,16 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   operation but invents ids and results when it calls tools itself (measured: 0 of 15 requests that
   needed an id looked up), and the tools' schemas alone take 1,340 of its 2,048 tokens. So the model
   only writes command lines (`cancel_timer 3`) over a numbered list of what exists, and code does
-  the rest:
+  the rest. Alarm Sync has no ids: a call names its entry by name, or with none an
+  alarm by its time and a timer by its length (`{"name": "pasta"}`, `{"time": "09:30"}`,
+  `{"length": "1h30m"}`), as `parse_status` reads them from the status, and a new one is given its
+  name with `name`:
   - `mentions_clock` (or `may_follow_up`, within 60 s of the last such exchange) picks the
     utterances worth it; every other one costs nothing. The daemon then asks for `status`, reads
     it (`parse_status`, Alarm Sync's text format), and runs the short prompt at temperature 0.
     llama.cpp keeps both prompts cached, so going back and forth costs no re-read (about 0.25 s a
     request on the GTX 1650).
-  - `plan_clock` takes lengths, times, days and labels from the user's words, checks that a target
+  - `plan_clock` takes lengths, times, days and names from the user's words, checks that a target
     fits them, and gives calls, a question, or "not about these", which hands the words on to the
     ordinary concierge turn. `spoken_result` builds the reply from the tool's answer; nothing the
     model writes is spoken. Labels are cut to letters, digits and spaces (with `'`, `&` and `-`)
@@ -2261,6 +2264,12 @@ the filter is active, including after the field loses focus. `textsearch.ts`
       recognition then loses a short word in it.
     - After each stretch of speech the page sends `voice_echo` (played, cleaned after, lag, dB
       removed, microphone level, times talked over: numbers only), which the server logs as `jarvis echo`.
+    - Cutting him short leaves what had already left the page on its way out of the speaker, so the
+      mark stays for the same tail and lag as after a whole reply (`mutedUntilAfterCut`).
+    - The daemon has a second check, for the end of his voice in every mode, as call mode has no mark:
+      an utterance that began before `_echo_until` (playback plus `POST_PLAYBACK_GRACE_S`, or that long
+      after a cut) is dropped when it is `ECHO_BELOW_USER_DB` (6 dB) under the user's level, averaged
+      over wake words and turns, and `is_like_tts_echo` finds each word among his.
   - What is heard during playback, and until its echo is over, is sent as `voice_audio { over: true }` and relayed to
     the daemon as `audio { over }`. An utterance that began so is taken for leftover echo
     (`_only_echo_so_far`) until it holds a stop or wake phrase that is not in

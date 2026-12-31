@@ -222,6 +222,13 @@ export function isHeardOverPlayback(
   return activeSources > 0 || currentTime < muteUntil;
 }
 
+/** Until when the microphone hears Jarvis after he is cut short, not counting the speaker's delay:
+ * what had already left the page is still on its way out of the speaker. */
+export function mutedUntilAfterCut(playing: boolean, currentTime: number, muteUntil: number): number {
+  const tail = currentTime + HALF_DUPLEX_TAIL_S;
+  return playing ? tail : Math.min(muteUntil, tail);
+}
+
 /** Validates whether an incoming audio chunk fits inside the bounded playback-ahead budget. */
 export function canSchedulePlayback(
   activeCount: number,
@@ -1044,6 +1051,10 @@ export class VoiceAudioTransport {
   /** Immediately cuts off all queued/playing audio (barge-in, Stop, lock, hide). */
   interruptPlayback() {
     this.playbackNode?.port.postMessage({ t: "clear" });
+    if (this.ctx) {
+      const playing = this.workletPlaying || this.activeSources.size > 0;
+      this.playbackMuteUntil = mutedUntilAfterCut(playing, this.ctx.currentTime, this.playbackMuteUntil);
+    }
     this.workletPlaying = false;
     this.lowerUntil = 0;
     for (const node of this.activeSources) {
@@ -1057,7 +1068,6 @@ export class VoiceAudioTransport {
     }
     this.activeSources.clear();
     this.nextPlayAt = 0;
-    this.playbackMuteUntil = 0;
     this.playbackAgcHoldUntil = 0;
     this.notifyPlaying(false);
   }

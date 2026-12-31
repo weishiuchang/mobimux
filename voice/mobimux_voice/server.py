@@ -64,6 +64,7 @@ from .concierge import (
     is_question_utterance,
     is_same_checkbox_question,
     is_selection_attempt,
+    is_like_tts_echo,
     is_tts_echo,
     match_barge_stop,
     match_disambiguation_choice,
@@ -120,6 +121,8 @@ UNFINISHED_END_SILENCE_MS = 1100  # The words stop where a sentence cannot, so m
 DRAFT_SILENCE_MS = 160  # Quiet before the concierge starts on a reply that may yet be thrown away.
 USER_REPLY_MAX_TOKENS = 160
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
+# His echo is this much fainter than the user's own voice at least, wherever the speaker is.
+ECHO_BELOW_USER_DB = 6.0
 POST_PLAYBACK_GRACE_S = 1.2  # Extra stop/barge grace for Wi-Fi/relay/Bluetooth output tail
 MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
@@ -473,6 +476,11 @@ class _SessionRuntime:
         # since local TTS synthesizes much faster than real time.
         self._playback_until = 0.0
         self._recent_speech_until = 0.0
+        # Until when his voice may still come out of the speaker, cut short or not; what he was saying
+        # when this utterance began then; and how loud the user is.
+        self._echo_until = 0.0
+        self._echo_words: tuple[str, ...] = ()
+        self._user_rms_db: float | None = None
         # Whether the page last sent sound heard over Jarvis, and whether this utterance began so.
         self._hearing_over = False
         self._talk_over_since = self._talk_over_at = self._talk_over_sent = -60.0
@@ -643,6 +651,10 @@ class _SessionRuntime:
         self._last_spoken = text
         self._last_spoken_words = tokenize_words(text) if text else ()
 
+    def _learn_user_level(self, rms_db: float) -> None:
+        """Follows how loud the user is, so that one shout does not make their usual voice faint."""
+        self._user_rms_db = rms_db if self._user_rms_db is None else (self._user_rms_db + rms_db) / 2
+
     def _is_tts_playing(self) -> bool:
         return self._speaking or time.monotonic() < self._playback_until
 
@@ -674,6 +686,7 @@ class _SessionRuntime:
             self._barged_speech = True
         self._gen_seq += 1
         self._cancel_gen.set()
+        self._echo_until = min(self._echo_until, time.monotonic() + POST_PLAYBACK_GRACE_S)
         self._speaking = False
         self._thinking_active = False
         self._playback_until = 0.0
@@ -1128,6 +1141,7 @@ class _SessionRuntime:
             if not self._in_speech:
                 self._in_speech = True
                 self._over_speech = over
+                self._echo_words = self._last_spoken_words if now < self._echo_until else ()
                 self._stopped_speech = False
                 self._acknowledged = False
                 started_speech = True
@@ -1209,6 +1223,7 @@ class _SessionRuntime:
                         self._utt_peak_rms_db,
                         self._utt_peak_vad,
                     )
+                    self._learn_user_level(self._utt_peak_rms_db)
                     await self._note("woke", partial)
                     self._wake_triggered_in_utterance = True
                     self._partial_heard = partial
@@ -1509,6 +1524,7 @@ class _SessionRuntime:
             if stripped is None:
                 return
             log.info("Jarvis wake: rms_db=%.1f peak_vad=%.2f", rms_db, peak_vad)
+            self._learn_user_level(rms_db)
             await self._note("woke", final_text)
             remainder = stripped[1]
             await self._enter_engaged(phase="listening", heard=remainder)
@@ -1554,7 +1570,12 @@ class _SessionRuntime:
         # sleep, dialog, session, or LLM routing (prevents speaker echo from answering permission
         # dialogs or self-dismissing Jarvis). Uses actual TTS playback (`was_tts_playing`), never
         # `thinking`, so old spoken text from earlier turns cannot falsely drop a fresh query.
-        if was_tts_playing and not clear_stop and is_tts_echo(user_text, self._last_spoken_words):
+        # His last words can also come back once he is done or cut short, and be misheard. Those are his
+        # only if they are fainter than the user is, so that a "yes" right after a question counts.
+        faint = self._user_rms_db is not None and rms_db <= self._user_rms_db - ECHO_BELOW_USER_DB
+        late_echo = faint and not addressed_directly and is_like_tts_echo(user_text, self._echo_words)
+        if not clear_stop and (late_echo or was_tts_playing and is_tts_echo(user_text, self._last_spoken_words)):
+            log.info("Jarvis ignored his own words: rms_db=%.1f peak_vad=%.2f late=%s", rms_db, peak_vad, late_echo)
             await self._note("ignored", final_text, "echo")
             if was_check_in:
                 self._in_check_in = True
@@ -1564,6 +1585,8 @@ class _SessionRuntime:
                 await self._emit_state(self._idle_engaged_phase())
             return
 
+        if not self._echo_words:
+            self._learn_user_level(rms_db)
         await self._note("heard", final_text)
         speaker: SpeakerVerdict | None = None
         speaker_computed = False
@@ -1825,7 +1848,7 @@ class _SessionRuntime:
                 dur_s = (len(pcm) / 2.0) / out_rate
                 utterance_audio_s += dur_s
                 self._playback_until = min(now + MAX_PLAYBACK_HORIZON_S, max(self._playback_until, now) + dur_s)
-                self._recent_speech_until = self._playback_until + POST_PLAYBACK_GRACE_S
+                self._recent_speech_until = self._echo_until = self._playback_until + POST_PLAYBACK_GRACE_S
                 await self.send(
                     {
                         "t": "audio",
@@ -1841,7 +1864,7 @@ class _SessionRuntime:
                 now + MAX_PLAYBACK_HORIZON_S,
                 self._playback_until + min(PLAYBACK_JITTER_CUSHION_S, utterance_audio_s),
             )
-            self._recent_speech_until = self._playback_until + POST_PLAYBACK_GRACE_S
+            self._recent_speech_until = self._echo_until = self._playback_until + POST_PLAYBACK_GRACE_S
             await self.send({"t": "audio_end"})
         if not cancel.is_set() and my_seq == self._gen_seq:
             phase = end_phase if end_phase is not None else self._idle_engaged_phase()

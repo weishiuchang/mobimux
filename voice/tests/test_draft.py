@@ -333,6 +333,37 @@ def test_his_voice_is_lowered_as_soon_as_someone_may_be_talking(monkeypatch: pyt
         assert v.until("talk_over")
 
 
+def test_his_last_words_are_not_the_users(monkeypatch: pytest.MonkeyPatch) -> None:
+    say = "ACTION: none\nSAY: I can keep my responses shorter."
+
+    def turn(v: _Voice, byte: int) -> dict[str, object]:
+        monkeypatch.setattr(voice_server, "VAD_END_SILENCE_MS", 10_000)
+        _hear(v, byte)
+        _end(v, monkeypatch)
+        while (note := v.until("note"))["kind"] not in ("heard", "ignored"):
+            pass
+        return {k: note[k] for k in ("kind", "why")}
+
+    ignored, heard = {"kind": "ignored", "why": "echo"}, {"kind": "heard", "why": ""}
+    with _Voice([], [say, say, say]) as v:
+        v.engines._seqs = [["be brief"], ["disorder"], ["disorder"]]
+        assert turn(v, 120) == heard
+        v.until("audio_end")
+        assert turn(v, 40) == ignored, "faint, and like what he just said"
+        assert turn(v, 120) == heard, "as loud as the user"
+    with _Voice([], [say, say]) as v:
+        v.engines._seqs = [["be brief"], ["yes"]]
+        assert turn(v, 120) == heard
+        v.until("audio_end")
+        assert turn(v, 40) == heard, "faint, but not his words"
+    with _Voice([], [say, say]) as v:
+        v.engines._seqs = [["be brief"], ["disorder"]]
+        monkeypatch.setattr(voice_server, "POST_PLAYBACK_GRACE_S", -60.0)
+        assert turn(v, 120) == heard
+        v.until("audio_end")
+        assert turn(v, 40) == heard, "long after he was done"
+
+
 def test_words_said_before_jarvis_began_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
         v.engines._seqs = [["run the tests"], ["was so clean"]]

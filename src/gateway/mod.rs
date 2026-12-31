@@ -91,16 +91,17 @@ pub const JARVIS: &str = "Jarvis";
 /// has them all (Alarm Sync's MCP server does).
 const JARVIS_TOOLS: &[(&str, &[&str])] = &[
     ("status", &[]),
-    ("set_alarm", &["time", "days", "label"]),
-    ("disarm_alarm", &["id"]),
-    ("start_timer", &["length", "label"]),
-    ("pause_timer", &["id"]),
-    ("resume_timer", &["id"]),
-    ("cancel_timer", &["id"]),
+    ("set_alarm", &["time", "days", "name"]),
+    ("disarm_alarm", &["name", "time"]),
+    ("start_timer", &["length", "name"]),
+    ("pause_timer", &["name", "length"]),
+    ("resume_timer", &["name", "length"]),
+    ("cancel_timer", &["name", "length"]),
     ("stop_ringing", &[]),
 ];
-/// The longest argument Jarvis may give a tool, in bytes.
-const JARVIS_ARG_MAX: usize = 100;
+/// The longest argument Jarvis may give a tool, in bytes: an alarm's name, of at most 100
+/// characters in Alarm Sync, may take 4 bytes for each.
+const JARVIS_ARG_MAX: usize = 400;
 
 /// A class of tools, granted as one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

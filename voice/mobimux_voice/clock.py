@@ -1,11 +1,12 @@
 """Voice control of the owner's alarms and timers, through an alarm connection mobimux offers.
 
-The concierge model is small, and invents ids and results when it is left to call tools itself. So
-here it only names what was asked, as command lines over a numbered list of the alarms and timers
-that exist. Everything else is worked out by this module: times, lengths, days and labels are read
-from the user's own words, a target must fit those words, and what is spoken is built from the
-tools' answers. Text the connection returns (labels, device names) is only ever matched or shown
-to the model as data.
+The concierge model is small, and invents names and results when it is left to call tools itself.
+So here it only names what was asked, as command lines over a numbered list of the alarms and
+timers that exist. Everything else is worked out by this module: times, lengths, days and names are
+read from the user's own words, a target must fit those words, and what is spoken is built from the
+tools' answers. Alarm Sync knows an alarm by its name, or with none by its time, and a timer by its
+name, or with none by its length. Text the connection returns (names, device names) is only ever
+matched or shown to the model as data.
 """
 
 from __future__ import annotations
@@ -62,8 +63,9 @@ class ClockEntry:
     """One alarm or timer the connection's status listed."""
 
     kind: str  # "timer" | "alarm"
-    id: str
-    label: str = ""
+    name: str = ""  # As Alarm Sync has it, to name it in calls; "" for none.
+    label: str = ""  # Its name's words only, to speak and to match what was said.
+    length_secs: int = 0  # Timers: the length it was set for.
     left_secs: int = 0  # Timers: how long until it rings.
     paused: bool = False
     ringing: bool = False
@@ -87,6 +89,14 @@ class ClockEntry:
         if self.kind == "timer":
             return f"{name} {'is paused with' if self.paused else 'has'} {spoken_length(self.left_secs)} left."
         return f"{name} is set{_spoken_days(self.days)}."
+
+    def target(self) -> dict[str, str]:
+        """Names the entry in a call: by its name, else an alarm by its time, a timer by its length."""
+        if self.name:
+            return {"name": self.name}
+        if self.kind == "alarm":
+            return {"time": f"{self.hour:02}:{self.minute:02}"}
+        return {"length": _length_arg(self.length_secs)}
 
 
 @dataclass(frozen=True)
@@ -200,14 +210,39 @@ def complete_request(memory: ClockMemory, text: str) -> str | None:
 
 # ---- The connection's status ----
 
-_ENTRY_RE = re.compile(r"^  ([a-z0-9]{1,16})  (.+?)(?:  \"(.*)\")?  from ")
+# `  "Pasta"  10 min  ·  6 min 12 s left, rings 15:06  ·  on Pixel 7 Pro ✓`, or `  (no name)  …`;
+# the name as Rust quotes it.
+_ENTRY_RE = re.compile(r'^  (?:"((?:[^"\\]|\\.)*)"|\(no name\))  (.+)$')
+_ESCAPE_RE = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|(.))")
+_ESCAPED = {"n": "\n", "r": "\r", "t": "\t", "0": "\0"}
 _ALARM_WHEN_RE = re.compile(r"^(\d\d):(\d\d) (\S+)$")
-_TIMER_RINGS_RE = re.compile(r"^rings (\d\d):(\d\d):(\d\d)$")
-_TIMER_PAUSED_RE = re.compile(r"^paused, (?:(\d+):)?(\d+):(\d\d) left$")
+_TIMER_RINGS_RE = re.compile(r"^(.+) left, rings \d\d:\d\d$")
+_TIMER_PAUSED_RE = re.compile(r"^paused, (.+) left$")
+_SPAN_RE = re.compile(r"^(?:(\d+) h)? ?(?:(\d+) min)? ?(?:(\d+) s)?$")
+
+
+def _unquoted(raw: str) -> str:
+    """Gets a name as it is from Rust's quoting of it."""
+
+    def one(m: re.Match[str]) -> str:
+        if m.group(1):
+            return chr(int(m.group(1), 16))
+        return _ESCAPED.get(m.group(2), m.group(2))
+
+    return _ESCAPE_RE.sub(one, raw)
+
+
+def _span_secs(text: str) -> int | None:
+    """Reads a length as Alarm Sync says it, as "1 h 30 min" or "6 min 12 s"."""
+    m = _SPAN_RE.match(text)
+    if m is None or not any(m.groups()):
+        return None
+    h, mins, secs = (int(g) if g else 0 for g in m.groups())
+    return h * 3600 + mins * 60 + secs
 
 
 def _plain_label(raw: str) -> str:
-    """Keeps a label's words only: a full stop in one could pass for a sentence of Jarvis's own."""
+    """Keeps a name's words only: a full stop in one could pass for a sentence of Jarvis's own."""
     return " ".join("".join(c if c.isalnum() or c in "'’&-" else " " for c in raw).split())[:40].strip()
 
 
@@ -236,24 +271,24 @@ def parse_status(text: str, now: str) -> ClockState:
         hit = _ENTRY_RE.match(line)
         if hit is None:
             continue
-        ident, when, label = hit.group(1), hit.group(2), _plain_label(hit.group(3) or "")
+        name = _unquoted(hit.group(1) or "")
+        what, _, rest = hit.group(2).partition("  ·  ")
+        state = rest.split("  ·  ")[0]
+        one = {"name": name, "label": _plain_label(name)}
         if section == "Alarms:":
-            at = _ALARM_WHEN_RE.match(when)
-            if at:
-                entries.append(
-                    ClockEntry(
-                        "alarm", ident, label, hour=int(at.group(1)), minute=int(at.group(2)), days=at.group(3)
-                    )
-                )
+            # A snooze ("snoozed until 07:10") is left out: it goes with its alarm.
+            if at := _ALARM_WHEN_RE.match(what):
+                entries.append(ClockEntry("alarm", hour=int(at.group(1)), minute=int(at.group(2)), days=at.group(3), **one))
             continue
-        if when == "ringing":
-            entries.append(ClockEntry("timer", ident, label, ringing=True))
-        elif rings := _TIMER_RINGS_RE.match(when):
-            end = int(rings.group(1)) * 3600 + int(rings.group(2)) * 60 + int(rings.group(3))
-            entries.append(ClockEntry("timer", ident, label, left_secs=(end - now_secs) % DAY_SECS))
-        elif left := _TIMER_PAUSED_RE.match(when):
-            secs = int(left.group(1) or 0) * 3600 + int(left.group(2)) * 60 + int(left.group(3))
-            entries.append(ClockEntry("timer", ident, label, left_secs=secs, paused=True))
+        length = _span_secs(what)
+        if length is None:
+            continue
+        if state == "ringing":
+            entries.append(ClockEntry("timer", length_secs=length, ringing=True, **one))
+        elif (rings := _TIMER_RINGS_RE.match(state)) and (left := _span_secs(rings.group(1))) is not None:
+            entries.append(ClockEntry("timer", length_secs=length, left_secs=left, **one))
+        elif (paused := _TIMER_PAUSED_RE.match(state)) and (left := _span_secs(paused.group(1))) is not None:
+            entries.append(ClockEntry("timer", length_secs=length, left_secs=left, paused=True, **one))
     return ClockState(now_secs, tuple(entries), ringing or any(e.ringing for e in entries))
 
 
@@ -684,7 +719,7 @@ def plan_clock(
         if targets is None:
             return _ask_which(text, state, kind=kind)
         tool = "disarm_alarm" if kind == "alarm" else c.op
-        calls.extend(ClockCall(tool, {"id": e.id}, f"{verb} {e.spoken()}.") for e in targets)
+        calls.extend(ClockCall(tool, e.target(), f"{verb} {e.spoken()}.") for e in targets)
     unique = tuple(c for i, c in enumerate(calls) if c.tool in ("start_timer", "set_alarm") or c not in calls[:i])
     if unique:
         return ClockPlan(calls=unique)
@@ -692,6 +727,7 @@ def plan_clock(
 
 
 _ONE_AT_A_TIME = ClockPlan(say="I didn't catch the times. Say them one at a time.")
+_NAME_EACH = ClockPlan(say="Timers of the same length need a name each, like the rice timer and the egg timer.")
 # A number that ought to be a length: "ten minutes for the rice and twenty for the chicken".
 _LOOSE_NUMBER_RE = re.compile(r"\b(?:for|and|another|point) (?!1\b)\d+(?= +(?:and|for|called|point|\|)\b| *$| +\|)")
 
@@ -723,11 +759,15 @@ def _plan_starts(starts: list[ClockCommand], alarms: list[ClockCommand], text: s
         return ClockPlan(say="A timer can run for a day at most.")
     labels = [_spoken_label(c.arg, text) for c in starts]
     labels = _place_labels(labels, lengths, text)
+    # One timer has each name, and one with no name each length: another would start it again.
+    keys = [label.lower() or secs for (secs, _), label in zip(lengths, labels)]
+    if len(set(keys)) < len(keys):
+        return _NAME_EACH
     calls = []
     for (secs, _), label in zip(lengths, labels):
         args = {"length": _length_arg(secs)}
         if label:
-            args["label"] = label
+            args["name"] = label
         name = f"{label} timer" if label else "timer"
         calls.append(ClockCall("start_timer", args, f"{name[0].upper()}{name[1:]} set for {spoken_length(secs)}."))
     return ClockPlan(calls=tuple(calls))
@@ -769,15 +809,15 @@ def _plan_alarms(alarms: list[ClockCommand], text: str, state: ClockState) -> Cl
     calls = []
     for (hour, minute), c in zip(times, alarms):
         at = hour * 3600 + minute * 60
-        # The tool's one-off alarm rings the next time the clock shows its time.
-        if not days and re.search(r"\btomorrow\b", text.lower()) and state.now_secs < at and state.now_secs >= 4 * 3600:
-            return ClockPlan(say=f"That's more than a day away. Ask me again after {spoken_time(hour, minute)}.")
+        # A one-off alarm rings the next time the clock shows its time, unless told tomorrow.
+        later = not days and re.search(r"\btomorrow\b", text.lower()) and state.now_secs < at and state.now_secs >= 4 * 3600
         args = {"time": f"{hour:02}:{minute:02}"}
-        if days:
-            args["days"] = days
+        if days or later:
+            args["days"] = days or "tomorrow"
         if label := _spoken_label(c.arg, text):
-            args["label"] = label
-        calls.append(ClockCall("set_alarm", args, f"Alarm set for {spoken_time(hour, minute)}{_spoken_days(days)}."))
+            args["name"] = label
+        when = " tomorrow" if later else _spoken_days(days)
+        calls.append(ClockCall("set_alarm", args, f"Alarm set for {spoken_time(hour, minute)}{when}."))
     return ClockPlan(calls=tuple(calls))
 
 
@@ -919,6 +959,10 @@ def spoken_result(call: ClockCall, result: dict[str, Any]) -> str:
             return "Nothing is ringing."
         if "still armed in" in text or "still in Clock" in text:
             return f"{call.done} But it's still set in the Clock app on one of your phones."
+        if "(started again:" in text:
+            return f"{call.done} It started the one that was already running again."
+        if "(was " in text:
+            return f"{call.done} It changed the one that was already set."
         # Every part after the first tells of a phone; here none has answered.
         if "no answer yet" in text and not re.search(r"; (?!no answer)", text) and " on " not in text.split(";")[0]:
             return f"{call.done} But no phone has confirmed it yet."
@@ -927,10 +971,10 @@ def spoken_result(call: ClockCall, result: dict[str, Any]) -> str:
         return "I got no answer, so I can't tell whether that worked. Check your phone."
     if status in ("timeout", "unavailable"):
         return "I can't reach your alarms and timers right now."
-    # Alarm Sync made or changed it (it names the id), but no phone has answered yet.
-    if re.match(r"^[a-z0-9]{1,16}: (?:made|on no device yet)", text):
+    # Alarm Sync made or changed it, but no phone has answered yet.
+    if ", but on no device yet" in text:
         return f"{call.done} But no phone has confirmed it yet."
-    if "no such" in text:
+    if re.match(r"^no (?:alarm|timer)\b", text) or text.strip().endswith(" already"):
         return "That one is gone, or was like that already."
     if "has not allowed" in text or "said no" in text:
         return "That isn't allowed in mobimux's Connections."

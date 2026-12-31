@@ -604,7 +604,8 @@ the old one.
     agent, or a dialog action comes with no dialog open (while respecting read-only/dialog guards), `pcm16_rms_db`
     level calculations, a stop misheard after the wake phrase over Jarvis
     (`match_stop_after_wake`) or after a misheard wake phrase (`match_short_stop`), words that only sound like a stop or the wake
-    phrase (`match_over_speech`), his voice lowered as soon as someone may be talking, but not for long
+    phrase (`match_over_speech`), his last words misheard and faint not taken for the user's, though a faint
+    "yes" is (`is_like_tts_echo`), his voice lowered as soon as someone may be talking, but not for long
     for a television (`_note_talk_over`), and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
     with echo rejection, full-duplex stop-word barge-in across
     the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /

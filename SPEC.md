@@ -1468,7 +1468,7 @@ An aside asks about one reply without steering the main conversation.
       cancelling timers, turning alarms off, silencing what rings, and saying what is set or how
       long is left. Several can go in one sentence (**pause the bread and carry on with the
       eggs**), and the next words can refer to the last answer (**cancel that one**).
-      - Times, lengths, days and labels are the ones the user said, never guessed. A time said
+      - Times, lengths, days and names are the ones the user said, never guessed. A time said
         without morning or evening is the next one to come (for waking up, the morning's); the
         reply always says which. When something is missing or unclear, Jarvis asks (**For how
         long?**, **Which one?**) and the next words answer it.
@@ -1478,8 +1478,11 @@ An aside asks about one reply without steering the main conversation.
       - A question never changes anything, and nothing is paused, cancelled or turned off unless the
         user said to. **All of them except…** is asked about rather than guessed.
       - It cannot delete an alarm (asked to, it turns it off), change or snooze one already set, or
-        set a one-off alarm more than a day ahead, and says so. It also says when an alarm turned
-        off is still set in the Clock app on a phone that has not caught up.
+        set a one-off alarm beyond tomorrow, and says so. It also says when an alarm turned off is
+        still set in the Clock app on a phone that has not caught up.
+      - Alarm Sync keeps one alarm or timer to a name, one unnamed alarm to a time, and one unnamed
+        timer to a length. Setting one of those again changes it, or starts the timer again, and
+        Jarvis says so; two timers of one length need a name each, and Jarvis asks for them.
       - What the agent says meanwhile is spoken afterwards. Interrupted once it has begun, a request
         is still carried out, and its outcome shown rather than spoken.
       - Calls follow the connection's grants and appear in **Recent calls** as **Jarvis**; one set
@@ -1576,8 +1579,13 @@ An aside asks about one reply without steering the main conversation.
     is never taken for the user's, and everything else heard then is ignored, since it may be Jarvis's
     voice coming back from the speaker. mobimux takes as much of that voice out as it can, so that
     quieter speech is heard too. It finds by itself how late the speaker plays, up to 2 seconds,
-    keeps following as that changes, and allows for it when a reply ends, so that the last words
-    still on their way out of a Bluetooth speaker are not taken for the user's.
+    keeps following as that changes, and allows for it when a reply ends or is cut short, as when the
+    agent's own answer comes, so that the last words still on their way out of a Bluetooth speaker are
+    not taken for the user's.
+    - In any of the audio choices, and until about a second after Jarvis stops, words that are clearly
+      fainter than the user has been in this conversation and that are, or sound like, what Jarvis was
+      just saying (*"disorder"* for **shorter**) are Jarvis's own and are ignored. Other faint words,
+      such as a quiet *"yes"* to a question, count, and so does anything said as loudly as usual.
     - As soon as someone may be talking over Jarvis, in any of the audio choices, Jarvis's voice drops
       to a fifth, before it is known what was said or whether it was speech, so that they feel heard
       and the next try is easier to hear. Jarvis talks on, and the voice comes back 1.5 seconds after
