@@ -1,5 +1,5 @@
 // Connections, the part on every page: the sheet for a call that waits for the owner's approval,
-// a bar while calls wait for the connections to be unlocked, the sign-in's way back
+// a bar while a call waits for an answer or for the connections to be unlocked, the sign-in's way back
 // (`/oauth/callback`), and the requests the Connections page (connectionsPage.ts, loaded when it
 // opens) makes. The owner's accounts elsewhere are reached by the agents on mobimux's machine
 // through its MCP server (see MCP.md).
@@ -156,6 +156,12 @@ function countdown(p: GatewayPending): HTMLElement {
   return line;
 }
 
+/** Why a call is refused when its time is up, whatever the owner's setting for unanswered calls. */
+function ownAnswerOnly(p: GatewayPending): HTMLElement | null {
+  const why = p.question ? `${p.question.from} accepts only your own answer` : p.voice_gate_reason ? "This may not be your voice" : null;
+  return why ? h("p", { class: "hint" }, `${why}, so your "If I don't answer" setting is not used here.`) : null;
+}
+
 function showApproval(p: GatewayPending) {
   sheetFor = p.id;
   if (buzzedFor !== p.id && document.visibilityState === "visible") {
@@ -184,6 +190,7 @@ function showApproval(p: GatewayPending) {
     h("p", { class: "sheet-sub" }, `${p.connection}: ${className(p.class)}`),
     h("p", { class: "sheet-text" }, `${who} wants to run ${p.tool}.${q ? ` ${q.from} asks you first:` : ""}`),
     ...(q ? questionParts(q, args, answer) : approvalParts(p, args, answer)),
+    ownAnswerOnly(p),
     countdown(p),
   );
   closeSheet = close;

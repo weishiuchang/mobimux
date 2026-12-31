@@ -7,11 +7,9 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use url::Url;
 
-use super::drive;
 use super::oauth::read_limited;
 
 const CALENDAR_API: &str = "https://www.googleapis.com/calendar/v3";
-const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
 /// Maximum ACL pages inspected before failing closed as shared.
 const ACL_MAX_PAGES: usize = 20;
 /// Docs batchUpdate request keys that mention someone or post/reply to comments.
@@ -361,45 +359,4 @@ pub(crate) async fn calendar_reaches_others_at(
         }
         (false, None) => Ok(false),
     }
-}
-
-/// Whether a Google Docs MCP write reaches other people (person mentions, comments/replies, or
-/// editing a shared document). When the account's granted scopes cannot inspect Drive sharing
-/// metadata, conservatively treats the write as outbound.
-pub async fn docs_reaches_others(
-    http: &reqwest::Client,
-    token: &str,
-    can_check_drive_meta: bool,
-    tool: &str,
-    args: &Value,
-) -> Result<bool> {
-    docs_reaches_others_at(http, token, DRIVE_API, can_check_drive_meta, tool, args).await
-}
-
-pub(crate) async fn docs_reaches_others_at(
-    http: &reqwest::Client,
-    token: &str,
-    drive_api_base: &str,
-    can_check_drive_meta: bool,
-    tool: &str,
-    args: &Value,
-) -> Result<bool> {
-    if tool != "update_doc" {
-        return Ok(false);
-    }
-    if docs_args_reach_others(args) {
-        return Ok(true);
-    }
-    if !can_check_drive_meta {
-        return Ok(true);
-    }
-    if let Some(doc_id) = args
-        .get("documentId")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return drive::file_seen_by_others_at(http, token, drive_api_base, doc_id).await;
-    }
-    Ok(false)
 }

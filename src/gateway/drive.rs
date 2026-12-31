@@ -1,251 +1,84 @@
-//! Google Drive as a native connection: tools mobimux implements itself on the Drive API (v3),
-//! because Google's own Drive MCP server cannot restore a file, take back or lower someone's
-//! access, or move large files straight to and from this machine's disk. Every tool works on
-//! the owner's whole Drive, shared drives included, with the `drive` scope.
+//! Google Drive: Google's own MCP server, with two tools of mobimux's in place of its download
+//! tool. They move a file between Drive and this machine's disk, so its content never passes
+//! through the agent.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 
-use super::oauth::read_limited;
+/// Google's tool behind `download`, which gives the content in its answer.
+const FETCH: &str = "download_file_content";
+/// The most of a file uploaded: its Base64, a third larger, goes in one message, and Google refuses
+/// one of about 10 MB (413).
+const FILE_MAX: usize = 7_000_000;
 
-const API: &str = "https://www.googleapis.com/drive/v3";
-const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3";
-/// The metadata every tool gives for a file.
-const FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,parents,webViewLink,\
-                      owners(emailAddress),trashed,starred,description,shared";
-/// The most of a file downloaded or uploaded.
-const FILE_MAX: usize = 100 * 1024 * 1024;
-/// What `read` gives back unless asked for another amount, and the most it gives, in characters
-/// (well under what one MCP message may hold).
-const READ_CHARS: usize = 100_000;
-const READ_CHARS_MAX: usize = 1_000_000;
-/// The most bytes a character of UTF-8 takes.
-const UTF8_MAX: usize = 4;
+/// The tools that reach other people: they share, or write to someone.
+pub const OUTBOUND: &[&str] = &[
+    "share_file",
+    "request_access",
+    "add_comment_reply",
+    "resolve_comment_thread",
+];
 
-fn tool(
-    name: &str,
-    title: &str,
-    description: &str,
-    read_only: bool,
-    destructive: bool,
-    schema: Value,
-) -> Value {
-    json!({
-        "name": name,
-        "title": title,
-        "description": description,
-        "inputSchema": schema,
-        "annotations": {
+/// The tools the agents see, from those Google's server lists.
+pub fn tools(mut listed: Vec<Value>) -> Vec<Value> {
+    let own = own_tools();
+    listed.retain(|t| t["name"] != FETCH && own.iter().all(|o| o["name"] != t["name"]));
+    listed.extend(own);
+    listed
+}
+
+fn own_tools() -> [Value; 2] {
+    let hints = |title: &str, destructive: bool| {
+        json!({
             "title": title,
-            "readOnlyHint": read_only,
+            "readOnlyHint": false,
             "destructiveHint": destructive,
             "openWorldHint": true,
-        },
-    })
-}
-
-fn id_only(description: &str) -> Value {
-    json!({
-        "type": "object",
-        "properties": {"file_id": {"type": "string", "description": description}},
-        "required": ["file_id"],
-    })
-}
-
-/// The tools, as MCP lists them.
-pub fn tools() -> &'static [Value] {
-    static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(make_tools);
-    &TOOLS
-}
-
-fn make_tools() -> Vec<Value> {
-    vec![
-        tool(
-            "search",
-            "Search Drive",
-            "Find files and folders in the owner's Google Drive, shared drives included. `query` uses Drive's search syntax, for example `name contains 'budget' and trashed = false` or `'FOLDER_ID' in parents`; leave it out for the most recently changed files.",
-            true,
-            false,
-            json!({
+        })
+    };
+    [
+        json!({
+            "name": "download",
+            "title": "Download a file",
+            "description": "Saves a file from Drive to `path` on this machine: an absolute path that must not exist yet, outside hidden folders, readable only by the owner. Google Docs, Sheets and Slides are exported as `exportMimeType` (such as application/pdf), else as plain text.",
+            "annotations": hints("Download a file", false),
+            "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Drive search query (https://developers.google.com/workspace/drive/api/guides/search-files)."},
-                    "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "description": "At most this many (default 25)."},
-                    "page_token": {"type": "string", "description": "The next_page_token of an earlier search."},
-                    "order_by": {"type": "string", "description": "For example `modifiedTime desc` (the default) or `name`."},
-                },
-            }),
-        ),
-        tool(
-            "get",
-            "Get file details",
-            "A file's or folder's details: name, type, size, folders, owners, link.",
-            true,
-            false,
-            id_only("The file's id."),
-        ),
-        tool(
-            "read",
-            "Read a file",
-            "A file's content as text. Google Docs and Slides come as plain text, Sheets as CSV (the first sheet); other text files as they are. For PDFs, images and other binary files, use `download`.",
-            true,
-            false,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
-                    "max_chars": {"type": "integer", "minimum": 1, "maximum": READ_CHARS_MAX, "description": "At most this many characters (default 100000)."},
-                },
-                "required": ["file_id"],
-            }),
-        ),
-        tool(
-            "download",
-            "Download a file",
-            "Saves a file from Drive to `path` on this machine: an absolute path that must not exist yet, outside hidden folders, readable only by the owner. Google Docs, Sheets and Slides are exported as `export_type` (a MIME type such as application/pdf or application/vnd.openxmlformats-officedocument.wordprocessingml.document).",
-            false,
-            false,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
+                    "fileId": {"type": "string"},
                     "path": {"type": "string", "description": "Absolute path to write; its folder must exist."},
-                    "export_type": {"type": "string"},
+                    "exportMimeType": {"type": "string"},
+                    "revisionId": {"type": "string", "description": "An older revision, from `list_file_revisions`."},
                 },
-                "required": ["file_id", "path"],
-            }),
-        ),
-        tool(
-            "create",
-            "Create a file or folder",
-            "Makes a file in Drive from `content` (text) or `from_path` (a file on this machine), or a folder with `kind: folder`. With `kind` document, spreadsheet or presentation, the content is converted to that Google type.",
-            false,
-            false,
-            json!({
+                "required": ["fileId", "path"],
+            },
+        }),
+        json!({
+            "name": "upload",
+            "title": "Upload a file",
+            "description": "Puts a file from this machine in Drive (at most 7 MB): as a new file, or with `fileId` as that file's new content. For text you have at hand, use `create_file` or `upload_file_revision`.",
+            "annotations": hints("Upload a file", true),
+            "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string"},
-                    "parent_id": {"type": "string", "description": "The folder to put it in (default: My Drive)."},
-                    "content": {"type": "string"},
-                    "from_path": {"type": "string", "description": "Absolute path of a file on this machine to upload, outside hidden folders."},
-                    "mime_type": {"type": "string", "description": "The content's type (default text/plain, or guessed from from_path)."},
-                    "kind": {"type": "string", "enum": ["file", "folder", "document", "spreadsheet", "presentation"]},
-                    "description": {"type": "string"},
+                    "path": {"type": "string", "description": "Absolute path of the file, outside hidden folders."},
+                    "fileId": {"type": "string", "description": "The file whose content it replaces. Leave out for a new file."},
+                    "title": {"type": "string", "description": "A new file's name (default: the name it has here)."},
+                    "parentId": {"type": "string", "description": "The folder for a new file (default: My Drive)."},
+                    "contentMimeType": {"type": "string", "description": "Its type (default: guessed from its name)."},
+                    "convert": {"type": "boolean", "description": "Make a new file a Google Doc, Sheet or Slides (default false)."},
                 },
-                "required": ["name"],
-            }),
-        ),
-        tool(
-            "update",
-            "Change a file",
-            "Changes a file: its content (`content` or `from_path`), name, description or star, and moves it between folders with `add_parents` and `remove_parents`.",
-            false,
-            true,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "description": {"type": "string"},
-                    "starred": {"type": "boolean"},
-                    "content": {"type": "string"},
-                    "from_path": {"type": "string"},
-                    "mime_type": {"type": "string"},
-                    "add_parents": {"type": "array", "items": {"type": "string"}},
-                    "remove_parents": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["file_id"],
-            }),
-        ),
-        tool(
-            "copy",
-            "Copy a file",
-            "Copies a file, optionally with a new name or into another folder.",
-            false,
-            false,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "parent_id": {"type": "string"},
-                },
-                "required": ["file_id"],
-            }),
-        ),
-        tool(
-            "trash",
-            "Move to trash",
-            "Moves a file or folder to Drive's trash, where it stays 30 days.",
-            false,
-            true,
-            id_only("The file's id."),
-        ),
-        tool(
-            "untrash",
-            "Restore from trash",
-            "Takes a file or folder out of the trash.",
-            false,
-            false,
-            id_only("The file's id."),
-        ),
-        tool(
-            "revisions",
-            "List revisions",
-            "A file's revisions: when, by whom, and their ids.",
-            true,
-            false,
-            id_only("The file's id."),
-        ),
-        tool(
-            "permissions",
-            "List sharing",
-            "Who a file is shared with, and how.",
-            true,
-            false,
-            id_only("The file's id."),
-        ),
-        tool(
-            "share",
-            "Share a file",
-            "Shares a file with a person (`email`), or with anyone who has the link (`anyone: true`). Google may email the person.",
-            false,
-            false,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
-                    "email": {"type": "string"},
-                    "anyone": {"type": "boolean"},
-                    "role": {"type": "string", "enum": ["reader", "commenter", "writer"]},
-                    "notify": {"type": "boolean", "description": "Email the person (default true)."},
-                    "message": {"type": "string", "description": "Text for that email."},
-                },
-                "required": ["file_id", "role"],
-            }),
-        ),
-        tool(
-            "unshare",
-            "Stop sharing",
-            "Removes one permission from a file (its id from `permissions`).",
-            false,
-            true,
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_id": {"type": "string"},
-                    "permission_id": {"type": "string"},
-                },
-                "required": ["file_id", "permission_id"],
-            }),
-        ),
+                "required": ["path"],
+            },
+        }),
     ]
 }
-
-/// The tools that send something under the owner's name to someone else.
-pub const OUTBOUND: &[&str] = &["share"];
 
 fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
@@ -257,227 +90,164 @@ fn need<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     arg(args, key).with_context(|| format!("`{key}` is missing"))
 }
 
-/// A Drive file id: letters, digits, `-` and `_` only, so it is safe in a path.
-fn file_id(args: &Value) -> Result<&str> {
-    let id = need(args, "file_id")?;
-    if !id
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    {
-        bail!("`file_id` is not a Drive id");
-    }
-    Ok(id)
+/// Whether a call's arguments alone say it opens something to others: a folder that takes its
+/// parent's sharing again.
+pub fn args_reach_others(tool: &str, args: &Value) -> bool {
+    tool == "update_file" && args["inheritedPermissionsDisabled"] == false
 }
 
-fn text(t: impl Into<String>) -> Value {
-    json!({"content": [{"type": "text", "text": t.into()}]})
-}
-
-fn answer(v: Value) -> Value {
-    json!({
-        "content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}],
-        "structuredContent": v,
-    })
-}
-
-struct Drive<'a> {
-    http: &'a reqwest::Client,
-    token: &'a str,
-}
-
-impl Drive<'_> {
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let resp = req
-            .bearer_auth(self.token)
-            .send()
-            .await
-            .context("reaching Google Drive")?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(super::remote::Unauthorized(None).into());
-        }
-        if !status.is_success() {
-            let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
-            let why = serde_json::from_slice::<Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/error/message")
-                        .and_then(|m| m.as_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| status.to_string());
-            bail!("Google Drive refused: {why}");
-        }
-        Ok(resp)
-    }
-
-    async fn json(&self, req: reqwest::RequestBuilder) -> Result<Value> {
-        let resp = self.send(req).await?;
-        let body = read_limited(resp, 8 * 1024 * 1024).await?;
-        if body.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&body).context("Google Drive's answer is not JSON")
-    }
-
-    fn get(&self, path: &str) -> reqwest::RequestBuilder {
-        self.http.get(format!("{API}{path}"))
-    }
-
-    async fn metadata(&self, id: &str) -> Result<Value> {
-        self.json(
-            self.get(&format!("/files/{id}"))
-                .query(&[("fields", FIELDS), ("supportsAllDrives", "true")]),
-        )
-        .await
-    }
-
-    /// A file's content: exported as `export` for Google's own types, else downloaded.
-    fn content(&self, id: &str, export: Option<&str>) -> reqwest::RequestBuilder {
-        match export {
-            Some(mime) => self
-                .get(&format!("/files/{id}/export"))
-                .query(&[("mimeType", mime)]),
-            None => self
-                .get(&format!("/files/{id}"))
-                .query(&[("alt", "media"), ("supportsAllDrives", "true")]),
-        }
-    }
-
-    /// The first `max` bytes of a file's content, and whether there was more. A download asks
-    /// only for those (an export cannot be asked for part of it, so it stops reading there).
-    async fn head(&self, id: &str, export: Option<&str>, max: usize) -> Result<(Vec<u8>, bool)> {
-        let mut req = self.content(id, export);
-        if export.is_none() {
-            req = req.header("Range", format!("bytes=0-{}", max.saturating_sub(1)));
-        }
-        let mut resp = self.send(req).await?;
-        let mut out = Vec::new();
-        while let Some(chunk) = resp.chunk().await.context("reading from Google Drive")? {
-            let room = max - out.len();
-            if chunk.len() > room {
-                out.extend_from_slice(&chunk[..room]);
-                return Ok((out, true));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok((out, false))
-    }
-
-    /// Streams a file's content into `f`, at most [`FILE_MAX`] bytes; gives how many it wrote.
-    async fn save(&self, id: &str, export: Option<&str>, f: &mut tokio::fs::File) -> Result<usize> {
-        use tokio::io::AsyncWriteExt;
-        let mut resp = self.send(self.content(id, export)).await?;
-        let mut n = 0;
-        while let Some(chunk) = resp.chunk().await.context("reading from Google Drive")? {
-            n += chunk.len();
-            if n > FILE_MAX {
-                bail!("the file is larger than 100 MB");
-            }
-            f.write_all(&chunk).await?;
-        }
-        f.sync_all().await?;
-        Ok(n)
-    }
-
-    /// Whether a file or folder is seen by anyone but the owner: shared, or in a shared drive.
-    async fn seen_by_others(&self, id: &str) -> Result<bool> {
-        let v = self
-            .json(
-                self.get(&format!("/files/{id}"))
-                    .query(&[("fields", "shared,driveId"), ("supportsAllDrives", "true")]),
-            )
-            .await?;
-        Ok(v.get("shared").and_then(|s| s.as_bool()).unwrap_or(false)
-            || v.get("driveId").and_then(|d| d.as_str()).is_some())
-    }
-
-    /// Uploads new content with metadata (a multipart upload), to a new file or an existing one.
-    async fn upload(
-        &self,
-        id: Option<&str>,
-        meta: &Value,
-        content: Content,
-        query: &[(&str, String)],
-    ) -> Result<Value> {
-        let boundary = format!("mobimux-{}", super::oauth::random_text(12)?);
-        let head = format!(
-            "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: {}\r\n\r\n",
-            content.mime
-        );
-        let tail = format!("\r\n--{boundary}--\r\n");
-        // The file is read straight into the request's body, off the async threads.
-        let data = match content.from {
-            Source::Text(t) => [head.as_bytes(), t.as_bytes(), tail.as_bytes()].concat(),
-            Source::File(path) => {
-                tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    use std::io::Read;
-                    let mut f = std::fs::File::open(&path)
-                        .with_context(|| format!("cannot read {}", path.display()))?;
-                    let mut data = head.into_bytes();
-                    (&mut f)
-                        .take(FILE_MAX as u64 + 1)
-                        .read_to_end(&mut data)
-                        .with_context(|| format!("cannot read {}", path.display()))?;
-                    if data.len() > FILE_MAX + 4096 {
-                        bail!("{} is larger than 100 MB", path.display());
-                    }
-                    data.extend_from_slice(tail.as_bytes());
-                    Ok(data)
-                })
-                .await??
-            }
-        };
-        let url = match id {
-            Some(id) => format!("{UPLOAD}/files/{id}"),
-            None => format!("{UPLOAD}/files"),
-        };
-        let mut q: Vec<(&str, String)> = vec![
-            ("uploadType", "multipart".into()),
-            ("fields", FIELDS.into()),
-            ("supportsAllDrives", "true".into()),
-        ];
-        q.extend(query.iter().cloned());
-        let req = if id.is_some() {
-            self.http.patch(url)
-        } else {
-            self.http.post(url)
-        };
-        self.json(
-            req.query(&q)
-                .header(
-                    "Content-Type",
-                    format!("multipart/related; boundary={boundary}"),
-                )
-                .body(data),
-        )
-        .await
-    }
-}
-
-/// The type a Google file is exported as for reading.
-fn read_export(mime: &str) -> Option<&'static str> {
-    match mime {
-        "application/vnd.google-apps.document" => Some("text/plain"),
-        "application/vnd.google-apps.presentation" => Some("text/plain"),
-        "application/vnd.google-apps.spreadsheet" => Some("text/csv"),
+/// The file or folder whose sharing decides whether a call puts something where people other than
+/// the owner see it: the folder it goes into, or the file whose content changes. Moving files
+/// out, renaming and trashing do not.
+pub fn lands_in<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
+    match tool {
+        "create_file" | "update_file" => arg(args, "parentId"),
+        // A copy with no folder named lands beside the file, and a new version in it.
+        "copy_file" => arg(args, "parentId").or_else(|| arg(args, "fileId")),
+        "upload_file_revision" => arg(args, "fileId"),
+        "upload" => arg(args, "fileId").or_else(|| arg(args, "parentId")),
         _ => None,
     }
 }
 
-fn is_text(mime: &str) -> bool {
-    mime.starts_with("text/")
-        || matches!(
-            mime,
-            "application/json"
-                | "application/xml"
-                | "application/javascript"
-                | "application/x-yaml"
-                | "application/yaml"
-                | "application/x-sh"
-                | "application/sql"
-                | "image/svg+xml"
-        )
+/// Whether a file's permissions, as `get_file_permissions` gives them, are its owner's alone. Only
+/// a clear answer counts.
+pub fn only_owner(answer: &Value) -> bool {
+    let list = structured(answer).and_then(|v| v.get("permissions").cloned());
+    list.as_ref()
+        .and_then(|l| l.as_array())
+        .is_some_and(|l| !l.is_empty() && l.iter().all(|p| p["role"] == "owner"))
+}
+
+/// A tool's answer as data: its structured content, or the JSON in its text.
+fn structured(answer: &Value) -> Option<Value> {
+    if answer["isError"] == true {
+        return None;
+    }
+    if let Some(v) = answer.get("structuredContent").filter(|v| v.is_object()) {
+        return Some(v.clone());
+    }
+    answer["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .find_map(|t| serde_json::from_str(t).ok())
+}
+
+/// What one of mobimux's own tools asks of Google's server.
+pub struct Request {
+    pub tool: &'static str,
+    pub args: Value,
+    /// Where the answer's content goes.
+    save: Option<PathBuf>,
+}
+
+/// The request behind one of mobimux's own tools; None for Google's. `state`: mobimux's state
+/// folder, which no tool reads or writes.
+pub async fn request(tool: &str, args: &Value, state: &Path) -> Result<Option<Request>> {
+    match tool {
+        "download" => {
+            let mut ask = json!({"fileId": need(args, "fileId")?});
+            for key in ["exportMimeType", "revisionId"] {
+                if let Some(v) = arg(args, key) {
+                    ask[key] = json!(v);
+                }
+            }
+            Ok(Some(Request {
+                tool: FETCH,
+                args: ask,
+                save: Some(new_file(need(args, "path")?, state)?),
+            }))
+        }
+        "upload" => {
+            let path = local_file(need(args, "path")?, state)?;
+            let mime = arg(args, "contentMimeType").map_or_else(
+                || {
+                    mime_guess::from_path(&path)
+                        .first_or_octet_stream()
+                        .to_string()
+                },
+                str::to_string,
+            );
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let content = tokio::task::spawn_blocking(move || read(&path)).await??;
+            let mut ask = json!({"contentMimeType": mime, "base64Content": content});
+            let tool = if let Some(id) = arg(args, "fileId") {
+                ask["fileId"] = json!(id);
+                "upload_file_revision"
+            } else {
+                ask["title"] = json!(arg(args, "title").unwrap_or(&name));
+                ask["disableConversionToGoogleType"] = json!(args["convert"] != true);
+                if let Some(p) = arg(args, "parentId") {
+                    ask["parentId"] = json!(p);
+                }
+                "create_file"
+            };
+            Ok(Some(Request {
+                tool,
+                args: ask,
+                save: None,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+impl Request {
+    /// The tool's result from Google's answer: a download's content goes to its file.
+    pub async fn finish(self, answer: Value) -> Result<Value> {
+        let Some(path) = self.save else {
+            return Ok(answer);
+        };
+        if answer["isError"] == true {
+            return Ok(answer);
+        }
+        let said = tokio::task::spawn_blocking(move || {
+            let bytes = content(&answer)?;
+            write_new(&path, &bytes)?;
+            anyhow::Ok(format!("Saved {} bytes to {}", bytes.len(), path.display()))
+        })
+        .await??;
+        Ok(json!({"content": [{"type": "text", "text": said}]}))
+    }
+}
+
+/// The file in `download_file_content`'s answer, whichever way it is given.
+fn content(answer: &Value) -> Result<Vec<u8>> {
+    let blob = answer["content"]
+        .as_array()
+        .and_then(|l| l.iter().find_map(|c| c.pointer("/resource/blob")?.as_str()));
+    let whole;
+    let encoded = match blob {
+        Some(b) => b,
+        None => {
+            whole = structured(answer).context("Google's answer holds no file")?;
+            // An empty file's content is left out.
+            whole["content"].as_str().unwrap_or("")
+        }
+    };
+    STANDARD
+        .decode(encoded)
+        .context("the file in Google's answer is not readable")
+}
+
+/// A file's content as Base64.
+fn read(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(FILE_MAX as u64 + 1).read_to_end(&mut data))
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if data.len() > FILE_MAX {
+        bail!(
+            "{} is larger than 7 MB, the most Google's server takes",
+            path.display()
+        );
+    }
+    Ok(STANDARD.encode(data))
 }
 
 /// Refuses a path on this machine the Drive tools keep out of: anything hidden or in a hidden
@@ -505,7 +275,7 @@ fn keep_out(path: &Path, state: &Path) -> Result<()> {
 fn local_file(p: &str, state: &Path) -> Result<PathBuf> {
     let path = PathBuf::from(p);
     if !path.is_absolute() {
-        bail!("`from_path` must be an absolute path");
+        bail!("`path` must be an absolute path");
     }
     let real = std::fs::canonicalize(&path).with_context(|| format!("cannot read {p}"))?;
     keep_out(&real, state)?;
@@ -514,7 +284,7 @@ fn local_file(p: &str, state: &Path) -> Result<PathBuf> {
         bail!("{p} is not a file");
     }
     if meta.len() > FILE_MAX as u64 {
-        bail!("{p} is larger than 100 MB");
+        bail!("{p} is larger than 7 MB, the most Google's server takes");
     }
     Ok(real)
 }
@@ -533,419 +303,27 @@ fn new_file(p: &str, state: &Path) -> Result<PathBuf> {
         std::fs::canonicalize(folder).with_context(|| format!("no folder {}", folder.display()))?;
     let real = folder.join(name);
     keep_out(&real, state)?;
+    if std::fs::symlink_metadata(&real).is_ok() {
+        bail!("{} exists already: name a new file", real.display());
+    }
     Ok(real)
 }
 
-/// What an upload sends: text from the call, or a file on this machine.
-enum Source {
-    Text(String),
-    File(PathBuf),
-}
-
-struct Content {
-    from: Source,
-    mime: String,
-}
-
-/// The content a tool gives, `content` or `from_path`, with its type.
-fn content_of(args: &Value, state: &Path) -> Result<Option<Content>> {
-    let mime = arg(args, "mime_type").map(str::to_string);
-    if let Some(p) = arg(args, "from_path") {
-        let path = local_file(p, state)?;
-        let guessed = mime_guess::from_path(&path)
-            .first_or_octet_stream()
-            .to_string();
-        return Ok(Some(Content {
-            from: Source::File(path),
-            mime: mime.unwrap_or(guessed),
-        }));
-    }
-    if let Some(c) = args.get("content").and_then(|v| v.as_str()) {
-        return Ok(Some(Content {
-            from: Source::Text(c.to_string()),
-            mime: mime.unwrap_or_else(|| "text/plain".into()),
-        }));
-    }
-    Ok(None)
-}
-
-fn google_type(kind: &str) -> Option<&'static str> {
-    match kind {
-        "folder" => Some("application/vnd.google-apps.folder"),
-        "document" => Some("application/vnd.google-apps.document"),
-        "spreadsheet" => Some("application/vnd.google-apps.spreadsheet"),
-        "presentation" => Some("application/vnd.google-apps.presentation"),
-        _ => None,
-    }
-}
-
-/// Makes a new file at `path`, only the owner's to read: never over an existing one, nor through
-/// a link.
-async fn create_new(path: &Path) -> Result<tokio::fs::File> {
-    tokio::fs::OpenOptions::new()
+/// Writes a new file at `path`, only the owner's to read: never over an existing one, nor through
+/// a link. One that could not be written whole is removed.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
-        .await
-        .with_context(|| format!("cannot write {}", path.display()))
-}
-
-/// Whether `id` is a safe Google Drive / Docs file identifier (`[A-Za-z0-9_-]+`).
-pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
-pub(crate) async fn file_seen_by_others_at(
-    http: &reqwest::Client,
-    token: &str,
-    api_base: &str,
-    id: &str,
-) -> Result<bool> {
-    if !valid_id(id) {
-        bail!("{id} is not a Drive id");
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
     }
-    let resp = http
-        .get(format!("{api_base}/files/{id}"))
-        .query(&[("fields", "shared,driveId"), ("supportsAllDrives", "true")])
-        .bearer_auth(token)
-        .send()
-        .await
-        .context("reaching Google Drive")?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(super::remote::Unauthorized(None).into());
-    }
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
-    }
-    if !status.is_success() {
-        let body = read_limited(resp, 64 * 1024).await.unwrap_or_default();
-        let why = serde_json::from_slice::<Value>(&body)
-            .ok()
-            .and_then(|v| {
-                v.pointer("/error/message")
-                    .and_then(|m| m.as_str())
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| status.to_string());
-        bail!("Google Drive refused: {why}");
-    }
-    let body = read_limited(resp, 64 * 1024).await?;
-    let v: Value = serde_json::from_slice(&body).context("Google Drive's answer is not JSON")?;
-    Ok(v.get("shared").and_then(|s| s.as_bool()).unwrap_or(false)
-        || v.get("driveId").and_then(|d| d.as_str()).is_some())
-}
-
-/// Whether a call puts something where people other than the owner see it: into a folder they
-/// share, or as new content of a file they share. Such a call is outbound, whatever its tool's
-/// class. Moving files out, renaming and trashing are not.
-pub async fn reaches_others(
-    http: &reqwest::Client,
-    token: &str,
-    name: &str,
-    args: &Value,
-) -> Result<bool> {
-    let d = Drive { http, token };
-    let mut ids: Vec<&str> = Vec::new();
-    match name {
-        "create" | "copy" => ids.extend(arg(args, "parent_id")),
-        "update" => {
-            if let Some(add) = args.get("add_parents").and_then(|v| v.as_array()) {
-                ids.extend(add.iter().filter_map(|v| v.as_str()));
-            }
-            if args.get("content").is_some() || args.get("from_path").is_some() {
-                ids.push(file_id(args)?);
-            }
-        }
-        _ => {}
-    }
-    for id in ids {
-        if !valid_id(id) {
-            bail!("{id} is not a Drive id");
-        }
-        if d.seen_by_others(id).await? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Runs one tool with an access token; its result as MCP's `tools/call` gives it. `state`:
-/// mobimux's state folder, which no tool reads or writes.
-pub async fn call(
-    http: &reqwest::Client,
-    token: &str,
-    name: &str,
-    args: &Value,
-    state: &Path,
-) -> Result<Value> {
-    let d = Drive { http, token };
-    match name {
-        "search" => {
-            let size = args
-                .get("page_size")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(25)
-                .clamp(1, 100)
-                .to_string();
-            let mut q: Vec<(&str, String)> = vec![
-                ("pageSize", size),
-                ("fields", format!("nextPageToken,files({FIELDS})")),
-                ("supportsAllDrives", "true".into()),
-                ("includeItemsFromAllDrives", "true".into()),
-                (
-                    "orderBy",
-                    arg(args, "order_by").unwrap_or("modifiedTime desc").into(),
-                ),
-            ];
-            q.push(("q", arg(args, "query").unwrap_or("trashed = false").into()));
-            if let Some(t) = arg(args, "page_token") {
-                q.push(("pageToken", t.into()));
-            }
-            let v = d.json(d.get("/files").query(&q)).await?;
-            Ok(answer(json!({
-                "files": v.get("files").cloned().unwrap_or(json!([])),
-                "next_page_token": v.get("nextPageToken"),
-            })))
-        }
-        "get" => Ok(answer(d.metadata(file_id(args)?).await?)),
-        "read" => {
-            let id = file_id(args)?;
-            let meta = d.metadata(id).await?;
-            let mime = meta.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-            let export = read_export(mime);
-            if export.is_none() && !is_text(mime) {
-                return Ok(text(format!(
-                    "This file is {mime}, not text: save it with `download` and open it from there."
-                )));
-            }
-            let max = args
-                .get("max_chars")
-                .and_then(|v| v.as_u64())
-                .map_or(READ_CHARS, |m| (m as usize).clamp(1, READ_CHARS_MAX));
-            // At most `max` characters are in the first `max * 4` bytes.
-            let (bytes, more) = d.head(id, export, max * UTF8_MAX).await?;
-            let all = String::from_utf8_lossy(&bytes);
-            let mut chars = all.chars();
-            let mut body: String = chars.by_ref().take(max).collect();
-            if more || chars.next().is_some() {
-                body.push_str(&format!("\n\n[cut at {max} characters: there is more]"));
-            }
-            Ok(text(body))
-        }
-        "download" => {
-            let id = file_id(args)?;
-            let path = new_file(need(args, "path")?, state)?;
-            let meta = d.metadata(id).await?;
-            let mime = meta.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-            let export = if mime.starts_with("application/vnd.google-apps.") {
-                Some(arg(args, "export_type").unwrap_or("application/pdf"))
-            } else {
-                None
-            };
-            let mut f = create_new(&path).await?;
-            match d.save(id, export, &mut f).await {
-                Ok(n) => Ok(text(format!("Saved {n} bytes to {}", path.display()))),
-                Err(e) => {
-                    drop(f);
-                    let _ = tokio::fs::remove_file(&path).await;
-                    Err(e)
-                }
-            }
-        }
-        "create" => {
-            let name = need(args, "name")?;
-            let kind = arg(args, "kind").unwrap_or("file");
-            let mut meta = json!({"name": name});
-            if let Some(p) = arg(args, "parent_id") {
-                meta["parents"] = json!([p]);
-            }
-            if let Some(desc) = arg(args, "description") {
-                meta["description"] = json!(desc);
-            }
-            if let Some(g) = google_type(kind) {
-                meta["mimeType"] = json!(g);
-            }
-            let content = content_of(args, state)?;
-            let v = match content {
-                Some(content) if kind != "folder" => d.upload(None, &meta, content, &[]).await?,
-                _ => {
-                    d.json(
-                        d.http
-                            .post(format!("{API}/files"))
-                            .query(&[("fields", FIELDS), ("supportsAllDrives", "true")])
-                            .header("Content-Type", "application/json")
-                            .body(meta.to_string()),
-                    )
-                    .await?
-                }
-            };
-            Ok(answer(v))
-        }
-        "update" => {
-            let id = file_id(args)?;
-            let mut meta = json!({});
-            for key in ["name", "description"] {
-                if let Some(v) = arg(args, key) {
-                    meta[key] = json!(v);
-                }
-            }
-            if let Some(s) = args.get("starred").and_then(|v| v.as_bool()) {
-                meta["starred"] = json!(s);
-            }
-            let list = |key: &str| -> String {
-                args.get(key)
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    })
-                    .unwrap_or_default()
-            };
-            let mut q: Vec<(&str, String)> = Vec::new();
-            let (add, remove) = (list("add_parents"), list("remove_parents"));
-            if !add.is_empty() {
-                q.push(("addParents", add));
-            }
-            if !remove.is_empty() {
-                q.push(("removeParents", remove));
-            }
-            let v = match content_of(args, state)? {
-                Some(content) => d.upload(Some(id), &meta, content, &q).await?,
-                None => {
-                    q.push(("fields", FIELDS.into()));
-                    q.push(("supportsAllDrives", "true".into()));
-                    d.json(
-                        d.http
-                            .patch(format!("{API}/files/{id}"))
-                            .query(&q)
-                            .header("Content-Type", "application/json")
-                            .body(meta.to_string()),
-                    )
-                    .await?
-                }
-            };
-            Ok(answer(v))
-        }
-        "copy" => {
-            let id = file_id(args)?;
-            let mut meta = json!({});
-            if let Some(n) = arg(args, "name") {
-                meta["name"] = json!(n);
-            }
-            if let Some(p) = arg(args, "parent_id") {
-                meta["parents"] = json!([p]);
-            }
-            let v = d
-                .json(
-                    d.http
-                        .post(format!("{API}/files/{id}/copy"))
-                        .query(&[("fields", FIELDS), ("supportsAllDrives", "true")])
-                        .header("Content-Type", "application/json")
-                        .body(meta.to_string()),
-                )
-                .await?;
-            Ok(answer(v))
-        }
-        "trash" | "untrash" => {
-            let id = file_id(args)?;
-            let v = d
-                .json(
-                    d.http
-                        .patch(format!("{API}/files/{id}"))
-                        .query(&[("fields", FIELDS), ("supportsAllDrives", "true")])
-                        .header("Content-Type", "application/json")
-                        .body(json!({"trashed": name == "trash"}).to_string()),
-                )
-                .await?;
-            Ok(answer(v))
-        }
-        "revisions" => {
-            let id = file_id(args)?;
-            let v = d
-                .json(d.get(&format!("/files/{id}/revisions")).query(&[(
-                    "fields",
-                    "revisions(id,modifiedTime,lastModifyingUser(displayName,emailAddress),size,keepForever)",
-                )]))
-                .await?;
-            Ok(answer(v))
-        }
-        "permissions" => {
-            let id = file_id(args)?;
-            let v = d
-                .json(d.get(&format!("/files/{id}/permissions")).query(&[
-                    (
-                        "fields",
-                        "permissions(id,type,role,emailAddress,domain,displayName)",
-                    ),
-                    ("supportsAllDrives", "true"),
-                ]))
-                .await?;
-            Ok(answer(v))
-        }
-        "share" => {
-            let id = file_id(args)?;
-            let role = need(args, "role")?;
-            if !matches!(role, "reader" | "commenter" | "writer") {
-                bail!("`role` must be reader, commenter or writer");
-            }
-            let anyone = args
-                .get("anyone")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let body = if anyone {
-                json!({"type": "anyone", "role": role})
-            } else {
-                json!({"type": "user", "role": role, "emailAddress": need(args, "email")?})
-            };
-            let notify = args.get("notify").and_then(|v| v.as_bool()).unwrap_or(true);
-            let mut q: Vec<(&str, String)> = vec![
-                ("supportsAllDrives", "true".into()),
-                ("fields", "id,type,role,emailAddress".into()),
-            ];
-            if !anyone {
-                q.push(("sendNotificationEmail", notify.to_string()));
-                if let Some(m) = arg(args, "message").filter(|_| notify) {
-                    q.push(("emailMessage", m.into()));
-                }
-            }
-            let v = d
-                .json(
-                    d.http
-                        .post(format!("{API}/files/{id}/permissions"))
-                        .query(&q)
-                        .header("Content-Type", "application/json")
-                        .body(body.to_string()),
-                )
-                .await?;
-            Ok(answer(v))
-        }
-        "unshare" => {
-            let id = file_id(args)?;
-            let perm = need(args, "permission_id")?;
-            if !perm
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                bail!("`permission_id` is not a Drive id");
-            }
-            d.json(
-                d.http
-                    .delete(format!("{API}/files/{id}/permissions/{perm}"))
-                    .query(&[("supportsAllDrives", "true")]),
-            )
-            .await?;
-            Ok(text("Removed."))
-        }
-        other => bail!("Drive has no tool named {other}"),
-    }
+    written.with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -953,23 +331,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_tool_is_described() {
-        let tools = tools();
-        assert!(tools.len() >= 12);
-        for t in tools {
-            assert!(t["name"].as_str().is_some_and(|n| !n.contains('_')));
-            assert!(t["inputSchema"]["type"] == "object");
-            assert!(t["annotations"]["readOnlyHint"].is_boolean());
+    fn mobimuxs_file_tools_stand_in_for_googles_download() {
+        let listed = ["search_files", FETCH, "share_file"].map(|n| json!({"name": n}));
+        let names: Vec<_> = tools(listed.to_vec())
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["search_files", "share_file", "download", "upload"]);
+    }
+
+    #[test]
+    fn a_call_lands_where_its_folder_or_file_is() {
+        let args = json!({"fileId": "f", "parentId": "p"});
+        let file = json!({"fileId": "f"});
+        for (tool, both, alone) in [
+            ("create_file", Some("p"), None),
+            ("update_file", Some("p"), None),
+            ("copy_file", Some("p"), Some("f")),
+            ("upload_file_revision", Some("f"), Some("f")),
+            ("upload", Some("f"), Some("f")),
+            ("trash_file", None, None),
+        ] {
+            assert_eq!(lands_in(tool, &args), both, "{tool}");
+            assert_eq!(lands_in(tool, &file), alone, "{tool}");
         }
-        for o in OUTBOUND {
-            assert!(tools.iter().any(|t| t["name"] == *o));
+        let inherit = |off: bool| json!({"inheritedPermissionsDisabled": off});
+        assert!(args_reach_others("update_file", &inherit(false)));
+        assert!(!args_reach_others("update_file", &inherit(true)));
+        assert!(!args_reach_others("update_file", &file));
+    }
+
+    #[test]
+    fn only_a_clear_answer_makes_a_file_the_owners_alone() {
+        let owner = json!({"role": "owner", "type": "user"});
+        let data = |p: Value| json!({"structuredContent": {"permissions": p}});
+        assert!(only_owner(&data(json!([owner]))));
+        let text = json!({"permissions": [owner]}).to_string();
+        assert!(only_owner(
+            &json!({"content": [{"type": "text", "text": text}]})
+        ));
+        let shared = json!([owner, {"role": "reader", "type": "user"}]);
+        for other in [
+            data(shared),
+            data(json!([{"role": "reader", "type": "anyone"}])),
+            data(json!([])),
+            json!({"content": [{"type": "text", "text": "No such file"}]}),
+            json!({"isError": true, "structuredContent": {"permissions": [owner]}}),
+        ] {
+            assert!(!only_owner(&other), "{other}");
         }
     }
 
     #[test]
-    fn ids_and_paths_are_checked() {
-        assert!(file_id(&json!({"file_id": "1AbC-d_9"})).is_ok());
-        assert!(file_id(&json!({"file_id": "../etc"})).is_err());
+    fn paths_are_checked() {
         let d = std::env::temp_dir().join(format!("mobimux-test-drive-{}", std::process::id()));
         let state = d.join("state");
         std::fs::create_dir_all(state.join("x")).unwrap();
@@ -987,37 +401,99 @@ mod tests {
         std::os::unix::fs::symlink(d.join(".keys/id"), d.join("plain")).unwrap();
         assert!(local_file(d.join("plain").to_str().unwrap(), &state).is_err());
         assert!(new_file(d.join(".keys/new").to_str().unwrap(), &state).is_err());
+        assert!(new_file(d.join("new").to_str().unwrap(), &state).is_ok());
+        assert!(new_file(d.join("a.txt").to_str().unwrap(), &state).is_err());
         assert!(new_file(d.join(".new").to_str().unwrap(), &state).is_err());
         assert!(new_file(state.join("new").to_str().unwrap(), &state).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[tokio::test]
-    async fn downloads_make_only_new_private_files() {
+    async fn a_download_makes_only_a_new_private_file() {
         use std::os::unix::fs::PermissionsExt;
         let d = std::env::temp_dir().join(format!("mobimux-test-drive-new-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("a.txt");
-        drop(create_new(&f).await.unwrap());
-        let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert!(create_new(&f).await.is_err(), "never overwrites");
-        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("link")).unwrap();
-        assert!(
-            create_new(&d.join("link")).await.is_err(),
-            "never through a link"
-        );
-        assert!(!d.join("elsewhere").exists());
         let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let state = d.join("state");
+        let get = async |name: &str, answer: Value| {
+            let path = d.join(name);
+            let args = json!({"fileId": "f", "path": path, "exportMimeType": "application/pdf"});
+            let r = request("download", &args, &state).await?.unwrap();
+            assert_eq!(r.tool, FETCH);
+            assert_eq!(
+                r.args,
+                json!({"fileId": "f", "exportMimeType": "application/pdf"})
+            );
+            r.finish(answer).await
+        };
+        // Google gives the content as data, as JSON text, or as a resource.
+        let file = json!({"id": "f", "content": STANDARD.encode("one")});
+        for (name, answer) in [
+            ("a", json!({"structuredContent": file})),
+            (
+                "b",
+                json!({"content": [{"type": "text", "text": file.to_string()}]}),
+            ),
+            (
+                "c",
+                json!({"content": [{"type": "resource", "resource": {"blob": STANDARD.encode("one")}}]}),
+            ),
+        ] {
+            let said = get(name, answer).await.unwrap();
+            assert!(!said.to_string().contains(&STANDARD.encode("one")));
+            assert_eq!(std::fs::read(d.join(name)).unwrap(), b"one");
+            let mode = std::fs::metadata(d.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Never over a file or through a link; a refusal leaves nothing.
+        assert!(get("a", json!({"structuredContent": file})).await.is_err());
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("link")).unwrap();
+        assert!(write_new(&d.join("link"), b"x").is_err());
+        assert!(!d.join("elsewhere").exists());
+        let no = json!({"isError": true, "content": [{"type": "text", "text": "No"}]});
+        assert_eq!(get("d", no.clone()).await.unwrap(), no);
+        assert!(!d.join("d").exists());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
-    #[test]
-    fn google_files_are_read_as_text() {
+    #[tokio::test]
+    async fn an_upload_makes_a_file_or_a_new_version() {
+        let d = std::env::temp_dir().join(format!("mobimux-test-drive-up-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (path, state) = (d.join("notes.csv"), d.join("state"));
+        std::fs::write(&path, "a,b").unwrap();
+        let content = STANDARD.encode("a,b");
+        let r = request("upload", &json!({"path": path, "parentId": "p"}), &state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.tool, "create_file");
         assert_eq!(
-            read_export("application/vnd.google-apps.spreadsheet"),
-            Some("text/csv")
+            r.args,
+            json!({"title": "notes.csv", "parentId": "p", "contentMimeType": "text/csv", "base64Content": content, "disableConversionToGoogleType": true})
         );
-        assert!(is_text("text/markdown"));
-        assert!(!is_text("application/pdf"));
+        let r = request("upload", &json!({"path": path, "fileId": "f"}), &state)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.tool, "upload_file_revision");
+        assert_eq!(
+            r.args,
+            json!({"fileId": "f", "contentMimeType": "text/csv", "base64Content": content})
+        );
+        let big = std::fs::File::create(d.join("big")).unwrap();
+        big.set_len(FILE_MAX as u64 + 1).unwrap();
+        let too_big = request("upload", &json!({"path": d.join("big")}), &state).await;
+        assert!(too_big.is_err());
+        assert!(
+            request("search_files", &json!({}), &state)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

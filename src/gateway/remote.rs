@@ -43,6 +43,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// For a server known to speak the stateless protocol.
+    pub fn none() -> Self {
+        Self {
+            id: None,
+            version: STATELESS.into(),
+        }
+    }
+
     fn stateless(&self) -> bool {
         self.version == STATELESS
     }
@@ -423,12 +431,14 @@ impl Remote<'_> {
             {
                 return Err(refused(e));
             }
+            let text = String::from_utf8_lossy(&text);
+            // A web page is for a browser: it says no more than the status.
+            if text.trim_start().starts_with('<') {
+                bail!("the server answered {status}");
+            }
             bail!(
                 "the server answered {status}: {}",
-                String::from_utf8_lossy(&text)
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
+                text.chars().take(300).collect::<String>()
             );
         }
         let answer = if stream {

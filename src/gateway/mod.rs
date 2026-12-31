@@ -71,6 +71,8 @@ const DOCS_SCOPE: &str = "https://www.googleapis.com/auth/documents";
 pub const GMAIL_MCP: &str = "https://gmailmcp.googleapis.com/mcp/v1";
 /// Google's Calendar MCP server.
 pub const CALENDAR_MCP: &str = "https://calendarmcp.googleapis.com/mcp/v1";
+/// Google's Drive MCP server.
+const DRIVE_MCP: &str = "https://drivemcp.googleapis.com/mcp/v1";
 /// Google's Docs MCP server.
 pub const DOCS_MCP: &str = "https://docsmcp.googleapis.com/mcp/v1";
 /// Tools of Google's Gmail MCP server that send mail under the owner's name.
@@ -143,7 +145,8 @@ pub enum Grant {
 pub enum Upstream {
     /// A remote MCP server, proxied.
     Remote { url: String },
-    /// Google Drive, through mobimux's own tools (`drive.rs`).
+    /// Google Drive: Google's MCP server, with mobimux's own tools for files on this machine
+    /// (`drive.rs`).
     GoogleDrive,
 }
 
@@ -218,7 +221,7 @@ pub struct Connection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     pub upstream: Upstream,
-    /// A remote server's tools, as it last listed them (schemas only).
+    /// Its server's tools, as last listed (schemas only).
     #[serde(default)]
     pub tools: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,16 +237,9 @@ pub struct Connection {
 }
 
 impl Connection {
-    fn tools(&self) -> &[Value] {
-        match self.upstream {
-            Upstream::Remote { .. } => &self.tools,
-            Upstream::GoogleDrive => drive::tools(),
-        }
-    }
-
     fn fits_jarvis(&self) -> bool {
         JARVIS_TOOLS.iter().all(|(name, _)| {
-            self.tools()
+            self.tools
                 .iter()
                 .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(name))
         })
@@ -713,6 +709,8 @@ pub struct Gateway {
     voice_gates_path: PathBuf,
     log_path: PathBuf,
     http: reqwest::Client,
+    /// Google's Drive server, or a test's stand-in.
+    drive_mcp: String,
     plugins: Vec<Arc<dyn AgentPlugin>>,
     push: Option<Arc<Push>>,
     inner: Mutex<Inner>,
@@ -1058,6 +1056,7 @@ impl Gateway {
             .build()
             .unwrap_or_default();
         Arc::new(Gateway {
+            drive_mcp: DRIVE_MCP.into(),
             path,
             voice_gates_path,
             log_path,
@@ -1558,7 +1557,7 @@ impl Gateway {
             .iter()
             .map(|c| {
                 let tools: Vec<Value> = c
-                    .tools()
+                    .tools
                     .iter()
                     .map(|t| {
                         let (class, auto) = c.class_of(t);
@@ -2281,9 +2280,7 @@ impl Gateway {
         let Some(conn) = self.connection(name) else {
             return;
         };
-        let Upstream::Remote { url } = &conn.upstream else {
-            return;
-        };
+        let url = self.url(&conn.upstream);
         let result = async {
             let token = match &conn.account {
                 Some(a) => Some(self.access_token(a).await?),
@@ -2297,10 +2294,36 @@ impl Gateway {
             let session = r.connect().await?;
             let tools = r.tools(&session).await?;
             self.keep_session(name, url, &session);
-            anyhow::Ok(tools)
+            anyhow::Ok(match conn.upstream {
+                Upstream::GoogleDrive => drive::tools(tools),
+                Upstream::Remote { .. } => tools,
+            })
         }
         .await;
         self.store_tools(name, result);
+    }
+
+    /// Lists the tools of the connections that sign in again, now that the vault is open: their
+    /// servers may have new ones.
+    pub fn refresh_tools(self: &Arc<Self>) {
+        let names: Vec<String> = {
+            let inner = self.lock();
+            let signed_in = |id: &String| {
+                let mut accounts = inner.data.accounts.iter();
+                accounts.any(|a| a.id == *id && a.signed_in && a.problem.is_none())
+            };
+            let conns = inner.data.connections.iter();
+            conns
+                .filter(|c| c.account.as_ref().is_some_and(signed_in))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        let gw = self.clone();
+        tokio::spawn(async move {
+            for name in names {
+                gw.reload_tools(&name).await;
+            }
+        });
     }
 
     /// Keeps the tools a connection's server listed, or why it couldn't, and saves.
@@ -2310,11 +2333,12 @@ impl Gateway {
             return;
         };
         match result {
-            Ok(tools) => {
-                c.tools = tools
-                    .into_iter()
-                    .filter(|t| t.get("name").and_then(|n| n.as_str()).is_some())
-                    .collect();
+            Ok(mut tools) => {
+                tools.retain(|t| t.get("name").and_then(|n| n.as_str()).is_some());
+                if c.tools == tools && c.tools_error.is_none() {
+                    return;
+                }
+                c.tools = tools;
                 c.tools_error = None;
             }
             Err(e) => {
@@ -2633,7 +2657,7 @@ impl Gateway {
             if !offered(&inner.data, c, agent).0 {
                 continue;
             }
-            for t in c.tools() {
+            for t in &c.tools {
                 let Some(name) = t.get("name").and_then(|n| n.as_str()) else {
                     continue;
                 };
@@ -2782,6 +2806,8 @@ impl Gateway {
         // The owner's reply to a question of the connection's server, and that server's address.
         let mut reply: Option<(String, remote::Reply)> = None;
         let mut questions = 0;
+        // What one of mobimux's own Drive tools asks of Google's server.
+        let mut own: Option<drive::Request> = None;
         // An answer or an unlock can take minutes: the connection and its grants are looked up
         // again after every wait, so what the owner changed meanwhile holds for this call.
         loop {
@@ -2811,7 +2837,7 @@ impl Gateway {
             if !outbound
                 && !dynamic_checked
                 && class != Class::Outbound
-                && Self::has_dynamic_outbound(&conn.upstream, tool)
+                && Self::has_dynamic_outbound(&conn.upstream, tool, &args)
             {
                 if conn.account.is_some() && self.lock().vault.status() != vault::Status::Open {
                     if !self.wait_open(&caller.agent, &conn.name, progress).await {
@@ -2826,7 +2852,10 @@ impl Gateway {
                     continue;
                 }
                 let reaches = match &conn.upstream {
-                    Upstream::GoogleDrive => self.drive_reaches_others(&conn, tool, &args).await,
+                    Upstream::GoogleDrive => Ok(match drive::lands_in(tool, &args) {
+                        Some(id) => self.drive_shared(&conn, id).await,
+                        None => false,
+                    }),
                     Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
                         self.calendar_reaches_others(&conn, tool, &args).await
                     }
@@ -2902,20 +2931,27 @@ impl Gateway {
                 continue;
             }
             let failed = |e| refuse("failed", Some(class), e);
-            let url = match &conn.upstream {
-                Upstream::Remote { url } => url,
-                Upstream::GoogleDrive => {
-                    let v = self.call_native(&conn, tool, &args).await;
-                    return v.map(|v| (class, v)).map_err(failed);
-                }
-            };
+            let url = self.url(&conn.upstream);
+            // Made once: a server that asks wants the very same arguments again.
+            if conn.upstream == Upstream::GoogleDrive && own.is_none() {
+                own = drive::request(tool, &args, self.dir())
+                    .await
+                    .map_err(failed)?;
+            }
+            let (asked, asked_args) = own.as_ref().map_or((tool, &args), |r| (r.tool, &r.args));
             // A reply goes only to the server that asked.
             let replied = reply.take().filter(|(to, _)| to == url).map(|(_, r)| r);
             let called = self
-                .call_remote(&conn, url, tool, &args, replied.as_ref())
+                .call_remote(&conn, url, asked, asked_args, replied.as_ref())
                 .await;
             let question = match called.map_err(failed)? {
-                remote::Called::Done(v) => return Ok((class, v)),
+                remote::Called::Done(v) => {
+                    let v = match own.take() {
+                        Some(r) => r.finish(v).await.map_err(failed)?,
+                        None => v,
+                    };
+                    return Ok((class, v));
+                }
                 remote::Called::Asks(q) => q,
             };
             questions += 1;
@@ -2937,7 +2973,7 @@ impl Gateway {
                 unanswered,
             };
             if let Answer::Choice(i) = self.ask(request, progress).await? {
-                reply = question.pick(i).map(|r| (url.clone(), r));
+                reply = question.pick(i).map(|r| (url.to_string(), r));
             }
         }
     }
@@ -2989,7 +3025,7 @@ impl Gateway {
             .find(|c| c.name == conn_name && offered(&inner.data, c, &caller.agent).0)
             .with_context(|| format!("No tool named {conn_name}_{tool}: the connection was removed or is not offered to this agent."))?;
         let def = found
-            .tools()
+            .tools
             .iter()
             .find(|t| t.get("name").and_then(|n| n.as_str()) == Some(tool))
             .with_context(|| format!("{conn_name} has no tool named {tool}."))?;
@@ -3312,12 +3348,22 @@ impl Gateway {
         );
     }
 
+    /// The address of a connection's server.
+    fn url<'a>(&'a self, upstream: &'a Upstream) -> &'a str {
+        match upstream {
+            Upstream::Remote { url } => url,
+            Upstream::GoogleDrive => &self.drive_mcp,
+        }
+    }
+
     /// Keeps an upstream session for a connection, if it is still there with the same address.
     fn keep_session(&self, name: &str, url: &str, session: &remote::Session) {
         let mut inner = self.lock();
-        let same = inner.data.connections.iter().any(|c| {
-            c.name == name && matches!(&c.upstream, Upstream::Remote { url: u } if u == url)
-        });
+        let same = inner
+            .data
+            .connections
+            .iter()
+            .any(|c| c.name == name && self.url(&c.upstream) == url);
         if same {
             inner.sessions.insert(name.to_string(), session.clone());
         }
@@ -3356,7 +3402,11 @@ impl Gateway {
                 url,
                 token: token.as_deref().map(|t| t.as_str()),
             };
-            let cached = self.lock().sessions.get(&conn.name).cloned();
+            // Google's Drive server keeps no sessions.
+            let cached = match conn.upstream {
+                Upstream::GoogleDrive => Some(remote::Session::none()),
+                Upstream::Remote { .. } => self.lock().sessions.get(&conn.name).cloned(),
+            };
             let attempt = async {
                 let session = match cached {
                     Some(s) => s,
@@ -3393,9 +3443,9 @@ impl Gateway {
         }
     }
 
-    fn has_dynamic_outbound(upstream: &Upstream, tool: &str) -> bool {
+    fn has_dynamic_outbound(upstream: &Upstream, tool: &str, args: &Value) -> bool {
         match upstream {
-            Upstream::GoogleDrive => matches!(tool, "create" | "copy" | "update"),
+            Upstream::GoogleDrive => drive::lands_in(tool, args).is_some(),
             Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
                 matches!(tool, "create_event" | "update_event" | "delete_event")
             }
@@ -3404,10 +3454,11 @@ impl Gateway {
         }
     }
 
-    /// Fast local check (no network, no vault) for Calendar/Docs calls whose arguments already
+    /// Fast local check (no network, no vault) for Google calls whose arguments already
     /// reach other people.
     fn args_reach_others(&self, conn: &Target, tool: &str, args: &Value) -> bool {
         match &conn.upstream {
+            Upstream::GoogleDrive => drive::args_reach_others(tool, args),
             Upstream::Remote { url } if same_url(url, CALENDAR_MCP) => {
                 let owner_email = conn.account.as_deref().and_then(|id| {
                     self.lock()
@@ -3426,20 +3477,27 @@ impl Gateway {
         }
     }
 
-    /// Whether a Drive call puts something where people other than the owner see it.
-    async fn drive_reaches_others(&self, conn: &Target, tool: &str, args: &Value) -> Result<bool> {
-        let account = conn
-            .account
-            .as_deref()
-            .context("the connection has no account")?;
-        let token = self.access_token(account).await?;
-        match drive::reaches_others(&self.http, &token, tool, args).await {
-            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                self.forget_token(account);
-                let token = self.access_token(account).await?;
-                drive::reaches_others(&self.http, &token, tool, args).await
+    /// Whether people other than the owner see a file or folder in the Drive of the connection's
+    /// account. When Google does not say, they may.
+    async fn drive_shared(&self, conn: &Target, id: &str) -> bool {
+        let drive = Target {
+            name: conn.name.clone(),
+            account: conn.account.clone(),
+            upstream: Upstream::GoogleDrive,
+            grants: BTreeMap::new(),
+            header_args: Vec::new(),
+        };
+        let args = json!({"fileId": id});
+        let answer = self
+            .call_remote(&drive, &self.drive_mcp, "get_file_permissions", &args, None)
+            .await;
+        match answer {
+            Ok(remote::Called::Done(v)) => !drive::only_owner(&v),
+            Ok(remote::Called::Asks(_)) => true,
+            Err(e) => {
+                tracing::warn!("could not see who a file is shared with: {e:#}");
+                true
             }
-            other => other,
         }
     }
 
@@ -3527,47 +3585,9 @@ impl Gateway {
         if !can_check_drive {
             return Ok(true);
         }
-        let token = self.access_token(account).await?;
-        match google::docs_reaches_others(&self.http, &token, true, tool, args).await {
-            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                self.forget_token(account);
-                let token = self.access_token(account).await?;
-                match google::docs_reaches_others(&self.http, &token, true, tool, args).await {
-                    Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                        self.signed_out(account, None, "Google refused a fresh sign-in.");
-                        bail!(
-                            "Google refused the sign-in: the owner signs in again from mobimux, Settings, Connections."
-                        )
-                    }
-                    other => other,
-                }
-            }
-            other => other,
-        }
-    }
-
-    async fn call_native(&self, conn: &Target, tool: &str, args: &Value) -> Result<Value> {
-        let account = conn
-            .account
-            .as_deref()
-            .context("the connection has no account")?;
-        let state = self.dir();
-        let token = self.access_token(account).await?;
-        match drive::call(&self.http, &token, tool, args, state).await {
-            Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                self.forget_token(account);
-                let token = self.access_token(account).await?;
-                match drive::call(&self.http, &token, tool, args, state).await {
-                    Err(e) if e.downcast_ref::<remote::Unauthorized>().is_some() => {
-                        self.signed_out(account, None, "Google refused a fresh sign-in.");
-                        bail!(
-                            "Google refused the sign-in: the owner signs in again from mobimux, Settings, Connections."
-                        )
-                    }
-                    other => other,
-                }
-            }
-            other => other,
+        match args["documentId"].as_str().map(str::trim) {
+            Some(id) if !id.is_empty() => Ok(self.drive_shared(conn, id).await),
+            _ => Ok(false),
         }
     }
 }

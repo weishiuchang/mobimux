@@ -1356,12 +1356,12 @@ second card; `/settings` is a panel and adds
   the server's hello names another build: no bar before; then the bar on the settings page, with
   the header just below it; it stays on the status page, the home page and a chat; the session page
   opens below it; a tap reloads; no page errors.
-- Updating by itself, on a test server run from a copy of the binary, touched and restarted for
-  each "new build" (the build id follows the file's time), with `visibilityState` set and
-  `visibilitychange` dispatched for leaving and coming back: touched after 10 s, then restarted:
-  no reload, the bar; coming back: reloaded, no bar. Restarted while away, then back: reloaded
-  without a tap. Restarted while away and found by the socket's own retry more than 10 s after
-  opening: the bar, no reload, until back: reloaded. No page errors.
+- Updating by itself, on a test server run from a copy of the binary, touched and restarted for each
+  "new build" (the build id follows the file's time), with `visibilityState` set and
+  `visibilitychange` dispatched for leaving and coming back: touched after 10 s, then restarted: no
+  reload, the bar; coming back: reloaded, no bar. Restarted while away, then back: reloaded without
+  a tap. Restarted while away and found by the socket's own retry more than 10 s after opening: the
+  bar, no reload, until back: reloaded. No page errors.
 
 ## Notifications
 
@@ -1502,78 +1502,82 @@ second card; `/settings` is a panel and adds
   name, a locked vault, resource metadata for another server, metadata from another issuer, and a
   sign-in answer naming another `iss` are refused, and metadata naming loopback for a server
   elsewhere; a server without sign-in works at once and needs no unlock. Classes: Gmail's sending
-  tools, Calendar's `respond_to_event`, and Drive's `share` are outbound, a sending verb elsewhere
-  too, read-only hints read, the rest (Drive's download included) write. Google account setup scopes
-  only chosen services (`gmail`, `drive`, `calendar`, `docs`, plus `drive.metadata.readonly` for
-  Docs without full Drive), `add_google_services` adds missing services to an existing Google
-  account without re-entering the client and flags re-sign-in, removing an unconsented service
-  clears its scope-gap problem while leaving unrelated auth errors intact, stale overlapping OAuth
-  flows cannot overwrite newer consents, and Calendar/Docs outbound checks classify attendee
-  invites/edits (ignoring caller `self: true`), shared primary and secondary calendars (across
-  paginated ACLs), multi-attendee event edits/deletes, Docs person mentions/comments, and
-  shared/unverified Google Docs as outbound while rejecting path-traversal IDs, propagating 401 for
-  refresh, surfacing nested recipients first in `shown_args`, and issuing only one approval prompt
-  when both Write and Outbound are Ask. A stand-in for the stateless protocol refuses requests
-  without its headers and `_meta`; its question waits as a pending call with its own choices, only
-  those answer it, the call goes again with the same arguments, the state as it came and the choice,
-  a no sends nothing more, a class denied meanwhile holds, a form with details to fill in fails with
-  nothing done, and a server that keeps asking is given up on. A call left waiting is told of once
-  more, and only once. Unanswered, it ends as set (refused, or run once and logged so, its class
-  still asking), a late answer is refused, and silence never answers a server's question. One that
-  knows no `server/discover` gets `initialize`. Jarvis is offered nothing until turned on, only a
-  connection with all its tools can be, and no other tool or argument of its reaches the server; the
-  grants hold for it, a voice in doubt asks for each call, and no program on the MCP socket passes
-  for it. An agent's own server for the same upstream (any case, trailing slash) hides the
-  connection (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its
-  servers holds no key from their command lines or addresses. Drive: hidden files and folders and
-  mobimux's state folder are out of reach, through links too; a download makes a new `0600` file,
-  never over one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the
-  search stopped. Adding a server that needs no sign-in works with no vault, and makes none; one
-  that asks for a sign-in while there is no vault answers `Locked` and adds nothing. A server's
-  address is https, or plain HTTP to this machine or the local network (`localhost`, a `.local`
-  name, a loopback, private, link-local or unique local address), never to a public name or address,
-  a name merely ending in `.local.` something, or CGNAT's 100.64.0.0/10; a sign-in goes only over
-  https or to this machine by `localhost`, `127.0.0.1` or `[::1]`. On Linux, a stand-in on 127.0.0.2
-  is added and called while it needs no sign-in, and refused when it asks for one, with no account
-  kept. `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
-  socket is up the agent's next request reaches it, after `tools/list_changed`; calls run, with a
-  progress token; unknown methods get -32601; a change to a connection announces
-  `tools/list_changed`; a call the agent cancels stops waiting, is logged, and gets no answer; a new
-  session's instructions name the connections; an unknown protocol revision gets the newest. The
-  agents' plugins parse `claude mcp list` and pi's `mcp.json`, and give their add and remove
-  commands.
-- In a browser (phone profile, Chrome's virtual authenticator with `hasPrf`), on a test server
-  with its own `HOME`, `XDG_STATE_HOME`, `TMUX_TMPDIR` and `PI_CODING_AGENT_DIR`, stand-in `claude`
-  and `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and
-  a stand-in MCP server with its own OAuth server on loopback: set up a passkey; Settings shows
+  tools, Calendar's `respond_to_event`, and Drive's sharing and comment tools are outbound, a
+  sending verb elsewhere too, read-only hints read, the rest (Drive's download included) write.
+  Google account setup scopes only chosen services (`gmail`, `drive`, `calendar`, `docs`, plus
+  `drive.metadata.readonly` for Docs without full Drive), `add_google_services` adds missing
+  services to an existing Google account without re-entering the client and flags re-sign-in,
+  removing an unconsented service clears its scope-gap problem while leaving unrelated auth errors
+  intact, stale overlapping OAuth flows cannot overwrite newer consents, and Calendar/Docs outbound
+  checks classify attendee invites/edits (ignoring caller `self: true`), shared primary and
+  secondary calendars (across paginated ACLs), multi-attendee event edits/deletes, Docs person
+  mentions/comments, and shared/unverified Google Docs as outbound while rejecting path-traversal
+  IDs, propagating 401 for refresh, surfacing nested recipients first in `shown_args`, and issuing
+  only one approval prompt when both Write and Outbound are Ask. A stand-in for the stateless
+  protocol refuses requests without its headers and `_meta`; its question waits as a pending call
+  with its own choices, only those answer it, the call goes again with the same arguments, the state
+  as it came and the choice, a no sends nothing more, a class denied meanwhile holds, a form with
+  details to fill in fails with nothing done, and a server that keeps asking is given up on. A call
+  left waiting is told of once more, and only once. Unanswered, it ends as set (refused, or run once
+  and logged so, its class still asking), a late answer is refused, and silence never answers a
+  server's question. One that knows no `server/discover` gets `initialize`. Jarvis is offered
+  nothing until turned on, only a connection with all its tools can be, and no other tool or
+  argument of its reaches the server; the grants hold for it, a voice in doubt asks for each call,
+  and no program on the MCP socket passes for it. An agent's own server for the same upstream (any
+  case, trailing slash) hides the connection (Gmail, Calendar, and Docs included); the owner's
+  choice wins; what is kept of its servers holds no key from their command lines or addresses.
+  Drive: hidden files and folders and mobimux's state folder are out of reach, through links too; a
+  download makes a new `0600` file, never over one or through a link, and its content never reaches
+  the agent; an upload Google asks about goes again unchanged though the file changed; what lands in
+  a folder or file that Google does not say is the owner's alone is outbound, for Docs too. Opening
+  the vault lists the tools again, saving and telling nobody when they are the same. Server-sent
+  events end at `\n\n` or `\r\n\r\n` from where the search stopped. Adding a server that needs no
+  sign-in works with no vault, and makes none; one that asks for a sign-in while there is no vault
+  answers `Locked` and adds nothing. A server's address is https, or plain HTTP to this machine or
+  the local network (`localhost`, a `.local` name, a loopback, private, link-local or unique local
+  address), never to a public name or address, a name merely ending in `.local.` something, or
+  CGNAT's 100.64.0.0/10; a sign-in goes only over https or to this machine by `localhost`,
+  `127.0.0.1` or `[::1]`. On Linux, a stand-in on 127.0.0.2 is added and called while it needs no
+  sign-in, and refused when it asks for one, with no account kept. `mobimux mcp` (driven in-process
+  over pipes): without mobimux it answers by itself; once the socket is up the agent's next request
+  reaches it, after `tools/list_changed`; calls run, with a progress token; unknown methods get
+  -32601; a change to a connection announces `tools/list_changed`; a call the agent cancels stops
+  waiting, is logged, and gets no answer; a new session's instructions name the connections; an
+  unknown protocol revision gets the newest. The agents' plugins parse `claude mcp list` and pi's
+  `mcp.json`, and give their add and remove commands.
+- In a browser (phone profile, Chrome's virtual authenticator with `hasPrf`), on a test server with
+  its own `HOME`, `XDG_STATE_HOME`, `TMUX_TMPDIR` and `PI_CODING_AGENT_DIR`, stand-in `claude` and
+  `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and a
+  stand-in MCP server with its own OAuth server on loopback: set up a passkey; Settings shows
   Connections; opening and cancelling **Google account** with no vault yet creates no vault, and
-  submitting **Google account**, or **Another MCP server** for the stand-in that asks for a
-  sign-in, automatically prompts the passkey once to create and open the vault without a separate
-  Turn on step; the passkey is made as discoverable (CDP `WebAuthn.getCredentials` says
+  submitting **Google account**, or **Another MCP server** for the stand-in that asks for a sign-in,
+  automatically prompts the passkey once to create and open the vault without a separate Turn on
+  step; the passkey is made as discoverable (CDP `WebAuthn.getCredentials` says
   `isResidentCredential`), and with an authenticator without `hasPrf` the vault is not made and the
-  page says how to replace the passkey; **Another MCP server** for the stand-in's open address adds it without the
-  passkey and makes no vault; typing a plain HTTP address to another machine (`http://box.local/`)
-  says it isn't encrypted, and one to `127.0.0.1` doesn't; the agents list shows the stand-in's own servers;
-  **Add mobimux** writes the command line to the stand-in's file; **Another MCP server** goes to
-  the stand-in's authorization page and back to `/#/connections` with **Signed in**, its tools,
-  and no code left in the address; the Google sheet shows `<origin>/oauth/callback` and checkboxes
-  for Gmail, Google Drive, Google Calendar, and Google Docs; with **Send to
-  others** on Ask me, a `mobimux mcp --agent claude` call waits, the approval sheet shows on the
-  page, **Just this once** lets the call finish, and progress came while it waited; a stand-in for
-  the stateless protocol asks its own question, whose sheet shows its message with no link to
-  follow, its choices and **Don't allow**, in a card in the middle at phone and desktop widths; a tap
-  as it opens does nothing, and closing it leaves the bar with **Answer**; Recent calls
-  lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
-  and the call finishes once it is used; after another restart, Lock now and Unlock with the
-  passkey open the vault too. No page errors.
+  page says how to replace the passkey; **Another MCP server** for the stand-in's open address adds
+  it without the passkey and makes no vault; typing a plain HTTP address to another machine
+  (`http://box.local/`) says it isn't encrypted, and one to `127.0.0.1` doesn't; the agents list
+  shows the stand-in's own servers; **Add mobimux** writes the command line to the stand-in's file;
+  **Another MCP server** goes to the stand-in's authorization page and back to `/#/connections` with
+  **Signed in**, its tools, and no code left in the address; the Google sheet shows
+  `<origin>/oauth/callback` and checkboxes for Gmail, Google Drive, Google Calendar, and Google
+  Docs; with **Send to others** on Ask me, a `mobimux mcp --agent claude` call waits, the approval
+  sheet shows on the page, **Just this once** lets the call finish, and progress came while it
+  waited; a stand-in for the stateless protocol asks its own question, whose sheet shows its message
+  with no link to follow, its choices and **Don't allow**, and that the setting for unanswered calls
+  is not used, in a card in the middle at phone and desktop widths; a tap as it opens does nothing,
+  and closing it leaves the bar with **Answer**; Recent calls lists the calls without their
+  arguments; after a restart a call waits, the bar offers **Unlock**, and
+  the call finishes once it is used; after another restart, Lock now and Unlock with the passkey
+  open the vault too. No page errors.
 - With Alarm Sync's MCP server on the home network (the owner, once, asked before anything
   rings): added as **Another MCP server** by its plain HTTP address, with no passkey asked; an
   agent's `alarms_status` lists the devices, and a `set_alarm` for a minute ahead with a probe
   label shows on the phone and tablet, rings, and `stop_ringing` quiets both; `delete_alarm`
   removes it.
-- With the real accounts (the owner, once): a Personal mode Google client; sign in from the
-  tailnet name; `gmail`, `drive`, `calendar`, and `docs` list their tools; Claude Code
-  (`MCP_TOOL_TIMEOUT` raised) and pi each search mail, read a Drive file, list Calendar events, and
+- With the real accounts (the owner, once): a Personal mode Google client; sign in from the tailnet
+  name; `gmail`, `drive`, `calendar`, and `docs` list their tools; Claude Code (`MCP_TOOL_TIMEOUT`
+  raised) and pi each search mail, read, download and upload a Drive file, list Calendar events, and
   read/update a Google Doc through mobimux; an unticked box on Google's consent page is reported;
   Remove revokes the grant in the Google account's third-party access list.
 

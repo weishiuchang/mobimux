@@ -1161,8 +1161,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   classes {tool: class}, grants {read|write|outbound: allowed|ask|denied}, offered {agent: bool}}`),
   and each agent's own MCP servers (`routes {agent: {checked, servers [{name, reaches?}],
   error}}`: `reaches`, the server's address as scheme, host, port and path, nothing else of its
-  command line or query, which can hold a key). A remote connection's tools are the server's last
-  `tools/list`; Drive's are `drive::tools()`. `saved` serializes under the gateway's lock and
+  command line or query, which can hold a key). A connection's tools are its server's last
+  `tools/list`. `saved` serializes under the gateway's lock and
   writes after letting it go, in order (a save never lands over a newer one), so calls and pages
   go on while it syncs.
 - **Vault** (`vault.json`, 0600): a random 256-bit data key, sealed once per passkey (`wraps
@@ -1245,54 +1245,57 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   which skips nsswitch's mDNS: there a `.local` name resolves only if the system's DNS resolver
   answers mDNS, or it is the machine's own name, which systemd-resolved answers; an address always
   works.
-- **Drive** (`drive.rs`): 13 tools on the Drive API v3 with `supportsAllDrives`; `file_id` must be
-  `[A-Za-z0-9_-]`. Paths on this machine are absolute and, after following links, outside any
-  hidden file or folder and mobimux's state folder (`keep_out`). `download` (a write) streams into
-  a new file, `0600`, opened with `O_CREAT|O_EXCL|O_NOFOLLOW`, at most 100 MB, removed if the
-  download fails. Uploads (`from_path`) read a regular file of at most 100 MB in `spawn_blocking`,
-  straight into the request body. `read` exports Google files (Docs and Slides as text, Sheets as
-  CSV) and gives `max_chars` characters (default 100 000, at most 1 000 000), fetching at most
-  4 bytes a character (a `Range` request for a stored file). `reaches_others` asks, for `create`
-  and `copy` into a folder, `update` adding folders or changing content, whether the folder or
-  file is `shared` or in a shared drive.
+- **Drive** (`drive.rs`): `Upstream::GoogleDrive` is Google's stateless server (`DRIVE_MCP`; the
+  `drive_mcp` field lets tests put a stand-in there), called without a `server/discover` first.
+  `drive::tools` swaps its `download_file_content` for mobimux's `download` and `upload` when the
+  tools are listed. `drive::request` turns a call of those two into the one Google gets, made once
+  per call, so a call that goes again after Google's question carries the same arguments even if
+  the file changed; `Request::finish` writes a download's content (structured, JSON text, or a
+  resource blob). Paths on this machine are absolute and, after following links, outside any hidden
+  file or folder and mobimux's state folder (`keep_out`). A download becomes a new file, `0600`,
+  opened with `O_CREAT|O_EXCL|O_NOFOLLOW`; an upload reads at most 7 MB in `spawn_blocking`.
+  `Gateway::drive_shared` asks `get_file_permissions` about `drive::lands_in`'s file or folder, and
+  counts anything but the owner's permission alone, an error included, as shared.
+- **Tool lists** are read again whenever the vault opens (`refresh_tools`), on sign-in and on
+  request; a list that did not change is not saved, nor told to the agents.
 - **Calls** (`Gateway::call`): `<connection>_<tool>` is split at the first `_`; the connection must
   be offered to the caller's agent (`offered`: the owner's choice, else off when the agent's own
   servers include one that reaches the same upstream). The tool's class is the owner's, else
-  `auto_class` (Gmail's sending tools, Calendar's `respond_to_event`, Drive's `share`, else a
-  sending verb at the start of the name, else `readOnlyHint`). Calls that reach others are upgraded
-  to outbound: Drive writes into a shared folder/file (`drive::reaches_others`), Calendar writes
+  `auto_class` (Gmail's sending tools, Calendar's `respond_to_event`, Drive's `drive::OUTBOUND`,
+  else a sending verb at the start of the name, else `readOnlyHint`). Calls that reach others are
+  upgraded to outbound: Drive writes into a shared folder/file (`drive_shared`), Calendar writes
   with other attendees (never trusting caller-supplied `self`), on any shared calendar (primary
   included, paginating ACLs, concurrent with existing-event inspection via `tokio::join!`), or on an
   event with other attendees/organizer (`google::calendar_reaches_others`), and Docs `update_doc`
-  calls with person mentions/comments or on a shared document (checked via Drive metadata from
-  `granted_scopes`, failing closed if unverified, `google::docs_reaches_others`). Both local
-  argument checks and dynamic checks resolve before `Grant::Ask` so shared writes prompt at most
-  once. `Gateway` also maintains per-agent voice gates keyed by stable `AgentIdentity`. Active turn
-  gates persist privately in `voice-gates.json` across restarts, and that file is removed once
-  empty. Short-lived pending-pane and starting-session gates cover a voice-started session while it
-  comes up. `Gateway::observe_agents` runs immediately after `App::set_scan` on each monitor scan,
-  migrating pending gates and clearing turn gates on completion; typed, queued, or above-threshold
-  voice prompts also clear them. `mcp::session` resolves display name, `AgentIdentity`, and
-  `Caller.pane` from the peer pid's ancestor walk (retrying on `tools/call` when a gate is active
-  and identity was not yet known), letting calls match a pending-pane gate before its first scan
-  migration. Under an active voice gate (or for an unattributed caller while any voice gate is
-  active, failing closed), `Grant::Allowed` escalates to `Grant::Ask` for that turn with
-  `PendingInfo.voice_gate_reason` and `allow_always = false`, while `Grant::Denied` remains denied
-  and `Answer::Allow` on a base-`Ask` class persists the base grant without lifting the current
-  turn's voice gate. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait
-  ends; at most 16 at once, more are refused), with its arguments as `{name, value, cut}` (extracted
-  Calendar attendees and Docs mentions/assignees first as `reaches`, then `to`, `cc`, `bcc`,
-  `attendees`, `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32),
-  sends a push (one a minute while others wait), and waits for `answer` as long as `Data.unanswered`
-  says (`{then: deny | once, secs}`, 30 to 600; the page's `unanswered` op). `PendingInfo` carries
-  `then` (always `deny` for a server's question or under a voice gate) and `left_ms`, counted as it
-  is sent, so the page's countdown needs no shared clock. At the end the wait takes the call's
-  sender under the lock, so an answer either came first and holds, or is refused as too late; a call
-  that then runs is logged with `unanswered`. An account's connection then waits up to 10 minutes
-  for the vault. After every wait the connection, its offer and its grants are looked up again, so a
-  change the owner made meanwhile holds for the call. Every call, cancelled ones too (`cancelled`),
-  appends an `Entry` to `gateway-log.jsonl` (0600; the last 1000 in memory; the file is rewritten
-  from memory once it holds 2000 lines), written after the lock is let go (lines queue in `log_out`;
+  calls with person mentions/comments or on a shared document (checked with `drive_shared` when
+  `granted_scopes` allow it, else counted as shared). Both local argument checks and dynamic checks
+  resolve before `Grant::Ask` so shared writes prompt at most once. `Gateway` also maintains
+  per-agent voice gates keyed by stable `AgentIdentity`. Active turn gates persist privately in
+  `voice-gates.json` across restarts, and that file is removed once empty. Short-lived pending-pane
+  and starting-session gates cover a voice-started session while it comes up.
+  `Gateway::observe_agents` runs immediately after `App::set_scan` on each monitor scan, migrating
+  pending gates and clearing turn gates on completion; typed, queued, or above-threshold voice
+  prompts also clear them. `mcp::session` resolves display name, `AgentIdentity`, and `Caller.pane`
+  from the peer pid's ancestor walk (retrying on `tools/call` when a gate is active and identity was
+  not yet known), letting calls match a pending-pane gate before its first scan migration. Under an
+  active voice gate (or for an unattributed caller while any voice gate is active, failing closed),
+  `Grant::Allowed` escalates to `Grant::Ask` for that turn with `PendingInfo.voice_gate_reason` and
+  `allow_always = false`, while `Grant::Denied` remains denied and `Answer::Allow` on a base-`Ask`
+  class persists the base grant without lifting the current turn's voice gate. Denied fails
+  immediately. Ask adds a `PendingInfo` (removed however the wait ends; at most 16 at once, more are
+  refused), with its arguments as `{name, value, cut}` (extracted Calendar attendees and Docs
+  mentions/assignees first as `reaches`, then `to`, `cc`, `bcc`, `attendees`,
+  `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32), sends a push
+  (one a minute while others wait), and waits for `answer` as long as `Data.unanswered` says
+  (`{then: deny | once, secs}`, 30 to 600; the page's `unanswered` op). `PendingInfo` carries `then`
+  (always `deny` for a server's question or under a voice gate) and `left_ms`, counted as it is
+  sent, so the page's countdown needs no shared clock. At the end the wait takes the call's sender
+  under the lock, so an answer either came first and holds, or is refused as too late; a call that
+  then runs is logged with `unanswered`. An account's connection then waits up to 10 minutes for the
+  vault. After every wait the connection, its offer and its grants are looked up again, so a change
+  the owner made meanwhile holds for the call. Every call, cancelled ones too (`cancelled`), appends
+  an `Entry` to `gateway-log.jsonl` (0600; the last 1000 in memory; the file is rewritten from
+  memory once it holds 2000 lines), written after the lock is let go (lines queue in `log_out`;
   whoever writes takes them all, in order), and counts in `Gateway::changed`'s `calls`.
 - **Jarvis** calls the gateway in process, as the caller `Jarvis` (`JARVIS`):
   `Gateway::call_for_jarvis` takes only the tools in `JARVIS_TOOLS`, each with only the arguments
@@ -1540,12 +1543,12 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   and modification time and the page's main script) and the main script's path in the embedded
   `index.html`, whose file name carries a content hash. A page is out of date when that script is
   not the one it runs (`import.meta.url`), or when the build differs from the first one it saw;
-  `watchForUpdate` (`update.ts`, started once by `main.ts`) reloads at once while opening (10 s
-  from the page's start or a `visibilitychange` to visible, ended early by a `pointerdown` or
-  `keydown`), and on a `visibilitychange` to visible when already out of date. A reload made by
-  itself is recorded in `sessionStorage` (`mobimux.reloadedFor`, the `build` and `script` that made
-  the page out of date), and the same update does not do it twice. Otherwise it appends a fixed
-  bar to `body` (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
+  `watchForUpdate` (`update.ts`, started once by `main.ts`) reloads at once while opening (10 s from
+  the page's start or a `visibilitychange` to visible, ended early by a `pointerdown` or `keydown`),
+  and on a `visibilitychange` to visible when already out of date. A reload made by itself is
+  recorded in `sessionStorage` (`mobimux.reloadedFor`, the `build` and `script` that made the page
+  out of date), and the same update does not do it twice. Otherwise it appends a fixed bar to `body`
+  (`.update-banner`, above sheets and full-screen boxes, under the lock screen) and sets
   `body.has-update` and `--update-h` (its height, again on `resize`), which moves `#app`, the
   session page and full-screen boxes down; a tap asks the service worker to update and reloads.
 - **Waking up**: a phone's socket can look open long after it died. On `visibilitychange` to

@@ -60,7 +60,7 @@ const GOOGLE_SERVICES: GoogleServiceDef[] = [
     hints: {
       read: "Search and read files.",
       write: "Make, change, move, download and trash files.",
-      outbound: "Share files, or put files where others see them.",
+      outbound: "Share files, answer comments, or put files where others see them.",
     },
     matches: (u) => u.kind === "google_drive",
   },
@@ -82,7 +82,7 @@ const GOOGLE_SERVICES: GoogleServiceDef[] = [
     label: "Google Docs",
     shortLabel: "Docs",
     defaultName: "docs",
-    description: "The owner's personal Google Docs, for structured reading and editing by document ID (same as Drive file_id).",
+    description: "The owner's personal Google Docs, for structured reading and editing by document ID (same as Drive's fileId).",
     hints: {
       read: "Read documents and their comments.",
       write: "Edit documents only you have.",
@@ -330,7 +330,7 @@ export function connectionsView(root: HTMLElement): () => void {
           (v) => change({ op: "class", connection: c.name, tool: t.name, class: v === "auto" ? null : v }),
         ),
       ),
-      c.upstream.kind === "remote" ? h("button", { onclick: () => change({ op: "reload", connection: c.name }) }, "List its tools again") : null,
+      h("button", { onclick: () => change({ op: "reload", connection: c.name }) }, "List its tools again"),
     );
     return h(
       "section",
@@ -401,7 +401,7 @@ export function connectionsView(root: HTMLElement): () => void {
         h(
           "li",
           null,
-          "Personal mode enables the core Workspace APIs and MCP services automatically. For manual setup, enable the Gmail, Drive, Calendar, and Docs APIs plus the Gmail, Calendar, and Docs MCP APIs: ",
+          "Personal mode enables the core Workspace APIs and MCP services automatically. For manual setup, enable the Gmail, Drive, Calendar, and Docs APIs plus their MCP APIs: ",
           h("a", { href: "https://console.cloud.google.com/apis/library", target: "_blank", rel: "noopener noreferrer" }, "console.cloud.google.com/apis/library"),
         ),
         h("li", null, "Paste the client's ID and secret here."),

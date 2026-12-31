@@ -195,10 +195,12 @@ async fn run(app: &Arc<App>, ctx: &Ctx, req: Req) -> Result<Value> {
             let key =
                 app.auth
                     .login_finish(&ctx.who, &ctx.origin, &step, &credential, &ctx.device)?;
-            if gw.offer_prf(&key, &prf, true)? == vault::Offered::NotWrapped {
-                bail!(
+            match gw.offer_prf(&key, &prf, true)? {
+                vault::Offered::Opened => gw.refresh_tools(),
+                vault::Offered::NotWrapped => bail!(
                     "This device's passkey does not unlock your connections yet. Unlock them once on a device whose passkey does: this one is added then."
-                );
+                ),
+                _ => {}
             }
         }
         Req::AddGoogle {

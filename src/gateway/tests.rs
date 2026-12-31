@@ -609,7 +609,7 @@ async fn a_servers_own_question_goes_to_the_owner_and_the_call_goes_again_with_t
     };
     // No session was opened, and a tool whose header arguments are wrong is left out.
     assert_eq!(fake.lock().unwrap().sessions, 0);
-    assert_eq!(gw.lock().data.connections[0].tools().len(), 3);
+    assert_eq!(gw.lock().data.connections[0].tools.len(), 3);
 
     // The choice goes back with the same arguments and the server's state as it was.
     ask(asking("state-1", approval()));
@@ -726,6 +726,147 @@ async fn a_call_left_waiting_is_told_of_once_more() {
     assert_eq!(gw.lock().asked_push, second);
     gw.answer(p["id"].as_str().unwrap(), Answer::Once).unwrap();
     assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A gateway whose Google Drive is the stateless stand-in, with one account for Drive and Docs.
+async fn with_drive(base: &str) -> (Arc<Gateway>, PathBuf) {
+    let dir = scratch();
+    let mut gw = Gateway::open(&dir, Vec::new(), None);
+    Arc::get_mut(&mut gw).unwrap().drive_mcp = format!("{base}/stateless");
+    gw.offer_prf("key-1", &PRF, true).unwrap();
+    let services = GoogleChoices {
+        drive: Some(("drive".into(), "Files".into())),
+        docs: Some(("docs".into(), "Docs".into())),
+        ..GoogleChoices::default()
+    };
+    let account = gw
+        .add_google(GoogleSetup {
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            services,
+        })
+        .unwrap();
+    {
+        let mut inner = gw.lock();
+        let until = Instant::now() + Duration::from_secs(3600);
+        inner
+            .tokens
+            .insert(account, (Zeroizing::new("tok".into()), until));
+        let a = &mut inner.data.accounts[0];
+        a.signed_in = true;
+        a.granted_scopes = vec![DRIVE_SCOPE.into(), DOCS_SCOPE.into()];
+    }
+    gw.reload_tools("drive").await;
+    (gw, dir)
+}
+
+fn permissions(roles: &[&str]) -> Value {
+    let list: Vec<Value> = roles.iter().map(|r| json!({"role": r})).collect();
+    json!({"resultType": "complete", "content": [], "structuredContent": {"permissions": list}})
+}
+
+#[tokio::test]
+async fn drive_is_googles_server_with_mobimuxs_file_tools() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = with_drive(&base).await;
+    let mine = scratch();
+    let made = || std::mem::take(&mut fake.lock().unwrap().calls);
+    let ask = |v: Value| fake.lock().unwrap().asks.push_back(v);
+    let call = |tool: &str, args: Value| {
+        let (gw, tool) = (gw.clone(), format!("drive_{tool}"));
+        tokio::spawn(async move { gw.call(&caller(), &tool, args, &nothing).await })
+    };
+    let listed = names(&gw.tools_for("agent-a"));
+    assert!(listed.contains(&"drive_search".into()) && listed.contains(&"drive_download".into()));
+
+    // An upload Google asks about goes again unchanged, though the file changed meanwhile.
+    let file = mine.join("notes.txt");
+    std::fs::write(&file, "one").unwrap();
+    ask(asking("state-1", approval()));
+    let sent = call("upload", json!({"path": file, "title": "Notes"}));
+    let p = wait_for_pending(&gw).await;
+    assert!(!p.to_string().contains("b25l"), "only the path is shown");
+    std::fs::write(&file, "two").unwrap();
+    gw.answer(p["id"].as_str().unwrap(), Answer::Choice(0))
+        .unwrap();
+    assert_eq!(sent.await.unwrap()["content"][0]["text"], "did create_file");
+    let calls = made();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["arguments"]["base64Content"], "b25l");
+    assert_eq!(calls[0]["arguments"], calls[1]["arguments"]);
+
+    // A download's content goes to the file, never to the agent.
+    ask(json!({"resultType": "complete", "structuredContent": {"content": "b25l"}}));
+    let to = mine.join("saved.txt");
+    let said = call("download", json!({"fileId": "f", "path": to}));
+    assert!(!said.await.unwrap().to_string().contains("b25l"));
+    assert_eq!(std::fs::read(&to).unwrap(), b"one");
+    assert_eq!(made()[0]["arguments"], json!({"fileId": "f"}));
+
+    // What lands where others see it, or may, is Send to others: asked of Google first.
+    gw.set_grant("drive", Class::Outbound, Grant::Denied)
+        .unwrap();
+    for (answer, goes) in [
+        (permissions(&["owner"]), true),
+        (permissions(&["owner", "reader"]), false),
+        (permissions(&[]), false),
+        (json!({"resultType": "complete", "isError": true}), false),
+        (asking("state-2", approval()), false),
+    ] {
+        ask(answer);
+        let r = call("upload", json!({"path": file, "parentId": "folder"})).await;
+        assert_eq!(r.unwrap()["isError"] != true, goes);
+        let calls = made();
+        assert_eq!(calls[0]["name"], "get_file_permissions");
+        assert_eq!(calls[0]["arguments"], json!({"fileId": "folder"}));
+        assert_eq!(calls.len(), if goes { 2 } else { 1 });
+    }
+
+    // The same answer decides for a document.
+    let conn = Target {
+        name: "docs".into(),
+        account: gw.lock().data.connections[1].account.clone(),
+        upstream: Upstream::Remote {
+            url: DOCS_MCP.into(),
+        },
+        grants: all_allowed(),
+        header_args: Vec::new(),
+    };
+    let edit = json!({"documentId": "doc", "requests": [{"insertText": {"text": "hi"}}]});
+    for (roles, others) in [(vec!["owner"], false), (vec!["owner", "writer"], true)] {
+        ask(permissions(&roles));
+        let reaches = gw.docs_reaches_others(&conn, "update_doc", &edit).await;
+        assert_eq!(reaches.unwrap(), others);
+    }
+    made();
+    // Without the right to see a document's sharing, it counts as shared, and nothing is asked.
+    gw.lock().data.accounts[0].granted_scopes = vec![DOCS_SCOPE.into()];
+    let reaches = gw.docs_reaches_others(&conn, "update_doc", &edit).await;
+    assert!(reaches.unwrap() && made().is_empty());
+    std::fs::remove_dir_all(&mine).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn opening_the_vault_lists_the_tools_again() {
+    let (_fake, base) = start_fake(3600).await;
+    let (gw, dir) = with_drive(&base).await;
+    // Only Drive: the stand-in is not Google's Docs server.
+    gw.remove("docs").await.unwrap();
+    gw.lock().data.connections[0].tools.clear();
+    gw.refresh_tools();
+    assert!(
+        until(Duration::from_secs(5), async || {
+            gw.lock().data.connections[0].tools.len() == 5
+        })
+        .await
+    );
+    // Nothing new: nothing is saved, and no agent is told.
+    let (saves, mut told) = (gw.lock().saves, gw.tools_changed.subscribe());
+    gw.reload_tools("drive").await;
+    assert_eq!(gw.lock().saves, saves);
+    assert!(told.try_recv().is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1592,19 +1733,21 @@ fn classes_tools_by_what_they_do() {
         Class::Write,
         "no hint is a write"
     );
-    assert_eq!(
-        auto_class(&Upstream::GoogleDrive, &t("share", false)),
-        Class::Outbound
-    );
-    for tool in drive::tools() {
-        let name = tool["name"].as_str().unwrap();
-        let class = auto_class(&Upstream::GoogleDrive, tool);
-        // A download writes a file on this machine: a write.
-        let read = matches!(
-            name,
-            "search" | "get" | "read" | "revisions" | "permissions"
-        );
-        assert_eq!(class == Class::Read, read, "{name}");
+    // Google marks a trash and an upload alike: only sharing and writing to people reach others. A
+    // download writes a file on this machine: a write.
+    for (name, class) in [
+        ("share_file", Class::Outbound),
+        ("request_access", Class::Outbound),
+        ("add_comment_reply", Class::Outbound),
+        ("resolve_comment_thread", Class::Outbound),
+        ("trash_file", Class::Write),
+    ] {
+        assert_eq!(auto_class(&Upstream::GoogleDrive, &t(name, false)), class);
+    }
+    for tool in drive::tools(vec![t("search_files", true)]) {
+        let read = tool["name"] == "search_files";
+        let class = auto_class(&Upstream::GoogleDrive, &tool);
+        assert_eq!(class, if read { Class::Read } else { Class::Write });
     }
 }
 
@@ -2398,21 +2541,6 @@ async fn google_calendar_and_docs_outbound_checks() {
                     _ => StatusCode::NOT_FOUND.into_response(),
                 }
             }),
-        )
-        .route(
-            "/drive/files/{id}",
-            get(|axum::extract::Path(id): axum::extract::Path<String>, headers: HeaderMap| async move {
-                if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer tok")
-                {
-                    return StatusCode::UNAUTHORIZED.into_response();
-                }
-                match id.as_str() {
-                    "shared_doc" => json_response(json!({"shared": true})),
-                    "team_doc" => json_response(json!({"shared": false, "driveId": "d1"})),
-                    "private_doc" => json_response(json!({"shared": false})),
-                    _ => StatusCode::NOT_FOUND.into_response(),
-                }
-            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -2421,7 +2549,6 @@ async fn google_calendar_and_docs_outbound_checks() {
     });
     let http = reqwest::Client::new();
     let cal_api = format!("{base}/calendar");
-    let drive_api = format!("{base}/drive");
     let owner = Some("owner@example.com");
 
     // Pure local Calendar checks (zero API calls): caller-supplied `self: true` MUST NOT bypass.
@@ -2598,116 +2725,6 @@ async fn google_calendar_and_docs_outbound_checks() {
         owner,
         "delete_event",
         &json!({"eventId": "solo"}),
-    )
-    .await
-    .unwrap_err();
-    assert!(err.downcast_ref::<remote::Unauthorized>().is_some());
-
-    // Docs checks: mentions/comments locally, shared doc via Drive when Drive scope is present.
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            false,
-            "update_doc",
-            &json!({"documentId": "private_doc", "requests": [{"insertPerson": {"personProperties": {"email": "a@b"}}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            false,
-            "update_doc",
-            &json!({"documentId": "private_doc", "requests": [{"insertComment": {"content": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            true,
-            "update_doc",
-            &json!({"documentId": "shared_doc", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            true,
-            "update_doc",
-            &json!({"documentId": "team_doc", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            true,
-            "update_doc",
-            &json!({"documentId": "private_doc", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    // Without Drive metadata capability, Docs edits fail closed as Outbound.
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            false,
-            "update_doc",
-            &json!({"documentId": "shared_doc", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        !google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            true,
-            "update_doc",
-            &json!({"documentId": "missing_doc", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .unwrap()
-    );
-    assert!(
-        google::docs_reaches_others_at(
-            &http,
-            "tok",
-            &drive_api,
-            true,
-            "update_doc",
-            &json!({"documentId": "../bad", "requests": [{"insertText": {"text": "hi"}}]}),
-        )
-        .await
-        .is_err()
-    );
-    let err = google::docs_reaches_others_at(
-        &http,
-        "bad",
-        &drive_api,
-        true,
-        "update_doc",
-        &json!({"documentId": "private_doc", "requests": [{"insertText": {"text": "hi"}}]}),
     )
     .await
     .unwrap_err();

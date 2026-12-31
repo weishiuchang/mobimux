@@ -1826,8 +1826,12 @@ fn offer_prf(app: &App, key: &str, prf: &str) {
     let offered = decoded
         .map_err(anyhow::Error::from)
         .and_then(|prf| app.gateway.offer_prf(key, &prf, false));
-    if let Err(e) = offered {
-        tracing::warn!("the passkey's secret did not open the connections' vault: {e:#}");
+    match offered {
+        Ok(crate::gateway::vault::Offered::Opened) => app.gateway.refresh_tools(),
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!("the passkey's secret did not open the connections' vault: {e:#}")
+        }
     }
 }
 

@@ -21,11 +21,8 @@ Agents never see a credential.
 - **Connections.** A connection is one upstream and, when it signs in, one account, named by the owner (`gmail`,
   `drive`, `calendar`, `docs`). Its tools appear as `<connection>_<tool>`, for example
   `mcp__mobimux__gmail_send_message` in Claude Code.
-- **Two kinds of upstream.**
-  - A *remote MCP server* is proxied as it is. Google's Gmail, Calendar, and Docs MCP servers use
-    this.
-  - A *native* connection is tools mobimux implements itself against a plain API. It is used
-    only where no remote MCP server gives the access needed: Google Drive.
+- **Every upstream is an MCP server,** proxied as it is. Google Drive's also gets two tools of
+  mobimux's own, which move files to and from this machine's disk.
 - **Two consents, both at Connect.** The upstream's own (OAuth), where it has one, and mobimux's. Adding a connection
   grants every class of tool (read, write, outbound) until revoked, so the owner is asked nothing
   after that unless they choose Ask.
@@ -135,6 +132,7 @@ OAuth for any connection:
   2. Add the redirect URI `https://<tailnet name>/oauth/callback` and finish the Personal mode flow.
   3. Personal mode enables the core Workspace APIs and MCP services automatically; for manual
      setup, enable the Gmail API, Gmail MCP API (`gmailmcp.googleapis.com`), Google Drive API,
+     Drive MCP API (`drivemcp.googleapis.com`),
      Google Calendar API, Calendar MCP API (`calendarmcp.googleapis.com`), Google Docs API, and
      Docs MCP API (`docsmcp.googleapis.com`).
 - **One client, up to four connections.** The owner pastes the client once (Connections → Google
@@ -154,20 +152,23 @@ OAuth for any connection:
     account, so shared-document detection still works).
 - **`gmail`**: remote, `https://gmailmcp.googleapis.com/mcp/v1`. Its sending tools
   (`send_message`, `send_draft`, `reply`, `forward`) are outbound.
-- **`drive`**: native, on the Drive API v3. Google's Drive MCP server
-  (`drivemcp.googleapis.com`) changes any of the owner's files when the sign-in has the `drive`
-  scope (checked with the real account: it renamed and trashed a file made in Drive itself). But it
-  cannot restore from the trash or take back or lower someone's access, and carries files inside
-  its messages. Google's terms want AI agents on its MCP servers, and from 1 February 2027 it
-  limits the ones that call the API directly to its standard quotas. Tools:
-  `search`, `get`, `read` (Google files exported as text), `download`, `create`, `update`
-  (content, name, description, star, folders), `copy`, `trash`, `untrash`, `revisions`,
-  `permissions`, `share` (outbound), `unshare`. Files move between the agent's machine and Drive
-  only through absolute paths outside hidden folders and mobimux's own (see What it protects
-  against): a download (a write) makes a new file only the owner can read, and an upload reads at
-  most 100 MB.
-  Its default description tells the model to use it for changes other Drive tools refuse, since
-  Claude Code's own Drive connector stays beside it.
+- **`drive`**: Google's Drive MCP server, `https://drivemcp.googleapis.com/mcp/v1`, with two tools
+  of mobimux's own. Google's terms want AI agents on its MCP servers, not calling its APIs
+  directly, from 1 February 2027. With the `drive` scope it changes any of the owner's files
+  (checked with the real account: it renamed and trashed a file made in Drive itself). It cannot
+  restore from the trash, or take back or lower someone's access.
+  - `share_file`, `request_access`, `add_comment_reply` and `resolve_comment_thread` are outbound.
+    So is a call that puts something where others see it: before `create_file`, `copy_file`,
+    `update_file`, `upload_file_revision` or `upload`, mobimux asks `get_file_permissions` about the
+    folder it goes into or the file it changes. Anything but a clear "only the owner" counts as
+    shared.
+  - `download` and `upload` replace Google's `download_file_content`, which would put a whole file,
+    as Base64, in the agent's context. Files move only through absolute paths outside hidden folders
+    and mobimux's own (see What it protects against). A download (a write) makes a new file only the
+    owner can read. An upload reads at most 7 MB: it goes in one message, as Base64, and Google's
+    server refuses one of about 10 MB (7.0 MB went through, 7.8 MB did not).
+  - Its default description tells the model to use it for changes other Drive tools refuse, and it
+    is offered beside an agent's own Drive connector: Claude's, for one, changes only files it made.
 - **`calendar`**: remote, `https://calendarmcp.googleapis.com/mcp/v1`. Full read and write
   (`list_calendars`, `list_events`, `get_event`, `search_events`, `suggest_time`, `create_event`,
   `update_event`, `delete_event`, `respond_to_event`). `respond_to_event` is always outbound;
@@ -177,7 +178,7 @@ OAuth for any connection:
 - **`docs`**: remote, `https://docsmcp.googleapis.com/mcp/v1`. Full structured read and write
   (`read_doc` including optional comments, `update_doc` via `documents.batchUpdate` for edits,
   styles, tables, tabs, headers/footers, comments, and suggestions; works on any document by ID,
-  same as Drive's `file_id`). `update_doc` is outbound when its `requests` mention someone
+  same as Drive's `fileId`). `update_doc` is outbound when its `requests` mention someone
   (`insertPerson`) or post/reply to comments (`insertComment`, `addCommentReply`,
   `updateCommentPost`), when the document is shared (checked via Drive metadata using the
   account's actually granted scopes), or conservatively whenever Drive metadata access is missing.
@@ -304,7 +305,8 @@ upstream. Duplicate tools would cost context and leave the model to guess which 
 - A remote connection whose upstream address is among them is **hidden from that agent**. For
   example, `gmail` is hidden from Claude Code wherever its claude.ai Gmail connector is present,
   and still offered to pi.
-- A native connection has no MCP address, so it is offered to every agent.
+- Google Drive is offered to every agent: an agent's own Drive connector often changes only the
+  files it made, and cannot save one to this machine's disk.
 - When the lists are read:
   - when Connections opens, if the last listing is over 10 minutes old;
   - after adding or removing mobimux;
