@@ -155,8 +155,11 @@ OAuth for any connection:
 - **`gmail`**: remote, `https://gmailmcp.googleapis.com/mcp/v1`. Its sending tools
   (`send_message`, `send_draft`, `reply`, `forward`) are outbound.
 - **`drive`**: native, on the Drive API v3. Google's Drive MCP server
-  (`drivemcp.googleapis.com`) lists only `drive.readonly` and `drive.file` and is documented to
-  refuse changes to files it did not create; the owner wants full read and write. Tools:
+  (`drivemcp.googleapis.com`) changes any of the owner's files when the sign-in has the `drive`
+  scope (checked with the real account: it renamed and trashed a file made in Drive itself). But it
+  cannot restore from the trash or take back or lower someone's access, and carries files inside
+  its messages. Google's terms want AI agents on its MCP servers, and from 1 February 2027 it
+  limits the ones that call the API directly to its standard quotas. Tools:
   `search`, `get`, `read` (Google files exported as text), `download`, `create`, `update`
   (content, name, description, star, folders), `copy`, `trash`, `untrash`, `revisions`,
   `permissions`, `share` (outbound), `unshare`. Files move between the agent's machine and Drive
@@ -214,11 +217,12 @@ every class to Allowed: the consent at Connect is the owner's approval. Nothing 
   - Outbound is its own class even though it is allowed by default, so the owner can switch it
     alone to Ask or Denied without touching read and write.
 - **Ask.** A call in a class set to Ask waits. The phone gets a push notification (one a minute
-  while others wait), and every open page shows an approval sheet with the connection, the class,
-  the agent and its session, the tool, and each argument cut short, whom it reaches (`to`, `cc`,
+  while others wait, and one more for a call still waiting after a minute, or halfway through a
+  shorter wait), and every open page shows an approval sheet with the connection, the class, the
+  agent and its session, the tool, and each argument cut short, whom it reaches (`to`, `cc`,
   `email`, `role`…) first: a long body must not push the recipient out of sight. The sheet offers
-  Allow always (sets the class back to Allowed), Just this once, and Deny. At most 16 calls wait
-  at once, so a looping agent cannot flood the phone.
+  Allow always (sets the class back to Allowed), Just this once, and Deny. At most 16 calls wait at
+  once, so a looping agent cannot flood the phone.
 - **Temporary voice-verification gate.** When speaker verification is enrolled in Jarvis and its
   gate is enabled, a voice prompt below the configured confidence threshold (or too brief,
   offline, or with an unreadable voiceprint file) arms a per-agent overlay for that turn. While
@@ -230,11 +234,23 @@ every class to Allowed: the consent at Connect is the owner's approval. Nothing 
   above-threshold voice prompt. Arming and clearing the temporary overlay never modify durable
   grants in `gateway.json`; an active turn gate persists privately across a `mobimux` restart until
   the turn finishes or a new owner prompt clears it.
+- **The server's own approval.** Google's servers want the owner's approval, whatever mobimux's
+  grants say, before they send, share, change something shared, or trash anything (trashing every
+  time; the rest can be allowed for good, which Google keeps for 90 days). They refuse such calls
+  from a client that cannot ask. mobimux puts the question on the same sheet, in the server's
+  words and with its choices, and sends the call again with the answer. mobimux never answers for
+  the owner, even right after they allowed the same call under Ask: the server's rules ask for the
+  owner's own choice. So the owner's setting for unanswered calls never allows one of these.
+- **No answer.** One setting for all connections says what an unanswered call becomes, and when:
+  it runs once after a minute unless the owner changes it. They can have it refused instead. A
+  server's own question (above), and a call under a voice gate, where the person who asked may not
+  be the owner, are always refused.
 - **Denied.** The call fails at once, saying the owner has not allowed that class.
 - **Waiting.** While a call waits, mobimux sends a progress notification every 20 seconds, when the
   agent gave a progress token. That keeps pi's per-request timeout (60 s, reset by progress) from
-  expiring. Claude Code needs `MCP_TOOL_TIMEOUT` raised. After 10 minutes the call fails, saying
-  to ask the owner and try again. The same applies while the vault is locked. After every wait,
+  expiring. Claude Code needs `MCP_TOOL_TIMEOUT` raised. An unanswered
+  approval ends as the owner set; a call still waiting for the vault after 10 minutes fails,
+  saying to ask the owner and try again. After every wait,
   the connection and its grants are read again: what the owner changed meanwhile holds.
 - **The log** shows each call: when, the agent and session, connection, tool, class, outcome, and
   upstream item ids. No content. It keeps the last 1,000 calls, facts no upstream can give. A call
@@ -367,7 +383,8 @@ upstream. Duplicate tools would cost context and leave the model to guess which 
 1. A Personal mode Web client with "AI-powered agent" ticked accepts
    `https://<name>.ts.net/oauth/callback` and is granted `gmail.modify` and `drive` with no
    unverified-app screen.
-2. That client's tokens work against `gmailmcp.googleapis.com`.
+2. That client's tokens work against `gmailmcp.googleapis.com`, and sending mail shows Google's
+   question and goes out after **Allow once**.
 3. PRF on the owner's phone: Google Password Manager passkeys in Chrome on Android return
    `prf.results.first`, including passkeys made before PRF was asked for. (webauthn-rs accepts
    the assertion with the PRF input; checked with Chrome's virtual authenticator.)
@@ -381,11 +398,18 @@ upstream. Duplicate tools would cost context and leave the model to guess which 
   https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization
 - MCP tools, annotations and `list_changed`:
   https://modelcontextprotocol.io/specification/2025-06-18/server/tools
+- The stateless protocol, a server's questions, and which servers speak it:
+  https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http,
+  https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation and
+  https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning
+- When Google's servers ask for approval: https://developers.google.com/workspace/guides/mcp-elicitation
 - Google Workspace MCP servers: https://developers.google.com/workspace/guides/configure-mcp-servers
 - Gmail MCP server: https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server
 - Drive MCP server: https://developers.google.com/workspace/drive/api/guides/configure-mcp-server
 - Calendar MCP server: https://developers.google.com/workspace/calendar/api/guides/configure-mcp-server
 - Docs MCP server: https://developers.google.com/workspace/docs/api/guides/configure-mcp-server
+- Google's terms for AI tools, and its quotas: https://workspace.google.com/terms/ai-tools/ and
+  https://developers.google.com/workspace/guides/quota-usage-tiers
 - Personal mode, audience and 7-day expiry: https://support.google.com/cloud/answer/15544987 and
   https://support.google.com/cloud/answer/15549945
 - OAuth clients, redirect URI rules, inactive client deletion:

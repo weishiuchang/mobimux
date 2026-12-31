@@ -91,6 +91,8 @@ pub enum Req {
         #[serde(default)]
         error: String,
     },
+    /// What becomes of calls the owner does not answer.
+    Unanswered(super::Unanswered),
     Grant {
         connection: String,
         class: Class,
@@ -294,6 +296,7 @@ async fn run(app: &Arc<App>, ctx: &Ctx, req: Req) -> Result<Value> {
                 }
             );
         }
+        Req::Unanswered(u) => gw.set_unanswered(u)?,
         Req::Grant {
             connection,
             class,

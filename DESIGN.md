@@ -1205,14 +1205,31 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   refresh token it used. `invalid_grant`, or a fresh token refused again, marks the account signed
   out with the problem and notifies, once; a signed-out account's calls then fail at once, with
   nothing sent.
-- **Remote MCP** (`remote.rs`): streamable HTTP, protocol `2025-06-18`: `initialize` then
-  `notifications/initialized`, `Mcp-Session-Id` and `MCP-Protocol-Version` on later requests,
-  answers as JSON, a batch, or server-sent events, read until the request's answer (each byte
-  searched once for an event's end). A 401 is `Unauthorized` (with the challenge), a 404 on a
-  session is `Gone`; a call retries once after a fresh token or a new session. Sessions are cached
-  per connection, kept only while the connection is there with the same address. A `tools/call`
-  dropped before its answer (the agent cancelled) sends `notifications/cancelled` for it, since
-  a closed request is no cancel in streamable HTTP. Errors leave the server's address out.
+- **Remote MCP** (`remote.rs`): streamable HTTP, answers as JSON, a batch, or server-sent events,
+  read until the request's answer (each byte searched once for an event's end). `Remote::connect`
+  asks `server/discover` whether the server speaks the stateless protocol, `2026-07-28` (10 s to
+  answer); any answer but a yes, a 401 or no connection falls back to `initialize` with
+  `2025-06-18`. The outcome is a `Session`, cached per connection, kept only while the connection is
+  there with the same address.
+  - Stateless: every request carries `Mcp-Method`, `Mcp-Name` and, in `params._meta`, the revision,
+    mobimux's name, and that it can show a form (`elicitation.form`). Arguments the tool's schema
+    marks `x-mcp-header` go into `Mcp-Param-…` headers too (`header_args`); a tool that marks them
+    wrongly is left out of the list. Closing the request cancels a call.
+  - With a session: `notifications/initialized`, then `Mcp-Session-Id` and `MCP-Protocol-Version`
+    on later requests. A `tools/call` dropped before its answer (the agent cancelled) sends
+    `notifications/cancelled`, since a closed request is no cancel there.
+  - A 401 is `Unauthorized` (with the challenge); a 404 on a session, or a stateless server that
+    does not speak the revision any more, is `Gone`; a call retries once after a fresh token or a new
+    session. Errors leave the server's address out.
+- **A server's own question** (form elicitation): a stateless `tools/call` answered with
+  `resultType: "input_required"` gives `Called::Asks(Question)`: its message, title and choices
+  (`enum` with `enumNames`, `oneOf`, a boolean, or an empty form's **Allow**), less those that
+  start with `DENY`. `call_inner` puts it to the owner through the same `ask` as a class set to Ask
+  (`PendingInfo.question`), then goes round its loop, so the connection, its grants and the vault are
+  looked up again, and sends the call once more with `inputResponses` and the server's
+  `requestState` as it came, only to the address that asked. A no sends nothing: the server has run
+  nothing yet. At most 5 questions a call; a message shows its first 4,000 characters, a form has at
+  most 12 choices.
   A server's address (`remote::open_url`) is https, or plain HTTP to this machine or the local
   network: `localhost`, a `.local` name, or a loopback, private (RFC 1918), link-local or unique
   local address, judged by the address's own host, not what it resolves to. It never holds a user
@@ -1220,8 +1237,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   outside the vault. A request with a token goes only where `oauth::secure_url` allows (https, or
   http to `localhost`, `127.0.0.1` or `[::1]`), so a server on plain HTTP elsewhere is only ever
   reached without one. `add_remote` probes the server first, with no vault: a server that answers
-  `initialize` is saved at once, with no account, and the probe's session lists its tools and is
-  kept for the first call; one that answers 401 must pass `remote::may_sign_in` (the same rule as
+  is saved at once, with no account, and the probe's session lists its tools and is kept for the
+  first call; one that answers 401 must pass `remote::may_sign_in` (the same rule as
   `secure_url`), then needs the vault open (else `Locked`), and only then is discovered and
   registered with. A plain-HTTP server that later answers 401 fails the call, since its
   connection has no account to sign in with. The static Linux build resolves names through musl,
@@ -1245,34 +1262,38 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   sending verb at the start of the name, else `readOnlyHint`). Calls that reach others are upgraded
   to outbound: Drive writes into a shared folder/file (`drive::reaches_others`), Calendar writes
   with other attendees (never trusting caller-supplied `self`), on any shared calendar (primary
-  included, paginating ACLs, concurrent with existing-event inspection via `tokio::join!`), or on
-  an event with other attendees/organizer (`google::calendar_reaches_others`), and Docs
-  `update_doc` calls with person mentions/comments or on a shared document (checked via Drive
-  metadata from `granted_scopes`, failing closed if unverified, `google::docs_reaches_others`).
-  Both local argument checks and dynamic checks resolve before `Grant::Ask` so shared writes prompt
-  at most once. `Gateway` also maintains per-agent voice gates keyed by stable `AgentIdentity`.
-  Active turn gates persist privately in `voice-gates.json` across restarts, and that file is
-  removed once empty. Short-lived pending-pane and starting-session gates cover a voice-started
-  session while it comes up. `Gateway::observe_agents` runs immediately after `App::set_scan` on
-  each monitor scan, migrating pending gates and clearing turn gates on completion; typed, queued,
-  or above-threshold voice prompts also clear them. `mcp::session` resolves display name,
-  `AgentIdentity`, and `Caller.pane` from the peer pid's ancestor walk (retrying on `tools/call`
-  when a gate is active and identity was not yet known), letting calls match a pending-pane gate
-  before its first scan migration. Under an active voice gate
-  (or for an unattributed caller while any voice gate is active, failing closed), `Grant::Allowed`
-  escalates to `Grant::Ask` for that turn with `PendingInfo.voice_gate_reason` and
-  `allow_always = false`, while `Grant::Denied` remains denied and `Answer::Allow` on a base-`Ask`
-  class persists the base grant without lifting the current turn's voice gate. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait ends;
-  at most 16 at once, more are refused), with its arguments as `{name, value, cut}` (extracted
+  included, paginating ACLs, concurrent with existing-event inspection via `tokio::join!`), or on an
+  event with other attendees/organizer (`google::calendar_reaches_others`), and Docs `update_doc`
+  calls with person mentions/comments or on a shared document (checked via Drive metadata from
+  `granted_scopes`, failing closed if unverified, `google::docs_reaches_others`). Both local
+  argument checks and dynamic checks resolve before `Grant::Ask` so shared writes prompt at most
+  once. `Gateway` also maintains per-agent voice gates keyed by stable `AgentIdentity`. Active turn
+  gates persist privately in `voice-gates.json` across restarts, and that file is removed once
+  empty. Short-lived pending-pane and starting-session gates cover a voice-started session while it
+  comes up. `Gateway::observe_agents` runs immediately after `App::set_scan` on each monitor scan,
+  migrating pending gates and clearing turn gates on completion; typed, queued, or above-threshold
+  voice prompts also clear them. `mcp::session` resolves display name, `AgentIdentity`, and
+  `Caller.pane` from the peer pid's ancestor walk (retrying on `tools/call` when a gate is active
+  and identity was not yet known), letting calls match a pending-pane gate before its first scan
+  migration. Under an active voice gate (or for an unattributed caller while any voice gate is
+  active, failing closed), `Grant::Allowed` escalates to `Grant::Ask` for that turn with
+  `PendingInfo.voice_gate_reason` and `allow_always = false`, while `Grant::Denied` remains denied
+  and `Answer::Allow` on a base-`Ask` class persists the base grant without lifting the current
+  turn's voice gate. Denied fails immediately. Ask adds a `PendingInfo` (removed however the wait
+  ends; at most 16 at once, more are refused), with its arguments as `{name, value, cut}` (extracted
   Calendar attendees and Docs mentions/assignees first as `reaches`, then `to`, `cc`, `bcc`,
-  `attendees`, `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32), sends a push (one a minute while
-  others wait), and waits up to 10 minutes for `answer`; an account's connection then waits for
-  the vault the same way. After every wait the connection, its offer and its grants are looked up
-  again, so a change the owner made meanwhile holds for the call. Every call, cancelled ones too
-  (`cancelled`), appends an `Entry` to `gateway-log.jsonl` (0600; the last 1000 in memory; the
-  file is rewritten from memory once it holds 2000 lines), written after the lock is let go (lines
-  queue in `log_out`; whoever writes takes them all, in order), and counts in
-  `Gateway::changed`'s `calls`.
+  `attendees`, `assigneeEmailAddress`, `email`, `role`…; each cut at 300 characters, at most 32),
+  sends a push (one a minute while others wait), and waits for `answer` as long as `Data.unanswered`
+  says (`{then: deny | once, secs}`, 30 to 600; the page's `unanswered` op). `PendingInfo` carries
+  `then` (always `deny` for a server's question or under a voice gate) and `left_ms`, counted as it
+  is sent, so the page's countdown needs no shared clock. At the end the wait takes the call's
+  sender under the lock, so an answer either came first and holds, or is refused as too late; a call
+  that then runs is logged with `unanswered`. An account's connection then waits up to 10 minutes
+  for the vault. After every wait the connection, its offer and its grants are looked up again, so a
+  change the owner made meanwhile holds for the call. Every call, cancelled ones too (`cancelled`),
+  appends an `Entry` to `gateway-log.jsonl` (0600; the last 1000 in memory; the file is rewritten
+  from memory once it holds 2000 lines), written after the lock is let go (lines queue in `log_out`;
+  whoever writes takes them all, in order), and counts in `Gateway::changed`'s `calls`.
 - **Jarvis** calls the gateway in process, as the caller `Jarvis` (`JARVIS`):
   `Gateway::call_for_jarvis` takes only the tools in `JARVIS_TOOLS`, each with only the arguments
   listed there, and goes through `Gateway::call`, so grants, approvals and the log hold.
@@ -1289,26 +1310,27 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   10 minutes old and none is running; on `routes` and after registering, after any listing under
   way; never when `mobimux mcp` starts. The agents hear `tools/list_changed` only when an agent's
   servers changed.
-- **Page protocol** (`page.rs`): `gateway {id, req: {op, …}}`, answered with the same `id`, run as
-  a background reply. Ops: `open`, `state`, `log {limit}` → `gateway_log {entries, total}`,
+- **Page protocol** (`page.rs`): `gateway {id, req: {op, …}}`, answered with the same `id`, run as a
+  background reply. Ops: `open`, `state`, `log {limit}` → `gateway_log {entries, total}`,
   `vault_start` → `gateway_vault_options {step, options, prf}`, `vault_finish {step, credential,
   prf}`, `add_google {client_id, client_secret, gmail?, drive?, calendar?, docs?}`,
-  `add_google_services {account, gmail?, drive?, calendar?, docs?}`, `add_remote {name,
-  description, url, client_id?, client_secret?}` → `gateway_sign_in {url}` when the server asks
-  for a sign-in, or `gateway_unlock_first` when it does while the vault is not open (the page
-  opens it with the passkey and sends the same request again), `sign_in {account}` →
-  `gateway_sign_in {url}`, `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
+  `add_google_services {account, gmail?, drive?, calendar?, docs?}`, `add_remote {name, description,
+  url, client_id?, client_secret?}` → `gateway_sign_in {url}` when the server asks for a sign-in, or
+  `gateway_unlock_first` when it does while the vault is not open (the page opens it with the
+  passkey and sends the same request again), `sign_in {account}` → `gateway_sign_in {url}`,
+  `signed_in {state, code, iss?}`, `sign_in_failed {state, error}`, `grant {connection, class,
   grant}`, `class {connection, tool, class | null}`, `offer {connection, agent, on | null}`,
-  `describe`, `reload`, `remove {connection}` (refused while the vault is locked when it would
-  leave a sign-in unrevoked), `answer {id, answer: allow | once | deny}`, `register {agent}`,
-  `unregister {agent}`, `routes`. Others answer `gateway` (the whole state) or `gateway_error
-  {text}`. Every unlocked page also gets `gateway_brief {generation, calls, vault, connections,
-  pending, waiting_unlock, problems}` on every change, from a task per page watching
-  `Gateway::changed` (`Changes {generation, calls}`: the page redraws when `generation` moves,
-  and reads the log again, if it shows it, when `calls` does).
+  `describe`, `reload`, `remove {connection}` (refused while the vault is locked when it would leave
+  a sign-in unrevoked), `answer {id, answer: allow | once | deny | {choice: n}}`, `register
+  {agent}`, `unregister {agent}`, `routes`. Others answer `gateway` (the whole state) or
+  `gateway_error {text}`. Every unlocked page also gets `gateway_brief {generation, calls, vault,
+  connections, pending, waiting_unlock, problems}` on every change, from a task per page watching
+  `Gateway::changed` (`Changes {generation, calls}`: the page redraws when `generation` moves, and
+  reads the log again, if it shows it, when `calls` does).
 - **The page** ([web/src/connections.ts](web/src/connections.ts) on every page,
   [web/src/connectionsPage.ts](web/src/connectionsPage.ts) loaded when `#/connections` opens):
-  the approval sheet, one at a time, and the bar on every page; it takes
+  the approval sheet (`approval-sheet`, a card in the middle), one at a time, and the bar on every
+  page; it takes
   `/oauth/callback?code&state` from the address before routing (replacing it with
   `/#/connections`) and hands it over once the page is in. The service worker leaves
   `/oauth/callback` to the network, so the code is never cached. A new passkey must be

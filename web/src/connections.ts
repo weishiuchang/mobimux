@@ -6,8 +6,10 @@
 
 import { conn } from "./conn";
 import { h, toast } from "./dom";
+import { renderSharedMarkdown } from "./markdown";
+import { clearNotifications } from "./notifications";
 import { getPasskey } from "./passkey";
-import { openSheet } from "./sheet";
+import { openSheetClass } from "./sheet";
 import type { GatewayAnswer, GatewayBrief, GatewayPending, GatewayState, ServerMsg, ToolClass } from "./types";
 
 /** The classes of tools, each with what it covers on a connection mobimux knows no better. */
@@ -100,6 +102,8 @@ async function finishSignIn() {
 // ---- On every page: what waits for the owner ----
 
 let brief: GatewayBrief | null = null;
+/** When it came (ms): what is left of a call's wait counts from here. */
+let briefAt = 0;
 const briefListeners = new Set<() => void>();
 
 /** What the gateway needs of the owner, as the server last said; null while locked out. */
@@ -118,28 +122,102 @@ document.body.append(bar);
 /** Calls the owner put off answering (the sheet closed without an answer). */
 const putOff = new Set<string>();
 let sheetFor: string | null = null;
+/** For this long after the approval sheet opens its buttons do nothing (ms): it can open under a
+ * finger that is typing. */
+const TAP_GUARD_MS = 700;
+/** The last call the device buzzed for. */
+let buzzedFor: string | null = null;
 let closeSheet: (() => Promise<void>) | null = null;
+
+/** A server's message. It can quote what an agent wrote, so no link in it can be followed, and
+ * each shows where it leads. */
+function serverMessage(text: string): HTMLElement {
+  const div = renderSharedMarkdown(text);
+  div.classList.add("gateway-message");
+  for (const a of div.querySelectorAll("a")) {
+    const shown = a.textContent ?? "";
+    const to = a.getAttribute("href") ?? "";
+    // An address written out was only made a link here: `mailto:` or `http://` put before it.
+    a.replaceWith(to.replace(/^(mailto:|https?:\/\/)/, "") === shown || to === shown ? shown : `${shown} (${to})`);
+  }
+  return div;
+}
+
+/** What happens to a call left unanswered, counting down while it is on the page. */
+function countdown(p: GatewayPending): HTMLElement {
+  const ends = briefAt + p.left_ms;
+  const line = h("span", { class: "gateway-countdown" });
+  const draw = () => {
+    const s = Math.max(0, Math.ceil((ends - Date.now()) / 1000));
+    line.textContent = `${p.then === "once" ? "Runs this once" : "Refused"} in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")} if you don't answer.`;
+  };
+  draw();
+  const timer = window.setInterval(() => (line.isConnected ? draw() : clearInterval(timer)), 1000);
+  return line;
+}
 
 function showApproval(p: GatewayPending) {
   sheetFor = p.id;
+  if (buzzedFor !== p.id && document.visibilityState === "visible") {
+    buzzedFor = p.id;
+    navigator.vibrate?.([150, 100, 150]);
+  }
   const who = p.session ? `${p.agent} in ${p.session}` : p.agent;
-  const allowAlways = p.allow_always !== false;
-  const answer = (a: "allow" | "once" | "deny") => {
+  const openedAt = performance.now();
+  const answer = (a: "allow" | "once" | "deny" | { choice: number }) => {
+    if (performance.now() - openedAt < TAP_GUARD_MS) return;
     void close().then(() =>
       ask({ op: "answer", id: p.id, answer: a }).catch((e: Error) => toast(e.message, "error")),
     );
   };
-  const close = openSheet(
-    h("h2", null, `${p.connection}: ${className(p.class)}`),
-    h("p", { class: "sheet-text" }, `${who} wants to run ${p.tool}.`),
+  const args = p.args.length
+    ? h(
+        "dl",
+        { class: "gateway-args" },
+        ...p.args.flatMap((a) => [h("dt", null, a.name), h("dd", null, a.cut ? `${a.value}…` : a.value)]),
+      )
+    : h("p", { class: "hint" }, "No arguments.");
+  const q = p.question;
+  const close = openSheetClass(
+    "approval-sheet",
+    h("h2", { role: "alert" }, "Needs your approval"),
+    h("p", { class: "sheet-sub" }, `${p.connection}: ${className(p.class)}`),
+    h("p", { class: "sheet-text" }, `${who} wants to run ${p.tool}.${q ? ` ${q.from} asks you first:` : ""}`),
+    ...(q ? questionParts(q, args, answer) : approvalParts(p, args, answer)),
+    countdown(p),
+  );
+  closeSheet = close;
+  void close.done.then(() => {
+    // Closed without an answer: the bar offers it again.
+    if (brief?.pending.some((x) => x.id === p.id)) putOff.add(p.id);
+    sheetFor = null;
+    closeSheet = null;
+    showBrief();
+  });
+}
+
+/** What a server's own question shows: its message and its choices. */
+function questionParts(q: NonNullable<GatewayPending["question"]>, args: HTMLElement, answer: (a: "deny" | { choice: number }) => void) {
+  return [
+    q.message ? serverMessage(q.cut ? `${q.message}…` : q.message) : null,
+    h("details", { class: "gateway-tools", open: !q.message }, h("summary", null, "What the agent sent"), args),
+    q.title ? h("p", { class: "sheet-text" }, q.title) : null,
+    q.choices.length > 1 ? h("p", { class: "hint" }, `Your choice goes to ${q.from}, which keeps any "always" itself.`) : null,
+    h(
+      "div",
+      { class: "sheet-actions" },
+      h("button", { class: "danger-btn", onclick: () => answer("deny") }, "Don't allow"),
+      ...q.choices.map((c, i) => h("button", { class: i ? undefined : "primary", onclick: () => answer({ choice: i }) }, c)),
+    ),
+  ];
+}
+
+/** What a call in a class that asks shows: its arguments, and whether to allow it. */
+function approvalParts(p: GatewayPending, args: HTMLElement, answer: (a: "allow" | "once" | "deny") => void) {
+  const allowAlways = p.allow_always !== false;
+  return [
     p.voice_gate_reason ? h("p", { class: "gateway-voice-gate", role: "alert" }, p.voice_gate_reason) : null,
-    p.args.length
-      ? h(
-          "dl",
-          { class: "gateway-args" },
-          ...p.args.flatMap((a) => [h("dt", null, a.name), h("dd", null, a.cut ? `${a.value}…` : a.value)]),
-        )
-      : h("p", { class: "hint" }, "No arguments."),
+    args,
     allowAlways
       ? h(
           "p",
@@ -156,15 +234,7 @@ function showApproval(p: GatewayPending) {
       h("button", { class: allowAlways ? undefined : "primary", onclick: () => answer("once") }, allowAlways ? "Just this once" : "Allow this call"),
       allowAlways ? h("button", { class: "primary", onclick: () => answer("allow") }, "Allow always") : null,
     ),
-  );
-  closeSheet = close;
-  void close.done.then(() => {
-    // Closed without an answer: the bar offers it again.
-    if (brief?.pending.some((x) => x.id === p.id)) putOff.add(p.id);
-    sheetFor = null;
-    closeSheet = null;
-    showBrief();
-  });
+  ];
 }
 
 function showBrief() {
@@ -179,7 +249,7 @@ function showBrief() {
   bar.hidden = !waiting.length && !locked;
   if (waiting.length) {
     bar.append(
-      h("span", null, waiting.length === 1 ? "An agent waits for your answer." : `${waiting.length} calls wait for your answer.`),
+      h("span", null, waiting.length === 1 ? "An agent waits for your answer." : `${waiting.length} calls wait for your answer.`, " ", countdown(waiting[0])),
       h("button", { class: "primary", onclick: () => (putOff.delete(waiting[0].id), showBrief()) }, "Answer"),
     );
   } else if (locked) {
@@ -192,7 +262,10 @@ function showBrief() {
 
 conn.on((m: ServerMsg) => {
   if (m.t !== "gateway_brief") return;
+  const waited = (b: GatewayBrief | null) => !!b && b.pending.length + b.waiting_unlock > 0;
+  if (waited(brief) && !waited(m)) clearNotifications("gateway");
   brief = m;
+  briefAt = Date.now();
   showBrief();
   for (const l of briefListeners) l();
   void finishSignIn();

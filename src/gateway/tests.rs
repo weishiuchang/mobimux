@@ -34,6 +34,8 @@ struct Fake {
     /// The `initialize` requests the MCP server answered.
     sessions: usize,
     calls: Vec<Value>,
+    /// The stateless server's answers to its next calls; "did …" once they run out.
+    asks: std::collections::VecDeque<Value>,
     verifiers: Vec<String>,
 }
 
@@ -182,12 +184,85 @@ async fn mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes, open: boo
             f.lock().unwrap().calls.push(msg["params"].clone());
             json!({"content": [{"type": "text", "text": format!("did {}", msg["params"]["name"].as_str().unwrap())}]})
         }
+        "server/discover" => {
+            let e = json!({"code": -32601, "message": "Method not found"});
+            return json_response(json!({"jsonrpc": "2.0", "id": id, "error": e}));
+        }
         m => panic!("method {m}"),
     };
     let mut resp = json_response(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     resp.headers_mut()
         .insert("mcp-session-id", "sess-1".parse().unwrap());
     resp
+}
+
+/// A server of the stateless protocol: it refuses a request without what each must carry.
+async fn stateless_mcp(State(f): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    let msg: Value = serde_json::from_slice(&body).unwrap();
+    let head = |n: &str| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let method = msg["method"].as_str().unwrap();
+    let params = &msg["params"];
+    let error = |code: i64, message: &str| {
+        let v =
+            json!({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": code, "message": message}});
+        (StatusCode::BAD_REQUEST, json_response(v)).into_response()
+    };
+    let meta = &params["_meta"];
+    if head("mcp-protocol-version") != "2026-07-28"
+        || meta["io.modelcontextprotocol/protocolVersion"] != "2026-07-28"
+        || head("mcp-method") != method
+        || head("mcp-name") != params["name"].as_str().unwrap_or("")
+        || headers.contains_key("mcp-session-id")
+    {
+        return error(-32020, "Header mismatch");
+    }
+    if meta["io.modelcontextprotocol/clientCapabilities"]["elicitation"]["form"] != json!({}) {
+        return error(-32021, "This action requires user confirmation.");
+    }
+    let result = match method {
+        "server/discover" => {
+            json!({"resultType": "complete", "supportedVersions": ["2025-06-18", "2026-07-28"], "capabilities": {"tools": {}}})
+        }
+        "tools/list" => {
+            let mut tools = mcp_tools();
+            tools[2]["inputSchema"] = json!({"type": "object", "properties": {"to": {"type": "string", "x-mcp-header": "To"}}});
+            tools.as_array_mut().unwrap().push(json!({"name": "broken", "inputSchema": {"type": "object", "properties": {"list": {"type": "array", "items": {"type": "string", "x-mcp-header": "Item"}}}}}));
+            json!({"resultType": "complete", "tools": tools})
+        }
+        "tools/call" => {
+            let mut f = f.lock().unwrap();
+            let mut call = params.clone();
+            call["_header_to"] = json!(head("mcp-param-to"));
+            f.calls.push(call);
+            f.asks.pop_front().unwrap_or_else(|| {
+                json!({"resultType": "complete", "content": [{"type": "text", "text": format!("did {}", head("mcp-name"))}]})
+            })
+        }
+        m => panic!("method {m}"),
+    };
+    json_response(json!({"jsonrpc": "2.0", "id": msg["id"], "result": result}))
+}
+
+/// A question as Google's servers ask it, with `fields` in its form.
+fn asking(state: &str, fields: Value) -> Value {
+    json!({
+        "resultType": "input_required",
+        "requestState": state,
+        "inputRequests": {"approval_choice": {"method": "elicitation/create", "params": {
+            "mode": "form",
+            "message": "**Lunch**, to ann@example.com",
+            "requestedSchema": {"type": "object", "properties": fields},
+        }}},
+    })
+}
+
+fn approval() -> Value {
+    json!({"approval_choice": {
+        "type": "string",
+        "title": "Allow mobimux to use send_mail?",
+        "enum": ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+        "enumNames": ["Allow once", "Always allow this tool", "Don't allow"],
+    }})
 }
 
 async fn start_fake(expires_in: u64) -> (Shared, String) {
@@ -211,6 +286,7 @@ async fn start_fake_at(ip: &str, expires_in: u64) -> (Shared, String) {
         .route("/revoke", post(revoke))
         .route("/mcp", post(|s, h, b| mcp(s, h, b, false)))
         .route("/open", post(|s, h, b| mcp(s, h, b, true)))
+        .route("/stateless", post(stateless_mcp))
         .with_state(f.clone());
     let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -273,10 +349,14 @@ async fn wait_for_pending(gw: &Gateway) -> Value {
 }
 
 async fn ready_to_call(base: &str) -> (Arc<Gateway>, PathBuf) {
+    ready_to_call_at(&format!("{base}/open")).await
+}
+
+async fn ready_to_call_at(url: &str) -> (Arc<Gateway>, PathBuf) {
     let dir = scratch();
     let gw = Gateway::open(&dir, Vec::new(), None);
     assert_eq!(
-        gw.add_remote("mail", "Test mail", &format!("{base}/open"), None, REDIRECT)
+        gw.add_remote("mail", "Test mail", url, None, REDIRECT)
             .await
             .unwrap(),
         None
@@ -513,6 +593,217 @@ async fn an_allowed_call_with_a_voice_gate_asks_for_each_call() {
         assert_eq!(fake.lock().unwrap().calls.len(), expected_calls);
     }
     assert!(!gw.log(LOG_KEEP).to_string().contains(reason));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_servers_own_question_goes_to_the_owner_and_the_call_goes_again_with_the_answer() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call_at(&format!("{base}/stateless")).await;
+    let ask = |v: Value| fake.lock().unwrap().asks.push_back(v);
+    let calls = || std::mem::take(&mut fake.lock().unwrap().calls);
+    let send = || {
+        let gw = gw.clone();
+        let args = json!({"to": "Zoë"});
+        tokio::spawn(async move { gw.call(&caller(), "mail_send_mail", args, &nothing).await })
+    };
+    // No session was opened, and a tool whose header arguments are wrong is left out.
+    assert_eq!(fake.lock().unwrap().sessions, 0);
+    assert_eq!(gw.lock().data.connections[0].tools().len(), 3);
+
+    // The choice goes back with the same arguments and the server's state as it was.
+    ask(asking("state-1", approval()));
+    let call = send();
+    let p = wait_for_pending(&gw).await;
+    let id = p["id"].as_str().unwrap();
+    assert_eq!(p["question"]["from"], "127.0.0.1");
+    assert_eq!(p["question"]["message"], "**Lunch**, to ann@example.com");
+    assert_eq!(
+        p["question"]["choices"],
+        json!(["Allow once", "Always allow this tool"])
+    );
+    // Only the server's choices answer it.
+    for wrong in [Answer::Allow, Answer::Once, Answer::Choice(2)] {
+        assert!(gw.answer(id, wrong).is_err());
+    }
+    gw.answer(id, Answer::Choice(1)).unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did send_mail");
+    let made = calls();
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[0].get("requestState"), None);
+    assert_eq!(made[1]["requestState"], "state-1");
+    assert_eq!(
+        made[1]["inputResponses"],
+        json!({"approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_TOOL_ALWAYS"}}})
+    );
+    assert_eq!(made[0]["arguments"], made[1]["arguments"]);
+    assert_eq!(made[1]["_header_to"], "=?base64?Wm/Dqw==?=");
+
+    // A no sends nothing more.
+    ask(asking("state-2", approval()));
+    let call = send();
+    let p = wait_for_pending(&gw).await;
+    gw.answer(p["id"].as_str().unwrap(), Answer::Deny).unwrap();
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!(calls().len(), 1);
+
+    // What the owner turned off while it waited holds.
+    ask(asking("state-3", approval()));
+    let call = send();
+    let p = wait_for_pending(&gw).await;
+    gw.set_grant("mail", Class::Outbound, Grant::Denied)
+        .unwrap();
+    gw.answer(p["id"].as_str().unwrap(), Answer::Choice(0))
+        .unwrap();
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!(calls().len(), 1);
+    gw.set_grant("mail", Class::Outbound, Grant::Allowed)
+        .unwrap();
+
+    // A bare question is a yes or no; one that only wants its state back is no question.
+    ask(json!({"resultType": "input_required", "requestState": "again"}));
+    ask(asking("state-4", json!({})));
+    let call = send();
+    let p = wait_for_pending(&gw).await;
+    assert_eq!(p["question"]["choices"], json!(["Allow"]));
+    gw.answer(p["id"].as_str().unwrap(), Answer::Choice(0))
+        .unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did send_mail");
+    let made = calls();
+    assert_eq!(made[1]["requestState"], "again");
+    assert_eq!(
+        made[2]["inputResponses"]["approval_choice"],
+        json!({"action": "accept", "content": {}})
+    );
+
+    // What mobimux cannot show fails without asking.
+    ask(asking("state-5", json!({"name": {"type": "string"}})));
+    let r = send().await.unwrap();
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("nothing was done")
+    );
+    assert!(gw.lock().pending.is_empty());
+
+    // A server that never stops asking is given up on.
+    for _ in 0..=QUESTIONS_MAX {
+        ask(asking("more", approval()));
+    }
+    let call = send();
+    for _ in 0..QUESTIONS_MAX {
+        let p = wait_for_pending(&gw).await;
+        gw.answer(p["id"].as_str().unwrap(), Answer::Choice(0))
+            .unwrap();
+        assert!(
+            until(Duration::from_secs(5), async || {
+                gw.brief()["pending"][0]["id"] != p["id"]
+            })
+            .await
+        );
+    }
+    assert_eq!(call.await.unwrap()["isError"], true);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_call_left_waiting_is_told_of_once_more() {
+    let (_fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call(&base).await;
+    gw.set_grant("mail", Class::Read, Grant::Ask).unwrap();
+    let call = spawn_call(&gw, &caller(), "mail_search");
+    let p = wait_for_pending(&gw).await;
+    let first = gw.lock().asked_push.unwrap();
+    assert!(
+        until(Duration::from_secs(5), async || {
+            gw.lock().asked_push != Some(first)
+        })
+        .await
+    );
+    let second = gw.lock().asked_push;
+    tokio::time::sleep(ASK_PUSH_EVERY * 2).await;
+    assert_eq!(gw.lock().asked_push, second);
+    gw.answer(p["id"].as_str().unwrap(), Answer::Once).unwrap();
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did search");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn an_unanswered_call_ends_as_the_owner_set() {
+    let (fake, base) = start_fake(3600).await;
+    let (gw, dir) = ready_to_call_at(&format!("{base}/stateless")).await;
+    gw.set_grant("mail", Class::Outbound, Grant::Ask).unwrap();
+    let made = || std::mem::take(&mut fake.lock().unwrap().calls).len();
+    let last = || gw.log(1)["entries"][0].clone();
+    let set = |then| gw.lock().data.unanswered = Unanswered { then, secs: 1 };
+
+    // Out of the box it runs once, after a minute; what the owner sets is kept.
+    assert_eq!(
+        gw.state(None)["unanswered"],
+        json!({"then": "once", "secs": 60})
+    );
+    for secs in [0, 29, 601] {
+        let then = Silence::Once;
+        assert!(gw.set_unanswered(Unanswered { then, secs }).is_err());
+    }
+    gw.set_unanswered(Unanswered {
+        then: Silence::Deny,
+        secs: 120,
+    })
+    .unwrap();
+    let kept: Value =
+        serde_json::from_slice(&std::fs::read(gw.dir().join("gateway.json")).unwrap()).unwrap();
+    assert_eq!(kept["unanswered"], json!({"then": "deny", "secs": 120}));
+
+    set(Silence::Deny);
+    let call = spawn_call(&gw, &caller(), "mail_send_mail");
+    let p = wait_for_pending(&gw).await;
+    assert_eq!(p["then"], "deny");
+    assert!((1..=1000).contains(&p["left_ms"].as_u64().unwrap()));
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!((made(), last()["outcome"].as_str()), (0, Some("timeout")));
+
+    // Allowed by silence: it runs this once, the log says so, and the class still asks.
+    set(Silence::Once);
+    let call = spawn_call(&gw, &caller(), "mail_send_mail");
+    let p = wait_for_pending(&gw).await;
+    assert_eq!(p["then"], "once");
+    assert_eq!(call.await.unwrap()["content"][0]["text"], "did send_mail");
+    assert_eq!((made(), &last()["unanswered"]), (1, &json!(true)));
+    assert_eq!(
+        gw.lock().data.connections[0].grants[&Class::Outbound],
+        Grant::Ask
+    );
+    let late = gw.answer(p["id"].as_str().unwrap(), Answer::Deny);
+    assert!(late.is_err());
+
+    // An answer in time holds, and is not marked.
+    let call = spawn_call(&gw, &caller(), "mail_send_mail");
+    let p = wait_for_pending(&gw).await;
+    gw.answer(p["id"].as_str().unwrap(), Answer::Deny).unwrap();
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!((made(), last().get("unanswered")), (0, None));
+
+    // Silence never answers a server's own question, nor for a voice in doubt.
+    gw.set_grant("mail", Class::Outbound, Grant::Allowed)
+        .unwrap();
+    fake.lock()
+        .unwrap()
+        .asks
+        .push_back(asking("state", approval()));
+    let call = spawn_call(&gw, &caller(), "mail_send_mail");
+    assert_eq!(wait_for_pending(&gw).await["then"], "deny");
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!(made(), 1);
+    let identity = process_identity(61);
+    gw.arm_voice_gate(identity.clone(), "Not sure who spoke".into(), false);
+    let call = spawn_call(&gw, &identified_caller(identity), "mail_send_mail");
+    let p = wait_for_pending(&gw).await;
+    assert_eq!(p["voice_gate_reason"], "Not sure who spoke");
+    assert_eq!(p["then"], "deny");
+    assert_eq!(call.await.unwrap()["isError"], true);
+    assert_eq!(made(), 0);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

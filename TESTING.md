@@ -1480,62 +1480,68 @@ second card; `/settings` is a panel and adds
 
 ## Connections
 
-- Unit tests (`src/gateway/`, with a stand-in MCP server and its OAuth server on loopback, axum):
-  a server that answers 401 is discovered (resource metadata, then its authorization server's),
-  mobimux registers as a public client, the sign-in address carries PKCE S256, `state`,
-  `resource` and the listed scopes; a sign-in finishes only on the device that started it, once,
-  and for a known `state`; the tools appear as `<connection>_<tool>` with the connection's
-  description; a call reaches the server; a token the server stopped taking is refreshed once
-  unasked; no file in the state folder holds a token, and each is 0600; Denied fails at once;
-  Ask shows a pending call with its class, session and each argument (the recipient first, a long
-  body cut), and Once, Deny and Allow do what they say; the owner's class for a tool wins over
-  mobimux's; the log has every outcome and ids, never arguments, and pages through (`log(2)`);
-  removing the connection revokes the refresh token. A call cancelled while it waits leaves the
-  sheet and is logged `cancelled`. Tokens that expire at once are refreshed before each call;
-  `invalid_grant` signs the account out with the reason, and later calls fail at once without
-  asking the server or saving. After a restart the vault is locked, the tools are still listed, a
-  call waits (and says so in progress); removing the account's last connection is refused until
-  unlocked; a class Denied meanwhile fails the waiting call once the vault opens; only the passkey
-  that made the vault opens it (another passkey cannot, a wrong PRF cannot); a passkey used while
-  open is added, and the last one needed cannot go. An ordinary unlock without `create` makes no
-  vault; an unreadable `vault.json` refuses unlocks and changes, saying so, and is never written.
-  Bad names, plain `http` to another host, a taken name, a locked vault, resource metadata for
-  another server, metadata from another issuer, and a sign-in answer naming another `iss` are
-  refused, and metadata naming loopback for a server elsewhere; a server without sign-in works at
-  once and needs no unlock. Classes: Gmail's sending tools, Calendar's `respond_to_event`, and
-  Drive's `share` are outbound, a sending verb elsewhere too, read-only hints read, the rest
-  (Drive's download included) write. Google account setup scopes only chosen services (`gmail`,
-  `drive`, `calendar`, `docs`, plus `drive.metadata.readonly` for Docs without full Drive),
-  `add_google_services` adds missing services to an existing Google account without re-entering the
-  client and flags re-sign-in, removing an unconsented service clears its scope-gap problem while
-  leaving unrelated auth errors intact, stale overlapping OAuth flows cannot overwrite newer
-  consents, and Calendar/Docs outbound checks classify attendee invites/edits (ignoring caller
-  `self: true`), shared primary and secondary calendars (across paginated ACLs), multi-attendee
-  event edits/deletes, Docs person mentions/comments, and shared/unverified Google Docs as outbound
-  while rejecting path-traversal IDs, propagating 401 for refresh, surfacing nested recipients
-  first in `shown_args`, and issuing only one approval prompt when both Write and Outbound are Ask.
-  Jarvis is offered nothing until turned on, only a connection with all its tools can be, and no
-  other tool or argument of its reaches the server; the grants hold for it, a voice in doubt asks
-  for each call, and no program on the MCP socket passes for it.
-  An agent's own server for the same upstream (any case, trailing slash) hides the connection
-  (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its servers holds
-  no key from their command lines or addresses. Drive: hidden files and folders and mobimux's
-  state folder are out of reach, through links too; a download makes a new `0600` file, never over
-  one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the search
-  stopped. Adding a server that needs no sign-in works with no vault, and makes none; one that
-  asks for a sign-in while there is no vault answers `Locked` and adds nothing. A server's address
-  is https, or plain HTTP to this machine or the local network (`localhost`, a `.local` name, a
-  loopback, private, link-local or unique local address), never to a public name or address, a
-  name merely ending in `.local.` something, or CGNAT's 100.64.0.0/10; a sign-in goes only over
-  https or to this machine by `localhost`, `127.0.0.1` or `[::1]`. On Linux, a stand-in on
-  127.0.0.2 is added and called while it needs no sign-in, and refused when it asks for one, with
-  no account kept.
-  `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
+- Unit tests (`src/gateway/`, with a stand-in MCP server and its OAuth server on loopback, axum): a
+  server that answers 401 is discovered (resource metadata, then its authorization server's),
+  mobimux registers as a public client, the sign-in address carries PKCE S256, `state`, `resource`
+  and the listed scopes; a sign-in finishes only on the device that started it, once, and for a
+  known `state`; the tools appear as `<connection>_<tool>` with the connection's description; a call
+  reaches the server; a token the server stopped taking is refreshed once unasked; no file in the
+  state folder holds a token, and each is 0600; Denied fails at once; Ask shows a pending call with
+  its class, session and each argument (the recipient first, a long body cut), and Once, Deny and
+  Allow do what they say; the owner's class for a tool wins over mobimux's; the log has every
+  outcome and ids, never arguments, and pages through (`log(2)`); removing the connection revokes
+  the refresh token. A call cancelled while it waits leaves the sheet and is logged `cancelled`.
+  Tokens that expire at once are refreshed before each call; `invalid_grant` signs the account out
+  with the reason, and later calls fail at once without asking the server or saving. After a restart
+  the vault is locked, the tools are still listed, a call waits (and says so in progress); removing
+  the account's last connection is refused until unlocked; a class Denied meanwhile fails the
+  waiting call once the vault opens; only the passkey that made the vault opens it (another passkey
+  cannot, a wrong PRF cannot); a passkey used while open is added, and the last one needed cannot
+  go. An ordinary unlock without `create` makes no vault; an unreadable `vault.json` refuses unlocks
+  and changes, saying so, and is never written. Bad names, plain `http` to another host, a taken
+  name, a locked vault, resource metadata for another server, metadata from another issuer, and a
+  sign-in answer naming another `iss` are refused, and metadata naming loopback for a server
+  elsewhere; a server without sign-in works at once and needs no unlock. Classes: Gmail's sending
+  tools, Calendar's `respond_to_event`, and Drive's `share` are outbound, a sending verb elsewhere
+  too, read-only hints read, the rest (Drive's download included) write. Google account setup scopes
+  only chosen services (`gmail`, `drive`, `calendar`, `docs`, plus `drive.metadata.readonly` for
+  Docs without full Drive), `add_google_services` adds missing services to an existing Google
+  account without re-entering the client and flags re-sign-in, removing an unconsented service
+  clears its scope-gap problem while leaving unrelated auth errors intact, stale overlapping OAuth
+  flows cannot overwrite newer consents, and Calendar/Docs outbound checks classify attendee
+  invites/edits (ignoring caller `self: true`), shared primary and secondary calendars (across
+  paginated ACLs), multi-attendee event edits/deletes, Docs person mentions/comments, and
+  shared/unverified Google Docs as outbound while rejecting path-traversal IDs, propagating 401 for
+  refresh, surfacing nested recipients first in `shown_args`, and issuing only one approval prompt
+  when both Write and Outbound are Ask. A stand-in for the stateless protocol refuses requests
+  without its headers and `_meta`; its question waits as a pending call with its own choices, only
+  those answer it, the call goes again with the same arguments, the state as it came and the choice,
+  a no sends nothing more, a class denied meanwhile holds, a form with details to fill in fails with
+  nothing done, and a server that keeps asking is given up on. A call left waiting is told of once
+  more, and only once. Unanswered, it ends as set (refused, or run once and logged so, its class
+  still asking), a late answer is refused, and silence never answers a server's question. One that
+  knows no `server/discover` gets `initialize`. Jarvis is offered nothing until turned on, only a
+  connection with all its tools can be, and no other tool or argument of its reaches the server; the
+  grants hold for it, a voice in doubt asks for each call, and no program on the MCP socket passes
+  for it. An agent's own server for the same upstream (any case, trailing slash) hides the
+  connection (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its
+  servers holds no key from their command lines or addresses. Drive: hidden files and folders and
+  mobimux's state folder are out of reach, through links too; a download makes a new `0600` file,
+  never over one or through a link. Server-sent events end at `\n\n` or `\r\n\r\n` from where the
+  search stopped. Adding a server that needs no sign-in works with no vault, and makes none; one
+  that asks for a sign-in while there is no vault answers `Locked` and adds nothing. A server's
+  address is https, or plain HTTP to this machine or the local network (`localhost`, a `.local`
+  name, a loopback, private, link-local or unique local address), never to a public name or address,
+  a name merely ending in `.local.` something, or CGNAT's 100.64.0.0/10; a sign-in goes only over
+  https or to this machine by `localhost`, `127.0.0.1` or `[::1]`. On Linux, a stand-in on 127.0.0.2
+  is added and called while it needs no sign-in, and refused when it asks for one, with no account
+  kept. `mobimux mcp` (driven in-process over pipes): without mobimux it answers by itself; once the
   socket is up the agent's next request reaches it, after `tools/list_changed`; calls run, with a
   progress token; unknown methods get -32601; a change to a connection announces
-  `tools/list_changed`; a call the agent cancels stops waiting, is logged, and gets no answer; a
-  new session's instructions name the connections; an unknown protocol revision gets the newest. The agents' plugins
-  parse `claude mcp list` and pi's `mcp.json`, and give their add and remove commands.
+  `tools/list_changed`; a call the agent cancels stops waiting, is logged, and gets no answer; a new
+  session's instructions name the connections; an unknown protocol revision gets the newest. The
+  agents' plugins parse `claude mcp list` and pi's `mcp.json`, and give their add and remove
+  commands.
 - In a browser (phone profile, Chrome's virtual authenticator with `hasPrf`), on a test server
   with its own `HOME`, `XDG_STATE_HOME`, `TMUX_TMPDIR` and `PI_CODING_AGENT_DIR`, stand-in `claude`
   and `pi` scripts first on `PATH` (answering `mcp list`, `mcp add`, `mcp remove` from a file), and
@@ -1553,7 +1559,10 @@ second card; `/settings` is a panel and adds
   and no code left in the address; the Google sheet shows `<origin>/oauth/callback` and checkboxes
   for Gmail, Google Drive, Google Calendar, and Google Docs; with **Send to
   others** on Ask me, a `mobimux mcp --agent claude` call waits, the approval sheet shows on the
-  page, **Just this once** lets the call finish, and progress came while it waited; Recent calls
+  page, **Just this once** lets the call finish, and progress came while it waited; a stand-in for
+  the stateless protocol asks its own question, whose sheet shows its message with no link to
+  follow, its choices and **Don't allow**, in a card in the middle at phone and desktop widths; a tap
+  as it opens does nothing, and closing it leaves the bar with **Answer**; Recent calls
   lists the calls without their arguments; after a restart a call waits, the bar offers **Unlock**,
   and the call finishes once it is used; after another restart, Lock now and Unlock with the
   passkey open the vault too. No page errors.

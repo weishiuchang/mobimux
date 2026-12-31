@@ -19,6 +19,7 @@ pub mod vault;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +37,7 @@ use crate::store::write_private;
 pub const SERVER_NAME: &str = "mobimux";
 /// Where the authorization server sends the browser back, on mobimux's own address.
 pub const CALLBACK_PATH: &str = "/oauth/callback";
-/// How long a call waits for the owner's approval or an unlock.
+/// How long a call waits for an unlock, and the longest one may wait for the owner's approval.
 const WAIT_MAX: Duration = Duration::from_secs(10 * 60);
 /// How often a waiting call tells the agent it still waits, which keeps the agent's own timeout
 /// from ending it.
@@ -391,8 +392,38 @@ impl OwnServer {
     }
 }
 
+/// What becomes of a call the owner has not answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Silence {
+    Deny,
+    /// It runs, this once.
+    Once,
+}
+
+/// The owner's setting for calls they do not answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unanswered {
+    pub then: Silence,
+    pub secs: u64,
+}
+
+impl Default for Unanswered {
+    fn default() -> Self {
+        Self {
+            then: Silence::Once,
+            secs: 60,
+        }
+    }
+}
+
+/// The shortest an unanswered call may be set to wait, in seconds.
+const UNANSWERED_MIN: u64 = 30;
+
 #[derive(Default, Serialize, Deserialize)]
 struct Data {
+    #[serde(default)]
+    unanswered: Unanswered,
     #[serde(default)]
     accounts: Vec<Account>,
     #[serde(default)]
@@ -446,6 +477,48 @@ pub struct PendingInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_gate_reason: Option<String>,
     pub allow_always: bool,
+    /// The connection's server asks, not mobimux: its choices are the answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<Asked>,
+    /// What happens to it unanswered, and when: sent as the milliseconds left.
+    pub then: Silence,
+    #[serde(rename = "left_ms", serialize_with = "left_ms")]
+    pub ends: Instant,
+}
+
+fn left_ms<S: serde::Serializer>(ends: &Instant, s: S) -> std::result::Result<S::Ok, S::Error> {
+    let left = ends.saturating_duration_since(Instant::now());
+    s.serialize_u64(left.as_millis() as u64)
+}
+
+/// A server's own question about a call, as the approval sheet shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Asked {
+    /// The server's host name.
+    pub from: String,
+    /// What the call would do, in the server's words (Markdown).
+    pub message: String,
+    /// The message is longer than shown.
+    pub cut: bool,
+    pub title: Option<String>,
+    pub choices: Vec<String>,
+}
+
+impl Asked {
+    fn new(url: &str, q: &remote::Question) -> Self {
+        let short = |s: &str, max: usize| s.chars().take(max).collect::<String>();
+        let message = short(&q.message, MESSAGE_CHARS);
+        Self {
+            from: url::Url::parse(url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default(),
+            cut: message.len() < q.message.len(),
+            message,
+            title: q.title.as_deref().map(|t| short(t, ARG_CHARS)),
+            choices: q.choices.iter().map(|c| short(c, ARG_CHARS)).collect(),
+        }
+    }
 }
 
 /// One of a waiting call's arguments, as the approval sheet shows it.
@@ -481,10 +554,15 @@ const RECIPIENTS: &[&str] = &[
 /// The most of each argument the approval sheet shows, in characters, and the most arguments.
 const ARG_CHARS: usize = 300;
 const ARGS_MAX: usize = 32;
+/// The most of a server's message the approval sheet shows, in characters.
+const MESSAGE_CHARS: usize = 4000;
+/// The most questions a server may ask about one call.
+const QUESTIONS_MAX: usize = 5;
 /// The most calls waiting for the owner's answer at once; more are refused.
 const MAX_PENDING: usize = 16;
-/// A push for a call that asks goes out at most this often while others are waiting.
-const ASK_PUSH_EVERY: Duration = Duration::from_secs(60);
+/// A push for a call that asks goes out at most this often while others are waiting, and once more
+/// for one still waiting after this long, or halfway through a shorter wait.
+const ASK_PUSH_EVERY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 60_000 });
 
 /// The owner's answer to a waiting call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -494,6 +572,8 @@ pub enum Answer {
     Allow,
     /// Run this one call only.
     Once,
+    /// This one of the choices the connection's server gave.
+    Choice(usize),
     Deny,
 }
 
@@ -530,6 +610,9 @@ pub struct Entry {
     pub class: Option<Class>,
     /// `ok`, `failed`, `denied`, `refused` (the owner said no) or `timeout`.
     pub outcome: String,
+    /// It ran because the owner did not answer in time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
     /// Upstream ids among the arguments (message, thread, file), never content.
     #[serde(default)]
     pub ids: Vec<String>,
@@ -772,15 +855,28 @@ pub fn server_command(agent: &str, state: &Path) -> Result<Vec<String>> {
     Ok(cmd)
 }
 
+impl Inner {
+    /// Whether a push about a waiting call may go out now, `every` after the last; it then counts
+    /// as sent.
+    fn ask_push_due(&mut self, every: Duration) -> bool {
+        let due = self.asked_push.is_none_or(|t| t.elapsed() >= every);
+        if due {
+            self.asked_push = Some(Instant::now());
+        }
+        due
+    }
+}
+
 /// Waits for `fut`, telling `progress` what it waits for every `PROGRESS_EVERY`, at most
 /// `WAIT_MAX`; None when that runs out.
 async fn waiting<F: std::future::Future>(
     fut: F,
     progress: &(dyn Fn(&str) + Send + Sync),
     what: &str,
+    max: Duration,
 ) -> Option<F::Output> {
     tokio::pin!(fut);
-    let deadline = tokio::time::sleep(WAIT_MAX);
+    let deadline = tokio::time::sleep(max);
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -880,6 +976,9 @@ struct AskRequest<'a> {
     args: &'a Value,
     voice_gate_reason: Option<String>,
     allow_always: bool,
+    question: Option<Asked>,
+    /// Set when the call runs because nobody answered.
+    unanswered: &'a AtomicBool,
 }
 
 impl Gateway {
@@ -1516,6 +1615,7 @@ impl Gateway {
             "connections": connections,
             "agents": agents,
             "callback": CALLBACK_PATH,
+            "unanswered": data.unanswered,
         })
     }
 
@@ -1845,7 +1945,7 @@ impl Gateway {
             token: None,
         };
         // A server that needs no sign-in keeps the probe's session, which then lists its tools.
-        let (account, session) = match probe.initialize().await {
+        let (account, session) = match probe.connect().await {
             Ok(session) => (None, Some(session)),
             Err(e) => match e.downcast_ref::<remote::Unauthorized>() {
                 Some(remote::Unauthorized(challenge)) => {
@@ -2194,7 +2294,7 @@ impl Gateway {
                 url,
                 token: token.as_deref().map(|t| t.as_str()),
             };
-            let session = r.initialize().await?;
+            let session = r.connect().await?;
             let tools = r.tools(&session).await?;
             self.keep_session(name, url, &session);
             anyhow::Ok(tools)
@@ -2258,6 +2358,15 @@ impl Gateway {
             c.grants.insert(class, grant);
             Ok(())
         })
+    }
+
+    pub fn set_unanswered(&self, unanswered: Unanswered) -> Result<()> {
+        if !(UNANSWERED_MIN..=WAIT_MAX.as_secs()).contains(&unanswered.secs) {
+            bail!("A call can wait from 30 seconds to 10 minutes.");
+        }
+        let mut inner = self.lock();
+        inner.data.unanswered = unanswered;
+        self.saved(inner, false)
     }
 
     pub fn set_class(&self, name: &str, tool: &str, class: Option<Class>) -> Result<()> {
@@ -2384,12 +2493,19 @@ impl Gateway {
 
     /// Answers a waiting call.
     pub fn answer(&self, id: &str, answer: Answer) -> Result<()> {
-        let tx = self
-            .lock()
-            .pending
-            .get_mut(id)
-            .and_then(|p| p.tx.take())
-            .context("That call is no longer waiting.")?;
+        const GONE: &str = "That call is no longer waiting.";
+        let mut inner = self.lock();
+        let p = inner.pending.get_mut(id).context(GONE)?;
+        let fits = match (&p.info.question, answer) {
+            (_, Answer::Deny) | (None, Answer::Allow | Answer::Once) => true,
+            (Some(q), Answer::Choice(i)) => i < q.choices.len(),
+            _ => false,
+        };
+        if !fits {
+            bail!("That is no answer to this call.");
+        }
+        let tx = p.tx.take().context(GONE)?;
+        drop(inner);
         let _ = tx.send(answer);
         Ok(())
     }
@@ -2615,12 +2731,14 @@ impl Gateway {
                 tool: tool.to_string(),
                 class: None,
                 outcome: "cancelled".into(),
+                unanswered: false,
                 ids: ids_in(&args),
                 ms: 0,
             }),
         };
+        let unanswered = AtomicBool::new(false);
         let (outcome, class, result) = match self
-            .call_inner(caller, conn_name, tool, args, progress)
+            .call_inner(caller, conn_name, tool, args, progress, &unanswered)
             .await
         {
             Ok((class, v)) => {
@@ -2636,6 +2754,7 @@ impl Gateway {
         if let Some(e) = log.entry.as_mut() {
             e.outcome = outcome.to_string();
             e.class = class;
+            e.unanswered = unanswered.into_inner();
         }
         log.finish();
         result
@@ -2648,6 +2767,7 @@ impl Gateway {
         tool: &str,
         args: Value,
         progress: &(dyn Fn(&str) + Send + Sync),
+        unanswered: &AtomicBool,
     ) -> std::result::Result<(Class, Value), Refusal> {
         let refuse = |outcome: &'static str, class: Option<Class>, e: anyhow::Error| Refusal {
             outcome,
@@ -2659,6 +2779,9 @@ impl Gateway {
         let mut answered: Option<Class> = None;
         let mut outbound = false;
         let mut dynamic_checked = false;
+        // The owner's reply to a question of the connection's server, and that server's address.
+        let mut reply: Option<(String, remote::Reply)> = None;
+        let mut questions = 0;
         // An answer or an unlock can take minutes: the connection and its grants are looked up
         // again after every wait, so what the owner changed meanwhile holds for this call.
         loop {
@@ -2744,55 +2867,22 @@ impl Gateway {
                     ));
                 }
                 Grant::Ask => {
-                    if self.lock().pending.len() >= MAX_PENDING {
-                        return Err(refuse(
-                            "refused",
-                            Some(class),
-                            anyhow!(
-                                "Too many calls are waiting for the owner already: try again later."
-                            ),
-                        ));
-                    }
-                    let allow_always = base_grant != Grant::Allowed;
-                    match self
-                        .ask(
-                            AskRequest {
-                                caller,
-                                conn: &conn.name,
-                                tool,
-                                class,
-                                args: &args,
-                                voice_gate_reason,
-                                allow_always,
-                            },
-                            progress,
-                        )
-                        .await
+                    let request = AskRequest {
+                        caller,
+                        conn: &conn.name,
+                        tool,
+                        class,
+                        args: &args,
+                        voice_gate_reason,
+                        allow_always: base_grant != Grant::Allowed,
+                        question: None,
+                        unanswered,
+                    };
+                    if self.ask(request, progress).await? == Answer::Allow
+                        && base_grant != Grant::Allowed
+                        && let Err(e) = self.set_grant(&conn.name, class, Grant::Allowed)
                     {
-                        Some(Answer::Allow) => {
-                            if base_grant != Grant::Allowed
-                                && let Err(e) = self.set_grant(&conn.name, class, Grant::Allowed)
-                            {
-                                tracing::warn!("could not save the grant: {e:#}");
-                            }
-                        }
-                        Some(Answer::Once) => {}
-                        Some(Answer::Deny) => {
-                            return Err(refuse(
-                                "refused",
-                                Some(class),
-                                anyhow!("The owner said no to this call."),
-                            ));
-                        }
-                        None => {
-                            return Err(refuse(
-                                "timeout",
-                                Some(class),
-                                anyhow!(
-                                    "The owner did not answer in time: ask them, then try again."
-                                ),
-                            ));
-                        }
+                        tracing::warn!("could not save the grant: {e:#}");
                     }
                     answered = Some(class);
                     continue;
@@ -2811,14 +2901,44 @@ impl Gateway {
                 }
                 continue;
             }
-            let result = match &conn.upstream {
-                Upstream::Remote { url } => self.call_remote(&conn, url, tool, args).await,
-                Upstream::GoogleDrive => self.call_native(&conn, tool, &args).await,
+            let failed = |e| refuse("failed", Some(class), e);
+            let url = match &conn.upstream {
+                Upstream::Remote { url } => url,
+                Upstream::GoogleDrive => {
+                    let v = self.call_native(&conn, tool, &args).await;
+                    return v.map(|v| (class, v)).map_err(failed);
+                }
             };
-            return match result {
-                Ok(v) => Ok((class, v)),
-                Err(e) => Err(refuse("failed", Some(class), e)),
+            // A reply goes only to the server that asked.
+            let replied = reply.take().filter(|(to, _)| to == url).map(|(_, r)| r);
+            let called = self
+                .call_remote(&conn, url, tool, &args, replied.as_ref())
+                .await;
+            let question = match called.map_err(failed)? {
+                remote::Called::Done(v) => return Ok((class, v)),
+                remote::Called::Asks(q) => q,
             };
+            questions += 1;
+            if questions > QUESTIONS_MAX {
+                return Err(failed(anyhow!(
+                    "{}'s server keeps asking about this call, so mobimux gave up on it.",
+                    conn.name
+                )));
+            }
+            let request = AskRequest {
+                caller,
+                conn: &conn.name,
+                tool,
+                class,
+                args: &args,
+                voice_gate_reason: None,
+                allow_always: false,
+                question: Some(Asked::new(url, &question)),
+                unanswered,
+            };
+            if let Answer::Choice(i) = self.ask(request, progress).await? {
+                reply = question.pick(i).map(|r| (url.clone(), r));
+            }
         }
     }
 
@@ -2880,19 +3000,41 @@ impl Gateway {
                 account: found.account.clone(),
                 upstream: found.upstream.clone(),
                 grants: found.grants.clone(),
+                header_args: remote::header_args(&def["inputSchema"]).unwrap_or_default(),
             },
             class,
         ))
     }
 
-    /// Waits for the owner's answer to a call in a class that asks.
+    /// Waits for the owner's answer to a call; a no, or none in time, is a refusal.
     async fn ask(
         &self,
         req: AskRequest<'_>,
         progress: &(dyn Fn(&str) + Send + Sync),
-    ) -> Option<Answer> {
-        let id = oauth::random_text(12).ok()?;
+    ) -> std::result::Result<Answer, Refusal> {
+        let refuse = |outcome, error| Refusal {
+            outcome,
+            class: Some(req.class),
+            error,
+        };
+        if self.lock().pending.len() >= MAX_PENDING {
+            return Err(refuse(
+                "refused",
+                anyhow!("Too many calls are waiting for the owner already: try again later."),
+            ));
+        }
+        let id = oauth::random_text(12).map_err(|e| refuse("failed", e))?;
         let shown = shown_args(req.args);
+        let set = self.lock().data.unanswered;
+        let wait = Duration::from_secs(set.secs).min(WAIT_MAX);
+        // Silence never answers a server, which asks for the owner's own choice, nor for a voice
+        // that may not be the owner's.
+        let then = if req.question.is_some() || req.voice_gate_reason.is_some() {
+            Silence::Deny
+        } else {
+            set.then
+        };
+        let remind = ASK_PUSH_EVERY.min(wait / 2);
         let info = PendingInfo {
             id: id.clone(),
             at: now(),
@@ -2904,48 +3046,92 @@ impl Gateway {
             args: shown,
             voice_gate_reason: req.voice_gate_reason,
             allow_always: req.allow_always,
+            question: req.question,
+            then,
+            ends: Instant::now() + wait,
         };
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         // One push for a burst of calls: each shows on the page in turn.
         let push = {
             let mut inner = self.lock();
-            let push = inner.pending.is_empty()
-                || inner
-                    .asked_push
-                    .is_none_or(|t| t.elapsed() >= ASK_PUSH_EVERY);
-            if push {
-                inner.asked_push = Some(Instant::now());
+            if inner.pending.is_empty() {
+                inner.asked_push = None;
             }
+            let push = inner.ask_push_due(ASK_PUSH_EVERY);
             inner
                 .pending
                 .insert(id.clone(), Pending { info, tx: Some(tx) });
             push
         };
-        let _guard = PendingGuard { gw: self, id };
+        let _guard = PendingGuard {
+            gw: self,
+            id: id.clone(),
+        };
         self.bump();
-        if push {
-            let who = match req.caller.session.as_deref() {
-                Some(session) => session,
-                None if req.caller.agent == JARVIS => JARVIS,
-                None => "An agent",
-            };
-            self.notify(
-                &req.caller.agent,
-                &format!(
-                    "{who} wants {}: {} ({}). Tap to answer.",
-                    req.conn,
-                    req.class.name(),
-                    req.tool
-                ),
+        let who = match req.caller.session.as_deref() {
+            Some(session) => session,
+            None if req.caller.agent == JARVIS => JARVIS,
+            None => "An agent",
+        };
+        let tell = |start: &str| {
+            let body = format!(
+                "{start}{who} wants to run {} on {}. Tap to answer.",
+                req.tool, req.conn
             );
+            self.notify(&req.caller.agent, "Needs your approval", &body);
+        };
+        if push {
+            tell("");
         }
-        waiting(
-            rx,
+        let answered = async {
+            if let Ok(r) = tokio::time::timeout(remind, &mut rx).await {
+                return r;
+            }
+            if self.lock().ask_push_due(remind) {
+                tell("Still waiting: ");
+            }
+            (&mut rx).await
+        };
+        let answer = waiting(
+            answered,
             progress,
             "Waiting for the owner's approval on their phone.",
+            wait,
         )
-        .await
-        .and_then(|r| r.ok())
+        .await;
+        let answer = match answer {
+            Some(r) => r.ok(),
+            None => {
+                // From here no answer is taken; one given just before holds.
+                let open = self
+                    .lock()
+                    .pending
+                    .get_mut(&id)
+                    .and_then(|p| p.tx.take())
+                    .is_some();
+                if !open {
+                    rx.await.ok()
+                } else if then == Silence::Once {
+                    req.unanswered.store(true, Ordering::Relaxed);
+                    Some(Answer::Once)
+                } else {
+                    None
+                }
+            }
+        };
+        match answer {
+            Some(Answer::Deny) => Err(refuse(
+                "refused",
+                anyhow!(
+                    "The owner said no to this call. Do not try it again or do the same another way unless they ask."
+                ),
+            )),
+            Some(a) => Ok(a),
+            None => Err(refuse(
+                "timeout",
+                anyhow!("The owner did not answer in time: ask them, then try again."),
+            )),
+        }
     }
 
     /// Waits until the vault is open; false when it stayed locked too long.
@@ -2974,6 +3160,7 @@ impl Gateway {
             if tell {
                 self.notify(
                     agent,
+                    "Needs you to unlock mobimux",
                     &format!("An agent waits to use {conn}: unlock mobimux with your passkey."),
                 );
                 self.bump();
@@ -2983,22 +3170,20 @@ impl Gateway {
                 return false;
             }
             let wait = tokio::time::timeout(left, opened);
-            if waiting(wait, progress, "Waiting for the owner to unlock mobimux.")
-                .await
-                .is_none()
-            {
+            let what = "Waiting for the owner to unlock mobimux.";
+            if waiting(wait, progress, what, WAIT_MAX).await.is_none() {
                 return false;
             }
         }
     }
 
-    fn notify(&self, agent: &str, body: &str) {
+    fn notify(&self, agent: &str, title: &str, body: &str) {
         if let Some(push) = &self.push {
             push.notify(
                 Note {
                     kind: Kind::Gateway,
                     pane: "gateway".into(),
-                    title: "mobimux connections".into(),
+                    title: title.into(),
                     body: body.to_string(),
                     agent: agent.to_string(),
                     repeats_reply: false,
@@ -3122,6 +3307,7 @@ impl Gateway {
         };
         self.notify(
             "",
+            "Needs you to sign in",
             &format!("The sign-in of {email} ended: sign in again in mobimux."),
         );
     }
@@ -3154,8 +3340,9 @@ impl Gateway {
         conn: &Target,
         url: &str,
         tool: &str,
-        args: Value,
-    ) -> Result<Value> {
+        args: &Value,
+        reply: Option<&remote::Reply>,
+    ) -> Result<remote::Called> {
         // A refused token is renewed and a lost session opened again, once; a fresh token that
         // is refused too means the sign-in no longer holds.
         let mut retried = false;
@@ -3174,12 +3361,12 @@ impl Gateway {
                 let session = match cached {
                     Some(s) => s,
                     None => {
-                        let s = r.initialize().await?;
+                        let s = r.connect().await?;
                         self.keep_session(&conn.name, url, &s);
                         s
                     }
                 };
-                r.call(&session, tool, args.clone()).await
+                r.call(&session, tool, args, &conn.header_args, reply).await
             }
             .await;
             match attempt {
@@ -3391,6 +3578,8 @@ struct Target {
     account: Option<String>,
     upstream: Upstream,
     grants: BTreeMap<Class, Grant>,
+    /// The tool's arguments its server wants in headers too.
+    header_args: Vec<remote::HeaderArg>,
 }
 
 impl Target {

@@ -927,6 +927,9 @@ export type ToolClass = "read" | "write" | "outbound";
 export type Grant = "allowed" | "ask" | "denied";
 
 /** A call waiting for the owner's answer. */
+/** What becomes of a call the owner does not answer: refused, or run this once. */
+export type Silence = "deny" | "once";
+
 export interface GatewayPending {
   id: string;
   at: number;
@@ -939,6 +942,12 @@ export interface GatewayPending {
   allow_always?: boolean;
   /** Its arguments, whom it reaches first, each cut short (`cut`). */
   args: { name: string; value: string; cut: boolean }[];
+  /** Set when the connection's server (`from`) asks, not mobimux: `choices` are the answers, and
+   * `message` (Markdown) says what the call would do. */
+  question?: { from: string; message: string; cut: boolean; title: string | null; choices: string[] };
+  /** What happens if nobody answers within `left_ms` of this message. */
+  then: Silence;
+  left_ms: number;
 }
 
 /** What every page hears of the gateway: whether it needs the owner. */
@@ -1019,6 +1028,7 @@ export interface GatewayState {
   agents: GatewayAgent[];
   /** The path the authorization servers send the browser back to. */
   callback: string;
+  unanswered: { then: Silence; secs: number };
 }
 
 /** One call in the log. */
@@ -1030,6 +1040,8 @@ export interface GatewayEntry {
   tool: string;
   class: ToolClass | null;
   outcome: "ok" | "failed" | "denied" | "refused" | "timeout" | "cancelled";
+  /** It ran because the owner did not answer in time. */
+  unanswered?: boolean;
   ids: string[];
   ms: number;
 }

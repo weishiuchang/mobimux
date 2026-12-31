@@ -1909,7 +1909,9 @@ has a current one-line summary and **›**.
   session and opens the run page, with the reviewers' replies and the post-action results.
 - **Connections** (with the Needs you setting): an agent's call waits for the owner's approval, or
   for the connections to be unlocked (once until they open), or an account stopped taking
-  mobimux's sign-in. It opens the Connections page.
+  mobimux's sign-in. Its title says which: **Needs your approval**, **Needs you to unlock
+  mobimux** or **Needs you to sign in**. It opens the Connections page, and goes away on a device
+  with mobimux open once nothing waits any more.
 - They arrive with the phone locked and mobimux closed, and without the private network: they go
   through the browser's own push service (Google's, for Chrome), encrypted so only the phone can
   read them. Each is sent at high urgency, so a dozing phone is asked to show it at once rather
@@ -2074,19 +2076,39 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
   its tool's class.
   - A denied call fails at once, telling the agent the owner has not allowed that class.
   - A call in a class set to **Ask me** waits. The phone is notified (once for calls that come
-    together), and every open page shows a sheet naming the connection, the class, the agent and
-    its session, the tool, and each argument (whom it goes to first, each cut short with `…`), with
-    **Allow always** (the class becomes Allowed), **Just this once** and **Deny**. When an
-    otherwise **Allowed** call is escalated by a low-confidence Jarvis voice prompt, the sheet
-    explains why and offers **Allow this call** and **Deny** without changing the saved grant (and
-    if the class itself is set to **Ask me**, choosing **Allow always** saves the class grant while
-    still asking for remaining calls in that voice-gated turn). A sheet closed
-    without an answer leaves a bar with **Answer**. Answered on one device, it closes on the
-    others. At most 16 calls wait at once; more fail, saying to try again later.
+    together, and once more for one still waiting after a minute, or halfway through a shorter
+    wait), and every open page shows a card in the middle of the screen, with a coloured edge and
+    the heading **Needs your approval**, and buzzes where the device can. Its buttons do nothing for
+    the first moment, as it can open under a finger that is typing. It counts down to what happens
+    without an answer. It names the connection, the class, the agent and its session, the tool, and
+    each argument (whom it goes to first, each cut short with `…`), with **Allow always** (the class
+    becomes Allowed), **Just this once** and **Deny**. When an otherwise **Allowed** call is
+    escalated by a low-confidence Jarvis voice prompt, the sheet explains why and offers **Allow
+    this call** and **Deny** without changing the saved grant (and if the class itself is set to
+    **Ask me**, choosing **Allow always** saves the class grant while still asking for remaining
+    calls in that voice-gated turn). A sheet closed without an answer leaves a bar with the
+    countdown and **Answer**. Answered on one device, it closes on the others. At most 16 calls wait
+    at once; more fail, saying to try again later.
+  - A connection's server may want the owner's approval itself before it runs a call, as Google's do
+    for sending, sharing, changing shared things and trashing. The question goes to the owner, never
+    to the agent: the phone is notified, and the same kind of card names the server, shows what it
+    says the call would do, what the agent sent (folded away), and the server's question, with the
+    server's own choices (such as **Allow once** or **Always allow this tool**) and **Don't allow**.
+    Links in the server's message are shown as text with their address, and cannot be followed. An
+    *always* is kept by the server, not by mobimux. After **Don't allow**, or no answer in time,
+    nothing is sent. A call in a class set to **Ask me** asks for that first, so it can ask twice. A
+    question mobimux cannot show (one with details to fill in) fails the call, with nothing done.
+  - An agent whose call the owner refused is told not to try it again or another way unless asked.
   - A call while the lock is closed waits for it to open, with a bar on every page offering
     **Unlock**.
-  - A waiting agent is told it is still waiting every 20 seconds; after 10 minutes the call fails,
-    saying to ask the owner and try again.
+  - **Approvals** sets, for all connections, what happens to a call the owner does not answer:
+    **Allow it once** (as it comes) or **Don't allow it**, after 30 seconds, 1 minute (as it comes),
+    2, 5 or 10 minutes. A change holds for calls that ask from then on. A call allowed this way
+    leaves its class on **Ask me**, and Recent calls marks it "not answered". Whatever the setting,
+    a question the connection's server asks itself, and a call from a voice that may not be the
+    owner's, are never allowed without an answer.
+  - A waiting agent is told it is still waiting every 20 seconds. A call not answered in time, or
+    still waiting for the lock after 10 minutes, fails, saying to ask the owner and try again.
   - What the owner changes while a call waits (a class Denied, the connection turned off for that
     agent, or removed) holds for it when the wait ends.
 - **Recent calls**: the newest 50 of the last 1000 (**Show older** for more), newest first, kept

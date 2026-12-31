@@ -1,9 +1,14 @@
-//! A client for remote MCP servers over streamable HTTP: one session per connection, requests
-//! answered as JSON or as a server-sent event stream.
+//! A client for remote MCP servers over streamable HTTP, requests answered as JSON or as a
+//! server-sent event stream. It speaks two kinds of the protocol: [`STATELESS`], where every
+//! request says all the server needs and a tool call may come back as a question for the owner,
+//! and the ones before it, which open a session with `initialize`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use url::{Host, Url};
 
@@ -11,20 +16,234 @@ use zeroize::Zeroizing;
 
 use super::oauth::{read_limited, secure_url};
 
-/// The protocol revision mobimux asks for; the server answers with the one it speaks.
-pub const PROTOCOL: &str = "2025-06-18";
+/// The stateless protocol revision, used with every server that speaks it.
+const STATELESS: &str = "2026-07-28";
+/// The revision asked for with `initialize`; the server answers with the one it speaks.
+const PROTOCOL: &str = "2025-06-18";
+/// How long a server gets to say whether it speaks [`STATELESS`]: one that does not may stay silent.
+const DISCOVER_WAIT: Duration = Duration::from_secs(10);
+/// The error of a server that does not speak the revision a request names.
+const UNSUPPORTED_VERSION: i64 = -32022;
+/// How often a call is sent again because the server only wants its own state back.
+const STATE_ROUNDS: usize = 5;
+/// The most choices a server's question may have.
+const CHOICES_MAX: usize = 12;
 
 /// The most of one answer read: tool results can carry files.
 const ANSWER_MAX: usize = 32 * 1024 * 1024;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One MCP session with a remote server.
+/// How to talk to a remote server: the revision it speaks and, before [`STATELESS`], its session.
 #[derive(Clone, Debug, Default)]
 pub struct Session {
     /// The server's `Mcp-Session-Id`, when it keeps sessions.
     pub id: Option<String>,
     pub version: String,
+}
+
+impl Session {
+    fn stateless(&self) -> bool {
+        self.version == STATELESS
+    }
+}
+
+/// What a tool call came to.
+#[derive(Debug)]
+pub enum Called {
+    /// Its result, as the server gave it.
+    Done(Value),
+    /// The server ran nothing yet: it wants the owner's answer first.
+    Asks(Question),
+}
+
+/// A server's question to the owner about a call, answered by picking one of its choices.
+#[derive(Debug)]
+pub struct Question {
+    /// What the call would do, in the server's words (Markdown).
+    pub message: String,
+    pub title: Option<String>,
+    /// The labels to pick from. The server's own ways of saying no are left out: saying no means
+    /// that the call is not sent again.
+    pub choices: Vec<String>,
+    values: Vec<Value>,
+    /// The id of the request in the server's result, and the field its form wants, if any.
+    key: String,
+    field: Option<String>,
+    state: Option<Value>,
+}
+
+/// An answered question, to send with the same call again.
+#[derive(Debug)]
+pub struct Reply {
+    responses: Option<Value>,
+    /// The server's own state, given back as it came.
+    state: Option<Value>,
+}
+
+impl Question {
+    /// Reads the one question mobimux can show from an `input_required` result: a form with
+    /// nothing to fill in, or with one choice to make.
+    fn read(result: &Value) -> Result<Self> {
+        let cannot = || {
+            anyhow!(
+                "The server asks for details mobimux cannot show the owner, so nothing was done."
+            )
+        };
+        let requests = result
+            .get("inputRequests")
+            .and_then(Value::as_object)
+            .filter(|r| r.len() == 1)
+            .ok_or_else(cannot)?;
+        let (key, request) = requests.iter().next().ok_or_else(cannot)?;
+        let params = &request["params"];
+        let mode = params.get("mode").and_then(Value::as_str);
+        if request["method"] != "elicitation/create" || mode.is_some_and(|m| m != "form") {
+            return Err(cannot());
+        }
+        let text = |v: &Value| v.as_str().map(str::to_string);
+        let fields = params["requestedSchema"]["properties"].as_object();
+        let mut fields = fields.into_iter().flatten();
+        let (field, title, picks) = match (fields.next(), fields.next()) {
+            (None, _) => (None, None, vec![(json!({}), "Allow".to_string())]),
+            (Some((name, f)), None) => (Some(name.clone()), text(&f["title"]), picks(f)),
+            _ => return Err(cannot()),
+        };
+        let (values, choices): (Vec<Value>, Vec<String>) = picks
+            .into_iter()
+            .filter(|(v, _)| !v.as_str().is_some_and(|v| v.starts_with("DENY")))
+            .unzip();
+        if choices.is_empty() || choices.len() > CHOICES_MAX {
+            return Err(cannot());
+        }
+        Ok(Self {
+            message: text(&params["message"]).unwrap_or_default(),
+            title,
+            choices,
+            values,
+            key: key.clone(),
+            field,
+            state: result.get("requestState").cloned(),
+        })
+    }
+
+    /// The reply that picks choice `i`, if there is one.
+    pub fn pick(&self, i: usize) -> Option<Reply> {
+        let value = self.values.get(i)?;
+        let content = match &self.field {
+            Some(f) => json!({ f: value }),
+            None => json!({}),
+        };
+        Some(Reply {
+            responses: Some(json!({ &self.key: {"action": "accept", "content": content} })),
+            state: self.state.clone(),
+        })
+    }
+}
+
+/// The values a form's field takes, each with its label; none for one that is not a choice.
+fn picks(field: &Value) -> Vec<(Value, String)> {
+    let label = |v: &Value, name: Option<&Value>| {
+        let name = name.and_then(Value::as_str).or(v.as_str());
+        name.unwrap_or_default().to_string()
+    };
+    if field["type"] == "boolean" {
+        return vec![(json!(true), "Yes".into()), (json!(false), "No".into())];
+    }
+    if let Some(values) = field["enum"].as_array() {
+        let names = &field["enumNames"];
+        return values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.clone(), label(v, names.get(i))))
+            .collect();
+    }
+    let options = field["oneOf"].as_array();
+    options
+        .into_iter()
+        .flatten()
+        .map(|o| (o["const"].clone(), label(&o["const"], o.get("title"))))
+        .collect()
+}
+
+/// An argument a server wants repeated in a header (`x-mcp-header` in the tool's schema): the
+/// header's name and where in the arguments its value is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderArg {
+    name: String,
+    path: Vec<String>,
+}
+
+/// Every argument of a tool that goes into a header too.
+///
+/// Thrown for a tool the protocol says to leave out: a name that is no header's, one used twice,
+/// or an argument that is no text, whole number or yes/no, or is not always at the same place.
+pub fn header_args(schema: &Value) -> Result<Vec<HeaderArg>> {
+    fn marks(v: &Value) -> usize {
+        match v {
+            Value::Object(m) => {
+                usize::from(m.contains_key("x-mcp-header")) + m.values().map(marks).sum::<usize>()
+            }
+            Value::Array(a) => a.iter().map(marks).sum(),
+            _ => 0,
+        }
+    }
+    fn walk(schema: &Value, path: &mut Vec<String>, out: &mut Vec<HeaderArg>) -> Result<()> {
+        for (key, field) in schema["properties"].as_object().into_iter().flatten() {
+            path.push(key.clone());
+            if let Some(name) = field.get("x-mcp-header") {
+                let name = name.as_str().unwrap_or_default();
+                let header = format!("mcp-param-{name}").to_ascii_lowercase();
+                let known = matches!(
+                    field["type"].as_str(),
+                    Some("string" | "integer" | "boolean")
+                );
+                if name.is_empty()
+                    || !known
+                    || reqwest::header::HeaderName::from_bytes(header.as_bytes()).is_err()
+                    || out.iter().any(|a| a.name == header)
+                {
+                    bail!("argument {} cannot go into a header", path.join("."));
+                }
+                out.push(HeaderArg {
+                    name: header,
+                    path: path.clone(),
+                });
+            }
+            walk(field, path, out)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(schema, &mut Vec::new(), &mut out)?;
+    // A property may be called `x-mcp-header`; a mark anywhere else is one the walk missed.
+    if marks(schema) != out.len() {
+        bail!("an argument for a header is not always at the same place");
+    }
+    Ok(out)
+}
+
+impl HeaderArg {
+    fn value(&self, args: &Value) -> Option<String> {
+        match self.path.iter().try_fold(args, |v, k| v.get(k))? {
+            Value::String(s) => Some(header_text(s)),
+            v @ (Value::Bool(_) | Value::Number(_)) => Some(v.to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// Text as a header can carry it: as it is when plain, else in the protocol's Base64 form.
+fn header_text(s: &str) -> String {
+    let plain = s.bytes().all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
+        && s.trim() == s
+        && !(s.starts_with("=?base64?") && s.ends_with("?="));
+    if plain {
+        s.to_string()
+    } else {
+        format!("=?base64?{}?=", STANDARD.encode(s))
+    }
 }
 
 /// Gets a server's address if mobimux may reach it with nothing secret: https, or plain HTTP to
@@ -124,6 +343,12 @@ impl Remote<'_> {
             if let Some(id) = &s.id {
                 req = req.header("Mcp-Session-Id", id);
             }
+            if s.stateless() {
+                req = req.header("Mcp-Method", body["method"].as_str().unwrap_or_default());
+                if let Some(name) = body["params"]["name"].as_str() {
+                    req = req.header("Mcp-Name", header_text(name));
+                }
+            }
         }
         Ok(req)
     }
@@ -136,7 +361,7 @@ impl Remote<'_> {
         params: Value,
     ) -> Result<(Value, Option<String>)> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        self.request_as(session, id, method, params).await
+        self.request_as(session, id, method, params, &[]).await
     }
 
     async fn request_as(
@@ -144,12 +369,24 @@ impl Remote<'_> {
         session: Option<&Session>,
         id: u64,
         method: &str,
-        params: Value,
+        mut params: Value,
+        headers: &[(String, String)],
     ) -> Result<(Value, Option<String>)> {
+        let stateless = session.is_some_and(Session::stateless);
+        if stateless {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": STATELESS,
+                "io.modelcontextprotocol/clientInfo": client_info(),
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            });
+        }
         let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut req = self.post(session, &body)?;
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
         // Errors leave the address out: a server's address can hold a key.
-        let resp = self
-            .post(session, &body)?
+        let resp = req
             .send()
             .await
             .map_err(reqwest::Error::without_url)
@@ -179,6 +416,13 @@ impl Remote<'_> {
             .is_some_and(|c| c.starts_with("text/event-stream"));
         if !status.is_success() {
             let text = read_limited(resp, 64 * 1024).await.unwrap_or_default();
+            // Stateless servers give their reason with an error status.
+            if stateless
+                && let Ok(v) = serde_json::from_slice::<Value>(&text)
+                && let Some(e) = v.get("error")
+            {
+                return Err(refused(e));
+            }
             bail!(
                 "the server answered {status}: {}",
                 String::from_utf8_lossy(&text)
@@ -203,11 +447,7 @@ impl Remote<'_> {
             }
         };
         if let Some(e) = answer.get("error") {
-            let msg = e
-                .get("message")
-                .and_then(|m| m.as_str())
-                .unwrap_or("an error");
-            bail!("the server refused: {msg}");
+            return Err(refused(e));
         }
         Ok((
             answer.get("result").cloned().unwrap_or(Value::Null),
@@ -228,12 +468,38 @@ impl Remote<'_> {
         Ok(())
     }
 
-    /// Opens a session.
-    pub async fn initialize(&self) -> Result<Session> {
+    /// Finds out how to talk to the server, opening a session if it keeps them.
+    pub async fn connect(&self) -> Result<Session> {
+        let stateless = Session {
+            id: None,
+            version: STATELESS.into(),
+        };
+        let asked = self.request(Some(&stateless), "server/discover", json!({}));
+        match tokio::time::timeout(DISCOVER_WAIT, asked).await {
+            Ok(Ok((found, _)))
+                if found["supportedVersions"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|v| v == STATELESS)) =>
+            {
+                Ok(stateless)
+            }
+            // `initialize` would meet the same.
+            Ok(Err(e))
+                if e.is::<Unauthorized>()
+                    || e.downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_connect) =>
+            {
+                Err(e)
+            }
+            _ => self.initialize().await,
+        }
+    }
+
+    async fn initialize(&self) -> Result<Session> {
         let params = json!({
             "protocolVersion": PROTOCOL,
             "capabilities": {},
-            "clientInfo": {"name": "mobimux", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": client_info(),
         });
         let (result, id) = self.request(None, "initialize", params).await?;
         let version = result
@@ -268,13 +534,68 @@ impl Remote<'_> {
                 break;
             }
         }
+        if session.stateless() {
+            tools.retain(|t| match header_args(&t["inputSchema"]) {
+                Ok(_) => true,
+                Err(e) => {
+                    tracing::warn!(tool = %t["name"], "left out a tool: {e:#}");
+                    false
+                }
+            });
+        }
         Ok(tools)
     }
 
-    /// Calls one tool; its result as the server gave it. Dropped before the answer (the agent
-    /// cancelled), it tells the server: with streamable HTTP, a closed request is no cancel.
-    pub async fn call(&self, session: &Session, name: &str, arguments: Value) -> Result<Value> {
-        let params = json!({"name": name, "arguments": arguments});
+    /// Calls one tool, with the owner's reply when the server asked for one. The server binds a
+    /// reply to the arguments, so they must be the same as before.
+    pub async fn call(
+        &self,
+        session: &Session,
+        name: &str,
+        arguments: &Value,
+        headers: &[HeaderArg],
+        reply: Option<&Reply>,
+    ) -> Result<Called> {
+        let mut params = json!({"name": name, "arguments": arguments});
+        let mut headers_now = Vec::new();
+        if session.stateless() {
+            headers_now.extend(
+                headers
+                    .iter()
+                    .filter_map(|h| Some((h.name.clone(), h.value(arguments)?))),
+            );
+            if let Some(r) = reply {
+                if let Some(v) = &r.responses {
+                    params["inputResponses"] = v.clone();
+                }
+                if let Some(v) = &r.state {
+                    params["requestState"] = v.clone();
+                }
+            }
+        }
+        for _ in 0..STATE_ROUNDS {
+            let result = self
+                .call_once(session, params.clone(), &headers_now)
+                .await?;
+            if !session.stateless() || result["resultType"] != "input_required" {
+                return Ok(Called::Done(result));
+            }
+            if result.get("inputRequests").is_some() {
+                return Question::read(&result).map(Called::Asks);
+            }
+            params["requestState"] = result["requestState"].clone();
+        }
+        bail!("the server kept asking for the same call again")
+    }
+
+    /// Sends one call. Dropped before the answer (the agent cancelled), it tells a server with
+    /// sessions, for which a closed request is no cancel; for a stateless one it is.
+    async fn call_once(
+        &self,
+        session: &Session,
+        params: Value,
+        headers: &[(String, String)],
+    ) -> Result<Value> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut cancel = Cancel {
             http: self.http.clone(),
@@ -282,14 +603,28 @@ impl Remote<'_> {
             token: self.token.map(|t| Zeroizing::new(t.to_string())),
             session: session.clone(),
             id,
-            armed: true,
+            armed: !session.stateless(),
         };
         let answer = self
-            .request_as(Some(session), id, "tools/call", params)
+            .request_as(Some(session), id, "tools/call", params, headers)
             .await;
         cancel.armed = false;
         Ok(answer?.0)
     }
+}
+
+fn client_info() -> Value {
+    json!({"name": "mobimux", "version": env!("CARGO_PKG_VERSION")})
+}
+
+/// The error of a request the server refused. One that no longer speaks the revision counts as
+/// [`Gone`], so that the next try finds out again.
+fn refused(e: &Value) -> anyhow::Error {
+    if e["code"] == UNSUPPORTED_VERSION {
+        return Gone.into();
+    }
+    let msg = e["message"].as_str().unwrap_or("an error");
+    anyhow!("the server refused: {msg}")
 }
 
 /// Sends `notifications/cancelled` for a call dropped before its answer.

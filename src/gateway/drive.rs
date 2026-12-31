@@ -1,5 +1,6 @@
 //! Google Drive as a native connection: tools mobimux implements itself on the Drive API (v3),
-//! because Google's own Drive MCP server only changes the files it made. Every tool works on
+//! because Google's own Drive MCP server cannot restore a file, take back or lower someone's
+//! access, or move large files straight to and from this machine's disk. Every tool works on
 //! the owner's whole Drive, shared drives included, with the `drive` scope.
 
 use std::path::{Component, Path, PathBuf};

@@ -5,7 +5,7 @@
 import { ask, askState, CLASSES, className, gatewayBrief, onGatewayBrief, signInAt, unlockConnections } from "./connections";
 import { clearable, copyField, h, toast } from "./dom";
 import { askText, confirmSheet, openSheet } from "./sheet";
-import type { GatewayAccount, GatewayAgent, GatewayAnswer, GatewayConnection, GatewayEntry, GatewayState, Grant, ToolClass } from "./types";
+import type { GatewayAccount, GatewayAgent, GatewayAnswer, GatewayConnection, GatewayEntry, GatewayState, Grant, Silence, ToolClass } from "./types";
 
 const GRANTS: { id: Grant; name: string }[] = [
   { id: "allowed", name: "Allowed" },
@@ -90,6 +90,15 @@ const GOOGLE_SERVICES: GoogleServiceDef[] = [
     },
     matches: (u) => u.kind === "remote" && sameUrl(u.url, "https://docsmcp.googleapis.com/mcp/v1"),
   },
+];
+
+/** How long a call may wait for the owner's answer (seconds). */
+const WAITS = [
+  { id: "30", name: "30 seconds" },
+  { id: "60", name: "1 minute" },
+  { id: "120", name: "2 minutes" },
+  { id: "300", name: "5 minutes" },
+  { id: "600", name: "10 minutes" },
 ];
 
 /** What each class covers on connection `c`, in its service's terms. */
@@ -204,7 +213,7 @@ export function connectionsView(root: HTMLElement): () => void {
     state = s;
     logShown = logCard();
     const lock = vaultCard(s);
-    body.replaceChildren(...(lock ? [lock] : []), agentsCard(s), ...s.connections.map((c) => connectionCard(s, c)), addCard(s), logShown);
+    body.replaceChildren(...(lock ? [lock] : []), agentsCard(s), approvalsCard(s), ...s.connections.map((c) => connectionCard(s, c)), addCard(s), logShown);
   }
 
   function vaultCard(s: GatewayState): HTMLElement | null {
@@ -270,6 +279,25 @@ export function connectionsView(root: HTMLElement): () => void {
         { onclick: () => change({ op: "routes" }, 180_000) },
         checked ? `Check again (checked ${when(checked)})` : "Check their servers",
       ),
+    );
+  }
+
+  function approvalsCard(s: GatewayState): HTMLElement {
+    const u = s.unanswered;
+    const set = (next: Partial<typeof u>) => change({ op: "unanswered", ...u, ...next });
+    const then: { id: Silence; name: string }[] = [
+      { id: "once", name: "Allow it once" },
+      { id: "deny", name: "Don't allow it" },
+    ];
+    return h(
+      "section",
+      { class: "card" },
+      h("h3", null, "Approvals"),
+      select("If I don't answer", u.then, then, (v) => set({ then: v })),
+      select("After", String(u.secs), WAITS, (v) => set({ secs: Number(v) })),
+      u.then === "once"
+        ? h("p", { class: "hint" }, "Calls set to Ask me run by themselves when the time is up, even if you never saw them. Approvals a service such as Google asks for itself, and calls from a voice mobimux is not sure is yours, are never allowed this way.")
+        : null,
     );
   }
 
@@ -583,7 +611,7 @@ export function connectionsView(root: HTMLElement): () => void {
             "div",
             { class: "device-head" },
             h("span", { class: "device-name" }, `${e.connection} ${e.tool}`),
-            h("span", { class: `state${e.outcome === "ok" ? "" : " alert"}` }, e.outcome),
+            h("span", { class: `state${e.outcome === "ok" ? "" : " alert"}` }, e.unanswered ? `${e.outcome}, not answered` : e.outcome),
             h("span", { class: "device-time" }, when(e.at)),
           ),
           h("div", { class: "device-line hint" }, [e.session ? `${e.agent} in ${e.session}` : e.agent, e.class ? className(e.class) : null, `${e.ms} ms`, ...e.ids].filter(Boolean).join(" · ")),

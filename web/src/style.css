@@ -1206,7 +1206,8 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .gateway-bar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 900; display: flex; align-items: center; justify-content: center; gap: 12px;
   padding: 10px max(14px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-bottom));
-  background: var(--panel2); border-top: 1px solid var(--accent); font-size: 0.9375rem;
+  background: color-mix(in srgb, var(--warn) 18%, var(--panel2)); border-top: 3px solid var(--warn);
+  font-size: 1.0625rem; font-weight: 600;
 }
 .gateway-bar[hidden] { display: none; }
 .gateway-bar button { padding: 6px 14px; border-radius: 10px; border: 1px solid var(--line); }
@@ -1218,6 +1219,14 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 .gateway-args {
   margin: 0; padding: 8px 10px; max-height: 40vh; overflow: auto; border-radius: 10px; background: var(--bg);
   user-select: text; -webkit-user-select: text;
+}
+/* A call waiting for the owner: in the middle, so that a short one is not a strip along the bottom. */
+.sheet-backdrop:has(> .approval-sheet) { align-items: center; justify-content: center; padding: 16px; background: #000a; }
+.approval-sheet { max-width: 36rem; padding-bottom: 16px; border: 3px solid var(--warn); border-radius: 16px; box-shadow: 0 8px 40px #0008; }
+.approval-sheet .sheet-sub { margin: 0; }
+.gateway-countdown { font-size: 0.875rem; font-weight: 400; font-variant-numeric: tabular-nums; }
+.gateway-message {
+  max-height: 40vh; overflow: auto; padding: 8px 10px; border-radius: 10px; background: var(--bg); overflow-wrap: anywhere;
 }
 .gateway-args dt { color: var(--dim); font-size: 0.8125rem; }
 .gateway-args dd { margin: 0 0 6px; font: 0.8125rem var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
