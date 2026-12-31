@@ -12,7 +12,7 @@ import {
   MicAutoGain,
   setVoiceAudioRoute,
   setVoiceOutputDeviceId,
-  shouldGateMicForPlayback,
+  isHeardOverPlayback,
   softLimitSample,
   voiceAudioRoute,
   voiceOutputDeviceId,
@@ -54,38 +54,43 @@ describe("voiceaudio PCM helpers", () => {
     assert.equal(canSchedulePlayback(80, 1.0, 1.0, 16000, 24000), false);
   });
 
-  it("detects Android user agents and gates half-duplex mic capture during playback tail", () => {
+  it("detects Android user agents and tells when Jarvis may be heard back", () => {
     assert.equal(
-      isAndroidDevice("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/159.0.0.0 Mobile Safari/537.36"),
+      isAndroidDevice({ userAgent: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/159.0.0.0 Mobile Safari/537.36" }),
       true,
     );
     assert.equal(
-      isAndroidDevice("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36"),
+      isAndroidDevice({ userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36" }),
       false,
     );
 
-    // Full-duplex AEC platforms never gate outbound mic capture:
-    assert.equal(shouldGateMicForPlayback(false, 2, 1.0, 3.0), false);
-    // Half-duplex Android loudspeaker gates while buffers play and through the acoustic tail:
-    assert.equal(shouldGateMicForPlayback(true, 1, 1.0, 0.5), true);
-    assert.equal(shouldGateMicForPlayback(true, 0, 2.0, 2.35), true);
-    assert.equal(shouldGateMicForPlayback(true, 0, 2.4, 2.35), false);
+    // A tablet's Chrome calls itself desktop Linux; the contact picker, on Android only, tells it apart.
+    const desktopLinux = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+    assert.equal(isAndroidDevice({ userAgent: desktopLinux }), false);
+    assert.equal(isAndroidDevice({ userAgent: desktopLinux, contacts: {} }), true);
 
-    // Route selection switches Android between loudspeaker (half-duplex) and earpiece (AEC):
-    const spk = audioConstraintsForRoute(true, "speaker");
+    // Full-duplex AEC platforms never hear him back:
+    assert.equal(isHeardOverPlayback(false, 2, 1.0, 3.0), false);
+    // Half-duplex Android normal sound does while buffers play and through the acoustic tail:
+    assert.equal(isHeardOverPlayback(true, 1, 1.0, 0.5), true);
+    assert.equal(isHeardOverPlayback(true, 0, 2.0, 2.35), true);
+    assert.equal(isHeardOverPlayback(true, 0, 2.4, 2.35), false);
+
+    // Route selection switches Android between normal sound (half-duplex) and a call (AEC):
+    const spk = audioConstraintsForRoute(true, "media");
     assert.equal(spk.halfDuplex, true);
     assert.equal(spk.constraints.echoCancellation, false);
     assert.equal(spk.constraints.noiseSuppression, false);
     assert.equal(spk.constraints.autoGainControl, false);
     assert.equal(spk.constraints.voiceIsolation, false);
-    const ear = audioConstraintsForRoute(true, "earpiece");
+    const ear = audioConstraintsForRoute(true, "call");
     assert.equal(ear.halfDuplex, false);
     assert.equal(ear.constraints.echoCancellation, true);
     assert.equal(ear.constraints.noiseSuppression, false);
     assert.equal(ear.constraints.autoGainControl, true);
     assert.equal(ear.constraints.voiceIsolation, false);
     // Desktop always uses full-duplex hardware AEC (with browser noiseSuppression off):
-    for (const route of ["speaker", "earpiece"] as const) {
+    for (const route of ["media", "call"] as const) {
       const desk = audioConstraintsForRoute(false, route);
       assert.equal(desk.halfDuplex, false);
       assert.equal(desk.constraints.echoCancellation, true);
@@ -423,10 +428,10 @@ describe("voiceaudio PCM helpers", () => {
     });
 
     try {
-      assert.equal(voiceAudioRoute(), "earpiece");
-      assert.equal(setVoiceAudioRoute("speaker"), "speaker");
-      assert.equal(voiceAudioRoute(), "speaker");
-      assert.equal(setVoiceAudioRoute("earpiece"), "earpiece");
+      assert.equal(voiceAudioRoute(), "media");
+      assert.equal(setVoiceAudioRoute("call"), "call");
+      assert.equal(voiceAudioRoute(), "call");
+      assert.equal(setVoiceAudioRoute("media"), "media");
 
       assert.equal(voiceOutputDeviceId(), "");
       assert.equal(setVoiceOutputDeviceId(" spk-2 "), "spk-2");

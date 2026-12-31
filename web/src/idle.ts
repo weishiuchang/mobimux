@@ -48,7 +48,7 @@ export function openIdleDefaults() {
   delay.addEventListener("change", () => { config.idle_secs = Number(delay.value); save(); });
   prompt.addEventListener("change", () => { config.prompt = prompt.value; save(); });
   max.addEventListener("change", () => { config.max_consecutive = Number(max.value); save(); });
-  const close = openSheet(
+  openSheet(
     h("h2", null, "Idle re-prompting"),
     h("p", { class: "hint" }, "Defaults every ordinary tmux session can override. It never arms an agent that was already idle, asks a question, has queued work, has an active usage-limit wait, or is an aside/reviewer. Follow-ups run first."),
     switchRow("Enabled by default", "Off for a new setup. A session's own switch can follow or override this.", config.enabled, false, (on) => { config.enabled = on; save(); }),
@@ -57,7 +57,6 @@ export function openIdleDefaults() {
     h("label", null, "Max consecutive re-prompts", max),
     switchRow("Stop if agent makes no tool calls", "Stop after a re-prompted turn finishes with no tool calls; a user prompt resets the circuit.", config.stop_without_tools, false, (on) => { config.stop_without_tools = on; save(); }),
     h("p", { class: "hint" }, TMUX_NOTE),
-    h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Done")),
   );
 }
 
@@ -212,7 +211,7 @@ export function openIdle(pane: string, session: Session) {
   draw();
   const field = (label: string, mark: HTMLElement, control: HTMLElement) =>
     h("div", { class: "sheet-field" }, h("div", { class: "sheet-field-head" }, h("span", null, label), mark), control);
-  const close = openSheet(
+  openSheet(
     h("h2", null, "Idle re-prompting"),
     h("h3", { class: "sheet-sub" }, session.name),
     enabledSlot,
@@ -221,7 +220,6 @@ export function openIdle(pane: string, session: Session) {
     field("Max consecutive re-prompts", maxMark, max),
     noToolsSlot,
     h("p", { class: "hint" }, TMUX_NOTE),
-    h("div", { class: "sheet-actions" }, h("button", { onclick: () => close() }, "Done")),
   );
 }
 

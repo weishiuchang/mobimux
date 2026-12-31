@@ -1,6 +1,8 @@
 // Web Audio microphone capture (with OS echo cancellation, resampled to 16 kHz mono int16 PCM)
 // and low-latency streaming int16 PCM playback for mobimux's optional local voice concierge.
 
+import { ECHO_RATE, EchoRemover, type EchoReport } from "./echocancel.js";
+
 const TARGET_IN_RATE = 16000;
 const CHUNK_SAMPLES = 1024; // 64 ms at 16 kHz
 const MAX_PLAYBACK_AHEAD_S = 12;
@@ -8,14 +10,51 @@ const MAX_ACTIVE_SOURCES = 80;
 const MAX_INCOMING_B64_CHARS = 256 * 1024; // ~192 KiB raw (~4 s at 24 kHz int16)
 const MIN_SAMPLE_RATE = 8000;
 const MAX_SAMPLE_RATE = 96000;
-/** Acoustic echo tail after loudspeaker playback ends before reopening mic streaming on Android. */
+/** How long after playback ends its echo is still in the room, on Android. */
 const HALF_DUPLEX_TAIL_S = 0.2;
 const PLAYBACK_AGC_HOLD_S = 0.25;
+/** How long a room can hold on to the last sound played, once it has come out of the speaker. */
+const ECHO_TAIL_S = 0.8;
+/** Jarvis's volume while someone talks over him (-14 dB). */
+const DUCK_GAIN = 0.2;
+/** For this long after the server last heard someone talk over him. */
+const DUCK_HOLD_S = 1.5;
+/** How late the speaker last measured is, kept as the first reply can be too short to measure; and
+ * what is assumed before any was. */
+const SPEAKER_DELAY_KEY = "mobimux.voice.speakerDelay";
+const UNKNOWN_DELAY_S = 0.3;
+
+/** What was learned of the speaker and room, kept for the next session, which then need not learn
+ * them again. */
+let learned: { remover: EchoRemover; rate: number } | null = null;
+
+/** How late the speaker was last found to play, in seconds; 0 when not known. */
+export function savedSpeakerDelay(): number {
+  try {
+    const s = Number(localStorage.getItem(SPEAKER_DELAY_KEY));
+    return s > 0 && s <= 2 ? s : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveSpeakerDelay(s: number): void {
+  try {
+    localStorage.setItem(SPEAKER_DELAY_KEY, s.toFixed(3));
+  } catch {
+    // ignore storage errors
+  }
+}
+/** Shorter stretches of playing say nothing about the echo. */
+const MIN_REPORT_MS = 500;
 const ROUTE_STORAGE_KEY = "mobimux.voice.route";
 const OUTPUT_DEVICE_STORAGE_KEY = "mobimux.voice.outputDevice";
 
-/** Android voice output route: loud media speaker (half-duplex) or private earpiece (AEC). */
-export type VoiceAudioRoute = "speaker" | "earpiece";
+/** Android sound path: normal media sound (half-duplex) or a call (echo-cancelled, full-duplex). */
+/** Android's audio mode while a microphone is open. */
+export type AudioMode = "media" | "call";
+/** The one chosen; with `auto`, `call` only while Jarvis is talked with. */
+export type VoiceAudioRoute = AudioMode | "auto";
 
 /** An audio output destination selectable via `AudioContext.setSinkId`. */
 export interface AudioOutputOption {
@@ -101,19 +140,29 @@ export async function applyAudioOutput(ctx: AudioContext | null, deviceId: strin
   }
 }
 
-/** Detects Android Chrome, where voice-communication getUserMedia routes audio to the earpiece. */
-export function isAndroidDevice(ua?: string): boolean {
-  const s = ua ?? (typeof navigator !== "undefined" ? navigator.userAgent : "");
-  return /\bAndroid\b/i.test(s);
+/** Detects Android, where an echo-cancelled getUserMedia puts the device in a call. Chrome on a
+ * tablet calls itself desktop Linux, but only on Android does it have the contact picker. */
+export function isAndroidDevice(
+  nav: object | undefined = typeof navigator !== "undefined" ? navigator : undefined,
+): boolean {
+  if (!nav) return false;
+  return /\bAndroid\b/i.test((nav as { userAgent?: string }).userAgent ?? "") || "contacts" in nav;
 }
 
-/** Reads this device's saved Android audio route preference (defaults to `"earpiece"`, full-duplex AEC). */
+/** Reads this device's saved Android audio route preference (defaults to `"media"`, which leaves
+ * music and its Bluetooth speaker alone). */
 export function voiceAudioRoute(): VoiceAudioRoute {
   try {
-    return localStorage.getItem(ROUTE_STORAGE_KEY) === "speaker" ? "speaker" : "earpiece";
+    const saved = localStorage.getItem(ROUTE_STORAGE_KEY);
+    return saved === "call" || saved === "auto" ? saved : "media";
   } catch {
-    return "earpiece";
+    return "media";
   }
+}
+
+/** The mode in which Jarvis starts listening. */
+export function startingAudioMode(): AudioMode {
+  return voiceAudioRoute() === "call" ? "call" : "media";
 }
 
 /** Saves this device's Android audio route preference. */
@@ -128,14 +177,15 @@ export function setVoiceAudioRoute(route: VoiceAudioRoute): VoiceAudioRoute {
 
 type JarvisAudioTrackConstraints = MediaTrackConstraints & { voiceIsolation?: boolean };
 
-/** Selects `getUserMedia` constraints and half-duplex gating for a platform and output route. */
+/** Selects `getUserMedia` constraints, and whether Jarvis is heard back, for a platform and output route. */
 export function audioConstraintsForRoute(
   android: boolean,
-  route: VoiceAudioRoute,
+  route: AudioMode,
 ): { constraints: JarvisAudioTrackConstraints; halfDuplex: boolean } {
   // On Android Chrome, voice-communication effects put AudioManager into MODE_IN_COMMUNICATION
-  // (quiet top earpiece); disabling them keeps MODE_NORMAL (phone loudspeaker) with mic gating.
-  if (android && route === "speaker") {
+  // for every app: music drops to call quality, and moves to the device's own speaker when a
+  // Bluetooth speaker cannot hold a call link. Disabling them keeps MODE_NORMAL; what is heard over Jarvis is marked.
+  if (android && route === "media") {
     return {
       constraints: {
         echoCancellation: false,
@@ -161,8 +211,8 @@ export function audioConstraintsForRoute(
   };
 }
 
-/** Whether outgoing mic PCM should be gated during loudspeaker playback without hardware AEC. */
-export function shouldGateMicForPlayback(
+/** Whether the microphone may hear Jarvis himself, as no OS echo cancellation takes him out. */
+export function isHeardOverPlayback(
   halfDuplex: boolean,
   activeSources: number,
   currentTime: number,
@@ -207,7 +257,7 @@ export function softLimitSample(x: number): number {
 }
 
 /** Noise-floor-aware adaptive software AGC for microphone capture. Lifts quiet or far-field
- * speech toward `-16 dBFS` (especially on Android Loud speaker where OS AGC is disabled) while
+ * speech toward `-16 dBFS` (especially on Android normal sound, where OS AGC is disabled) while
  * leaving steady room noise near a modest resting floor and backing off fast on loud speech. */
 export class MicAutoGain {
   readonly idleGain: number;
@@ -233,7 +283,8 @@ export class MicAutoGain {
   }
 
   /** Computes the previous and next gain for one float32 mic chunk (~32 ms) so resampling can
-   * ramp smoothly across the chunk with zero boundary clicks. */
+   * ramp smoothly across the chunk with zero boundary clicks. During playback nothing is
+   * amplified: the echo would be too, and hides a word said over it. */
   step(samples: Float32Array, playbackActive = false): { fromGain: number; toGain: number; level: number } {
     const prev = this.gain;
     const n = samples.length;
@@ -256,9 +307,9 @@ export class MicAutoGain {
       const peakCap = peak > 1e-6 ? 0.85 / peak : prev;
       const fromGain = Math.max(1, Math.min(prev, peakCap));
       this.gain = 1;
-      const dbfs = 20 * Math.log10(Math.max(rms, 1e-6));
+      const dbfs = 20 * Math.log10(Math.max(rms * this.gain, 1e-6));
       const level = Math.max(0, Math.min(1, (dbfs + 55) / 45));
-      return { fromGain, toGain: 1, level };
+      return { fromGain, toGain: this.gain, level };
     }
 
     let fromGain = prev;
@@ -331,6 +382,31 @@ export function downsampleTo16kPcm16(
   return out;
 }
 
+/** How much quiet speech is lifted. Android's normal sound has no gain control of its own, as that
+ * would start a call, so it is given more. */
+export function micGain(halfDuplex: boolean): { idleGain: number; maxGain: number; targetRms: number } {
+  return halfDuplex
+    ? { idleGain: 4.0, maxGain: 16.0, targetRms: 0.16 }
+    : { idleGain: 2.5, maxGain: 10.0, targetRms: 0.16 };
+}
+
+/** What is sent of one piece of the microphone's sound: Jarvis's own voice taken out by `remover`,
+ * where that helps, and quiet speech lifted. */
+export function prepareMic(
+  remover: EchoRemover | null,
+  agc: MicAutoGain,
+  heard: Float32Array,
+  played: Float32Array | null,
+  rate: number,
+  playing: boolean,
+): { pcm: Int16Array; level: number } {
+  const cleaned = remover?.process(heard, played);
+  const better = cleaned && remover?.better;
+  const samples = better ? cleaned : heard;
+  const { fromGain, toGain, level } = agc.step(samples, playing);
+  return { pcm: downsampleTo16kPcm16(samples, better ? ECHO_RATE : rate, fromGain, toGain), level };
+}
+
 /** Encodes raw bytes to base64 in bounded slices (avoids call-stack overflow on large buffers). */
 export function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
@@ -353,7 +429,7 @@ export function base64ToInt16(b64: string): Int16Array {
   return out;
 }
 
-function int16ToBase64(pcm: Int16Array): string {
+export function int16ToBase64(pcm: Int16Array): string {
   const bytes = new Uint8Array(pcm.length * 2);
   const view = new DataView(bytes.buffer);
   for (let i = 0; i < pcm.length; i++) view.setInt16(i * 2, pcm[i], true);
@@ -484,7 +560,7 @@ export class VoiceClipRecorder {
       if (ctx.state === "suspended") await resumeAudioContext(ctx);
       if (!this.current(generation)) return;
 
-      const capture = audioConstraintsForRoute(isAndroidDevice(), voiceAudioRoute());
+      const capture = audioConstraintsForRoute(isAndroidDevice(), startingAudioMode());
       const stream = await navigator.mediaDevices.getUserMedia({ audio: capture.constraints });
       if (!this.current(generation)) {
         for (const track of stream.getTracks()) track.stop();
@@ -629,6 +705,19 @@ export class VoiceAudioTransport {
   private captureNode: AudioNode | null = null;
   private playbackNode: AudioWorkletNode | null = null;
   private muteGain: GainNode | null = null;
+  /** Makes the user easier to hear over Jarvis where the OS does not cancel his echo. */
+  private remover: EchoRemover | null = null;
+  private removing = false;
+  /** Lowers Jarvis's voice while someone talks over him. */
+  private duckGain: GainNode | null = null;
+  private ducked = false;
+  private lowerUntil = 0;
+  private echoUntil = 0;
+  private speakerDelayS = savedSpeakerDelay() || UNKNOWN_DELAY_S;
+  /** Told, after each stretch of playing, how taking the echo out went. */
+  onEchoReport: ((report: EchoReport) => void) | null = null;
+  /** Given the microphone's sound as it came, and what the page played meanwhile, if anything. */
+  onSound: ((mic: Float32Array, played: Float32Array | null, rate: number, over: boolean) => void) | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private workletPlaying = false;
   private reportedPlaying = false;
@@ -641,18 +730,14 @@ export class VoiceAudioTransport {
   private playbackAgcHoldUntil = 0;
   private pending: Int16Array[] = [];
   private pendingSamples = 0;
+  private pendingOver = false;
   private closed = false;
 
-  constructor(route: VoiceAudioRoute = voiceAudioRoute()) {
+  constructor(route: AudioMode = startingAudioMode()) {
     const cfg = audioConstraintsForRoute(isAndroidDevice(), route);
     this.audioConstraints = cfg.constraints;
     this.halfDuplex = cfg.halfDuplex;
-    // Android Loud speaker disables OS AGC to avoid handset routing, so give it more software headroom.
-    this.micAgc = new MicAutoGain(
-      cfg.halfDuplex
-        ? { idleGain: 4.0, maxGain: 16.0, targetRms: 0.16 }
-        : { idleGain: 2.5, maxGain: 10.0, targetRms: 0.16 },
-    );
+    this.micAgc = new MicAutoGain(micGain(cfg.halfDuplex));
   }
 
   /** Shared unlocked AudioContext for zero-gating local chimes (null once stopped). */
@@ -664,13 +749,16 @@ export class VoiceAudioTransport {
   async setOutputDevice(deviceId: string): Promise<boolean> {
     setVoiceOutputDeviceId(deviceId);
     if (this.closed || !this.ctx) return false;
+    this.remover?.reset();
+    this.speakerDelayS = UNKNOWN_DELAY_S;
     return applyAudioOutput(this.ctx, deviceId);
   }
 
-  /** Unlocks audio and begins streaming 16 kHz mic chunks to `onChunk`.
+  /** Unlocks audio and begins streaming 16 kHz mic chunks to `onChunk`, which is told which were
+   * heard over Jarvis and so may hold his voice.
    * If `stop()` is called before or during startup, aborts immediately without leaking tracks. */
   async start(
-    onChunk: (pcm16B64: string) => void,
+    onChunk: (pcm16B64: string, over: boolean) => void,
     preUnlockedCtx?: AudioContext | null,
     onPlayingChange?: (playing: boolean) => void,
     onMicLevel?: (level: number) => void,
@@ -736,22 +824,39 @@ export class VoiceAudioTransport {
       this.onMicLevel?.(level);
     };
 
-    const pushFloat = (samples: Float32Array) => {
+    const pushFloat = (heard: Float32Array, played: Float32Array | null = null) => {
       if (this.closed) return;
       const activeCount = this.activeSources.size + (this.workletPlaying ? 1 : 0);
-      if (shouldGateMicForPlayback(this.halfDuplex, activeCount, ctx.currentTime, this.playbackMuteUntil)) {
-        this.pending = [];
-        this.pendingSamples = 0;
-        emitMicLevel(0);
-        return;
+      const muteUntil = this.playbackMuteUntil && this.playbackMuteUntil + (this.remover ? this.speakerDelayS : 0);
+      const over = isHeardOverPlayback(this.halfDuplex, activeCount, ctx.currentTime, muteUntil);
+      this.onSound?.(heard, played, ctx.sampleRate, over);
+      let removing = false;
+      if (this.remover) {
+        if (played) this.echoUntil = ctx.currentTime + ECHO_TAIL_S + this.speakerDelayS;
+        if (over || ctx.currentTime < this.echoUntil) {
+          this.removing = removing = true;
+        } else if (this.removing) {
+          this.finishRemoving();
+        }
       }
       const playbackActive = activeCount > 0 || ctx.currentTime < this.playbackAgcHoldUntil;
-      const { fromGain, toGain, level } = this.micAgc.step(samples, playbackActive);
-      emitMicLevel(level);
-      const pcm = downsampleTo16kPcm16(samples, ctx.sampleRate, fromGain, toGain);
+      const { pcm, level } = prepareMic(
+        removing ? this.remover : null,
+        this.micAgc,
+        heard,
+        played,
+        ctx.sampleRate,
+        over || playbackActive,
+      );
+      if (removing && this.remover) {
+        this.speakerDelayS = this.remover.delay || this.speakerDelayS;
+      }
+      this.duck((removing && this.remover?.talking) || ctx.currentTime < this.lowerUntil);
+      emitMicLevel(over ? 0 : level);
       if (!pcm.length) return;
       this.pending.push(pcm);
       this.pendingSamples += pcm.length;
+      this.pendingOver ||= over;
       if (this.pendingSamples < CHUNK_SAMPLES) return;
       const merged = new Int16Array(this.pendingSamples);
       let off = 0;
@@ -761,7 +866,9 @@ export class VoiceAudioTransport {
       }
       this.pending = [];
       this.pendingSamples = 0;
-      onChunk(int16ToBase64(merged));
+      const anyOver = this.pendingOver;
+      this.pendingOver = false;
+      onChunk(int16ToBase64(merged), anyOver);
     };
 
     let attachedWorklet = false;
@@ -770,9 +877,10 @@ export class VoiceAudioTransport {
         // Load from same-origin `'self'` so strict `script-src 'self'` CSP allows it.
         await ctx.audioWorklet.addModule(WORKLET_PATH);
         if (this.closed) return;
-        const worklet = new AudioWorkletNode(ctx, "mobimux-pcm-capture");
-        worklet.port.onmessage = (ev: MessageEvent<Float32Array>) => {
+        const worklet = new AudioWorkletNode(ctx, "mobimux-pcm-capture", { numberOfInputs: 2 });
+        worklet.port.onmessage = (ev: MessageEvent<Float32Array | { mic: Float32Array; ref: Float32Array }>) => {
           if (ev.data instanceof Float32Array) pushFloat(ev.data);
+          else pushFloat(ev.data.mic, ev.data.ref);
         };
         const mute = ctx.createGain();
         mute.gain.value = 0;
@@ -811,7 +919,17 @@ export class VoiceAudioTransport {
             this.notifyPlaying(false);
           }
         };
-        player.connect(ctx.destination);
+        // The remover is given what is really played, lowered or not.
+        const duck = ctx.createGain();
+        player.connect(duck);
+        duck.connect(ctx.destination);
+        duck.connect(worklet, 0, 1);
+        this.duckGain = duck;
+        if (this.halfDuplex && EchoRemover.supports(ctx.sampleRate)) {
+          if (learned?.rate !== ctx.sampleRate) learned = { remover: new EchoRemover(ctx.sampleRate, savedSpeakerDelay()), rate: ctx.sampleRate };
+          this.remover = learned.remover;
+          this.remover.rest();
+        }
         this.playbackNode = player;
         attachedWorklet = true;
       } catch {
@@ -832,6 +950,29 @@ export class VoiceAudioTransport {
     }
   }
 
+  /** Lowers Jarvis's voice for a moment, as the server heard someone talk over it. */
+  lowerVoice(): void {
+    if (this.closed || !this.ctx || !this.workletPlaying) return;
+    this.lowerUntil = this.ctx.currentTime + DUCK_HOLD_S;
+    this.duck(true);
+  }
+
+  private duck(on: boolean): void {
+    if (on === this.ducked || !this.duckGain || !this.ctx) return;
+    this.ducked = on;
+    this.duckGain.gain.setTargetAtTime(on ? DUCK_GAIN : 1, this.ctx.currentTime, on ? 0.02 : 0.15);
+  }
+
+  private finishRemoving(): void {
+    if (!this.remover || !this.removing) return;
+    this.removing = false;
+    const { report } = this.remover;
+    this.remover.rest();
+    this.duck(false);
+    if (report.delayMs > 0) saveSpeakerDelay(report.delayMs / 1000);
+    if (report.playedMs >= MIN_REPORT_MS) this.onEchoReport?.(report);
+  }
+
   /** Schedules one incoming 24 kHz int16 PCM chunk gaplessly for immediate playback. */
   enqueuePcm16(pcm16B64: string, sampleRate: number) {
     if (this.closed || !this.ctx) return;
@@ -847,8 +988,6 @@ export class VoiceAudioTransport {
         const dur = pcm.length / sampleRate;
         this.workletPlaying = true;
         this.playbackMuteUntil = Math.max(this.playbackMuteUntil, ctx.currentTime + dur + HALF_DUPLEX_TAIL_S);
-        this.pending = [];
-        this.pendingSamples = 0;
       }
       this.notifyPlaying(true);
       this.playbackNode.port.postMessage({ t: "chunk", pcm, rate: sampleRate }, [pcm.buffer]);
@@ -906,6 +1045,7 @@ export class VoiceAudioTransport {
   interruptPlayback() {
     this.playbackNode?.port.postMessage({ t: "clear" });
     this.workletPlaying = false;
+    this.lowerUntil = 0;
     for (const node of this.activeSources) {
       node.onended = null;
       try {
@@ -925,6 +1065,8 @@ export class VoiceAudioTransport {
   /** Stops microphone capture, cuts playback, and releases every Web Audio resource. */
   stop(): Promise<void> {
     this.closed = true;
+    this.finishRemoving();
+    this.remover = null;
     this.interruptPlayback();
     this.playbackAgcHoldUntil = 0;
     this.micAgc.reset();
@@ -952,10 +1094,12 @@ export class VoiceAudioTransport {
       // ignore
     }
     try {
+      this.duckGain?.disconnect();
       this.muteGain?.disconnect();
     } catch {
       // ignore
     }
+    this.duckGain = null;
     this.captureNode = null;
     this.playbackNode = null;
     this.source = null;

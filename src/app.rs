@@ -113,6 +113,8 @@ pub struct App {
     voice: OnceLock<Arc<crate::voice::VoiceClient>>,
     /// The owner's enrolled speaker samples, kept apart from browser-visible state.
     pub voiceprints: Arc<crate::voiceprint::VoiceprintStore>,
+    /// What Jarvis heard and did lately, when the user keeps that.
+    pub jarvis_history: crate::jarvishistory::JarvisHistory,
     /// Passkeys and logins.
     pub auth: Arc<Auth>,
     /// The MCP gateway: the agents' way to the owner's accounts elsewhere.
@@ -188,6 +190,9 @@ impl App {
         let (terminal_clears, _) = tokio::sync::broadcast::channel(64);
         let (chat_notify, _) = tokio::sync::broadcast::channel(128);
         let push = push.map(Arc::new);
+        let jarvis_history = crate::jarvishistory::JarvisHistory::open(
+            store.path().parent().unwrap_or(std::path::Path::new(".")),
+        );
         let voiceprints = Arc::new(crate::voiceprint::VoiceprintStore::open(
             store.path().with_file_name("voiceprints.json"),
         ));
@@ -243,6 +248,7 @@ impl App {
             voice_seq: AtomicU64::new(1),
             voice: OnceLock::new(),
             voiceprints,
+            jarvis_history,
             terminal_clears,
             auth,
             gateway,

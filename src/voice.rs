@@ -690,9 +690,15 @@ async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// One microphone chunk: base64 int16 PCM, and whether Jarvis was speaking meanwhile.
+pub struct MicAudio {
+    pub pcm16: String,
+    pub over: bool,
+}
+
 /// Active handle owned by one unlocked browser connection.
 pub struct ActiveVoice {
-    pub audio_tx: mpsc::Sender<String>,
+    pub audio_tx: mpsc::Sender<MicAudio>,
     pub ctrl_tx: mpsc::Sender<VoiceCtrl>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -767,7 +773,12 @@ enum DaemonMsg {
     #[serde(rename = "audio_end")]
     AudioEnd,
     #[serde(rename = "interrupt_audio")]
-    InterruptAudio,
+    InterruptAudio {
+        #[serde(default)]
+        by_voice: bool,
+    },
+    #[serde(rename = "talk_over")]
+    TalkOver,
     #[serde(rename = "state")]
     State {
         mode: String,
@@ -817,8 +828,20 @@ enum DaemonMsg {
         #[serde(default)]
         speaker: Option<SpeakerVerdict>,
     },
+    /// Something Jarvis heard, decided or said, for the history.
+    #[serde(rename = "note")]
+    Note(crate::jarvishistory::Note),
     #[serde(rename = "error")]
     Error { text: String },
+}
+
+/// Adds to Jarvis's history, when the user keeps one.
+pub fn note(app: &App, note: crate::jarvishistory::Note) {
+    if app.store.settings().jarvis.history
+        && let Err(e) = app.jarvis_history.add(note)
+    {
+        tracing::warn!("Jarvis's history: {e:#}");
+    }
 }
 
 /// Runs one alarm or timer tool for Jarvis and returns the `action_result` frame that answers it,
@@ -1654,7 +1677,7 @@ async fn run_jarvis_session(
     is_open: Arc<dyn Fn() -> bool + Send + Sync>,
     open_rx: watch::Receiver<bool>,
     action_sem: Arc<Semaphore>,
-    mut audio_rx: mpsc::Receiver<String>,
+    mut audio_rx: mpsc::Receiver<MicAudio>,
     mut ctrl_rx: mpsc::Receiver<VoiceCtrl>,
 ) -> Result<()> {
     let ws = client.connect_ws().await?;
@@ -2017,14 +2040,14 @@ async fn run_jarvis_session(
                 }
             }
             audio = audio_rx.recv() => {
-                let Some(pcm16) = audio else {
+                let Some(MicAudio { pcm16, over }) = audio else {
                     let _ = sink.send(Message::Text(json!({"t": "stop"}).to_string().into())).await;
                     break Ok(());
                 };
                 if pcm16.len() > MAX_AUDIO_B64_LEN {
                     continue;
                 }
-                let frame = json!({"t": "audio", "pcm16": pcm16}).to_string();
+                let frame = json!({"t": "audio", "pcm16": pcm16, "over": over}).to_string();
                 if let Err(e) = sink.send(Message::Text(frame.into())).await {
                     break Err(anyhow!("voice daemon closed: {e}"));
                 }
@@ -2058,9 +2081,15 @@ async fn run_jarvis_session(
                             DaemonMsg::AudioEnd => {
                                 let _ = send_guarded(&out, &*is_open, json!({"t": "voice.audio_end", "sid": sid}).to_string()).await;
                             }
-                            DaemonMsg::InterruptAudio => {
-                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "sid": sid}).to_string()).await;
+                            DaemonMsg::InterruptAudio { by_voice } => {
+                                let _ = send_guarded(&out, &*is_open, json!({"t": "voice.interrupt_audio", "sid": sid, "by_voice": by_voice}).to_string()).await;
                             }
+                            DaemonMsg::TalkOver => {
+                                if is_open() {
+                                    let _ = out.try_send(json!({"t": "voice.talk_over", "sid": sid}).to_string());
+                                }
+                            }
+                            DaemonMsg::Note(n) => note(&app, n),
                             DaemonMsg::Wake => {
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.wake",

@@ -31,13 +31,18 @@ from mobimux_voice.concierge import (
     match_dialog_action,
     match_disambiguation_choice,
     match_explicit_agent_stop,
+    drop_leading_echo,
+    match_over_speech,
+    tokenize_words,
     match_fast_stop,
+    match_short_stop,
     match_sleep_phrase,
+    match_stop_after_wake,
     match_tail_wake_barge,
-    match_wake_prefix,
+    match_wake_phrase,
     parse_action_line,
     promises_agent_delegation,
-    strip_wake_prefix,
+    strip_wake_phrase,
     validate_action,
     validate_user_action,
 )
@@ -1231,23 +1236,35 @@ def test_pre_roll_ring_buffer_preserves_opening_frames_and_bounds_size() -> None
 
 def test_wake_phrase_matching_boundary_fillers_and_prefix_rejection() -> None:
     # Unstable partial without trailing delimiter needs 2 consecutive steps or final.
-    assert match_wake_prefix("Computer", ("computer",), stable_steps=1, is_final=False) is None
-    assert match_wake_prefix("Computer", ("computer",), stable_steps=2, is_final=False) is not None
-    assert match_wake_prefix("Computer ", ("computer",), stable_steps=1, is_final=False) is not None
-    assert match_wake_prefix("Computer,", ("computer",), stable_steps=1, is_final=False) is not None
-    assert match_wake_prefix("Computer", ("computer",), stable_steps=1, is_final=True) is not None
+    assert match_wake_phrase("Computer", ("computer",), stable_steps=1, is_final=False) is None
+    assert match_wake_phrase("Computer", ("computer",), stable_steps=2, is_final=False) is not None
+    assert match_wake_phrase("Computer ", ("computer",), stable_steps=1, is_final=False) is not None
+    assert match_wake_phrase("Computer,", ("computer",), stable_steps=1, is_final=False) is not None
+    assert match_wake_phrase("Computer", ("computer",), stable_steps=1, is_final=True) is not None
 
-    # Prefix words and mid-sentence occurrences must never trigger.
-    assert match_wake_prefix("Compute the total", ("computer",), stable_steps=2, is_final=True) is None
-    assert match_wake_prefix("My computer crashed", ("computer",), stable_steps=2, is_final=True) is None
-    assert match_wake_prefix("Hey my computer crashed", ("computer",), stable_steps=2, is_final=True) is None
+    # Prefix words and mid-sentence occurrences must not count as addressing Jarvis.
+    assert match_wake_phrase("Compute the total", ("computer",), stable_steps=2, is_final=True) is None
+    assert match_wake_phrase("My computer crashed", ("computer",), stable_steps=2, is_final=True) is None
+    assert match_wake_phrase("Hey my computer crashed", ("computer",), stable_steps=2, is_final=True) is None
 
     # Optional single conversational filler works and strips cleanly.
-    assert strip_wake_prefix("Hey computer, give me the cookie recipe!", ("computer",)) == (
+    assert strip_wake_phrase("Hey computer, give me the cookie recipe!", ("computer",)) == (
         "computer",
         "give me the cookie recipe!",
     )
-    assert strip_wake_prefix("Computer.", ("computer",)) == ("computer", "")
+    assert strip_wake_phrase("Computer.", ("computer",)) == ("computer", "")
+
+    # In Standby the phrase counts wherever it comes, on the same word boundaries; the first wins.
+    song = "and i will always love computer what is on my computer today"
+    assert strip_wake_phrase(song, ("computer",)) is None
+    assert strip_wake_phrase(song, ("computer",), anywhere=True) == ("computer", "what is on my computer today")
+    assert strip_wake_phrase("hello hey jarvis lights", ("computer", "hey jarvis"), anywhere=True) == (
+        "hey jarvis",
+        "lights",
+    )
+    assert match_wake_phrase("love my computer", ("computer",), stable_steps=1, anywhere=True) is None
+    assert match_wake_phrase("love my computer", ("computer",), stable_steps=2, anywhere=True) is not None
+    assert match_wake_phrase("we compute computers", ("computer",), is_final=True, anywhere=True) is None
 
 
 def test_sleep_phrase_matching_standalone_trailing_and_never_mind_rules() -> None:
@@ -1398,8 +1415,8 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
             ["pass the salt"],
             # 3. One-shot routed prompt ending in "thank you" -> sends prompt, awaits reply, then sleeps.
             ["give me the cookie recipe, thank you"],
-            # 4. Mid-sentence mention in Standby -> ignored, 0 LLM calls.
-            ["my computer crashed"],
+            # 4. Room chatter in Standby -> ignored, 0 LLM calls.
+            ["the laptop crashed"],
         ],
         llm_replies=[
             "ACTION: ignore\nSAY:",
@@ -2693,6 +2710,14 @@ def test_initial_mode_engaged_starts_engaged_immediately():
 
 
 @pytest.mark.parametrize(
+    ("llm_reply", "without_action"),
+    [
+        pytest.param("ACTION: none\nSAY: I'm passing that to the agent.", "local_reply", id="promise"),
+        # Its action is decided before anything is said, and a refusal is only spoken.
+        pytest.param("ACTION: answer_dialog 1\nSAY: Sure, changing it now.", "audio", id="dialog-answer"),
+    ],
+)
+@pytest.mark.parametrize(
     ("can_prompt", "dialog", "expect_prompt"),
     [
         pytest.param(True, None, True, id="dispatches"),
@@ -2705,14 +2730,16 @@ def test_initial_mode_engaged_starts_engaged_immediately():
         ),
     ],
 )
-def test_ws_none_delegation_promise_recovers_only_when_prompting_is_allowed(
+def test_ws_promise_without_action_recovers_only_when_prompting_is_allowed(
+    llm_reply: str,
+    without_action: str,
     can_prompt: bool,
     dialog: dict | None,
     expect_prompt: bool,
 ) -> None:
     user_text = "change timer to twenty three minutes"
     engines = _FakeEngines(
-        llm_reply="ACTION: none\nSAY: I'm passing that to the agent.",
+        llm_reply=llm_reply,
         transcripts=[user_text],
     )
     app = create_app(cfg=VoiceConfig(), engines_factory=lambda _c: engines)
@@ -2745,7 +2772,7 @@ def test_ws_none_delegation_promise_recovers_only_when_prompting_is_allowed(
                 msg = ws.receive_json()
                 if msg.get("t") == "action":
                     actions.append(msg)
-                if msg.get("t") in ("action", "local_reply"):
+                if msg.get("t") == "action" or (not expect_prompt and msg.get("t") == without_action):
                     break
             assert actions == ([expected] if expect_prompt else [])
 
@@ -2972,6 +2999,85 @@ def test_barge_stop_handles_aec_fragments_onset_artifacts_and_explicit_agent_sto
     assert match_explicit_agent_stop("when should it stop working") is False
     assert match_explicit_agent_stop("stop the server") is False
     assert match_explicit_agent_stop("stop") is False
+
+
+def test_a_misheard_stop_over_speech_still_stops() -> None:
+    spoken = "The build is green."
+    for heard in ("stove", "the stove", "he stole", "Star.", "be quieter", "he stop"):
+        assert match_fast_stop(heard, was_speaking=True, last_spoken=spoken) is True, heard
+    # Only alone, only over speech, and never Jarvis's own word.
+    assert match_fast_stop("stove", was_speaking=False) is False
+    assert match_fast_stop("the stove is on", was_speaking=True, last_spoken=spoken) is False
+    assert match_fast_stop("turn off the stove", was_speaking=True, last_spoken=spoken) is False
+    assert match_fast_stop("stove", was_speaking=True, last_spoken="The stove is on.") is False
+    assert match_barge_stop("stove", last_spoken=spoken) is False
+
+    for heard in ("computers stop", "computer's stop", "build is green computers stop"):
+        assert match_tail_wake_barge(heard, last_spoken=spoken, trailing_stop_only=True) is True, heard
+    assert match_tail_wake_barge("computers", last_spoken=spoken) is False
+    assert match_tail_wake_barge("don't let computers stop", last_spoken=spoken, trailing_stop_only=True) is False
+    assert match_tail_wake_barge("computers stop working at night", last_spoken=spoken, trailing_stop_only=True) is False
+
+
+def test_a_scrap_after_the_wake_phrase_is_a_stop() -> None:
+    for heard in ("stop", "sa", "soft", "t", "so", "stopped", "stove", "stuff", "Stop talking."):
+        assert match_stop_after_wake(heard, has_dialog=False) is True, heard
+    # Requests and answers, however short.
+    for heard in ("continue", "yes", "no", "b", "six", "seven", "start", "save", "status", "next", "what", "time", "soft music"):
+        assert match_stop_after_wake(heard, has_dialog=False) is False, heard
+    # An option may be named so.
+    assert match_stop_after_wake("soft", has_dialog=True) is False
+    assert match_stop_after_wake("stop", has_dialog=True) is True
+
+
+def test_whatever_sounds_like_a_stop_over_jarvis_is_one() -> None:
+    spoken = tokenize_words("The ships lay at anchor, loading the first tea of the season.")
+
+    def cuts(heard: str, words: tuple[str, ...] = spoken) -> bool:
+        return match_over_speech(heard, ("computer",), words) == "stop"
+
+    for heard in ("pewter stop", "peter", "commuter", "computing", "the bus stop", "when does it stop", "a step", "be soft"):
+        assert cuts(heard), heard
+    for heard in ("don't stop", "ships lay at anchor", "water", "company", "later", "what is the time", "butter"):
+        assert not cuts(heard), heard
+    own = tokenize_words("The top shop is one step from the bus stop.")
+    assert not cuts("top shop is one step from the bus stop", own)
+
+    def short(heard: str, has_dialog: bool = False) -> bool:
+        return match_short_stop(heard, ("computer",), spoken, has_dialog=has_dialog)
+
+    for heard in ("pewter stop", "peter soft", "pause", "cause", "sa", "stuff", "when does it stop"):
+        assert short(heard), heard
+    # More words may be a request; it is answered, once he is quiet.
+    for heard in ("yes", "continue", "find the nearest shop to here", "commuter what time is it", "tea", "don't stop"):
+        assert not short(heard), heard
+    assert not short("top", has_dialog=True)
+    assert short("stop", has_dialog=True)
+
+
+def test_words_jarvis_did_not_say_are_the_users() -> None:
+    spoken = tokenize_words("Tea moved through villages by night without anyone seeing daylight.")
+
+    def said(heard: str, words: tuple[str, ...] = spoken) -> str:
+        return match_over_speech(heard, ("computer",), words)
+
+    for heard in ("stop", "through villages stoop without anyone", "the bus stop", "villages being quiet without", "villages computers without"):
+        assert said(heard) == "stop", heard
+    assert said("moved through computer without anyone") == "wake"
+    assert said("computer stop") == "wake"
+    # His own words, however garbled, and what others say nearby.
+    for heard in ("moved through villages", "tea moved two villages without daylight", "don't stop"):
+        assert said(heard) == "", heard
+    own = tokenize_words("The computer will stop the build and be quiet.")
+    assert said("the computer will stop the build and be quiet", own) == ""
+    assert said("will stop stop the build", own) == "stop", "one more than his"
+    quiet = tokenize_words("They paid two men to keep quiet.")
+    assert said("paid two men to keep quiet", quiet) == ""
+    assert said("paid two stoop men to keep", quiet) == "stop", "his quiet does not hide a stop"
+
+    assert drop_leading_echo("without anyone what is the time", spoken) == "what is the time"
+    assert drop_leading_echo("without anyone seeing", spoken) == ""
+    assert drop_leading_echo("tea please", spoken) == "tea please"
 
 
 def test_barge_stop_tolerates_garbled_aec_echo_prefixes() -> None:

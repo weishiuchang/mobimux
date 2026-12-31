@@ -580,12 +580,15 @@ the old one.
     Content-Length and chunked payloads), Bearer token enforcement, `POST /speak` sentence chunking,
     raw PCM streaming, early-cancel semaphore release, odd-length mic PCM safety, `initial_mode`
     (`"engaged"` vs `"standby"`) startup, 400 ms PCM pre-roll ring buffer, soft-speech VAD start/sustain thresholds (`0.15` / `0.10` when silent; `0.35` / `0.20` during active playback), streaming partial
-    wake-prefix detection (start-of-utterance, optional filler, word-boundary stability, mid-sentence
-    rejection, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
+    wake-phrase detection (word-boundary stability, anywhere in Standby with the words before it
+    left out of the request, only at the start after an optional filler once Engaged, wake-only pause without LLM call), standalone and trailing one-shot sleep phrases
     (including `"never mind"` cancelling an open dialog while staying Engaged and returning to
     Standby when idle, plus standalone sleep draining cleanly when an open dialog closes), Standby
     silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION: ignore` history
-    exclusion, multi-turn `ACTION:`/`SAY:` assistant history formatting and alternation across
+    exclusion, sound heard over Jarvis acting only as a stop or wake phrase (leftover echo never
+    shown or answered, the user's words before and after it kept apart from it), one cut-off acknowledged once for an
+    utterance and never for a tap, a misheard **stop**
+    counting only alone and over speech, multi-turn `ACTION:`/`SAY:` assistant history formatting and alternation across
     narrated agent replies, `set_session` history/offer wipe and in-flight generation isolation
     across hot A→B switches, deterministic prompt-injection grounding blocking untrusted
     `switch_session` / `start_session` and untrusted section-tag spoofing, `action_result` outcomes
@@ -598,8 +601,11 @@ the old one.
     multi-word prompts to the agent and asking to repeat on unclear 1-word speech),
     `parse_action_line` spacing/hyphen variant normalization, `promises_agent_delegation` recovery
     dispatching `send_prompt` when an `ACTION: none` reply promises to pass the request to the
-    agent (while respecting read-only/dialog guards), `pcm16_rms_db`
-    level calculations and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
+    agent, or a dialog action comes with no dialog open (while respecting read-only/dialog guards), `pcm16_rms_db`
+    level calculations, a stop misheard after the wake phrase over Jarvis
+    (`match_stop_after_wake`) or after a misheard wake phrase (`match_short_stop`), words that only sound like a stop or the wake
+    phrase (`match_over_speech`), his voice lowered as soon as someone may be talking, but not for long
+    for a television (`_note_talk_over`), and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
     with echo rejection, full-duplex stop-word barge-in across
     the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /
     `match_explicit_agent_stop` / `match_tail_wake_barge` variants, ordered and fuzzy AEC-fragmented
@@ -669,17 +675,23 @@ the old one.
     backoff and attack-chunk `peakCap` clamping, unity `1.0×` playback hold without corrupting
     `noiseRms`, bounded `[0, 1]` post-AGC meter level, and soft clipping guard, base64 little-endian
     round-tripping, bounded playback-ahead checks, `VoiceReadPlayer` chunk queueing and
-    end-of-stream completion, Android Speaker vs. Earpiece and desktop `getUserMedia` constraints
+    end-of-stream completion, Android normal sound vs. call sound and desktop `getUserMedia` constraints
     (with `noiseSuppression: false`, `voiceIsolation: false`, and full-duplex `echoCancellation: true`
-    preserved), half-duplex
-    playback mic gating, full-duplex Android route default, `listAudioOutputs` deduplication /
+    preserved), telling when Jarvis may be heard
+    back, normal-sound Android route default, Android
+    detection for a tablet that calls itself desktop Linux, `listAudioOutputs` deduplication /
     default ordering, and `applyAudioOutput` fallback when a saved sink disappears;
+    `echocancel.test.ts` verifies on simulated rooms that `EchoRemover` takes out a Bluetooth
+    speaker's echo and does so sooner in the next reply, keeps the words of someone talking over
+    Jarvis, tells that they do (not from echo alone, held between two tries, given up when it goes on), finds a late speaker's lag and follows it as it drifts either way, makes no claim for an
+    echo it cannot take out or while nothing plays, learns a changed echo path again, starts sooner
+    from the lag of last time (and recovers from a wrong one), and works at 48 kHz;
     `wakelock.test.ts` verifies unsupported reporting, bounded backoff re-acquisition on unexpected
     OS `release` events, stable-hold budget reset, focus/gesture recovery after rejection,
     in-flight sentinel release on early `release()`, and zero leftover timers or listeners;
     `jarvis.test.ts` verifies that the output starts only once the microphone is open and that
-    chimes start ahead of the audio thread; `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping configuration, release/reset,
-    pending-`play()` race cancellation, autoplay rejection safety, headless no-op behavior, and
+    chimes start ahead of the audio thread; `audiofocus.test.ts` verifies `/jarvis-focus.wav` looping while held,
+    release by letting the clip end, acquiring again before it has, autoplay rejection safety, headless no-op behavior, and
     the opt-in `notifyJarvisAudioReleased` / `cancelJarvisReleaseNotification` lifecycle
     (per-device storage, permission/enable gating, tagged silent ServiceWorker notification +
     auto-dismiss, installing-SW `ready` await, in-flight resume cancellation, stale async cleanup
@@ -707,7 +719,7 @@ the old one.
       collapses it; Jarvis speech never auto-expands or auto-collapses; the sheet
       shows heard/spoken text only (never duplicate agent reply text), dynamic `<ActivationWord> /
       Stand by`, **Mute / Unmute / Resume**, **Stop**, **Audio** output picker (live Android
-      Speaker ↔ Earpiece switching without dropping the session), **Chat**, and **End** (which
+      normal sound ↔ call sound switching without dropping the session), **Chat**, and **End** (which
       stops Jarvis and resets the orb position).
     - Settings → **Jarvis** unifies health indicator (local healthy/offline, hosted healthy/offline,
       omitted when unconfigured), shared global **Voice** selector + **Test voice**, wake/sleep
@@ -717,7 +729,36 @@ the old one.
       or End while already muted/paused), Android audio route, and browser **Read aloud** Speed +
       Test voice (still shown when `--voice-url` is omitted). Its **Connections** list every
       connection, off at first; one without alarm and timer tools is greyed out with why; a switch
-      applies at once, survives **Cancel**, and is back in place on reopening.
+      applies at once, and is back in place on reopening.
+    - **History** in **Settings → Jarvis**: off at first, with no **That went wrong** in Jarvis's
+      sheet. On, a conversation shows in **Open history** as sentences, agent text as plain text; a
+      tap on **That went wrong** says it saved, and lists a recording that **Clear history** leaves
+      and **Delete** removes. Off, the button and the notes are gone. `jarvishistory.rs`'s tests
+      cover restart, bounds, expiry and file modes; `jarvisclip.test.ts` the half minute and pieces.
+    - A wrong turn: save it with **That went wrong**, change the code, and run `voice/replay.sh`
+      (with `MOBIMUX_VOICE_ROOT` if the service is not in the default place), which prints what
+      happened then and what happens now. Clips are real speech: never copy one into the repo; add
+      the words that were misheard to a test instead.
+    - Music (Android, with **All on Bluetooth** and a player that resumes after an
+      interruption): it plays on through **Standby** at full quality, pauses when the wake phrase is
+      said over it, and resumes on returning to **Standby**, and after **Mute**, **End**, and hiding
+      the tab while **Engaged**. `adb shell dumpsys audio` lists the focus requests: Chrome's is
+      `GAIN_TRANSIENT_MAY_DUCK`, and is abandoned at each of those points.
+    - **Audio (this device)** at the top of **Settings → Jarvis** and **Audio** in Jarvis's sheet show
+      the same list and choice; one made before Jarvis starts is what the microphone opens with, and
+      one made while it runs reopens it.
+    - **Jarvis on this device** (Android, music on a Bluetooth speaker): the music stays there in **Standby**,
+      pauses at the wake phrase, Jarvis answers from the device with no first word missing, and the
+      music comes back on the Bluetooth speaker, never for a moment on the device. `adb shell dumpsys
+      media.audio_flinger` lists each move. Muting or hiding the page during a move leaves no
+      microphone open.
+    - Talking over Jarvis (Android, **All on Bluetooth**): any sentence lowers him for as long as it
+      lasts and 1.5 s more, a speaker lag late; left to talk, he never dips (`talks=0` in
+      mobimux's `jarvis echo`).
+    - Stop by voice (Android, **All on Bluetooth**, a Bluetooth speaker): saying **stop** or **\<wake phrase\>, stop** at a normal
+      volume cuts Jarvis off with one wake chime, in the first reply too (tapping **Stop** gives none; the daemon logs `Jarvis barge-in:`, and
+      mobimux `jarvis echo` with the lag, the dB removed and when the cleaned sound took over). Left to talk, Jarvis never cuts
+      off or answers itself, and words said right after a reply are all heard.
     - Per-reply **Read aloud** local TTS streaming under strict CSP via `/voice-worklet.js`,
       interruption of active Jarvis speech, and immediate mic/wake-lock teardown on lock/hide/Mute.
 - Install identity: `/manifest.webmanifest` is served as `application/manifest+json`, names the

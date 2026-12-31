@@ -1400,7 +1400,7 @@ An aside asks about one reply without steering the main conversation.
       Jarvis is speaking—for the full duration audio plays—or while the attached agent is working,
       to cut speech or interrupt the agent), **Audio** (an output picker for this device: choosing
       among available audio output devices live where supported, plus switching between
-      **Echo-cancelled (full-duplex)**—the default—and **Loud speaker (half-duplex)** on Android),
+      **All on Bluetooth**—the default—and **All on this device** on Android),
       **Chat** (jumps straight to the attached session's chat and minimizes the sheet), and **End**
       (stops Jarvis completely, closes the microphone and wake lock, hides the orb, and resets the
       orb position).
@@ -1408,11 +1408,15 @@ An aside asks about one reply without steering the main conversation.
     **Engaged**), mobimux holds a Screen Wake Lock so the device screen does not time out and lock
     while waiting for your activation word or reply—automatically re-acquiring it if the browser
     or OS drops it while the tab stays visible, and noting inside the Jarvis sheet whether the
-    screen is being kept awake or if the browser or battery saver blocked it—and claims media
-    audio focus so background music pauses while Jarvis listens. mobimux plays nothing until the
+    screen is being kept awake or if the browser or battery saver blocked it. Music from other
+    apps plays on through **Standby**. mobimux claims the device's audio only while **Engaged**, so
+    the music pauses for the conversation, and gives it back on returning to **Standby**, so a
+    player that resumes after an interruption goes on by itself (some players give up after a long
+    one, such as five minutes). A player that does not hold the audio itself is not told, and plays
+    on. mobimux plays nothing until the
     microphone is open, because a phone that changes its sound path while something plays can
-    crack loudly. Hiding the tab, locking mobimux, muting, or ending Jarvis tears down the microphone, audio focus, and Screen Wake Lock
-    immediately.     An opt-in per-device setting in **Settings → Jarvis** can also post a silent local
+    crack loudly. Hiding the tab, locking mobimux, muting, or ending Jarvis tears down the
+    microphone, audio focus, and Screen Wake Lock immediately. An opt-in per-device setting in **Settings → Jarvis** can also post a silent local
     notification (**Jarvis audio released**, with body **Jarvis muted** or **Jarvis ended**)
     whenever you explicitly tap **Mute** or **End** while Jarvis was holding audio, clearing it
     after a couple of seconds while the page stays open (or on next load / service-worker
@@ -1426,14 +1430,18 @@ An aside asks about one reply without steering the main conversation.
     full page reload exits Jarvis cleanly so no microphone starts by itself. Brief network
     disconnects while visible, unlocked, and unmuted resume automatically.
   - **Wake, sleep, and full-duplex stop phrases**: in **Standby**, saying a configured wake phrase
-    at the start of an utterance (default **Computer**, optionally preceded by a short filler such
-    as **Hey**) plays a short local chime and enters **Engaged** immediately without clipping the
-    words that follow; saying the wake word mid-sentence does not trigger. While **Engaged** in
+    (default **Computer**) plays a short local chime and enters **Engaged** immediately without
+    clipping the words that follow. It counts anywhere in what is heard, since a song or other
+    voices may come right before it, and what came before it is not part of the request; so the
+    phrase in a lyric or in talk nearby wakes Jarvis too. Once **Engaged**, only a phrase that
+    starts an utterance (after at most a short filler such as **Hey**) marks it as said to Jarvis. While **Engaged** in
     full-duplex, saying a stop phrase (such as **stop**, **be quiet**, **cancel**, **hold on**,
     **shut up**, **abort**, **stop talking**, **stop reading**, or **\<wake phrase\>, stop**) cuts
     audio playback immediately without waiting for the spoken reply to finish—even across a brief
     post-playback grace window for network or Bluetooth buffering, or when echo-cancelled audio
-    leaks partial reply fragments or short onset artifacts ahead of the stop word—and returns
+    leaks partial reply fragments or short onset artifacts ahead of the stop word, or when a lone
+    **stop** is misheard as a word that sounds like it (**stove**) or a wake phrase before it as its
+    plural (**computers stop**)—and returns
     quietly to listening, or interrupts the attached agent too if it is working (including a prompt
     just sent), with unambiguous agent-stop phrases (such as **stop working**, **stop the agent**,
     or **cancel that**) interrupting immediately mid-utterance and standalone stop commands
@@ -1498,7 +1506,9 @@ An aside asks about one reply without steering the main conversation.
       is given longer to go on, so a pause for thought does not send half of it.
     - While **Engaged**, background room speech not directed at Jarvis is ignored silently without
       cluttering conversation memory, whereas an utterance prefixed with the wake word is never
-      silently ignored (routing to the attached agent or asking you to repeat if unclear). After a
+      silently ignored (routing to the attached agent or asking you to repeat if unclear). Jarvis
+      never says that something will be done and then leaves it: a request taken for an answer to a
+      question when none is open goes to the attached agent instead. After a
       configurable quiet pause (default 45 s, or disabled
       at 0) while idle, Jarvis checks in once (*"Anything else I can help with?"*) and returns to
       **Standby** after 12 s of silence or a decline; a configurable idle-chatter ceiling (default
@@ -1542,18 +1552,67 @@ An aside asks about one reply without steering the main conversation.
     - **Alarms and timers**: below the threshold, Jarvis says it could not verify the voice, and
       each look or change waits for the owner's approval on the phone, whatever the connection's
       grants allow; a **Denied** class stays denied. Other words ask for nothing.
-  - **Chimes, feedback, and audio route**: each device keeps its own wake chime (**Star Trek
+  - **Chimes, feedback, and audio**: the sheet's **Audio** and the top of **Settings → Jarvis**
+    (**Audio (this device)**) show the same list, so the sound can be set before Jarvis is started: the
+    output device where the browser allows one to be chosen, and on Android the audio mode. On
+    Android the output devices are left out when the browser has only the system's default. A
+    running Jarvis follows a choice at once. Everything in **Settings → Jarvis** is saved as it is
+    changed, a typed field when it is left or the sheet closed (as in every sheet without a **Save**); one that is not allowed says why
+    under it, and what was in use stays. Each device keeps its own wake chime (**Star Trek
     chirp**, **Soft bell**, **Two-tone**, **Custom clip** up to 256 KiB and 1.5 s stored
     on-device, or **Off**) and a subtle tones toggle covering both the descending standby tone and
     a brief single "heard" pip, played when Jarvis has captured a spoken prompt but has not begun to
     answer aloud about 0.75 s later, so a quick answer comes without one (silenced when either the
     wake chime is **Off** or subtle tones are turned off, while the floating orb pulses faster during
-    thinking); chimes never gate the microphone. Microphone
+    thinking). The wake chime also sounds once when something the user says cuts Jarvis off, so that
+    the silence after it is known to be Jarvis listening; tapping **Stop** makes no sound. Chimes never gate the microphone. Microphone
     capture adapts automatically to quiet or arm's-length speech without clipping loud speech. On
-    Android devices, **Settings → Jarvis** and the sheet's **Audio** picker offer a per-device
-    **Audio route** choice (**Echo-cancelled (full-duplex)**—default, using hardware AEC and call
-    volume—or **Loud speaker (half-duplex)**, keeping normal media volume and gating outbound mic
-    frames while speaking).
+    Android devices, tablets whose browser asks for desktop sites included, the audio choices below hold a per-device
+    choice of **Jarvis on this device**, **All on Bluetooth** or **All on this device**. **All on Bluetooth** (default) leaves music as it is,
+    on a Bluetooth speaker too, and plays Jarvis at media volume through the same output. While
+    Jarvis speaks the microphone stays on, and only two things said over Jarvis count: a stop
+    phrase, and the wake phrase with or without a request; each cuts Jarvis off, wherever in Jarvis's
+    own words it falls. As Jarvis's own words are known, a stop or wake phrase that Jarvis is saying
+    is never taken for the user's, and everything else heard then is ignored, since it may be Jarvis's
+    voice coming back from the speaker. mobimux takes as much of that voice out as it can, so that
+    quieter speech is heard too. It finds by itself how late the speaker plays, up to 2 seconds,
+    keeps following as that changes, and allows for it when a reply ends, so that the last words
+    still on their way out of a Bluetooth speaker are not taken for the user's.
+    - As soon as someone may be talking over Jarvis, in any of the audio choices, Jarvis's voice drops
+      to a fifth, before it is known what was said or whether it was speech, so that they feel heard
+      and the next try is easier to hear. Jarvis talks on, and the voice comes back 1.5 seconds after
+      they stop, or after 10 seconds of talk without a break (a television, say). A cough, a bang or
+      Jarvis's own echo can lower it too. A slow speaker plays the change as late as everything else.
+    - **\<wake phrase\>, stop** is heard far more reliably over Jarvis than **stop** alone, and speech
+      quieter than the speaker, as the microphone hears the two, is often missed; tapping **Stop**
+      always works.
+    - When the wake phrase cuts Jarvis off and all that is heard after it is a scrap that may be a
+      misheard **stop** (*"soft"*, *"sa"*), it is a stop, never a request sent to the agent. While
+      a question is open it may name an option, so only a clear stop counts.
+    - In any of the audio choices, stopping is favoured over talking on: whatever is said over Jarvis
+      and only sounds like **stop** (*"top"*, *"step"*, *"stuff"*) or like the wake phrase, its start
+      cut off or not (*"pewter"* for **computer**), cuts Jarvis off, wherever it falls (*"the bus
+      stop"*). Only words Jarvis is saying, and *"don't stop"*, do not. Being cut off for nothing is
+      put right by asking Jarvis to go on.
+      - Up to four words with such a stop, or up to two with only something like the wake phrase, are
+        a stop and nothing more. Anything longer may be a request, and is answered as one in **All on
+        this device**; over a speaker whose echo mobimux takes out itself, it is a stop too.
+      - What only sounds like a stop silences Jarvis but leaves the agent working. While a question is
+        open it never counts as the answer **stop**.
+
+    **Jarvis on this device** is **All on Bluetooth** while Jarvis waits and while the user makes the first request,
+    and **All on this device** from Jarvis's first answer until Jarvis is back in **Standby**: music plays on
+    its Bluetooth speaker, and Jarvis, free of that speaker's delay, answers from the device itself.
+    What the user says first is heard in full, Jarvis's first words wait until the sound has moved, and
+    the music comes back only once it has moved back. While it moves (under a second on a device
+    whose speaker takes no calls) nothing is heard. A Bluetooth speaker that claims to take calls
+    but does not can make each move last several seconds; turning off calls for it in Android's
+    Bluetooth settings avoids that. Where a call cannot be opened, Jarvis goes on in **All on Bluetooth**.
+
+    **All on this device** uses the device's echo cancellation, so stop phrases can be said over Jarvis, but
+    Android then treats all sound as a call for as long as Jarvis listens: music plays at call
+    quality and volume, and moves to the device's own speaker when the Bluetooth speaker does not
+    take calls.
 - **Edit and send again**: a long press on one of the user's prompts offers to put it back in the
   composer, files included, to change and send as a new prompt (asking first when the composer
   holds a draft), or to copy it. A two-finger pinch never opens the menu. The agent still has the
@@ -1757,6 +1816,20 @@ has a current one-line summary and **›**.
   connections has a switch, off at first, that lets Jarvis use it, applied at once. Only one with
   alarm and timer tools can be turned on; the others say to ask the agent instead. With several
   on, Jarvis uses the first.
+  - **History** is for finding out why Jarvis got something wrong. It is off until switched on, for
+    every device at once. While it is on, mobimux keeps for a day what Jarvis heard, word for word,
+    what Jarvis took it for and did, what was ignored and why, what Jarvis said, when Android's
+    sound went over to a call and back, and the user's taps on **Stop** and **Mute**. **Open
+    history** lists it in plain sentences, newest first, with **Clear history**. Switching it off
+    deletes it.
+  - With it on, Jarvis's sheet has **That went wrong**: one tap, after the event, saves the last
+    half minute of what the microphone heard and what Jarvis played, with the history of the last
+    two minutes. Until then that sound is held only by the page, and lost with it. Saved recordings
+    are listed above the history, each with **Delete**, and go by themselves after a week, or when
+    20 newer ones have come; clearing the history or switching it off leaves them.
+  - History and recordings stay on the machine mobimux runs on, readable only by its user, and are
+    shown only to unlocked devices. A recording can be played to a newer mobimux there, to see
+    whether it would now get it right.
 - **Follow-ups** (see Follow-ups): the defaults popup, with each reviewer's name and ⚙ and each action's ⚙. Sessions choose their own reviewers, actions and overrides from their swipe-left
   sheet.
 - **Idle re-prompting** (see Idle re-prompting): the disabled-by-default switch, delay, prompt,
@@ -2266,6 +2339,8 @@ server that mobimux serves, so the agents never hold the sign-ins. From Settings
 - Chat from the screen split into prompts and answers, and kept as it scrolls away, so it grows
   past what is on screen and survives restarts.
 - Highlighted code.
+- A lone **stop** said over Jarvis heard as reliably as **\<wake phrase\>, stop**, on Android's
+  **All on Bluetooth**.
 - More viewers in mobimux itself (PDF, video and others open in the browser for now).
 - One command that installs mobimux and sets it up to start with the machine.
 - More agent programs (Codex, OpenCode, Gemini, and others).

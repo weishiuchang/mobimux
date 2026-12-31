@@ -157,6 +157,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `files.rs` | files on disk for the phone: typed paths, kinds from content, byte ranges |
 | `fswatch.rs` | event-driven single-file watching (`kqueue` on macOS, `inotify` on Linux) for active transcripts and atomically-replaced status receipts |
 | `voice.rs` | optional loopback client (`--voice-url`) for the local voice concierge daemon: `/health` probe, `/speak_test` preview, `/speaker_embed` and `/speaker_verify` voiceprint calls, authenticated WebSocket audio/event bridge, soft voice-confidence prompt formatting, and capability-checked concierge actions |
+| `jarvishistory.rs` | Jarvis's opt-in history: notes in `jarvis-history/notes.jsonl` and saved clips (`<ms>.mic` and `<ms>.played`, 16-bit 16 kHz; `<ms>.json`), all `0600` in a `0700` folder; bounds, expiry (hourly) and the in-memory assembly of a clip being sent |
 | `voiceprint.rs` | private backend speaker-voiceprint store (`voiceprints.json`, `0600` inside `0700` state dir): derived L2-normalized embedding samples (never raw audio, never sent to browsers), model/dimension checks, corruption fail-closed tracking, mutation revisions, and non-blocking disk writes (`spawn_blocking`, serialized by a separate write lock without holding the data lock across `fsync`) |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
@@ -2104,7 +2105,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     so words about something else neither wait nor ask the owner. During a clock turn an agent's
     reply or dialog is held (`_held_event`) and narrated after it.
 - **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
-  `jarvis.ts`, backed by `jarvischime.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
+  `jarvis.ts`, backed by `jarvischime.ts`, `jarvisaudio.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
   `audiofocus.ts`, `voiceaudio.ts`,
   `src/voice.rs`, `src/store.rs`, and `voice/mobimux_voice/{concierge,server}.py`): mounts directly
   on `document.body` so it floats above every route without unmounting across hash navigation,
@@ -2135,8 +2136,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     only Jarvis's heard/spoken text (never duplicating agent chat replies) plus the attached
     session's open dialog when viewing another route; its action bar provides dynamic
     `<ActivationWord> / Stand by` (`formatWakeButtonLabel`), tap-only **Mute / Unmute / Resume**,
-    **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android Echo-cancelled
-    full-duplex / Loud speaker half-duplex live switching), **Chat**, and **End**.
+    **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android normal sound
+    half-duplex / call sound full-duplex live switching; `isAndroidDevice` goes by the user agent or
+    `navigator.contacts`, as a tablet's Chrome calls itself desktop Linux), **Chat**, and **End**.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and,
     after one read of the session's context on attaching, 0 GPU compute on Linux CUDA; models
     remain resident), uses sensitive Silero VAD thresholds
@@ -2144,16 +2146,17 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `PLAYBACK_VAD_START_PROB = 0.35`, `PLAYBACK_VAD_END_PROB = 0.20` only while speaker playback is
     active so low-level AEC residual does not hold STT open) with a 400 ms PCM16 pre-roll ring buffer
     (12,800 bytes) so soft starts and initial consonants of wake words are never clipped, rotates
-    STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`), matches wake prefixes on word
-    boundaries on streaming partials (emitting `wake` immediately for a zero-gating local Web Audio
+    STT after 10 s without a wake match (`STANDBY_STT_MAX_SECS`), matches wake phrases anywhere
+    in the partials on word boundaries (`match_wake_phrase(anywhere=True)`; the words before it are
+    cut from that utterance; emitting `wake` immediately for a zero-gating local Web Audio
     chime straight to `ctx.destination`), and suppresses TTS on unsolicited agent replies. On the
     browser capture path (`voiceaudio.ts`), full-duplex mode disables browser `noiseSuppression`
     and OS-level `voiceIsolation` (keeping `echoCancellation` and `autoGainControl` active so
     full-duplex stop/barge-in stays instant while OS/WebRTC close-talk gates do not drop
     arm's-length speech), and `MicAutoGain` applies noise-floor-aware adaptive software gain
-    (+8 to +20 dB full-duplex; +12 to +24 dB on Android Loud speaker where OS AGC is disabled,
+    (+8 to +20 dB full-duplex; +12 to +24 dB on Android normal sound, where OS AGC is disabled,
     targeting −16 dBFS) with per-chunk linear gain ramping, attack-chunk `peakCap` clamping, unity
-    `1.0×` hold during full-duplex playback (plus a 250 ms `PLAYBACK_AGC_HOLD_S` tail so software
+    `1.0×` hold during playback (plus a 250 ms `PLAYBACK_AGC_HOLD_S` tail so software
     AGC never re-amplifies WebRTC AEC speaker residual), a C1-smooth soft limiter, and a
     throttled `[0..1]` post-AGC meter level driving a 3 px GPU-composited bar along the bottom of
     the expanded Jarvis sheet banner (zeroed and skipped while collapsed, muted, or paused). When
@@ -2161,6 +2164,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     `HEARD_PIP_DELAY_MS` (750 ms) and then `playHeardPip` emits a zero-gating 45 ms 740 Hz local pip
     (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`), unless `voice.audio` or another
     phase comes first: the voice usually follows 0.3–0.7 s after `thinking` and says as much itself.
+    The wake chime also plays on a `voice.interrupt_audio` with `by_voice`, which the daemon sets on
+    the first one of an utterance whose words cut speech off.
     `speaking` does not cancel it, since it is sent before the first sound is synthesized.
     The floating orb speeds up its GPU-composited pulse (`data-jarvis-phase="thinking"`) at once.
   - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
@@ -2181,7 +2186,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     (routing multi-word requests to the attached agent or asking to repeat), `parse_action_line`
     normalizes spacing/hyphen action variants (`send prompt` / `send-prompt`, etc.),
     `promises_agent_delegation` upgrades slipped `ACTION: none` turns whose own `SAY:` text
-    explicitly promises delegation to the attached agent, and each wake, empty
+    explicitly promises delegation to the attached agent, `dialog_answer_as_prompt` does the same
+    for a dialog action when no dialog was open as the turn began, and each wake, empty
     Engaged utterance, and turn logs privacy-safe metadata (`words`, `wake_prefixed`, `raw_op`,
     `safe_op`, `llm_ms`, `cancelled`, `rms_db`, `peak_vad`) at `INFO`.
   - Because local TTS synthesizes much faster than real time, `server.py` tracks the estimated
@@ -2191,7 +2197,8 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     after a question are never dropped) covering network, relay, and Bluetooth output latency.
     During active playback or that grace tail, Jarvis avoids false room-noise/echo cutoffs by
     running streaming partial stop-word and wake-prefix detection (`match_barge_stop` /
-    `match_fast_stop` / `match_explicit_agent_stop` / `match_tail_wake_barge` in `concierge.py`,
+    `match_fast_stop` / `match_explicit_agent_stop` / `match_tail_wake_barge`, and once the words are
+    final `match_stop_after_wake`, with `match_short_stop` at both, in `concierge.py`,
     tolerating ordered or fuzzy AEC-fragmented echo prefixes, leaked echo negations outside the
     immediate 2-word stop window, tail wake phrases after leaked echo, and single-word STT onset
     artifacts while preserving user negation, compound-noun, grammatical-connector, and
@@ -2207,6 +2214,76 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     on the single Metal thread. `VoiceAudioTransport.onPlayingChange` keeps the on-screen **Stop**
     button visible for the full worklet playback duration (and Android half-duplex uses a 200 ms
     post-playback mic tail).
+  - With the Android mode `auto`, `wantedAudioMode` (`jarvisstate.ts`) says which mode is due and
+    `followAudioMode` (`jarvis.ts`) reopens the microphone in it with a new `VoiceAudioTransport`, in
+    the same daemon session. It goes to the call at the first `thinking` or `speaking`, and back once
+    in `Standby` with nothing playing. Voice that arrives meanwhile is held (`held`), and the audio
+    focus is kept until 0.8 s after the microphone is open again, as Android moves other apps' sound
+    with the mode: on a tablet, 0.5 s into the call and 1.5 s back. All sound moves, since Android
+    routes media with the call; the page cannot split them. `jarvis_start` tells the mode chosen,
+    which the server logs as `jarvis start`.
+  - Android normal sound opens no OS echo canceller (that puts Android in call mode), so Jarvis is
+    heard back. Two things make that harmless: what is heard over him is marked and may only stop or
+    wake (next item), and the page takes his voice out with its own `EchoRemover`
+    (`echocancel.ts`). The capture worklet takes the player's output as a second input and posts it
+    with the microphone's sound, only for batches in which something was played.
+    - `LagTracker` finds the speaker's lag by phase correlation (`Search`: over 1 s of sound and 2 s
+      of lags four times a second until found, then over 0.5 s and 64 ms either side, as often, and
+      more often until confirmed at the start of a reply),
+      follows it with a two-state Kalman filter (lag and drift), and reads what was played between
+      samples at that lag. Once it follows, it compares the microphone with what it gave out rather
+      than with what was played, as drift within the half second blurs the match. A Bluetooth speaker measured 780-800 ms late, drifting by up to 1 ms each
+      second either way: without following that, the filter removes next to nothing.
+    - A partitioned-block frequency-domain Kalman filter at 16 kHz (256-sample blocks, 320 ms of
+      room) subtracts the echo, and a suppressor lowers what is left: 8-17 dB on that speaker.
+    - The cleaned sound is used once it is 5 dB quieter for 0.3 s, until it is under 3 dB for 4 s;
+      at once in a later reply whose lag is confirmed; else the microphone's own. The filter starts over when it makes things worse for 0.5 s, when
+      the lag jumps, or when the output device changes.
+    - It runs only during playback and for 0.8 s plus the lag after; at all other times the
+      microphone's sound takes the same path as without it. It costs 0.3 ms per 16 ms of sound on a
+      desktop CPU. What it learned is kept for
+      the next session on the same page, so that only the first reply starts from nothing (3-5 s; later
+      ones about a second, most of it the lag itself). The lag is kept in `localStorage` (`mobimux.voice.speakerDelay`) for the tail of
+      a first reply too short to measure, and as where to look first after a reload. Without an AudioWorklet, or at a sample rate that is not
+      a multiple of 16 kHz, sound is marked but not cleaned.
+    - `EchoRemover.talking` tells someone talking over him, and the page then lowers the player to
+      -14 dB (`duckGain`, ahead of where the remover taps what is played, so it knows). It compares
+      16 ms blocks with the sound due back from the speaker: over -3 dB of it in the microphone, or
+      over -9 dB in the cleaned sound, for 32 ms. On a loud speaker the limits rise to 11 dB and 2.5 dB
+      over its learned echo. It needs the lag but no learned filter, so it works early in the first
+      reply. The limits are eager: in simulated rooms they notice 19 of 20 people near the microphone,
+      and lower him for nothing about a fifth of the time.
+    - Where the device cancels the echo there is no remover, and the daemon tells instead: while he is
+      heard, speech at `TALK_OVER_PROB` (0.25, below the 0.35 it takes to listen) sends `talk_over`,
+      relayed as `voice.talk_over`, every 0.5 s for up to 10 s, and each lowers him for 1.5 s
+      (`lowerVoice`), so a lost message cannot leave him low.
+    - Nothing is amplified during playback: what is left of the echo would be too, and speech
+      recognition then loses a short word in it.
+    - After each stretch of speech the page sends `voice_echo` (played, cleaned after, lag, dB
+      removed, microphone level, times talked over: numbers only), which the server logs as `jarvis echo`.
+  - What is heard during playback, and until its echo is over, is sent as `voice_audio { over: true }` and relayed to
+    the daemon as `audio { over }`. An utterance that began so is taken for leftover echo
+    (`_only_echo_so_far`) until it holds a stop or wake phrase that is not in
+    `last_spoken`, or a word much like one (`match_over_speech`, anywhere in the partial, as STT runs it into
+    Jarvis's words; without the mark it only cuts him off): it is not shown, drafted, or
+    answered, does not hold up timers, and is dropped when the mark changes. In `Standby` it is dropped at once. What the user was
+    saying before Jarvis began is finished first, so it is never mixed with echo. A short word such
+    as **stop** is often lost in his; [docs/stop-word-listener.md](docs/stop-word-listener.md) is a design for that.
+  - **History**: the daemon sends a `note { kind, text, why }` for each thing it hears, decides and
+    says, whether or not a history is kept, and the page a `jarvis_note { what }` for taps and
+    audio modes; `voice::note` stores them only while `settings.jarvis.history` is on. A note costs
+    one appended line; the file is rewritten only when notes expire or pass the bound. Notes never
+    go to the log. While it is on, `RecentSound` (`jarvisclip.ts`) keeps the last 30 s of microphone
+    and played sound, before any cleaning, in two 1 MB rings, with marks of what was said over
+    Jarvis and in which mode. The player feeds the capture worklet's second input in every mode for
+    this. **That went wrong** sends it as `jarvis_clip_part`s, paced so that live sound gets
+    through, then `jarvis_clip_save`; the server answers `jarvis.clip_saved`.
+    `jarvis_history` / `jarvis_history_clear` / `jarvis_clip_delete` answer with `jarvis.history`.
+  - **Replay**: `voice/replay.sh` plays saved clips to this checkout: `web/replay.mjs` prepares the
+    sound with the page's own `prepareMic` (echo removal, gain), and `voice/replay.py` gives it to
+    `_SessionRuntime` with the real VAD and STT, a clock that follows the clip, and a stand-in for
+    the LLM and speech. It prints the notes of then and now. The timing of Jarvis's speech stays as
+    recorded, so a cut that comes sooner now does not silence what follows.
   - In Rust (`src/voice.rs`, `src/voiceprint.rs`), `run_jarvis_session` is decoupled from chat views: it directly
     tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
     `app.chat_notify`, syncs enrolled voiceprint embeddings (stored privately in `voiceprints.json`
@@ -2245,14 +2322,19 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     rendering a quiet status/warning line at the bottom of the Jarvis sheet; alongside it,
     `AudioFocusHolder` (`audiofocus.ts`) loops a same-origin sub-audible 15 Hz `-57 dBFS` WAV
     (`/jarvis-focus.wav`, 3,244 B under existing `default-src 'self'` CSP, above Chromium's
-    `-70 dBFS` audibility threshold) so Android Chrome claims `AUDIOFOCUS_GAIN` and pauses
-    background music while Jarvis listens. Android moves sound to its call path when an
+    `-70 dBFS` audibility threshold) so Android Chrome claims audio focus, only while `Engaged`
+    (`syncAudioFocus` in `jarvis.ts`). Chrome asks for `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK` for
+    media of 5 s or less, so the clip must stay short: other apps pause or duck and come back,
+    where the full `AUDIOFOCUS_GAIN` would stop them for good. Chrome keeps the focus of a paused
+    element and gives it up only when playback ends, so `release()` clears `loop` and lets the
+    0.2 s clip finish. An `<audio>` element playing a WebRTC stream takes the full focus even when
+    muted, so Jarvis must not use one. Android moves sound to its call path when an
     echo-cancelled microphone opens, and an output playing then can crack, so
     `VoiceAudioTransport.start` keeps its `AudioContext` suspended until `getUserMedia` answers and
-    the focus is taken after that (a restart that already holds it keeps it). Chimes are set to
+    the focus is taken after that (a restart while `Engaged` keeps it). Chimes are set to
     start `baseLatency` + 10 ms ahead (`soon` in `jarvischime.ts`): one set later than the audio
     thread has rendered skips its fade-in and clicks. Locking, hiding the tab, muting, or ending Jarvis
-    releases both the wake lock and audio focus immediately. When the per-device opt-in
+    releases both the wake lock and audio focus. When the per-device opt-in
     `mobimux.jarvis.releaseNotify` (stored via `jarvisstate.ts` so `audiofocus.ts` stays in the
     lazy Jarvis chunk) is enabled and notification permission is granted, explicitly tapping
     **Mute** or **End** while `audioFocus.active` is true calls `notifyJarvisAudioReleased`
@@ -2632,6 +2714,7 @@ should use stdin.
 ```
 Cargo.toml, rust-toolchain.toml, .cargo/config.toml (musl-gcc for aws-lc on musl)
 .github/workflows/   ci.yml (see CI)
+docs/stop-word-listener.md  a design not built yet: hearing a lone stop word over Jarvis
 docs/screenshots/    the README's pictures, and make.sh, which renders them from an invented scene
                      (stand-in agents, sessions.py) on a private tmux server and a throwaway mobimux
 src/                 backend (see Modules)
@@ -2648,8 +2731,10 @@ relay/               the relay: src/index.ts (Worker and Durable Object), wrangl
                      account or domain in it, see RELAY.md
 voice/               optional local voice concierge companion daemon, MLX on Apple silicon and
                      CUDA on Linux (`mobimux_voice/`, `tests/`, `install-macos.sh`,
-                     `install-linux.sh`, `pyproject.toml`, `uv.lock`, `README.md`)
+                     `install-linux.sh`, `replay.sh` and `replay.py` (saved clips through this
+                     checkout's code), `pyproject.toml`, `uv.lock`, `README.md`)
 web/                 frontend (Vite)
+  replay.mjs         the page's half of `voice/replay.sh`
   vite.config.ts     build, with the Brotli and gzip copies of scripts and styles
   index.html
   public/            manifest, icons, the transparent reindeer and witch pictures,
@@ -2680,9 +2765,14 @@ web/                 frontend (Vite)
                      jarvis.ts (lazy-loaded floating draggable orb and hoverover sheet),
                      jarvischime.ts (local Web Audio chimes and IndexedDB custom clip),
                      jarvissettings.ts (unified Settings → Jarvis sheet, voiceprint enrollment/testing, and session-create handoff),
+                     jarvisaudio.ts (the list of audio modes and outputs that this sheet and Jarvis's own share),
+                     jarvisclip.ts (the last half minute of sound and sending it, with jarvisclip.test.ts),
+                     jarvishistory.ts (the history sheet), jarvisnotes.ts (its notes in words),
                      jarvisstate.ts (pure Jarvis banner/orb/state helpers, with jarvis.test.ts),
                      voiceprompt.ts (voice speaker-confidence prompt header parser and badge label, with voiceprompt.test.ts),
                      wakelock.ts (Screen Wake Lock lifecycle and OS-drop recovery, with wakelock.test.ts),
+                     echocancel.ts (takes Jarvis's own voice out of the microphone's sound and tells
+                     when that works, with echocancel.test.ts),
                      audiofocus.ts (same-origin sub-audible AudioFocus holder and optional silent
                      audio-release notification for device automation, with audiofocus.test.ts),
                      asidemode.ts (three-mode menu),

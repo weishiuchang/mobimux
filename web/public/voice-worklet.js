@@ -5,22 +5,38 @@ class MobimuxPcmCapture extends AudioWorkletProcessor {
     // post ~375 tiny messages/sec onto the main thread.
     this.buf = new Float32Array(1536);
     this.len = 0;
+    // What the page plays, on the second input: its echo is taken out of the microphone.
+    this.ref = new Float32Array(1536);
+    this.played = false;
   }
 
   process(inputs) {
     const ch = inputs[0]?.[0];
     if (!ch || !ch.length) return true;
+    const ref = inputs[1]?.[0];
     let off = 0;
     while (off < ch.length) {
       const take = Math.min(ch.length - off, this.buf.length - this.len);
       this.buf.set(ch.subarray(off, off + take), this.len);
+      for (let i = 0; i < take; i++) {
+        const s = ref ? ref[off + i] : 0;
+        this.ref[this.len + i] = s;
+        if (s !== 0) this.played = true;
+      }
       this.len += take;
       off += take;
       if (this.len >= this.buf.length) {
         const out = this.buf;
         this.buf = new Float32Array(1536);
         this.len = 0;
-        this.port.postMessage(out, [out.buffer]);
+        if (this.played) {
+          const played = this.ref;
+          this.ref = new Float32Array(1536);
+          this.played = false;
+          this.port.postMessage({ mic: out, ref: played }, [out.buffer, played.buffer]);
+        } else {
+          this.port.postMessage(out, [out.buffer]);
+        }
       }
     }
     return true;

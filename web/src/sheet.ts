@@ -26,6 +26,9 @@ export function openSheetClass(className: string, ...children: Child[]): Close {
   const remove = () => {
     if (!open) return;
     open = false;
+    // A field still being typed in tells of its change only when it is left.
+    const field = document.activeElement;
+    if (field instanceof HTMLElement && backdrop.contains(field)) field.blur();
     backdrop.remove();
     window.removeEventListener("popstate", onPop);
     window.removeEventListener("hashchange", onHash);

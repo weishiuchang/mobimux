@@ -275,6 +275,62 @@ def _wait_for_llm(http: httpx.Client, url: str) -> str:
         return ""
 
 
+def _load_vad(path: Path) -> ort.InferenceSession:
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.log_severity_level = 3
+    return ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+
+
+def _load_stt(folder: Path, threads: int) -> Any:
+    import sherpa_onnx
+
+    return sherpa_onnx.OnlineRecognizer.from_transducer(
+        tokens=str(folder / "tokens.txt"),
+        encoder=str(_find_onnx(folder, "encoder")),
+        decoder=str(_find_onnx(folder, "decoder")),
+        joiner=str(_find_onnx(folder, "joiner")),
+        num_threads=threads,
+        sample_rate=DEFAULT_SAMPLE_RATE_IN,
+        feature_dim=80,
+        decoding_method="greedy_search",
+        model_type="nemo_transducer",
+        provider="cpu",
+    )
+
+
+class HearingEngines:
+    """Only what hears, for playing a saved clip back: every request is answered the same way."""
+
+    voices = ["none"]
+    default_voice = "none"
+    sample_rate_out = 24_000
+    reuses_prompts = False
+    speaker_ready = False
+    speaker_model = ""
+
+    def __init__(self, cfg: CudaConfig) -> None:
+        root = Path(cfg.models_dir)
+        self._vad = _load_vad(_resolve_model_path(root, "vad", cfg.vad_model))
+        self._stt = _load_stt(_resolve_model_path(root, "stt", cfg.stt_model), cfg.stt_threads)
+
+    def new_vad(self) -> VadStream:
+        return _SileroVadStream(self._vad)
+
+    def new_stt(self) -> SttStream:
+        return _SherpaSttStream(self._stt)
+
+    def warm_speaker(self) -> None:
+        pass
+
+    def stream_llm(self, *_args: Any, **_kwargs: Any) -> Iterator[str]:
+        yield "ACTION: send_prompt\nSAY: Asking."
+
+    def stream_tts(self, *_args: Any, **_kwargs: Any) -> Iterator[bytes]:
+        yield from ()
+
+
 class CudaVoiceEngines:
     """Loads and keeps warm the four Linux engines: VAD and STT on the CPU, Kokoro TTS on the GPU
     with a CPU copy for fallback, and a client for the llama.cpp server that runs the LLM.
@@ -360,31 +416,12 @@ class CudaVoiceEngines:
         # 1. Silero VAD v5 on CPU (<1 ms/frame, 0 VRAM)
         vad_path = _resolve_model_path(root, "vad", cfg.vad_model)
         log.info("Loading VAD model %s (CPU)", vad_path)
-        vad_opts = ort.SessionOptions()
-        vad_opts.intra_op_num_threads = 1
-        vad_opts.inter_op_num_threads = 1
-        vad_opts.log_severity_level = 3
-        vad_session = ort.InferenceSession(
-            str(vad_path), sess_options=vad_opts, providers=["CPUExecutionProvider"]
-        )
+        vad_session = _load_vad(vad_path)
 
         # 2. Sherpa-ONNX streaming FastConformer transducer on CPU (0 VRAM)
         stt_dir = _resolve_model_path(root, "stt", cfg.stt_model)
         log.info("Loading streaming STT model %s (CPU, threads=%d)", stt_dir, cfg.stt_threads)
-        import sherpa_onnx
-
-        stt_recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-            tokens=str(stt_dir / "tokens.txt"),
-            encoder=str(_find_onnx(stt_dir, "encoder")),
-            decoder=str(_find_onnx(stt_dir, "decoder")),
-            joiner=str(_find_onnx(stt_dir, "joiner")),
-            num_threads=cfg.stt_threads,
-            sample_rate=DEFAULT_SAMPLE_RATE_IN,
-            feature_dim=80,
-            decoding_method="greedy_search",
-            model_type="nemo_transducer",
-            provider="cpu",
-        )
+        stt_recognizer = _load_stt(stt_dir, cfg.stt_threads)
 
         # 3. Wait for the llama.cpp CUDA server container to finish loading the LLM on the GPU.
         log.info("Waiting for llama.cpp CUDA server at %s", cfg.llm_url)

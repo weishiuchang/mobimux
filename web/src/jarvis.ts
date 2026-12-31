@@ -11,7 +11,6 @@ import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./di
 import { h, toast } from "./dom";
 import {
   chatIcon,
-  earpieceIcon,
   gearIcon,
   micIcon,
   micOffIcon,
@@ -28,6 +27,8 @@ import {
   stopActiveReadAloud,
   type JarvisOverlayController,
 } from "./jarvisoverlay";
+import { type AudioChange, audioChoices } from "./jarvisaudio";
+import { RecentSound, sendClip } from "./jarvisclip";
 import { armJarvisCreate, openJarvisSettings } from "./jarvissettings";
 import {
   activeJarvisSettings,
@@ -41,6 +42,7 @@ import {
   nextJarvisModeOnMuteToggle,
   nextJarvisModeOnTeardown,
   switchSessionPromptLabel,
+  wantedAudioMode,
   type JarvisViewMode,
   type LiveAgentTarget,
   type OrbPos,
@@ -51,14 +53,12 @@ import { agentIcon, currentTree, openStartSessionSheet } from "./tree";
 import type { Dialog, ServerMsg, Tree } from "./types";
 import {
   createUnlockedAudioContext,
+  type AudioMode,
   isAndroidDevice,
-  listAudioOutputs,
-  setVoiceAudioRoute,
-  setVoiceOutputDeviceId,
-  supportsAudioOutputSelection,
+  savedSpeakerDelay,
+  startingAudioMode,
   VoiceAudioTransport,
   voiceAudioRoute,
-  voiceOutputDeviceId,
 } from "./voiceaudio";
 import { ScreenWakeLock, type WakeLockState } from "./wakelock";
 import { disposeZoomBoxes } from "./zoom";
@@ -131,6 +131,12 @@ function viewportMetrics(): { vw: number; vh: number; safeTop: number; safeBotto
   const safeBottom = Number.parseFloat(probe.getPropertyValue("--sab")) || 0;
   return { vw, vh, safeTop, safeBottom };
 }
+
+/** How long Android takes to move the sound once the microphone is open in the other mode. */
+const MODE_SETTLE_MS: Record<AudioMode, number> = { call: 300, media: 800 };
+/** The standby tone ends before the sound moves. */
+const STANDBY_TONE_MS = 350;
+const sleep = (ms: number) => new Promise<void>((done) => window.setTimeout(done, ms));
 
 export function createJarvisOverlay(): JarvisOverlayController {
   let tree: Tree | null = currentTree();
@@ -351,7 +357,13 @@ export function createJarvisOverlay(): JarvisOverlayController {
     h("span", null, "End"),
   ) as HTMLButtonElement;
 
-  const controls = h("div", { class: "jv-controls" }, muteBtn, wakeStandbyBtn, stopBtn, outputBtn, openChatBtn, endBtn);
+  const wrongBtn = h(
+    "button",
+    { type: "button", class: "jv-ctrl jv-ctrl-wrong", hidden: true, onclick: () => void saveWhatWentWrong() },
+    h("span", null, "That went wrong"),
+  ) as HTMLButtonElement;
+
+  const controls = h("div", { class: "jv-controls" }, muteBtn, wakeStandbyBtn, stopBtn, outputBtn, openChatBtn, wrongBtn, endBtn);
   const awakeNote = h("div", { class: "jv-awake-note", role: "status", hidden: true });
 
   const sheetCard = h(
@@ -526,6 +538,17 @@ export function createJarvisOverlay(): JarvisOverlayController {
     wakeLock.release();
   }
 
+  /** Holds the audio focus, which pauses other apps' music, only while Engaged: music plays on
+   * through Standby and comes back after a conversation. */
+  function syncAudioFocus() {
+    // Music that came back before Android has left the call would play from this device.
+    const inCall = switching || (audioMode === "call" && voiceAudioRoute() === "auto");
+    const wanted = active && sid !== 0 && (mode === "engaged" || inCall);
+    if (wanted === audioFocus.active) return;
+    if (wanted) audioFocus.acquire();
+    else audioFocus.release();
+  }
+
   // --- Helpers & Rendering ---
   function publish() {
     publishJarvisState({
@@ -622,6 +645,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   function renderBannerAndControls() {
     renderOrb();
     if (!expanded) return;
+    wrongBtn.hidden = !keepsHistory();
     const voiceReady = Boolean(tree?.voice?.ready);
     const wakePhrase = firstWakePhrase();
     const wakeLabel = formatWakeButtonLabel(wakePhrase);
@@ -795,6 +819,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
     zeroMicMeter();
     heardPip.cancel();
     startEpoch++;
+    switching = false;
+    held = null;
+    answering = false;
     starting = false;
     clearReconnectTimer();
     const activeSid = sid;
@@ -814,6 +841,107 @@ export function createJarvisOverlay(): JarvisOverlayController {
   }
 
   let requestedEngaged = true;
+
+  async function openTransport(transport: VoiceAudioTransport, preCtx: AudioContext | null) {
+    transport.onEchoReport = (report) => conn.send({ t: "voice_echo", ...report });
+    const callMode = !transport.halfDuplex;
+    if (isAndroidDevice()) conn.send({ t: "jarvis_note", what: callMode ? "sound_call" : "sound_media" });
+    transport.onSound = (mic, played, rate, over) => {
+      if (keepsHistory()) recent.push(mic, played, rate, over, callMode);
+    };
+    await transport.start(
+      (b64, over) => {
+        if (!active || audio !== transport || !sid || conn.locked || document.hidden) return;
+        conn.send({ t: "voice_audio", pcm16: b64, over });
+      },
+      preCtx,
+      (playing) => {
+        if (!active || audio !== transport) return;
+        audioPlaying = playing;
+        renderBannerAndControls();
+        if (!playing) void followAudioMode();
+      },
+      (level) => {
+        if (!expanded || !active || mode === "muted" || mode === "paused" || audio !== transport) return;
+        renderMicMeter(level);
+      },
+    );
+  }
+
+  /** The mode Android is in, and whether it is changing; what Jarvis says meanwhile waits in `held`. */
+  let audioMode: AudioMode = "media";
+  let switching = false;
+  let held: Array<(transport: VoiceAudioTransport) => void> | null = null;
+  /** Jarvis has begun to answer since he was last woken. */
+  let answering = false;
+  /** A call could not be opened: this Jarvis goes on without. */
+  let callFails = false;
+
+  function audioModeNow(): AudioMode {
+    const route = callFails ? "media" : voiceAudioRoute();
+    return wantedAudioMode(route, { engaged: mode === "engaged", answering, playing: audioPlaying, current: audioMode });
+  }
+
+  /** Reopens the microphone in the mode wanted now, within the same conversation. */
+  async function followAudioMode() {
+    if (switching || starting || !audio || audioModeNow() === audioMode) return;
+    switching = true;
+    const epoch = startEpoch;
+    const stale = () => epoch !== startEpoch;
+    while (audio && audioModeNow() !== audioMode) {
+      const next = audioModeNow();
+      if (next === "media") {
+        await sleep(STANDBY_TONE_MS);
+        if (stale()) return;
+        if (audioModeNow() !== next) continue;
+      }
+      heardPip.cancel();
+      zeroMicMeter();
+      const old: VoiceAudioTransport = audio;
+      audio = null;
+      audioPlaying = false;
+      held = [];
+      await old.stop();
+      if (stale()) return;
+      const transport = new VoiceAudioTransport(next);
+      pendingAudio = transport;
+      try {
+        await openTransport(transport, null);
+      } catch {
+        if (stale()) return;
+        callFails = true;
+        void restartSession(mode === "engaged");
+        return;
+      }
+      if (stale()) {
+        transport.stop();
+        return;
+      }
+      // He hears again at once, and speaks when the sound has moved.
+      pendingAudio = null;
+      audio = transport;
+      audioMode = next;
+      await sleep(MODE_SETTLE_MS[next]);
+      if (stale()) return;
+      const waiting = held;
+      held = null;
+      for (const play of waiting) play(transport);
+    }
+    switching = false;
+    syncAudioFocus();
+    renderBannerAndControls();
+  }
+
+  /** Gives what Jarvis says to the player, now or once the audio mode has changed. */
+  function toPlayer(play: (transport: VoiceAudioTransport) => void) {
+    if (held) held.push(play);
+    else if (audio) play(audio);
+  }
+
+  function silence() {
+    if (held) held = [];
+    audio?.interruptPlayback();
+  }
 
   async function startListening(
     engaged: boolean,
@@ -855,9 +983,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
     starting = true;
     lastError = "";
     stopActiveReadAloud();
-    // A restart keeps the focus, so music does not come back for a moment. A first start takes it
-    // only once the microphone is open: sound playing as it opens cracks.
-    if (heldFocus) audioFocus.acquire();
+    // A restart while Engaged keeps the focus, so music does not come back for a moment. Otherwise
+    // it is taken only once the microphone is open: sound playing as it opens cracks.
+    if (heldFocus && engaged) audioFocus.acquire();
     cancelJarvisReleaseNotification();
     // Request Screen Wake Lock synchronously within the tap gesture so Android/mobile browsers
     // do not reject after the async getUserMedia/AudioWorklet startup completes.
@@ -866,26 +994,12 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
     const myEpoch = ++startEpoch;
     const nextSid = (Date.now() & 0x7fffffff) || 1;
-    const transport = new VoiceAudioTransport();
+    audioMode = callFails ? "media" : startingAudioMode();
+    const transport = new VoiceAudioTransport(audioMode);
     pendingAudio = transport;
     let ok = true;
     try {
-      await transport.start(
-        (b64) => {
-          if (!active || audio !== transport || sid !== nextSid || conn.locked || document.hidden) return;
-          conn.send({ t: "voice_audio", pcm16: b64 });
-        },
-        preCtx,
-        (playing) => {
-          if (!active || audio !== transport) return;
-          audioPlaying = playing;
-          renderBannerAndControls();
-        },
-        (level) => {
-          if (!expanded || !active || mode === "muted" || mode === "paused" || audio !== transport) return;
-          renderMicMeter(level);
-        },
-      );
+      await openTransport(transport, preCtx);
     } catch (e) {
       ok = false;
       const msg = e instanceof Error ? e.message : "Could not start microphone";
@@ -925,7 +1039,6 @@ export function createJarvisOverlay(): JarvisOverlayController {
       return;
     }
 
-    if (!heldFocus) audioFocus.acquire();
     audio = transport;
     sid = nextSid;
     starting = false;
@@ -936,8 +1049,15 @@ export function createJarvisOverlay(): JarvisOverlayController {
     awaitingSleep = false;
     // Send jarvis_start synchronously before ensuring wake lock so any subsequent End/lock/hide
     // teardown always orders jarvis_stop after jarvis_start with no async race window.
-    conn.send({ t: "jarvis_start", pane: attachedPane, sid: nextSid, engaged });
+    conn.send({
+      t: "jarvis_start",
+      pane: attachedPane,
+      sid: nextSid,
+      engaged,
+      ...(isAndroidDevice() ? { audio: voiceAudioRoute() } : {}),
+    });
     acquireWakeLock();
+    syncAudioFocus();
     renderAll();
   }
 
@@ -989,6 +1109,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     pausedByHide = false;
     resumeAfterReconnect = false;
     starting = false;
+    callFails = false;
     stopAudioAndBackend(true);
     if (wasHoldingAudio) void notifyJarvisAudioReleased("ended");
     active = false;
@@ -1022,6 +1143,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     pausedByHide = false;
     resumeAfterReconnect = false;
     const action = nextJarvisModeOnMuteToggle(mode);
+    conn.send({ t: "jarvis_note", what: action === "mute" ? "tap_mute" : "tap_unmute" });
     if (action === "mute") {
       const wasHoldingAudio = audioFocus.active;
       teardownTo("muted", true);
@@ -1042,8 +1164,32 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
   }
 
+  /** The last half minute, held only here until the user saves it. */
+  const recent = new RecentSound();
+  const keepsHistory = () => currentTree()?.settings.jarvis?.history === true;
+  let savingClip = false;
+
+  async function saveWhatWentWrong() {
+    if (savingClip) return;
+    const clip = recent.take();
+    if (!clip || !conn.online) {
+      toast(clip ? "Not saved: mobimux is disconnected" : "Nothing to save yet: Jarvis has not listened", "error");
+      return;
+    }
+    savingClip = true;
+    wrongBtn.disabled = true;
+    try {
+      conn.send({ t: "jarvis_note", what: "went_wrong" });
+      await sendClip(conn, clip, { android: isAndroidDevice(), route: voiceAudioRoute(), delay: savedSpeakerDelay() });
+    } finally {
+      savingClip = false;
+      wrongBtn.disabled = false;
+    }
+  }
+
   function onStopTap() {
-    audio?.interruptPlayback();
+    conn.send({ t: "jarvis_note", what: "tap_stop" });
+    silence();
     audioPlaying = false;
     conn.send({ t: "jarvis_interrupt" });
     const target = attachedTarget();
@@ -1053,143 +1199,25 @@ export function createJarvisOverlay(): JarvisOverlayController {
     renderBannerAndControls();
   }
 
-  async function openOutputPicker() {
-    const android = isAndroidDevice();
-    const canPickSink = supportsAudioOutputSelection();
-    const devices = canPickSink ? await listAudioOutputs() : [];
-    const currentSink = voiceOutputDeviceId();
-    const currentRoute = voiceAudioRoute();
-    const items: HTMLElement[] = [];
+  function openOutputPicker() {
+    const list = audioChoices((change) => {
+      void close();
+      applyAudioChange(change);
+    });
+    const close = openSheet(h("div", { class: "jv-pick-sheet" }, h("h2", null, "Audio output"), list));
+  }
 
-    if (android) {
-      items.push(h("div", { class: "jv-pick-section" }, "Android audio mode"));
-      const routeRows: Array<{ id: "earpiece" | "speaker"; label: string; sub: string; icon: () => SVGSVGElement }> = [
-        {
-          id: "earpiece",
-          label: "Echo-cancelled (full-duplex)",
-          sub: "Voice Stop barge-in · uses Android call volume",
-          icon: earpieceIcon,
-        },
-        {
-          id: "speaker",
-          label: "Loud speaker (half-duplex)",
-          sub: "Full loudspeaker & media volume · tap Stop to cut in",
-          icon: speakerIcon,
-        },
-      ];
-      for (const r of routeRows) {
-        const selected = currentRoute === r.id;
-        items.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: `jv-pick-row${selected ? " is-selected" : ""}`,
-              onclick: () => {
-                setVoiceAudioRoute(r.id);
-                void close();
-                renderBannerAndControls();
-                if (wantListening && mode !== "muted" && mode !== "paused") {
-                  void restartSession(mode === "engaged");
-                }
-              },
-            },
-            h("span", { class: "jv-pick-icon" }, r.icon()),
-            h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, r.label), h("span", { class: "jv-pick-sub" }, r.sub)),
-            selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
-          ),
-        );
-      }
+  function applyAudioChange(change: AudioChange) {
+    if (!active) return;
+    renderBannerAndControls();
+    if (change.kind === "output") {
+      void audio?.setOutputDevice(change.id).then((ok) => {
+        if (ok) toast(`Output: ${change.label}`);
+        else if (change.id) toast("Could not switch to that speaker; using system default", "error");
+      });
+    } else if ((wantListening || starting) && mode !== "muted" && mode !== "paused") {
+      void restartSession(starting ? requestedEngaged : mode === "engaged");
     }
-
-    if (canPickSink) {
-      if (android) items.push(h("div", { class: "jv-pick-section" }, "Output device"));
-      const list: Array<{ id: string; label: string; sub?: string }> = [
-        { id: "", label: "System default", sub: "Follows your OS or Bluetooth default output" },
-      ];
-      for (const d of devices) {
-        if (!d.id || d.id === "default") continue;
-        list.push({ id: d.id, label: d.label });
-      }
-      for (const dev of list) {
-        const selected = (currentSink || "") === dev.id;
-        items.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: `jv-pick-row${selected ? " is-selected" : ""}`,
-              onclick: async () => {
-                setVoiceOutputDeviceId(dev.id);
-                void close();
-                if (audio) {
-                  const ok = await audio.setOutputDevice(dev.id);
-                  if (ok) toast(`Output: ${dev.label}`);
-                  else if (dev.id) toast("Could not switch to that speaker; using system default", "error");
-                }
-                renderBannerAndControls();
-              },
-            },
-            h("span", { class: "jv-pick-icon" }, speakerIcon()),
-            h(
-              "span",
-              { class: "jv-pick-text" },
-              h("span", { class: "jv-pick-name" }, dev.label),
-              dev.sub ? h("span", { class: "jv-pick-sub" }, dev.sub) : null,
-            ),
-            selected ? h("span", { class: "jv-pick-check" }, "✓") : null,
-          ),
-        );
-      }
-      const md = navigator.mediaDevices as MediaDevices & { selectAudioOutput?: () => Promise<MediaDeviceInfo> };
-      if (typeof md?.selectAudioOutput === "function") {
-        items.push(
-          h(
-            "button",
-            {
-              type: "button",
-              class: "jv-pick-row",
-              onclick: async () => {
-                try {
-                  const chosen = await md.selectAudioOutput!();
-                  if (chosen?.deviceId) {
-                    setVoiceOutputDeviceId(chosen.deviceId);
-                    if (audio) await audio.setOutputDevice(chosen.deviceId);
-                    toast(`Output: ${chosen.label || "Selected speaker"}`);
-                    void close();
-                    renderBannerAndControls();
-                  }
-                } catch {
-                  // user cancelled picker
-                }
-              },
-            },
-            h("span", { class: "jv-pick-icon" }, plusIcon()),
-            h("span", { class: "jv-pick-text" }, h("span", { class: "jv-pick-name" }, "Choose another speaker…")),
-          ),
-        );
-      }
-      if (list.length === 1 && !audio) {
-        items.push(
-          h(
-            "p",
-            { class: "hint" },
-            "Allow microphone access to list every speaker connected to this computer.",
-          ),
-        );
-      }
-    } else if (!android) {
-      items.push(
-        h(
-          "p",
-          { class: "hint" },
-          "This browser follows your system or Bluetooth speaker output. Switch outputs from your device's audio menu.",
-        ),
-      );
-    }
-
-    const sheet = h("div", { class: "jv-pick-sheet" }, h("h2", null, "Audio output"), h("div", { class: "jv-pick-list" }, ...items));
-    const close = openSheet(sheet);
   }
 
   function attachPane(pane: string | null) {
@@ -1224,7 +1252,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       attachPane(req.pane);
       return;
     }
-    const preCtx = createUnlockedAudioContext(isAndroidDevice() && voiceAudioRoute() === "speaker");
+    const preCtx = createUnlockedAudioContext(isAndroidDevice() && startingAudioMode() === "media");
     stopActiveReadAloud();
     attachedPane = req.pane;
     const target = findLiveAgentPane(tree, req.pane);
@@ -1317,6 +1345,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
   // --- Server & Lifecycle Events ---
   conn.on((m: ServerMsg) => {
     if (m.t === "tree") {
+      if (!m.settings.jarvis?.history) recent.clear();
       tree = m;
       const nowReady = Boolean(m.voice?.ready);
       const becameReady = !wasVoiceReady && nowReady;
@@ -1372,19 +1401,32 @@ export function createJarvisOverlay(): JarvisOverlayController {
       if (mode === "muted" || mode === "paused") return;
       stopActiveReadAloud();
       heardPip.cancel();
-      audio?.enqueuePcm16(m.pcm16, m.sample_rate);
+      toPlayer((t) => t.enqueuePcm16(m.pcm16, m.sample_rate));
       return;
     }
 
     if (m.t === "voice.audio_end") {
       if (m.sid !== undefined && m.sid !== sid) return;
-      audio?.markUtteranceEnd();
+      toPlayer((t) => t.markUtteranceEnd());
       return;
     }
 
+    if (m.t === "jarvis.clip_saved") {
+      toast("Saved the last half minute. It is in Settings → Jarvis → History.");
+      return;
+    }
     if (m.t === "voice.interrupt_audio") {
       if (m.sid && m.sid !== sid) return;
-      audio?.interruptPlayback();
+      silence();
+      if (m.by_voice) {
+        heardPip.cancel();
+        void playWakeChime(audio?.audioContext);
+      }
+      return;
+    }
+
+    if (m.t === "voice.talk_over") {
+      if (m.sid === undefined || m.sid === sid) audio?.lowerVoice();
       return;
     }
 
@@ -1414,6 +1456,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
       const nextMode: JarvisViewMode = m.mode === "engaged" ? "engaged" : "standby";
       mode = nextMode;
       phase = m.phase || (nextMode === "engaged" ? "listening" : "standby");
+      answering = nextMode === "engaged" && (answering || phase === "thinking" || phase === "speaking");
+      void followAudioMode();
+      syncAudioFocus();
       awaitingSleep = Boolean(m.awaiting_sleep);
       if (m.heard !== undefined && m.heard !== null) heardText = m.heard;
       if (m.spoken !== undefined && m.spoken !== null) spokenText = m.spoken;
@@ -1423,7 +1468,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       }
       if (nextMode === "engaged" && phase === "thinking") {
         if (prevPhase !== "thinking" && heardText.trim().length > 0) {
-          heardPip.wait(() => playHeardPip(audio?.audioContext));
+          heardPip.wait(() => audio && playHeardPip(audio.audioContext));
         }
       } else if (nextMode !== "engaged" || phase !== "speaking") {
         // "speaking" comes before its first sound, which can take a while: that sound cancels it.
@@ -1439,6 +1484,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
       if (m.sid !== undefined && m.sid !== sid) return;
       if (mode === "muted" || mode === "paused") return;
       mode = "engaged";
+      syncAudioFocus();
       phase = "hearing";
       awaitingSleep = false;
       heardPip.cancel();
@@ -1452,6 +1498,9 @@ export function createJarvisOverlay(): JarvisOverlayController {
       if (m.sid !== undefined && m.sid !== sid) return;
       if (mode === "muted" || mode === "paused") return;
       mode = "standby";
+      answering = false;
+      void followAudioMode();
+      syncAudioFocus();
       phase = "standby";
       awaitingSleep = false;
       heardText = "";
@@ -1616,20 +1665,14 @@ export function createJarvisOverlay(): JarvisOverlayController {
 
     interruptForReadAloud() {
       if (!active) return;
-      if (audioPlaying) {
-        audio?.interruptPlayback();
+      if (audioPlaying || held) {
+        silence();
         audioPlaying = false;
         renderBannerAndControls();
       }
       if (sid) conn.send({ t: "jarvis_interrupt" });
     },
 
-    audioRouteChanged() {
-      if (!active) return;
-      renderBannerAndControls();
-      if ((wantListening || starting) && mode !== "muted" && mode !== "paused") {
-        void restartSession(starting ? requestedEngaged : mode === "engaged");
-      }
-    },
+    audioChanged: applyAudioChange,
   };
 }

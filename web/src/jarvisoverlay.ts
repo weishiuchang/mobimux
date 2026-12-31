@@ -4,7 +4,8 @@
 import { conn } from "./conn";
 import { toast } from "./dom";
 import type { JarvisViewMode } from "./jarvisstate";
-import { createUnlockedAudioContext, isAndroidDevice, voiceAudioRoute } from "./voiceaudio";
+import type { AudioChange } from "./jarvisaudio";
+import { createUnlockedAudioContext, isAndroidDevice, startingAudioMode } from "./voiceaudio";
 
 export const ORB_POS_STORAGE_KEY = "mobimux.jarvis.pos";
 
@@ -18,7 +19,7 @@ export interface JarvisOverlayController {
   activateForPane(pane: string, preCtx: AudioContext | null): void;
   routeChanged(): void;
   interruptForReadAloud(): void;
-  audioRouteChanged(): void;
+  audioChanged(change: AudioChange): void;
 }
 
 let state: JarvisPublicState = { active: false, pane: null, mode: null };
@@ -84,9 +85,9 @@ export function notifyJarvisRouteChanged(): void {
   controller?.routeChanged();
 }
 
-/** Called when Android audio route changes in Jarvis settings so an active stream hot-restarts. */
-export function notifyJarvisAudioRouteChanged(): void {
-  controller?.audioRouteChanged();
+/** Called when the sound is changed in Jarvis settings, so that a running Jarvis follows. */
+export function notifyJarvisAudioChanged(change: AudioChange): void {
+  controller?.audioChanged(change);
 }
 
 function ensureOverlay(): Promise<JarvisOverlayController> {
@@ -114,7 +115,7 @@ export function openJarvisFromChat(pane: string): void {
   if (!key || conn.locked || document.hidden) return;
   const preCtx = state.active
     ? null
-    : createUnlockedAudioContext(isAndroidDevice() && voiceAudioRoute() === "speaker");
+    : createUnlockedAudioContext(isAndroidDevice() && startingAudioMode() === "media");
   if (!state.active) stopActiveReadAloud();
   void ensureOverlay()
     .then((ctrl) => {

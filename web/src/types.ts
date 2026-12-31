@@ -395,12 +395,28 @@ export interface JarvisStartProfile {
   labels: string[];
 }
 
+/** One thing Jarvis heard, decided, said or was told, at `at` (milliseconds since 1970). */
+export interface JarvisNote {
+  at: number;
+  kind: string;
+  text?: string;
+  why?: string;
+}
+
+/** Sound the user saved when Jarvis went wrong. Its id is when, in milliseconds since 1970. */
+export interface JarvisClip {
+  id: number;
+  secs: number;
+}
+
 export interface JarvisSettings {
   wake_phrases: string[];
   sleep_phrases: string[];
   checkin_secs: number;
   chatter_cap_secs: number;
   start: JarvisStartProfile | null;
+  /** Whether what Jarvis hears and does is kept for a day. */
+  history?: boolean;
   speaker_gate_enabled?: boolean;
   speaker_gate_threshold?: number;
 }
@@ -831,7 +847,9 @@ export type ServerMsg =
   | { t: "voice.ready"; sid?: number }
   | { t: "voice.audio"; sid?: number; sample_rate: number; pcm16: string }
   | { t: "voice.audio_end"; sid?: number }
-  | { t: "voice.interrupt_audio"; sid?: number }
+  | { t: "voice.interrupt_audio"; sid?: number; by_voice: boolean }
+  /** Someone may be talking over Jarvis. Sent again while they go on. */
+  | { t: "voice.talk_over"; sid?: number }
   | { t: "voice.exit"; sid?: number }
   | { t: "voice.error"; sid?: number; text: string }
   | { t: "voice.test_audio"; sample_rate: number; pcm16: string }
@@ -862,6 +880,8 @@ export type ServerMsg =
       dialog?: Dialog | null;
     }
   | { t: "jarvis.reply"; sid?: number; text: string }
+  | { t: "jarvis.history"; notes: JarvisNote[]; clips: JarvisClip[] }
+  | { t: "jarvis.clip_saved"; id: number }
   | { t: "jarvis.prompted"; sid?: number; pane: string };
 
 /** A file on the server: its kind, read from its content, and its size in bytes. */

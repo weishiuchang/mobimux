@@ -1872,6 +1872,7 @@ header .jarvis-hdr-btn.on {
   cursor: pointer;
 }
 .jv-ctrl .ico { width: 18px; height: 18px; flex: none; }
+.jv-ctrl-wrong { white-space: normal; line-height: 1.2; }
 .jv-ctrl[hidden] { display: none; }
 .jv-ctrl:disabled { opacity: 0.45; cursor: default; }
 .jv-ctrl-mute.is-muted {
@@ -1913,6 +1914,7 @@ header .jarvis-hdr-btn.on {
 .jv-pick-sheet h2 { margin: 0; }
 .jv-pick-list { display: flex; flex-direction: column; gap: 8px; max-height: 55dvh; overflow-y: auto; }
 .jv-pick-row {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1955,6 +1957,11 @@ header .jarvis-hdr-btn.on {
 .jv-inline-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .jv-inline-row > select { flex: 1; min-width: 160px; }
 .jv-inline-row > select[hidden] { display: none; }
+.jv-history { list-style: none; margin: 0; padding: 0; font-size: 0.875rem; }
+.jv-history li { display: flex; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.jv-history li.is-wrong { color: var(--bad); font-weight: 600; }
+.jv-history time { flex: none; color: var(--dim); font-variant-numeric: tabular-nums; }
+.jv-history-clips .jv-inline-row { justify-content: space-between; padding: 4px 0; }
 .jv-custom-clip { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel2); }
 .jv-custom-clip[hidden], .jv-profile-fields[hidden] { display: none; }
 .jv-profile-fields { display: flex; flex-direction: column; gap: 10px; }

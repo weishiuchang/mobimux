@@ -23,10 +23,8 @@ export interface AudioElementLike {
   volume: number;
   muted: boolean;
   preload: string;
-  currentTime: number;
   setAttribute?: (name: string, value: string) => void;
   play: () => void | Promise<void>;
-  pause: () => void;
 }
 
 export interface ReleaseNotificationLike {
@@ -267,6 +265,8 @@ export class AudioFocusHolder {
       : typeof Audio !== "undefined"
         ? new Audio(src)
         : null;
+    // Loaded ahead, so that waking Jarvis stops the music without waiting for the network.
+    if (this.el) this.el.preload = "auto";
   }
 
   acquire() {
@@ -276,32 +276,20 @@ export class AudioFocusHolder {
     el.loop = true;
     el.volume = 1;
     el.muted = false;
-    el.preload = "auto";
     el.setAttribute?.("playsinline", "");
     try {
       const playing = el.play();
-      if (playing) {
-        void Promise.resolve(playing).then(
-          () => {
-            if (!this.wanted) el.pause();
-          },
-          () => {},
-        );
-      }
+      if (playing) void Promise.resolve(playing).catch(() => {});
     } catch {
       // Autoplay policy can reject either synchronously or through the returned Promise.
     }
   }
 
+  /** Lets the clip play to its end, at most its 0.2 s away. Chrome on Android gives the focus back
+   * only then: it keeps it for a clip that is merely paused, and the music would not come back. */
   release() {
     this.wanted = false;
-    if (!this.el) return;
-    this.el.pause();
-    try {
-      this.el.currentTime = 0;
-    } catch {
-      // Some browsers reject seeks before media metadata is available.
-    }
+    if (this.el) this.el.loop = false;
   }
 
   get active(): boolean {

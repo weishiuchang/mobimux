@@ -1099,6 +1099,41 @@ enum In {
     /// One 16 kHz mono int16 PCM mic audio chunk (base64) for the active Jarvis voice session.
     VoiceAudio {
         pcm16: String,
+        /// Heard while Jarvis spoke, with his echo taken out by the page.
+        #[serde(default)]
+        over: bool,
+    },
+    /// How taking Jarvis's voice out of the microphone went over one stretch of speech: numbers only,
+    /// for the log. -1 stands for never or not found.
+    #[serde(rename_all = "camelCase")]
+    VoiceEcho {
+        played_ms: i64,
+        cleaned_ms: i64,
+        delay_ms: i64,
+        removed_db: i64,
+        mic_db: i64,
+        talks: i64,
+    },
+    /// Something Jarvis's page did, for the history.
+    JarvisNote {
+        what: PageNote,
+    },
+    /// Asks for the history of what Jarvis heard and did.
+    JarvisHistory,
+    JarvisHistoryClear,
+    /// A piece of the sound the user saves when Jarvis went wrong, 16-bit at 16 kHz.
+    JarvisClipPart {
+        id: u64,
+        sound: crate::jarvishistory::Sound,
+        data: String,
+    },
+    /// Saves the sound sent under `id`, with what the page says of it.
+    JarvisClipSave {
+        id: u64,
+        about: serde_json::Value,
+    },
+    JarvisClipDelete {
+        id: u64,
     },
     /// Streams one reply through the optional local voice daemon's TTS for Read aloud.
     VoiceRead {
@@ -1115,6 +1150,9 @@ enum In {
         sid: u64,
         #[serde(default)]
         engaged: bool,
+        /// The device's Android audio mode, for the log; none on other devices.
+        #[serde(default)]
+        audio: Option<AudioRoute>,
     },
     /// Hot-switches the active Jarvis session to `pane` (or detaches when `null`).
     JarvisAttach {
@@ -1133,6 +1171,55 @@ enum In {
     JarvisSettingsSet {
         jarvis: crate::store::JarvisSettings,
     },
+}
+
+/// The most a page may say of a clip it saves, in bytes of JSON.
+const MAX_CLIP_ABOUT: usize = 64 * 1024;
+
+/// What a page tells the history: where the sound now plays, and taps.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PageNote {
+    SoundMedia,
+    SoundCall,
+    TapStop,
+    TapMute,
+    TapUnmute,
+    WentWrong,
+}
+
+impl PageNote {
+    fn as_str(self) -> &'static str {
+        match self {
+            PageNote::SoundMedia => "sound_media",
+            PageNote::SoundCall => "sound_call",
+            PageNote::TapStop => "tap_stop",
+            PageNote::TapMute => "tap_mute",
+            PageNote::TapUnmute => "tap_unmute",
+            PageNote::WentWrong => "went_wrong",
+        }
+    }
+}
+
+/// Adds to Jarvis's history, when the user keeps one.
+fn note_jarvis(app: &App, kind: &str, why: &str) {
+    crate::voice::note(
+        app,
+        crate::jarvishistory::Note {
+            kind: kind.to_string(),
+            why: why.to_string(),
+            ..Default::default()
+        },
+    );
+}
+
+/// How a page on Android sounds while Jarvis is on.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AudioRoute {
+    Auto,
+    Media,
+    Call,
 }
 
 struct View {
@@ -1993,9 +2080,72 @@ async fn handle(
                 None
             });
         }
-        In::VoiceAudio { pcm16 } => {
+        In::VoiceAudio { pcm16, over } => {
             if let Some(v) = &tasks.voice {
-                let _ = v.audio_tx.try_send(pcm16);
+                let _ = v.audio_tx.try_send(crate::voice::MicAudio { pcm16, over });
+            }
+        }
+        In::VoiceEcho {
+            played_ms,
+            cleaned_ms,
+            delay_ms,
+            removed_db,
+            mic_db,
+            talks,
+        } => {
+            tracing::info!(
+                played_ms,
+                cleaned_ms,
+                delay_ms,
+                removed_db,
+                mic_db,
+                talks,
+                "jarvis echo"
+            );
+        }
+        In::JarvisNote { what } => note_jarvis(app, what.as_str(), ""),
+        In::JarvisHistory => reply(app.jarvis_history.view()).await,
+        In::JarvisHistoryClear => {
+            if let Err(e) = app.jarvis_history.clear() {
+                reply(failed(e)).await;
+            }
+            reply(app.jarvis_history.view()).await;
+        }
+        In::JarvisClipDelete { id } => {
+            if let Err(e) = app.jarvis_history.delete_clip(id) {
+                reply(failed(e)).await;
+            }
+            reply(app.jarvis_history.view()).await;
+        }
+        In::JarvisClipPart { id, sound, data } => {
+            use base64::Engine as _;
+            if app.store.settings().jarvis.history
+                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data)
+                && let Err(e) = app.jarvis_history.clip_part(id, sound, &bytes)
+            {
+                reply(failed(e)).await;
+            }
+        }
+        In::JarvisClipSave { id, about } => {
+            let jarvis = app.store.settings().jarvis;
+            if !jarvis.history || about.to_string().len() > MAX_CLIP_ABOUT {
+                reply(json!({"t": "error", "text": "The recording was not saved"})).await;
+                return;
+            }
+            let about = json!({
+                "page": about,
+                "wake_phrases": jarvis.wake_phrases,
+                "sleep_phrases": jarvis.sleep_phrases,
+                "build": build_id(),
+            });
+            let app_c = app.clone();
+            let saved =
+                tokio::task::spawn_blocking(move || app_c.jarvis_history.save_clip(id, about))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("saving stopped: {e}")));
+            match saved {
+                Ok(()) => reply(json!({"t": "jarvis.clip_saved", "id": id})).await,
+                Err(e) => reply(failed(e)).await,
             }
         }
         In::VoiceRead { id, text } => {
@@ -2032,7 +2182,14 @@ async fn handle(
         In::VoiceReadStop => {
             tasks.stop_voice_read();
         }
-        In::JarvisStart { pane, sid, engaged } => {
+        In::JarvisStart {
+            pane,
+            sid,
+            engaged,
+            audio,
+        } => {
+            tracing::info!(?audio, "jarvis start");
+            note_jarvis(app, "started", "");
             if let Some(aborted_id) = tasks.stop_voice_read() {
                 reply(json!({"t": "voice.read_end", "id": aborted_id})).await;
             }
@@ -2061,6 +2218,7 @@ async fn handle(
             }
         }
         In::JarvisStop => {
+            note_jarvis(app, "ended", "");
             tasks.stop_voice();
         }
         In::JarvisWake => {
@@ -2082,6 +2240,12 @@ async fn handle(
             let valid_agents: Vec<&str> = app.plugins.iter().map(|p| p.id()).collect();
             match app.store.set_jarvis(&jarvis, &valid_agents) {
                 Ok(saved) => {
+                    // Switched off, it is forgotten at once.
+                    if !saved.history
+                        && let Err(e) = app.jarvis_history.clear()
+                    {
+                        reply(failed(e)).await;
+                    }
                     if let Some(v) = &tasks.voice {
                         let _ = v
                             .ctrl_tx

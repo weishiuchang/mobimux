@@ -84,8 +84,8 @@ export const gearIcon = () => {
 
 /** A speaker with sound waves: read a reply aloud or phone loudspeaker output. */
 export const speakerIcon = () => icon(["M4 9.5h3.5L12 5.5v13l-4.5-4H4z", "M15.5 9a4 4 0 0 1 0 6", "M18 6.5a7.5 7.5 0 0 1 0 11"]);
-/** A phone handset: earpiece receiver audio output. */
-export const earpieceIcon = () =>
+/** A phone handset: sound played as a call. */
+export const handsetIcon = () =>
   icon(["M6.5 4.5h3l1.5 4-2 1.5a11 11 0 0 0 5 5l1.5-2 4 1.5v3a2 2 0 0 1-2.2 2A15.5 15.5 0 0 1 4.5 6.7a2 2 0 0 1 2-2.2z"]);
 /** A square: stop. */
 export const stopIcon = () => icon(["M7 7h10v10H7z"]);

@@ -16,6 +16,7 @@ mod fswatch;
 mod gateway;
 mod git;
 mod idle;
+mod jarvishistory;
 mod monitor;
 mod notify;
 mod printed;
@@ -337,6 +338,16 @@ async fn main() -> Result<()> {
         app.set_voice(vc.clone());
         tokio::spawn(vc.poll_loop(app.clone()));
     }
+    let history = app.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            every.tick().await;
+            if let Err(e) = history.jarvis_history.prune() {
+                tracing::warn!("Jarvis's history: {e:#}");
+            }
+        }
+    });
     tokio::spawn(gateway::mcp::serve(app.clone(), state_dir.clone()));
     tokio::spawn(bell::serve(app.clone(), state_dir));
     tokio::spawn(monitor::run(app.clone()));

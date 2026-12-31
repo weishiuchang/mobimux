@@ -27,6 +27,7 @@ import {
   nextJarvisModeOnMuteToggle,
   nextJarvisModeOnTeardown,
   switchSessionPromptLabel,
+  wantedAudioMode,
 } from "./jarvisstate.ts";
 import type { Tree } from "./types.ts";
 
@@ -355,6 +356,17 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     }
   });
 
+  it("puts Android in a call only while Jarvis is talked with, when automatic", () => {
+    const now = { engaged: false, answering: false, playing: false, current: "media" } as const;
+    assert.equal(wantedAudioMode("media", { ...now, engaged: true, answering: true }), "media");
+    assert.equal(wantedAudioMode("call", now), "call");
+    assert.equal(wantedAudioMode("auto", now), "media");
+    assert.equal(wantedAudioMode("auto", { ...now, engaged: true }), "media", "the request is still being said");
+    assert.equal(wantedAudioMode("auto", { ...now, engaged: true, answering: true }), "call");
+    assert.equal(wantedAudioMode("auto", { ...now, playing: true, current: "call" }), "call", "his last words");
+    assert.equal(wantedAudioMode("auto", { ...now, current: "call" }), "media");
+  });
+
   it("waits before the heard pip, and drops it when the reply starts or another turn begins", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const pip = new HeardPip();
@@ -424,7 +436,7 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     });
 
     try {
-      const transport = new VoiceAudioTransport("earpiece");
+      const transport = new VoiceAudioTransport("call");
       const startPromise = transport.start(() => {});
       await new Promise((r) => setTimeout(r));
       // Lock / hide / mute arrives while getUserMedia is still awaiting.
@@ -506,7 +518,7 @@ describe("jarvischime Web Audio synthesis & limits", () => {
     });
 
     try {
-      const transport = new VoiceAudioTransport("earpiece");
+      const transport = new VoiceAudioTransport("call");
       await assert.rejects(() => transport.start(() => {}), /AudioContext resume blocked/);
       assert.deepEqual(order, ["suspend", "mic", "resume"]);
       assert.equal(trackStopped, true);

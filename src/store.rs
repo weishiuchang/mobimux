@@ -400,6 +400,9 @@ pub struct JarvisSettings {
     pub speaker_gate_enabled: bool,
     #[serde(default = "default_speaker_gate_threshold")]
     pub speaker_gate_threshold: u8,
+    /// Whether what Jarvis hears and does is kept for a day.
+    #[serde(default)]
+    pub history: bool,
     #[serde(default)]
     pub start: Option<JarvisStartProfile>,
 }
@@ -450,6 +453,7 @@ impl Default for JarvisSettings {
             chatter_cap_secs: default_jarvis_chatter_cap_secs(),
             speaker_gate_enabled: default_speaker_gate_enabled(),
             speaker_gate_threshold: default_speaker_gate_threshold(),
+            history: false,
             start: None,
         }
     }
@@ -551,6 +555,7 @@ pub fn validate_jarvis(cfg: &JarvisSettings, valid_agents: &[&str]) -> Result<Ja
         chatter_cap_secs: cfg.chatter_cap_secs,
         speaker_gate_enabled: cfg.speaker_gate_enabled,
         speaker_gate_threshold: cfg.speaker_gate_threshold,
+        history: cfg.history,
         start,
     })
 }
@@ -1652,6 +1657,7 @@ mod tests {
             chatter_cap_secs: 180,
             speaker_gate_enabled: false,
             speaker_gate_threshold: 82,
+            history: true,
             start: Some(JarvisStartProfile {
                 agent: "agent-a".into(),
                 model: "fast-model".into(),

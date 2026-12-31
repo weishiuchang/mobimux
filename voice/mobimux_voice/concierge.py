@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from difflib import SequenceMatcher
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -132,18 +133,20 @@ class WakeMatch:
     end_char: int
 
 
-def match_wake_prefix(
+def match_wake_phrase(
     text: str,
     wake_phrases: tuple[str, ...] | list[str] = DEFAULT_WAKE_PHRASES,
     *,
     stable_steps: int = 1,
     is_final: bool = False,
+    anywhere: bool = False,
 ) -> WakeMatch | None:
     """Matches a configured wake phrase at the start of an utterance (allowing at most one
     leading filler word) on a verified word boundary.
 
-    Never matches mid-sentence occurrences such as 'my computer crashed' or unfinished prefixes
-    such as 'compute'.
+    Never matches unfinished prefixes such as 'compute', nor mid-sentence occurrences such as
+    'my computer crashed' unless `anywhere`, which takes the first occurrence: with a song or other
+    voices in the room, the user's words have no start of their own.
     """
     spans = _word_spans(text)
     if not spans:
@@ -158,9 +161,12 @@ def match_wake_prefix(
     if not candidates:
         return None
 
-    starts = [0]
-    if words[0] in WAKE_LEAD_FILLERS and len(words) > 1:
-        starts.append(1)
+    if anywhere:
+        starts = list(range(len(words)))
+    else:
+        starts = [0]
+        if words[0] in WAKE_LEAD_FILLERS and len(words) > 1:
+            starts.append(1)
 
     for start in starts:
         for phrase, pw in candidates:
@@ -177,12 +183,15 @@ def match_wake_prefix(
     return None
 
 
-def strip_wake_prefix(
+def strip_wake_phrase(
     text: str,
     wake_phrases: tuple[str, ...] | list[str] = DEFAULT_WAKE_PHRASES,
+    *,
+    anywhere: bool = False,
 ) -> tuple[str, str] | None:
-    """Strips a leading wake phrase (and optional filler) from a finalized utterance."""
-    hit = match_wake_prefix(text, wake_phrases, is_final=True)
+    """Strips a leading wake phrase (and optional filler) from a finalized utterance, or with
+    `anywhere` everything up to the end of the first one."""
+    hit = match_wake_phrase(text, wake_phrases, is_final=True, anywhere=anywhere)
     if hit is None:
         return None
     remainder = text[hit.end_char :].lstrip(" ,.:;!?-—–\t\r\n").strip()
@@ -440,8 +449,8 @@ _FAST_STOP_RE = re.compile(
     r"|halt"
     r"|never\s*mind"
     r"|shut\s+up"
-    r"|be\s+quiet"
-    r"|quiet"
+    r"|be\s+quiet(?:er)?"
+    r"|quiet(?:er)?"
     r"|silence"
     r"|hush)"
     r"(?:\s+(?:please|now))*$",
@@ -461,6 +470,7 @@ _BARGE_STOP_PHRASES: tuple[tuple[str, ...], ...] = (
     ("please", "stop"),
     ("hey", "stop"),
     ("be", "quiet"),
+    ("be", "quieter"),
     ("shut", "up"),
     ("hold", "on"),
     ("wait", "a", "second"),
@@ -542,8 +552,15 @@ _STOP_NOUN_MODIFIERS = frozenset(
 # Short leading onset artifacts produced when streaming STT starts mid-consonant (e.g. "to stop"
 # from Sherpa-ONNX) or conversational lead-ins ("no, stop", "oh stop").
 _STOP_ONSET_ARTIFACTS = frozenset(
-    {"to", "oh", "ah", "eh", "so", "and", "well", "no", "hey", "ok", "okay", "alright", "please", "um", "uh"}
+    {"to", "oh", "ah", "eh", "so", "and", "well", "no", "he", "hey", "ok", "okay", "alright", "please", "um", "uh"}
 )
+# What STT makes of a lone "stop" or "pause", with nothing around it to go by.
+_STOP_SOUNDALIKES = frozenset(
+    {"star", "sto", "stog", "stoke", "stole", "stomp", "stope", "stops", "stopped", "stove", "stuff", "cause", "paws"}
+)
+# What it makes of a "stop" said right after the wake phrase, over Jarvis's voice: "sa", "soft", "t".
+_STOP_SCRAP_RE = re.compile(r"^(?:[stp]|s[a-z]|s[ht]?[aou][a-z]{0,2}|t[ao]p{0,2})$")
+_NOT_STOP_SCRAPS = frozenset({"same", "save", "show", "some", "song", "soon", "start", "stay", "sun", "sure"})
 # Multi-word stop phrases unambiguous enough to interrupt a working agent immediately on partial STT.
 _EXPLICIT_AGENT_STOP_PHRASES: tuple[tuple[str, ...], ...] = (
     ("stop", "working"),
@@ -725,14 +742,17 @@ def classify_tail_wake_barge(
         plen = len(pw)
         min_start = max(0, len(heard) - plen - _MAX_TAIL_STOP_WORDS)
         for start in range(min_start, len(heard) - plen + 1):
-            if heard[start : start + plen] != pw:
+            found = heard[start : start + plen]
+            # Run together with "stop", the phrase gains an s: "computers stop".
+            plural = found[:-1] == pw[:-1] and found[-1] in (pw[-1] + "s", pw[-1] + "'s")
+            if found != pw and not plural:
                 continue
             prefix = heard[:start]
             if prefix and _stop_prefix_is_negated(prefix, spoken):
                 continue
             tail_words = heard[start + plen :]
             if not tail_words:
-                matched_wake = True
+                matched_wake = matched_wake or not plural
                 continue
             if _FAST_STOP_RE.match(" ".join(tail_words)):
                 return True, True
@@ -756,6 +776,103 @@ def match_tail_wake_barge(
         spoken_words=spoken_words,
     )
     return matched_stop if trailing_stop_only else matched_wake
+
+
+# "Stop" and "be quiet" as STT hears them in the middle of Jarvis's own words.
+# What counts as each stop word when said over Jarvis: what STT makes of it, and words much like it.
+# Cutting Jarvis off for nothing costs little; not being heard costs more.
+_STOPS_AMID_SPEECH = (
+    frozenset(
+        {"stop", "stope", "stoop", "stopp", "stoke", "stops", "stopped", "stopping", "stomp", "stock", "stuck", "stuff"}
+        | {"stub", "stab", "step", "strop", "stove", "star", "sto", "stog", "stole", "soft", "sop", "top", "shop", "chop"}
+    ),
+    frozenset({"quiet", "quieter"}),
+)
+_LIKE_WAKE_RATIO = 0.7
+_MIN_WAKE_TAIL = 5
+
+
+def _is_like_wake(word: str, phrase: str) -> bool:
+    """Tells whether `word` sounds much like a long wake word, or like it with its start cut off, as
+    the device's echo cancelling often does: "commuter" and "pewter" for "computer"."""
+    if len(phrase) <= 6 or len(word) < _MIN_WAKE_TAIL:
+        return False
+    forms = [phrase[i:] for i in range(len(phrase) - _MIN_WAKE_TAIL + 1)]
+    return any(
+        word[0] == form[0] and SequenceMatcher(None, word, form, autojunk=False).ratio() >= _LIKE_WAKE_RATIO
+        for form in forms
+    )
+
+
+def match_over_speech(
+    text: str, wake_phrases: tuple[str, ...] | list[str], spoken_words: tuple[str, ...]
+) -> str:
+    """Tells what the user said over Jarvis: `"wake"`, `"stop"`, or `""` for nothing.
+
+    What is heard then may be Jarvis's own voice, with the user's words anywhere in it. His words
+    are known, so a wake or stop phrase he did not say is the user's, wherever it stands. So is one
+    that only sounds like it; a word like the wake phrase is enough to cut him off, not to act on
+    what follows. Only "don't stop" is not a stop."""
+    heard = tokenize_words(text)
+    said = set(spoken_words)
+    like_wake = False
+    for raw_phrase in wake_phrases:
+        phrase = tuple(_norm_phrase_words(raw_phrase))
+        if not phrase or said.issuperset(phrase):
+            continue
+        if _contains_token_seq(heard, phrase):
+            return "wake"
+        if len(phrase) == 1:
+            like_wake |= any(w not in said and _is_like_wake(w, phrase[0]) for w in heard)
+    if like_wake:
+        return "stop"
+    for forms in _STOPS_AMID_SPEECH:
+        # One more than Jarvis says himself is the user's.
+        own = sum(word in forms for word in spoken_words)
+        for i, word in enumerate(heard):
+            # Before the user's stop may come a "not" of Jarvis's.
+            if word in forms and not (i and heard[i - 1] in _STOP_NEGATIONS and heard[i - 1] not in said):
+                own -= 1
+                if own < 0:
+                    return "stop"
+    for stop in _BARGE_STOP_PHRASES:
+        if not said.issuperset(stop) and _contains_token_seq(heard, stop):
+            return "stop"
+    return ""
+
+
+def says_stop(text: str) -> bool:
+    """Tells whether a stop word is there as such, not only something like it."""
+    return any(w in _BARGE_STOP_WORDS for w in tokenize_words(text))
+
+
+def match_short_stop(
+    text: str, wake_phrases: tuple[str, ...] | list[str], spoken_words: tuple[str, ...], *, has_dialog: bool
+) -> bool:
+    """Tells whether finished words said over Jarvis, with his own voice taken out by the device, are
+    a stop and nothing more. Longer ones cut him off too, but may be a request, and are answered; so
+    may more than two that only begin with something like the wake phrase.
+    While a dialog is open a word like "stop" may name an option, so it must be the word itself."""
+    heard = tokenize_words(text)
+    if not 1 <= len(heard) <= 4 or (has_dialog and not says_stop(text)):
+        return False
+    if len(heard) == 1 and heard[0] not in spoken_words and match_stop_after_wake(text, has_dialog=has_dialog):
+        return True
+    return match_over_speech(text, wake_phrases if len(heard) <= 2 else (), spoken_words) == "stop"
+
+
+def drop_leading_echo(text: str, spoken_words: tuple[str, ...]) -> str:
+    """Drops what Jarvis still said between the user's wake phrase and falling silent."""
+    spans = _word_spans(text)
+    words = tokenize_words(text)
+    if len(spans) != len(words):
+        return text
+    echo = 0
+    while echo < len(words) and _contains_token_seq(spoken_words, words[: echo + 1]):
+        echo += 1
+    if echo == len(words):
+        return ""
+    return text[spans[echo][1] :] if echo >= 2 else text
 
 
 def match_explicit_agent_stop(
@@ -815,6 +932,20 @@ def match_barge_stop(
     return _match_tail_stop(heard, spoken, allow_echo_tail=True)
 
 
+def match_stop_after_wake(text: str, *, has_dialog: bool) -> bool:
+    """Tells whether what followed a wake phrase that cut Jarvis off is a stop.
+
+    The wake phrase shows that the words are the user's, so Jarvis's own are not considered. A lone
+    word that may be a misheard "stop" counts, as it makes no request, except while a dialog is
+    open, where it may name an option."""
+    if match_fast_stop(text):
+        return True
+    heard = tokenize_words(text)
+    if has_dialog or len(heard) != 1 or heard[0] in _NOT_STOP_SCRAPS:
+        return False
+    return heard[0] in _STOP_SOUNDALIKES or bool(_STOP_SCRAP_RE.match(heard[0]))
+
+
 def match_fast_stop(
     text: str,
     *,
@@ -823,7 +954,8 @@ def match_fast_stop(
     spoken_words: tuple[str, ...] | None = None,
 ) -> bool:
     """Matches standalone stop/cancel/quiet commands, and on finalized barge-in utterances
-    (`was_speaking`) also catches imperative tail stop phrases or echo/artifact-prefixed stop words
+    (`was_speaking`) also catches imperative tail stop phrases, echo/artifact-prefixed stop words,
+    or a lone word that STT makes of "stop",
     without swallowing new commands like 'stop, run tests' or noun uses like 'bus stop'."""
     cleaned = re.sub(r"[.!?,;:\-—–]+$", "", text.strip()).strip()
     if not cleaned:
@@ -837,6 +969,9 @@ def match_fast_stop(
         return False
     if _FAST_STOP_RE.match(cleaned):
         return True
+    if was_speaking and heard[-1] in _STOP_SOUNDALIKES and heard[-1] not in spoken:
+        if len(heard) == 1 or (len(heard) == 2 and (heard[0] == "the" or heard[0] in _STOP_ONSET_ARTIFACTS)):
+            return True
     return _match_tail_stop(heard, spoken, allow_echo_tail=was_speaking)
 
 _YES_RE = re.compile(r"^(?:yes|yeah|yep|yup|allow|approve|ok|okay|sure|confirm|go\s+ahead|do\s+it)$", re.IGNORECASE)
@@ -1659,6 +1794,17 @@ def validate_action(
         return validate_user_action(action, spoken, snapshot)
 
     return ConciergeAction(op="none")
+
+
+def dialog_answer_as_prompt(action: ConciergeAction, user_text: str) -> ConciergeAction:
+    """Returns a dialog action as a prompt of the user's own words, for when no dialog was open.
+
+    The model has by then said that it will do something, so dropping the action would leave the
+    user waiting in silence.
+    """
+    if action.op in ("answer_dialog", "dialog_next", "dialog_back", "dialog_cancel"):
+        return ConciergeAction(op="send_prompt", text=user_text.strip())
+    return action
 
 
 USER_SYSTEM_PROMPT = """You are Jarvis, an always-available room voice assistant in mobimux, listening in a shared room (such as a kitchen).

@@ -59,6 +59,7 @@ export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
   checkin_secs: 45,
   chatter_cap_secs: 240,
   start: null,
+  history: false,
   speaker_gate_enabled: true,
   speaker_gate_threshold: 70,
 };
@@ -73,6 +74,7 @@ export function activeJarvisSettings(tree: Tree | null | undefined): JarvisSetti
     checkin_secs: raw.checkin_secs ?? DEFAULT_JARVIS_SETTINGS.checkin_secs,
     chatter_cap_secs: raw.chatter_cap_secs ?? DEFAULT_JARVIS_SETTINGS.chatter_cap_secs,
     start: raw.start ?? null,
+    history: raw.history ?? false,
     speaker_gate_enabled: raw.speaker_gate_enabled ?? DEFAULT_JARVIS_SETTINGS.speaker_gate_enabled,
     speaker_gate_threshold: raw.speaker_gate_threshold ?? DEFAULT_JARVIS_SETTINGS.speaker_gate_threshold,
   };
@@ -189,7 +191,7 @@ export function jarvisSettingsSearchItems(
       ? [
           {
             label: "Jarvis",
-            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker echo cancelled notify audio released routine automation music resume connections alarms timers mcp`,
+            text: `Jarvis wake phrase ${c.wake_phrases.join(" ")} sleep phrase ${c.sleep_phrases.join(" ")} chime Star Trek sound standby check-in chatter cap start profile speaker audio output normal sound call sound Bluetooth echo cancelled notify audio released routine automation music resume connections alarms timers mcp history went wrong recording debug`,
           },
           {
             label: "Voice recognition",
@@ -200,6 +202,17 @@ export function jarvisSettingsSearchItems(
     { label: "Speed", text: `Jarvis Voice read aloud Speed rate ${rate.toFixed(1)} slider 0.6 1.6` },
     { label: "Test voice", text: "Jarvis Voice read aloud Test voice per browser only device text-to-speech" },
   ];
+}
+
+/** Which audio mode Android should be in. With `auto` it is a call from Jarvis's first answer, so that
+ * no word of the request is lost to the change, until he is silent in Standby again. */
+export function wantedAudioMode(
+  route: "media" | "call" | "auto",
+  now: { engaged: boolean; answering: boolean; playing: boolean; current: "media" | "call" },
+): "media" | "call" {
+  if (route !== "auto") return route;
+  if (now.engaged) return now.answering ? "call" : "media";
+  return now.playing ? now.current : "media";
 }
 
 /** Clamps a floating orb's top-left coordinates cleanly inside the visible viewport. */

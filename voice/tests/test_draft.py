@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import threading
 import time
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -91,8 +93,9 @@ def slow_end(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(voice_server, "VAD_END_SILENCE_MS", 60_000)
 
 
-def _hear(v: _Voice, byte: int) -> None:
-    v.ws.send_json({"t": "audio", "pcm16": base64.b64encode(bytes([byte, 0] * 512)).decode("ascii")})
+def _hear(v: _Voice, byte: int, *, over: bool = False) -> None:
+    pcm = base64.b64encode(bytes([byte, 0] * 512)).decode("ascii")
+    v.ws.send_json({"t": "audio", "pcm16": pcm, "over": over})
 
 
 def _end(v: _Voice, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,7 +186,7 @@ def test_an_unfinished_sentence_gets_longer_to_go_on(monkeypatch: pytest.MonkeyP
 
 def test_attaching_in_standby_reads_the_context_once(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_ConciergeFakeEngines, "reuses_prompts", True)
-    with _Voice(["my computer crashed"], ["ACTION:", "ACTION:"], initial_mode="standby", last_reply="One.") as v:
+    with _Voice(["the laptop crashed"], ["ACTION:", "ACTION:"], initial_mode="standby", last_reply="One.") as v:
         _wait(lambda: len(v.engines.llm_calls) == 1)
         # Neither talk in the room nor the agent's next reply wakes the GPU again.
         for _ in range(3):
@@ -197,8 +200,201 @@ def test_attaching_in_standby_reads_the_context_once(monkeypatch: pytest.MonkeyP
         assert "Three." in v.engines.llm_calls[1][1]["content"]
 
 
+def _over(v: _Voice, monkeypatch: pytest.MonkeyPatch, *partials: str) -> None:
+    """Has the page send words heard over Jarvis, his echo taken out, as one utterance."""
+    v.engines._seqs = [list(partials)]
+    for _ in partials:
+        _hear(v, 50, over=True)
+        time.sleep(0.02)
+    monkeypatch.setattr(voice_server, "VAD_END_SILENCE_MS", 0)
+    _hear(v, 0, over=True)
+    time.sleep(0.1)
+    monkeypatch.setattr(voice_server, "VAD_END_SILENCE_MS", 60_000)
+
+
+def test_leftover_echo_is_never_taken_for_the_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        for heard in ("three changes was so clean", "yes allow it", "thank you", "run the tests"):
+            _over(v, monkeypatch, heard)
+        assert not v.engines.llm_calls
+        v.ws.send_json({"t": "manual_wake"})
+        frames = []
+        while not frames or frames[-1]["t"] != "wake":
+            frames.append(v.ws.receive_json())
+        assert {f.get("why", f["t"]) for f in frames} <= {"ready", "state", "wake", "over_speech"}
+        assert not any(f.get("heard") for f in frames), "echo is not shown as the user's words"
+
+
+@pytest.mark.parametrize("heard", ["stop", "computers stop", "garbled words computer stop", "be quiet"])
+def test_a_stop_over_jarvis_cuts_him_off(monkeypatch: pytest.MonkeyPatch, heard: str) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        _over(v, monkeypatch, heard)
+        v.until("interrupt_audio")
+        assert not v.engines.llm_calls
+
+
+def test_one_utterance_cuts_jarvis_off_once(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO")
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        _over(v, monkeypatch, "so clean stop", "so clean stop stop", "so clean stop stop please")
+        v.ws.send_json({"t": "manual_wake"})
+        frames = []
+        while not frames or frames[-1]["t"] != "wake":
+            frames.append(v.ws.receive_json())
+    assert [f["by_voice"] for f in frames if f["t"] == "interrupt_audio"].count(True) == 1
+    assert sum("Jarvis barge-in" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_tap_that_stops_jarvis_is_not_acknowledged_as_words() -> None:
+    with _Voice([], []) as v:
+        v.ws.send_json({"t": "interrupt"})
+        assert v.until("interrupt_audio")["by_voice"] is False
+
+
+def test_a_request_that_cuts_jarvis_off_goes_on_after_him(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        v.engines._seqs = [["so clean computer", "so clean computer run the tests"]]
+        _hear(v, 50, over=True)
+        v.until("interrupt_audio")
+        _hear(v, 50)
+        _end(v, monkeypatch)
+        _wait(lambda: len(v.engines.llm_calls) >= 1)
+        assert "run the tests" in _speech(v.engines.llm_calls[-1])
+        assert "so clean" not in _speech(v.engines.llm_calls[-1])
+
+
+@pytest.mark.parametrize("heard", ["computer soft", "so clean computer sa", "computer t", "computer stop"])
+def test_a_misheard_stop_after_the_wake_phrase_is_not_a_request(
+    monkeypatch: pytest.MonkeyPatch, heard: str
+) -> None:
+    said = "Two hundred and three changes stop. Was so clean."
+    with _Voice([], ["ACTION: send_prompt\nSAY: Asking."]) as v:
+        monkeypatch.setattr(
+            voice_server._SessionRuntime, "_last_spoken_words", voice_server.tokenize_words(said), raising=False
+        )
+        v.engines._seqs = [[heard]]
+        _hear(v, 50, over=True)
+        v.until("interrupt_audio")
+        monkeypatch.setattr(voice_server, "VAD_END_SILENCE_MS", 0)
+        monkeypatch.setattr(voice_server, "STOP_END_SILENCE_MS", 0)
+        _hear(v, 0, over=True)
+        assert [(n["kind"], n["text"], n["why"]) for n in (v.until("note") for _ in range(3))] == [
+            ("cut", heard, "wake"),
+            ("heard", heard, ""),
+            ("did", "", "stop"),
+        ]
+        assert not v.engines.llm_calls
+
+
+def test_a_stop_is_heard_after_a_misheard_wake_phrase_in_a_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: ignore\nSAY:"]) as v:
+        monkeypatch.setattr(voice_server._SessionRuntime, "_is_tts_playing", lambda self: not self._barged_speech)
+        v.engines._seqs = [["and pewter", "and pewter stop"]]
+        _hear(v, 50)
+        _hear(v, 50)
+        assert v.until("interrupt_audio")["by_voice"] is True
+        monkeypatch.setattr(voice_server, "STOP_END_SILENCE_MS", 0)
+        _hear(v, 0)
+        assert [(n["kind"], n["why"]) for n in (v.until("note") for _ in range(3))] == [
+            ("cut", "stop"),
+            ("heard", ""),
+            ("did", "stop"),
+        ]
+
+
+def test_his_voice_is_lowered_as_soon_as_someone_may_be_talking(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    sent: list[float] = []
+
+    async def send(message: dict[str, object]) -> None:
+        assert message == {"t": "talk_over"}
+        sent.append(now[0])
+
+    session = SimpleNamespace(_talk_over_since=-60.0, _talk_over_at=-60.0, _talk_over_sent=-60.0, send=send)
+
+    def talk(seconds: float) -> int:
+        before = len(sent)
+        for _ in range(round(seconds * 10)):
+            asyncio.run(voice_server._SessionRuntime._note_talk_over(session, now[0]))
+            now[0] += 0.1
+        return len(sent) - before
+
+    assert talk(0.1) == 1, "at once"
+    assert 3 <= talk(2) <= 4, "and again while it goes on"
+    talk(10)
+    assert talk(5) == 0, "a television does not keep him low"
+    now[0] += 2
+    assert talk(0.1) == 1
+
+    with _Voice([], ["ACTION: ignore\nSAY:"]) as v:
+        v.engines._seqs = [["hello"]]
+        monkeypatch.setattr(voice_server._SessionRuntime, "_is_tts_playing", lambda self: True)
+        _hear(v, 50)
+        assert v.until("talk_over")
+
+
+def test_words_said_before_jarvis_began_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        v.engines._seqs = [["run the tests"], ["was so clean"]]
+        monkeypatch.setattr(voice_server._SessionRuntime, "_draftable_request", lambda self: None)
+        _hear(v, 50)
+        time.sleep(0.05)
+        assert not v.engines.llm_calls
+        _hear(v, 50, over=True)
+        _wait(lambda: len(v.engines.llm_calls) >= 1)
+        assert "run the tests" in _speech(v.engines.llm_calls[-1])
+
+
+def test_words_after_jarvis_do_not_join_what_was_heard_over_him(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        v.engines._seqs = [["was so clean"], ["run the tests"]]
+        _hear(v, 50, over=True)
+        time.sleep(0.02)
+        _hear(v, 50)
+        _end(v, monkeypatch)
+        _wait(lambda: len(v.engines.llm_calls) >= 1)
+        assert "run the tests" in _speech(v.engines.llm_calls[-1])
+        assert "so clean" not in _speech(v.engines.llm_calls[-1])
+
+
+def test_a_one_shot_is_answered_before_standby_however_long_routing_takes(monkeypatch: pytest.MonkeyPatch) -> None:
+    emit = voice_server._SessionRuntime._emit_state
+
+    async def _slow(self: object, phase: str, **fields: object) -> None:
+        if phase == "thinking":
+            await asyncio.sleep(0.6)  # past the watchdog's 0.25 s check, as verifying a voice can be
+        await emit(self, phase, **fields)
+
+    monkeypatch.setattr(voice_server._SessionRuntime, "_emit_state", _slow)
+    with _Voice(["what is two plus two, thank you"], ["ACTION: none\nSAY: Four."], pane=None) as v:
+        _hear(v, 50)
+        _end(v, monkeypatch)
+        assert v.until("sleep", "local_reply")["t"] == "local_reply"
+        v.until("sleep")
+
+
+def test_a_song_before_the_wake_phrase_is_not_part_of_the_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    heard = ["love me do", "love me do computer run the tests"]
+    with _Voice([], ["ACTION: none\nSAY: Done."], initial_mode="standby") as v:
+        v.engines._seqs = [heard]
+        _hear(v, 50)
+        time.sleep(0.05)
+        assert not v.engines.llm_calls
+        _hear(v, 50)
+        v.until("wake")
+        _hear(v, 50)
+        _end(v, monkeypatch)
+        _wait(lambda: len(v.engines.llm_calls) >= 1)
+        for call in v.engines.llm_calls:
+            assert "run the tests" in _speech(call)
+            assert "love me do" not in _speech(call)
+
+
 def test_the_context_is_read_ahead_once_engaged_and_again_when_it_changes(monkeypatch: pytest.MonkeyPatch) -> None:
-    with _Voice(["my computer crashed"], ["ACTION:", RUN, "ACTION:"], initial_mode="standby") as v:
+    with _Voice(["the laptop crashed"], ["ACTION:", RUN, "ACTION:"], initial_mode="standby") as v:
+        # Once this is answered, the read on attaching, which is not tested here, is over.
+        v.ws.send_json({"t": "manual_standby"})
+        v.until("interrupt_audio")
         v.engines.reuses_prompts = True
         for _ in range(3):
             _hear(v, 50)

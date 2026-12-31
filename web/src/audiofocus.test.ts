@@ -16,14 +16,13 @@ import {
 } from "./audiofocus.ts";
 
 function fakeAudio(play: AudioElementLike["play"] = () => {}) {
-  const calls = { play: 0, pause: 0 };
+  const calls = { play: 0 };
   const attributes: Array<[string, string]> = [];
   const el: AudioElementLike = {
     loop: false,
     volume: 0,
     muted: true,
     preload: "none",
-    currentTime: 4,
     setAttribute(name, value) {
       attributes.push([name, value]);
     },
@@ -31,15 +30,12 @@ function fakeAudio(play: AudioElementLike["play"] = () => {}) {
       calls.play++;
       return play();
     },
-    pause() {
-      calls.pause++;
-    },
   };
   return { el, calls, attributes };
 }
 
 describe("AudioFocusHolder", () => {
-  it("acquires with an inaudible looping media element and releases cleanly", () => {
+  it("loops an inaudible clip, loaded ahead, while held", () => {
     const { el, calls, attributes } = fakeAudio();
     let src = "";
     const focus = new AudioFocusHolder({
@@ -48,39 +44,32 @@ describe("AudioFocusHolder", () => {
         return el;
       },
     });
+    assert.equal(el.preload, "auto");
+    assert.equal(calls.play, 0);
 
     focus.acquire();
     assert.equal(src, "/jarvis-focus.wav");
     assert.equal(el.loop, true);
     assert.equal(el.volume, 1);
     assert.equal(el.muted, false);
-    assert.equal(el.preload, "auto");
     assert.deepEqual(attributes, [["playsinline", ""]]);
     assert.equal(calls.play, 1);
     assert.equal(focus.active, true);
-
-    focus.release();
-    assert.equal(calls.pause, 1);
-    assert.equal(el.currentTime, 0);
-    assert.equal(focus.active, false);
   });
 
-  it("pauses when a pending play resolves after release", async () => {
-    let resolvePlay!: () => void;
-    const playing = new Promise<void>((resolve) => {
-      resolvePlay = resolve;
-    });
-    const { el, calls } = fakeAudio(() => playing);
+  it("releases by letting the clip end, which is when Chrome gives the focus back", () => {
+    const { el, calls } = fakeAudio();
     const focus = new AudioFocusHolder({ createAudio: () => el });
-
     focus.acquire();
     focus.release();
-    assert.equal(calls.pause, 1);
-    resolvePlay();
-    await playing;
-    await Promise.resolve();
-    assert.equal(calls.pause, 2);
+    assert.equal(el.loop, false);
     assert.equal(focus.active, false);
+
+    // Woken again before the clip ended: it goes on looping.
+    focus.acquire();
+    assert.equal(el.loop, true);
+    assert.equal(calls.play, 2);
+    assert.equal(focus.active, true);
   });
 
   it("swallows synchronous throws and rejected play promises", async () => {

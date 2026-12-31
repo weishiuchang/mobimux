@@ -1,6 +1,7 @@
 // Unified Jarvis & voice settings sheet, shared between Settings -> Jarvis and the Jarvis
 // hoverover sheet's gear button, plus the one-shot session-creation attach hook.
 
+import { openJarvisHistory } from "./jarvishistory";
 import { conn } from "./conn";
 import { askState } from "./connections";
 import { clearable, h, toast } from "./dom";
@@ -17,7 +18,8 @@ import {
   wakeSoundPreset,
   type WakeSoundPreset,
 } from "./jarvischime";
-import { notifyJarvisAudioRouteChanged } from "./jarvisoverlay";
+import { audioChoices } from "./jarvisaudio";
+import { notifyJarvisAudioChanged } from "./jarvisoverlay";
 import {
   activeJarvisSettings,
   jarvisReleaseNotifyEnabled,
@@ -31,13 +33,10 @@ import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { currentTree } from "./tree";
 import type { GatewayConnection, JarvisSettings, ServerMsg, TreeSpeaker } from "./types";
 import {
-  isAndroidDevice,
   playPcm16Preview,
   VoiceClipRecorder,
-  setVoiceAudioRoute,
   stopPcm16Preview,
   unlockPreviewAudio,
-  voiceAudioRoute,
 } from "./voiceaudio";
 import { activeServiceVoice, formatVoiceName, voiceStatus } from "./voicestatus";
 
@@ -76,6 +75,7 @@ const SPEAKER_PROMPTS = [
   "The kitchen smells wonderful tonight; did you use basil and roasted garlic in the sauce?",
   "Tomorrow morning, I want to walk by the lake before the shops get busy.",
   "Could you read that message back to me one more time, a little more slowly?",
+  "My voice is my password.",
 ];
 
 type SpeakerOperation = "confirm" | "enroll" | "test" | "delete" | "clear";
@@ -825,31 +825,6 @@ export function openJarvisSettings(onClosed?: () => void) {
     setJarvisReleaseNotifyEnabled(true);
   });
 
-  let routeField: HTMLElement | null = null;
-  if (isAndroidDevice()) {
-    const routeSel = h(
-      "select",
-      { "aria-label": "Android audio route" },
-      h("option", { value: "earpiece", selected: voiceAudioRoute() === "earpiece" }, "Echo-cancelled (full-duplex)"),
-      h("option", { value: "speaker", selected: voiceAudioRoute() === "speaker" }, "Loud speaker (half-duplex)"),
-    ) as HTMLSelectElement;
-    routeSel.addEventListener("change", () => {
-      setVoiceAudioRoute(routeSel.value === "speaker" ? "speaker" : "earpiece");
-      notifyJarvisAudioRouteChanged();
-    });
-    routeField = h(
-      "label",
-      null,
-      "Audio route (this Android device)",
-      routeSel,
-      h(
-        "span",
-        { class: "hint" },
-        "Echo-cancelled enables voice Stop barge-in (Android uses call volume); Loud speaker keeps phone loudspeaker & media volume.",
-      ),
-    );
-  }
-
   const startProfile = cfg.start;
   const agentSel = h(
     "select",
@@ -871,6 +846,7 @@ export function openJarvisSettings(onClosed?: () => void) {
   let modelReq = 0;
   const picker = modelSelect((m) => {
     chosenModel = m;
+    save();
   });
 
   const profileFields = h("div", { class: "jv-profile-fields", hidden: !agentSel.value });
@@ -938,6 +914,7 @@ export function openJarvisSettings(onClosed?: () => void) {
 
   const completion = pathCompletion(dirInput, { folder: { known: knownFolders } }, () => {
     if (agentSel.value) refreshModels();
+    save();
   });
 
   agentSel.addEventListener("change", () => {
@@ -961,76 +938,100 @@ export function openJarvisSettings(onClosed?: () => void) {
     );
   }
 
-  const errEl = h("p", { class: "form-error", role: "alert", hidden: true });
+  const historyBox = h("input", { type: "checkbox", checked: cfg.history ?? false }) as HTMLInputElement;
+  const historyBtn = h("button", { type: "button", hidden: !cfg.history, onclick: () => openJarvisHistory() }, "Open history");
+
+  /** What the server was last given, so that only a change is sent. */
+  let sent: JarvisSettings = {
+    wake_phrases: cfg.wake_phrases,
+    sleep_phrases: cfg.sleep_phrases,
+    checkin_secs: cfg.checkin_secs,
+    chatter_cap_secs: cfg.chatter_cap_secs,
+    speaker_gate_enabled: speakerRecognition.enabledInput.checked,
+    speaker_gate_threshold: Number(speakerRecognition.thresholdInput.value),
+    start: startProfile ?? null,
+    history: cfg.history ?? false,
+  };
+  const errors = new Map<HTMLElement, HTMLElement>();
+  /** `value` if it is allowed; else says why not under its field, and gives the one in use. */
+  function checked<T>(field: HTMLElement, value: T, ok: boolean, inUse: T, problem: string): T {
+    errors.get(field)?.remove();
+    errors.delete(field);
+    if (ok) return value;
+    const note = h("p", { class: "form-error", role: "alert" }, problem);
+    errors.set(field, note);
+    (field.closest(".jv-two-col") ?? field.closest("label") ?? field).after(note);
+    return inUse;
+  }
+
+  function save() {
+    const wake = parsePhraseList(wakeInput.value);
+    const sleep = parsePhraseList(sleepInput.value);
+    const checkin = Number(checkinInput.value);
+    const chatter = Number(chatterInput.value);
+    const threshold = Number(speakerRecognition.thresholdInput.value);
+    const agent = agentSel.value;
+    const dir = dirInput.value.trim();
+    const within = (n: number, min: number, max: number) => Number.isInteger(n) && n >= min && n <= max;
+    const next: JarvisSettings = {
+      wake_phrases: checked(wakeInput, wake, within(wake.length, 1, 8), sent.wake_phrases, "Enter 1 to 8 wake phrases."),
+      sleep_phrases: checked(sleepInput, sleep, sleep.length <= 12, sent.sleep_phrases, "Enter at most 12 sleep phrases."),
+      checkin_secs: checked(
+        checkinInput,
+        checkin,
+        checkinInput.value !== "" && (checkin === 0 || within(checkin, 15, 180)),
+        sent.checkin_secs,
+        "Check-in delay must be 0 (off) or 15–180 seconds.",
+      ),
+      chatter_cap_secs: checked(
+        chatterInput,
+        chatter,
+        within(chatter, 60, 600),
+        sent.chatter_cap_secs,
+        "Idle chatter cap must be 60–600 seconds.",
+      ),
+      speaker_gate_enabled: speakerRecognition.enabledInput.checked,
+      speaker_gate_threshold: checked(
+        speakerRecognition.thresholdInput,
+        threshold,
+        within(threshold, 30, 95),
+        sent.speaker_gate_threshold,
+        "Minimum confidence must be 30–95%.",
+      ),
+      start: checked(
+        dirInput,
+        agent ? { agent, model: chosenModel, dir, labels: labelBoxes.filter((b) => b.box.checked).map((b) => b.l) } : null,
+        !agent || dir !== "",
+        sent.start,
+        "Enter a folder for the default start profile.",
+      ),
+      history: historyBox.checked,
+    };
+    historyBtn.hidden = !historyBox.checked;
+    if (JSON.stringify(next) === JSON.stringify(sent)) return;
+    if (!conn.online) {
+      toast("Not saved: mobimux is disconnected", "error");
+      return;
+    }
+    sent = next;
+    conn.send({ t: "jarvis_settings_set", jarvis: next });
+  }
 
   const form = h(
     "form",
     {
       class: "sheet-form jv-settings-form",
+      onchange: save,
       onsubmit: (e: Event) => {
         e.preventDefault();
-        errEl.hidden = true;
-        const wake_phrases = parsePhraseList(wakeInput.value);
-        const sleep_phrases = parsePhraseList(sleepInput.value);
-        const checkin_secs = Number(checkinInput.value);
-        const chatter_cap_secs = Number(chatterInput.value);
-        const speaker_gate_threshold = Number(speakerRecognition.thresholdInput.value);
-
-        if (wake_phrases.length < 1 || wake_phrases.length > 8) {
-          errEl.textContent = "Enter 1 to 8 wake phrases.";
-          errEl.hidden = false;
-          return;
-        }
-        if (sleep_phrases.length > 12) {
-          errEl.textContent = "Enter at most 12 sleep phrases.";
-          errEl.hidden = false;
-          return;
-        }
-        if (!Number.isInteger(checkin_secs) || (checkin_secs !== 0 && (checkin_secs < 15 || checkin_secs > 180))) {
-          errEl.textContent = "Check-in delay must be 0 (off) or 15–180 seconds.";
-          errEl.hidden = false;
-          return;
-        }
-        if (!Number.isInteger(chatter_cap_secs) || chatter_cap_secs < 60 || chatter_cap_secs > 600) {
-          errEl.textContent = "Idle chatter cap must be 60–600 seconds.";
-          errEl.hidden = false;
-          return;
-        }
-        if (!Number.isInteger(speaker_gate_threshold) || speaker_gate_threshold < 30 || speaker_gate_threshold > 95) {
-          errEl.textContent = "Minimum confidence must be 30–95%.";
-          errEl.hidden = false;
-          return;
-        }
-        const agent = agentSel.value.trim();
-        const dir = dirInput.value.trim();
-        if (agent && !dir) {
-          errEl.textContent = "Enter a folder for the default start profile.";
-          errEl.hidden = false;
-          return;
-        }
-        const next: JarvisSettings = {
-          wake_phrases,
-          sleep_phrases,
-          checkin_secs,
-          chatter_cap_secs,
-          speaker_gate_enabled: speakerRecognition.enabledInput.checked,
-          speaker_gate_threshold,
-          start: agent
-            ? {
-                agent,
-                model: picker.value().trim(),
-                dir,
-                labels: labelBoxes.filter((b) => b.box.checked).map((b) => b.l),
-              }
-            : null,
-        };
-        conn.send({ t: "jarvis_settings_set", jarvis: next });
-        void close();
+        save();
       },
     },
     h("h2", null, "Jarvis"),
     statusBox,
     fallbackNote,
+    h("h3", null, "Audio (this device)"),
+    audioChoices(notifyJarvisAudioChanged),
     voiceHint,
     voiceLabel,
     speakerRecognition.el,
@@ -1052,7 +1053,6 @@ export function openJarvisSettings(onClosed?: () => void) {
       { class: "hint" },
       'Posts a silent, auto-clearing notification ("Jarvis audio released" · "Jarvis muted" or "Jarvis ended") when you tap Mute or End, so Samsung Modes and Routines or Android automation apps can resume music.',
     ),
-    routeField,
     jarvisConnections(),
     h("h3", null, "Voice-created sessions"),
     h(
@@ -1062,20 +1062,20 @@ export function openJarvisSettings(onClosed?: () => void) {
     ),
     h("label", null, "Default agent", agentSel),
     profileFields,
+    h("h3", null, "History"),
+    h("label", { class: "check-row" }, historyBox, h("span", null, "Keep a history of what Jarvis hears and does")),
+    h(
+      "p",
+      { class: "hint" },
+      "For finding out why Jarvis got something wrong. The words are kept for a day, on your own mobimux only; switching this off deletes them. It also adds “That went wrong” to Jarvis, which saves the last half minute of sound for a week. No sound is saved unless you tap it.",
+    ),
+    h("div", { class: "jv-inline-row" }, historyBtn),
     h("h3", null, "Read aloud fallback"),
     speedHint,
     h("label", null, "Speed ", speedValue, speed),
-    errEl,
-    h(
-      "div",
-      { class: "sheet-actions" },
-      h("button", { type: "button", onclick: () => void close() }, "Cancel"),
-      h("button", { type: "submit", class: "primary" }, "Save"),
-    ),
   );
 
-  const close = openSheet(form);
-  void close.done.then(() => {
+  void openSheet(form).done.then(() => {
     sheetOpen = false;
     releaseNotifyPromptGen++;
     testingService = false;
