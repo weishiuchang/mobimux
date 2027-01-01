@@ -1204,7 +1204,7 @@ def test_ws_session_dialog_fast_path_and_no_false_confirmation() -> None:
 
             # 1. User says "let's go with option two" -> instant deterministic answer_dialog 2, LLM never called.
             actions, spoken = speak_turn()
-            assert actions == [{"t": "action", "op": "answer_dialog", "option": 2, "sig": "sig-mc-1", "pane": "tmux:default:%1"}]
+            assert actions == [{"t": "action", "op": "answer_dialog", "option": 2, "sig": "sig-mc-1", "words": 5, "pane": "tmux:default:%1"}]
             assert any("Charcoal grey" in s for s in spoken)
             assert len(engines.llm_calls) == 0
 
@@ -1506,6 +1506,7 @@ def test_jarvis_ws_preroll_wake_pause_oneshot_standby_silence_and_ignore() -> No
                     break
             assert saw_action == {
                 "t": "action",
+                "words": 5,
                 "op": "send_prompt",
                 "pane": "default:0",
                 "text": "give me the cookie recipe",
@@ -2748,7 +2749,7 @@ def test_ws_promise_without_action_recovers_only_when_prompting_is_allowed(
     app = create_app(cfg=VoiceConfig(), engines_factory=lambda _c: engines)
     speech_pcm = base64.b64encode(bytes([50, 0] * 512)).decode("ascii")
     silence_pcm = base64.b64encode(bytes([0, 0] * 512)).decode("ascii")
-    expected = {"t": "action", "op": "send_prompt", "pane": "default:0", "text": user_text}
+    expected = {"t": "action", "op": "send_prompt", "pane": "default:0", "text": user_text, "words": 6}
 
     with TestClient(app, base_url="http://127.0.0.1:7878") as client:
         with client.websocket_connect("/session", headers={"Host": "127.0.0.1:7878"}) as ws:

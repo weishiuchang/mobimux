@@ -234,7 +234,8 @@ every class to Allowed: the consent at Connect is the owner's approval. Nothing 
   `Allow always` on a base-`Ask` class updates the durable grant without lifting the remaining
   turn's gate, and any call whose caller process cannot be attributed to a session fails closed to
   `Ask`. The overlay clears when the turn finishes or the owner sends a typed, queued, or
-  above-threshold voice prompt. Arming and clearing the temporary overlay never modify durable
+  above-threshold voice prompt. A spoken reply of up to three words does not arm it for 10 minutes
+  after such a prompt to the same agent: it carries on what the owner asked for. Arming and clearing the temporary overlay never modify durable
   grants in `gateway.json`; an active turn gate persists privately across a `mobimux` restart until
   the turn finishes or a new owner prompt clears it.
 - **The server's own approval.** Google's servers want the owner's approval, whatever mobimux's

@@ -1614,7 +1614,7 @@ An aside asks about one reply without steering the main conversation.
       from its recent context when confidence is not **high**, routing to the agent or asking the
       owner to confirm on screen instead; spoken words cannot override the verification signal.
     - **Permission prompts and MCP Connections gate**: by default (configurable in **Settings →
-      Jarvis**, with a minimum confidence threshold defaulting to 70%, or switchable off while
+      Jarvis**, with a minimum confidence threshold defaulting to 60%, or switchable off while
       keeping the soft side-channel), voice utterances below the threshold (including brief
       **uncertain** clips, offline verification, or an unreadable voiceprint file) cannot answer or
       navigate agent permission dialogs by voice—Jarvis asks the owner to confirm on screen—while
@@ -1624,6 +1624,18 @@ An aside asks about one reply without steering the main conversation.
       failing closed on unattributed calls while a gated voice turn is active). The temporary gate
       clears once the turn finishes or the owner sends a typed, queued, or above-threshold voice
       prompt.
+    - **Short replies need no voice match**: **yes**, **no**, **continue** or **save now** is too
+      short to know a voice by, and only carries on what the owner asked for. A spoken reply of up
+      to three words (the wake phrase aside) passes whatever its confidence, for 10 minutes after
+      the owner's last typed, queued or above-threshold voice prompt to that same agent. It then
+      answers permission dialogs, and the tools of its turn run as the connection's grants say,
+      sending to others included. A short reply does not extend the 10 minutes, and a longer prompt
+      below the threshold ends them. The prompt a session was started with does not begin them, and
+      a restart of mobimux ends them. Longer prompts always need the threshold, as they bring
+      instructions of their own. The risk, which the owner accepts for less friction, is that
+      someone else in the room can say yes to what the owner began.
+    - The header an agent reads asks for caution only where the check did not pass; on an accepted
+      short reply it says that it was accepted after the owner's own prompt.
     - **Alarms and timers**: timers need no known voice, as they are asked for in a word or two,
       too short to know one by. Starting, pausing, resuming and cancelling them, saying what is
       set, and silencing what rings work for anyone heard, and so they do when an agent does them
@@ -1969,7 +1981,7 @@ has a current one-line summary and **›**.
   opt-in default start profile for voice-created sessions, and **Voice recognition** (recording
   guided voice samples stored as derived voiceprints on the server, testing live match confidence,
   deleting samples or resetting the voiceprint, seeing and forgetting what it learned, toggling the low-confidence gate for MCP
-  Connections and permission prompts, and setting the 30–95% confidence threshold, default 70%),
+  Connections and permission prompts, and setting the 30–95% confidence threshold, default 60%),
   as well as this device's wake chime
   (with **Test chime** and custom clip upload), subtle heard/standby tones toggle, Android audio
   route, and browser **Read aloud** fallback speed. Under **Connections**, each of the owner's

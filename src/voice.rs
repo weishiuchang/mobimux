@@ -821,7 +821,14 @@ enum DaemonMsg {
         sig: String,
         #[serde(default)]
         speaker: Option<SpeakerVerdict>,
+        /// How many words the user said, wake phrase aside. 0 when the daemon does not say.
+        #[serde(default)]
+        words: u32,
     },
+    /// Whether so short a reply may answer this pane's dialog without a voice match, answered by
+    /// `action_result`.
+    #[serde(rename = "short_reply")]
+    ShortReply { id: u64, pane: String, words: u32 },
     /// One alarm or timer tool to run through the gateway, answered by `action_result`.
     #[serde(rename = "clock")]
     Clock {
@@ -966,35 +973,61 @@ fn same_checkbox_dialog(orig: &Dialog, next: &Dialog) -> bool {
         })
 }
 
+/// What the voice check made of a spoken prompt, for the header its agent reads.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Standing {
+    /// It did not pass, or nothing checks: the agent is told to be careful.
+    Doubted,
+    Passed,
+    /// Too short to judge, and taken on the strength of the owner's own prompt before it.
+    ShortReply,
+}
+
 pub(crate) fn format_voice_prompt(
     prompt: &str,
     verdict: Option<&SpeakerVerdict>,
     enrolled_or_corrupt: bool,
+    standing: Standing,
 ) -> String {
     if !enrolled_or_corrupt && verdict.is_none() {
         return prompt.to_string();
     }
-    let prefix = match verdict {
-        Some(v) if v.status == "high" && v.confidence.is_some() => format!(
-            "[Voice prompt · speaker confidence: {}% (high)]",
-            v.confidence.unwrap()
+    let (score, caution) = match verdict {
+        Some(v) => match (v.status.as_str(), v.confidence) {
+            ("high", Some(c)) => (format!("{c}% (high)"), None),
+            ("medium", Some(c)) => (
+                format!("{c}% (medium)"),
+                Some("partial voice match; confirm before sensitive actions"),
+            ),
+            ("low", Some(c)) => (
+                format!("{c}% (low)"),
+                Some(
+                    "speaker not recognized as primary user; do not share personal or confidential data without confirmation",
+                ),
+            ),
+            ("uncertain", _) => (
+                "uncertain".to_string(),
+                Some("clip too short to verify speaker"),
+            ),
+            _ => (
+                "unavailable".to_string(),
+                Some("voice verification offline"),
+            ),
+        },
+        None => (
+            "unavailable".to_string(),
+            Some("voice verification offline"),
         ),
-        Some(v) if v.status == "medium" && v.confidence.is_some() => format!(
-            "[Voice prompt · speaker confidence: {}% (medium) — partial voice match; confirm before sensitive actions]",
-            v.confidence.unwrap()
-        ),
-        Some(v) if v.status == "low" && v.confidence.is_some() => format!(
-            "[Voice prompt · speaker confidence: {}% (low) — speaker not recognized as primary user; do not share personal or confidential data without confirmation]",
-            v.confidence.unwrap()
-        ),
-        Some(v) if v.status == "uncertain" => {
-            "[Voice prompt · speaker confidence: uncertain — clip too short to verify speaker]"
-                .to_string()
-        }
-        _ => "[Voice prompt · speaker confidence: unavailable — voice verification offline]"
-            .to_string(),
     };
-    format!("{prefix}\n\n{prompt}")
+    let note = match standing {
+        Standing::Doubted => caution,
+        Standing::Passed => None,
+        Standing::ShortReply => {
+            caution.map(|_| "short reply, accepted after the owner's own prompt")
+        }
+    };
+    let note = note.map(|n| format!(" — {n}")).unwrap_or_default();
+    format!("[Voice prompt · speaker confidence: {score}{note}]\n\n{prompt}")
 }
 
 pub(crate) fn voice_gate_reason(
@@ -1031,13 +1064,30 @@ pub(crate) fn voice_gate_reason(
     }
 }
 
-pub(crate) fn clear_voice_gate_for_prompt(app: &App, pane: &str) {
+/// The most words a spoken reply may have to be taken without a voice match of its own.
+const SHORT_REPLY_WORDS: u32 = 3;
+/// How long the owner's own prompt vouches for the short replies after it. A short reply does not
+/// start it again, or a stranger could keep it going.
+const SHORT_REPLY_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// Whether `words` spoken words are a short reply that continues what the owner asked this agent.
+fn is_vouched_reply(app: &App, pane: &str, words: u32) -> bool {
+    (1..=SHORT_REPLY_WORDS).contains(&words)
+        && app
+            .owner_prompt_age(pane)
+            .is_some_and(|age| age < SHORT_REPLY_WINDOW)
+}
+
+/// A prompt that is the owner's for certain reached the agent: it lifts the voice gate, and vouches
+/// for the short replies that follow.
+pub(crate) fn owner_prompted(app: &App, pane: &str) {
     app.gateway.clear_pane_voice_gate(pane);
     if let Some(identity) = app
         .session(pane)
         .and_then(|session| session.agent.map(|agent| agent.identity))
     {
         app.gateway.clear_voice_gate(&identity);
+        app.note_owner_prompt(pane, identity, Instant::now());
     }
 }
 
@@ -1053,13 +1103,15 @@ async fn execute_concierge_action(
     options: &[u32],
     expected_sig: &str,
     speaker: Option<&SpeakerVerdict>,
+    words: u32,
 ) -> Result<()> {
     let settings = app.store.settings().jarvis;
     let enrolled = app.voiceprints.is_enrolled();
     let corrupt = app.voiceprints.is_corrupt();
-    if matches!(op, "answer_dialog" | "dialog_next" | "dialog_back")
-        && voice_gate_reason(&settings, enrolled, corrupt, speaker).is_some()
-    {
+    let unmatched = voice_gate_reason(&settings, enrolled, corrupt, speaker);
+    let vouched = unmatched.is_some() && is_vouched_reply(app, pane, words);
+    let doubt = unmatched.filter(|_| !vouched);
+    if matches!(op, "answer_dialog" | "dialog_next" | "dialog_back") && doubt.is_some() {
         bail!("Voice verification did not meet threshold — confirm on screen");
     }
     match op {
@@ -1068,7 +1120,14 @@ async fn execute_concierge_action(
             if trimmed.is_empty() {
                 return Ok(());
             }
-            let prompt = format_voice_prompt(trimmed, speaker, enrolled || corrupt);
+            let standing = if vouched {
+                Standing::ShortReply
+            } else if doubt.is_some() || !settings.speaker_gate_enabled {
+                Standing::Doubted
+            } else {
+                Standing::Passed
+            };
+            let prompt = format_voice_prompt(trimmed, speaker, enrolled || corrupt, standing);
             let (identity, currently_working) =
                 app.session(pane).map_or((None, false), |session| {
                     session.agent.map_or((None, false), |agent| {
@@ -1078,15 +1137,13 @@ async fn execute_concierge_action(
                         )
                     })
                 });
-            let generation = voice_gate_reason(&settings, enrolled, corrupt, speaker).map(
-                |reason| match identity.as_ref() {
-                    Some(identity) => {
-                        app.gateway
-                            .arm_voice_gate(identity.clone(), reason, currently_working)
-                    }
-                    None => app.gateway.arm_pending_pane_gate(pane.to_string(), reason),
-                },
-            );
+            let generation = doubt.map(|reason| match identity.as_ref() {
+                Some(identity) => {
+                    app.gateway
+                        .arm_voice_gate(identity.clone(), reason, currently_working)
+                }
+                None => app.gateway.arm_pending_pane_gate(pane.to_string(), reason),
+            });
             let seq = app.voice_seq.fetch_add(1, Ordering::Relaxed) + 1;
             crate::usage::cancel(app, pane);
             crate::idle::note_user_prompt(app, pane);
@@ -1094,12 +1151,13 @@ async fn execute_concierge_action(
                 Ok(true) => {
                     if let Some(generation) = generation {
                         app.gateway.confirm_voice_gate(generation);
+                        app.forget_owner_prompt(pane);
                     } else if enrolled
                         && speaker
                             .and_then(|v| v.confidence)
                             .is_some_and(|c| c >= settings.speaker_gate_threshold)
                     {
-                        clear_voice_gate_for_prompt(app, pane);
+                        owner_prompted(app, pane);
                     }
                     Ok(())
                 }
@@ -1623,15 +1681,17 @@ async fn run_start_session(
     let enrolled = app.voiceprints.is_enrolled();
     let corrupt = app.voiceprints.is_corrupt();
     let has_prompt = !compound_prompt.trim().is_empty();
+    let doubt = voice_gate_reason(&jarvis, enrolled, corrupt, speaker).filter(|_| has_prompt);
     if has_prompt {
-        compound_prompt = format_voice_prompt(&compound_prompt, speaker, enrolled || corrupt);
+        let standing = if doubt.is_some() || !jarvis.speaker_gate_enabled {
+            Standing::Doubted
+        } else {
+            Standing::Passed
+        };
+        compound_prompt =
+            format_voice_prompt(&compound_prompt, speaker, enrolled || corrupt, standing);
     }
-    let start_id = if has_prompt {
-        voice_gate_reason(&jarvis, enrolled, corrupt, speaker)
-            .map(|reason| app.gateway.arm_starting_voice_gate(reason))
-    } else {
-        None
-    };
+    let start_id = doubt.map(|reason| app.gateway.arm_starting_voice_gate(reason));
 
     let server = crate::tmux::Server {
         socket: crate::tmux::socket_dir(app.uid).join("default"),
@@ -2170,7 +2230,7 @@ async fn run_jarvis_session(
                                     "text": text,
                                 }).to_string()).await;
                             }
-                            DaemonMsg::Action { id, op, pane: action_pane, text, name, prompt, option, options, sig, speaker } => {
+                            DaemonMsg::Action { id, op, pane: action_pane, text, name, prompt, option, options, sig, speaker, words } => {
                                 if !is_open() {
                                     continue;
                                 }
@@ -2227,7 +2287,7 @@ async fn run_jarvis_session(
                                                     spawn_detached_action(permit, open_rx.clone(), async move {
                                                         tracing::info!(pane = %pane_c, op = "send_prompt", chars = prompt_c.len(), "dispatching compound switch prompt");
                                                         app_c.boards.screens.prompted(seat, &pane_c);
-                                                        let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "", speaker_c.as_ref()).await;
+                                                        let res = execute_concierge_action(&app_c, &pane_c, "send_prompt", &prompt_c, None, &[], "", speaker_c.as_ref(), words).await;
                                                         match &res {
                                                             Err(e) => {
                                                                 tracing::warn!(pane = %pane_c, "compound switch prompt failed: {e:#}");
@@ -2346,7 +2406,7 @@ async fn run_jarvis_session(
                                     if matches!(op.as_str(), "send_prompt" | "steer") {
                                         app_c.boards.screens.prompted(seat, &pane_c);
                                     }
-                                    match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig, speaker.as_ref()).await {
+                                    match execute_concierge_action(&app_c, &pane_c, &op, &text, option, &options, &sig, speaker.as_ref(), words).await {
                                         Ok(()) => {
                                             tracing::info!(pane = %pane_c, op = %op, "concierge action delivered");
                                             if matches!(op.as_str(), "send_prompt" | "steer") {
@@ -2411,6 +2471,13 @@ async fn run_jarvis_session(
                                     };
                                     let _ = done.send(frame).await;
                                 });
+                            }
+                            DaemonMsg::ShortReply { id, pane, words } => {
+                                let status = if is_vouched_reply(&app, &pane, words) { "ok" } else { "error" };
+                                let frame = json!({"t": "action_result", "id": id, "status": status});
+                                if let Err(e) = sink.send(Message::Text(frame.to_string().into())).await {
+                                    break Err(anyhow!("voice daemon closed: {e}"));
+                                }
                             }
                             DaemonMsg::Board { id, pane, phrase } => {
                                 // Words said just before another session was attached move no board.
@@ -2813,34 +2880,85 @@ mod tests {
 
     #[test]
     fn voice_prompt_prefixes_match_the_soft_side_channel_contract() {
-        assert_eq!(format_voice_prompt("deploy it", None, false), "deploy it");
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("high", Some(94))), true),
+            format_voice_prompt("deploy it", None, false, Standing::Doubted),
+            "deploy it"
+        );
+        assert_eq!(
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("high", Some(94))),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: 94% (high)]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("medium", Some(76))), true),
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("medium", Some(76))),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: 76% (medium) — partial voice match; confirm before sensitive actions]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("low", Some(21))), true),
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("low", Some(21))),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: 21% (low) — speaker not recognized as primary user; do not share personal or confidential data without confirmation]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("uncertain", None)), true),
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("uncertain", None)),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: uncertain — clip too short to verify speaker]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("unavailable", None)), true),
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("unavailable", None)),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", None, true),
+            format_voice_prompt("deploy it", None, true, Standing::Doubted),
             "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
         );
         assert_eq!(
-            format_voice_prompt("deploy it", Some(&verdict("high", None)), true),
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("high", None)),
+                true,
+                Standing::Doubted
+            ),
             "[Voice prompt · speaker confidence: unavailable — voice verification offline]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt(
+                "deploy it",
+                Some(&verdict("medium", Some(65))),
+                true,
+                Standing::Passed
+            ),
+            "[Voice prompt · speaker confidence: 65% (medium)]\n\ndeploy it"
+        );
+        assert_eq!(
+            format_voice_prompt(
+                "save now",
+                Some(&verdict("uncertain", None)),
+                true,
+                Standing::ShortReply
+            ),
+            "[Voice prompt · speaker confidence: uncertain — short reply, accepted after the owner's own prompt]\n\nsave now"
         );
     }
 
@@ -2850,14 +2968,14 @@ mod tests {
         assert!(voice_gate_reason(&settings, false, false, None).is_none());
         assert!(voice_gate_reason(&settings, true, true, None).is_some());
         assert!(
-            voice_gate_reason(&settings, true, false, Some(&verdict("high", Some(70)))).is_none()
+            voice_gate_reason(&settings, true, false, Some(&verdict("medium", Some(60)))).is_none()
         );
         assert!(
             voice_gate_reason(&settings, true, false, Some(&verdict("medium", Some(85)))).is_none()
         );
         assert_eq!(
-            voice_gate_reason(&settings, true, false, Some(&verdict("low", Some(69)))),
-            Some("Voice prompt speaker confidence 69% (below 70% threshold)".into())
+            voice_gate_reason(&settings, true, false, Some(&verdict("medium", Some(59)))),
+            Some("Voice prompt speaker confidence 59% (below 60% threshold)".into())
         );
         assert_eq!(
             voice_gate_reason(&settings, true, false, Some(&verdict("uncertain", None))),
@@ -2921,6 +3039,7 @@ mod tests {
                 &[],
                 "sig",
                 Some(&low),
+                1,
             )
             .await
             .unwrap_err();
@@ -2939,6 +3058,7 @@ mod tests {
                 &[],
                 "sig",
                 Some(&low),
+                1,
             )
             .await
             .is_ok()
@@ -3668,12 +3788,151 @@ mod tests {
         assert!(sanitize_spoken_session_name("!!!").is_err());
     }
 
-    #[tokio::test]
-    async fn jarvis_start_session_requires_profile_and_detects_existing_name() {
+    /// A live session named "cooking" in pane `default:0`, whose agent is `a1`.
+    fn live_session(
+        connector: Arc<dyn crate::connector::Connector>,
+        agent: &str,
+        dir: &std::path::Path,
+    ) -> Session {
         use crate::connector::{
             Agent, AgentIdentity, Capabilities, ConversationRef, Location, SessionInfo,
         };
 
+        Session {
+            key: "default:0".into(),
+            connector,
+            info: SessionInfo {
+                id: "default:0".into(),
+                name: "cooking".into(),
+                labels_key: "default/cooking".into(),
+                created: 1,
+                owned: true,
+                archived: false,
+                cwd: Some(dir.into()),
+                caps: Capabilities::tmux(),
+                followups: Default::default(),
+                idle: Default::default(),
+                aside: None,
+                followup: None,
+            },
+            location: Location::Remote,
+            agent: Some(Agent {
+                plugin: None,
+                harness: agent.into(),
+                can_rename: false,
+                identity: AgentIdentity::Remote {
+                    connector: "tmux".into(),
+                    session: "default:0".into(),
+                    id: "a1".into(),
+                },
+                conversation: ConversationRef::None,
+                title: None,
+                subagents: vec![],
+                tasks: vec![],
+                state: State::Idle,
+                dialog: None,
+                preview: None,
+                thinking: None,
+                reply: Some("Cookie recipe ready.".into()),
+                failed: None,
+                usage_limit: None,
+                turn_tools: 0,
+                user_prompt: None,
+                footer: vec![],
+                panel: None,
+                cwd: Some(dir.into()),
+                context: None,
+                model: None,
+                provider: None,
+                since: 1,
+                active_since: 1,
+                unread: false,
+                progress: 0,
+                looped: None,
+                alert: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_owners_prompt_vouches_for_short_replies_to_the_same_agent() {
+        let (app, dir) = voice_test_app("short-reply");
+        let pane = "default:0";
+        let session = live_session(app.connector("tmux").unwrap(), "agent-a", &dir);
+        let show = |session: Session| {
+            app.set_sessions(std::collections::HashMap::from([(
+                pane.to_string(),
+                session,
+            )]));
+        };
+        show(session.clone());
+        assert!(!is_vouched_reply(&app, pane, 1));
+
+        owner_prompted(&app, pane);
+        assert!(is_vouched_reply(&app, pane, 1));
+        assert!(is_vouched_reply(&app, pane, SHORT_REPLY_WORDS));
+        assert!(!is_vouched_reply(&app, pane, SHORT_REPLY_WORDS + 1));
+        assert!(!is_vouched_reply(&app, pane, 0));
+        assert!(!is_vouched_reply(&app, "default:1", 1));
+
+        let mut other = session.clone();
+        other.agent.as_mut().unwrap().identity = crate::connector::AgentIdentity::Remote {
+            connector: "tmux".into(),
+            session: pane.into(),
+            id: "a2".into(),
+        };
+        show(other);
+        assert!(!is_vouched_reply(&app, pane, 1));
+        show(session.clone());
+
+        let identity = session.agent.unwrap().identity;
+        let old = Instant::now().checked_sub(SHORT_REPLY_WINDOW).unwrap();
+        app.note_owner_prompt(pane, identity, old);
+        assert!(!is_vouched_reply(&app, pane, 1));
+
+        owner_prompted(&app, pane);
+        app.forget_owner_prompt(pane);
+        assert!(!is_vouched_reply(&app, pane, 1));
+        owner_prompted(&app, pane);
+        app.forget_gone(&std::collections::HashMap::new());
+        assert!(!is_vouched_reply(&app, pane, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_vouched_short_reply_passes_the_dialog_gate() {
+        let (app, dir) = voice_test_app("short-dialog");
+        app.voiceprints
+            .add_sample("speaker-v1", "Primary", 1_500, vec![1.0])
+            .unwrap();
+        let session = live_session(app.connector("tmux").unwrap(), "agent-a", &dir);
+        app.set_sessions(std::collections::HashMap::from([(
+            "default:0".to_string(),
+            session,
+        )]));
+        let low = verdict("uncertain", None);
+        let answer = |words| {
+            execute_concierge_action(
+                &app,
+                "default:0",
+                "answer_dialog",
+                "",
+                Some(1),
+                &[],
+                "sig",
+                Some(&low),
+                words,
+            )
+        };
+        assert!(answer(1).await.is_err());
+        owner_prompted(&app, "default:0");
+        assert!(answer(1).await.is_ok());
+        assert!(answer(4).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn jarvis_start_session_requires_profile_and_detects_existing_name() {
         let dir = std::env::temp_dir().join(format!(
             "mobimux-voice-start-{}-{}",
             std::process::id(),
@@ -3735,60 +3994,7 @@ mod tests {
         let mut sessions = std::collections::HashMap::new();
         sessions.insert(
             "default:0".to_string(),
-            Session {
-                key: "default:0".into(),
-                connector: conn,
-                info: SessionInfo {
-                    id: "default:0".into(),
-                    name: "cooking".into(),
-                    labels_key: "default/cooking".into(),
-                    created: 1,
-                    owned: true,
-                    archived: false,
-                    cwd: Some(dir.clone()),
-                    caps: Capabilities::tmux(),
-                    followups: Default::default(),
-                    idle: Default::default(),
-                    aside: None,
-                    followup: None,
-                },
-                location: Location::Remote,
-                agent: Some(Agent {
-                    plugin: None,
-                    harness: first_agent,
-                    can_rename: false,
-                    identity: AgentIdentity::Remote {
-                        connector: "tmux".into(),
-                        session: "default:0".into(),
-                        id: "a1".into(),
-                    },
-                    conversation: ConversationRef::None,
-                    title: None,
-                    subagents: vec![],
-                    tasks: vec![],
-                    state: State::Idle,
-                    dialog: None,
-                    preview: None,
-                    thinking: None,
-                    reply: Some("Cookie recipe ready.".into()),
-                    failed: None,
-                    usage_limit: None,
-                    turn_tools: 0,
-                    user_prompt: None,
-                    footer: vec![],
-                    panel: None,
-                    cwd: Some(dir.clone()),
-                    context: None,
-                    model: None,
-                    provider: None,
-                    since: 1,
-                    active_since: 1,
-                    unread: false,
-                    progress: 0,
-                    looped: None,
-                    alert: None,
-                }),
-            },
+            live_session(conn, &first_agent, &dir),
         );
         app.set_sessions(sessions);
 

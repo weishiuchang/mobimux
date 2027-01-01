@@ -441,7 +441,7 @@ fn default_speaker_gate_enabled() -> bool {
 }
 
 fn default_speaker_gate_threshold() -> u8 {
-    70
+    60
 }
 
 impl Default for JarvisSettings {
@@ -1739,10 +1739,10 @@ mod tests {
         assert_eq!(def.checkin_secs, 45);
         assert_eq!(def.chatter_cap_secs, 240);
         assert!(def.speaker_gate_enabled);
-        assert_eq!(def.speaker_gate_threshold, 70);
+        assert_eq!(def.speaker_gate_threshold, 60);
         let legacy: JarvisSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.speaker_gate_enabled);
-        assert_eq!(legacy.speaker_gate_threshold, 70);
+        assert_eq!(legacy.speaker_gate_threshold, 60);
         assert!(def.start.is_none());
 
         let agents = ["agent-a", "agent-b"];

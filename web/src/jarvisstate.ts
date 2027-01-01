@@ -61,7 +61,7 @@ export const DEFAULT_JARVIS_SETTINGS: JarvisSettings = {
   start: null,
   history: false,
   speaker_gate_enabled: true,
-  speaker_gate_threshold: 70,
+  speaker_gate_threshold: 60,
 };
 
 /** Returns active Jarvis settings with defaults filled in when omitted. */

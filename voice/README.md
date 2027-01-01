@@ -102,10 +102,12 @@ such as when the voiceprint cannot be read. Turns then receive an unavailable ve
 gating fails closed. A valid non-null profile always requires verification; when the flag is
 omitted, verification follows whether a valid profile is present.
 
-Set `speaker_gate_threshold` to 0 to disable dialog gating, or from 30 to 95 (default 70) to require
+Set `speaker_gate_threshold` to 0 to disable dialog gating, or from 30 to 95 (default 60) to require
 that confidence before voice can answer, advance, or go back in a dialog. Cancelling always remains
 available. Below the threshold Jarvis asks you to confirm on screen; short or unavailable
-verification is blocked too. Unless the match is high-confidence, Jarvis avoids sharing private
+verification is blocked too, unless mobimux vouches for a short reply: before it refuses a dialog
+answer, Jarvis sends `short_reply` (`id`, `pane`, and `words`, how many were said) and goes ahead if
+the `action_result` is `ok`. Actions carry `words` too. Unless the match is high-confidence, Jarvis avoids sharing private
 details aloud. These local similarity scores are an additional check, not proof of identity.
 
 ## Alarms and timers

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
 
@@ -65,6 +65,9 @@ pub struct App {
     printed: Mutex<HashMap<String, Vec<Printed>>>,
     /// The dialog the user closed in each pane, by its signature, while it stays on screen.
     closed_dialogs: Mutex<HashMap<String, String>>,
+    /// When the owner last prompted each pane's agent for certain, which vouches for a short spoken
+    /// reply that follows. Memory only: after a restart a short reply is checked like any other.
+    owner_prompts: Mutex<HashMap<String, (connector::AgentIdentity, Instant)>>,
     next_printed: AtomicU64,
     /// The background tasks mobimux stopped, by id. Their agents record them as failed (their
     /// process was ended), so mobimux says what happened. Forgotten on restart.
@@ -231,6 +234,7 @@ impl App {
             fitting: tokio::sync::Mutex::default(),
             printed: Mutex::default(),
             closed_dialogs: Mutex::default(),
+            owner_prompts: Mutex::default(),
             next_printed: AtomicU64::new(1),
             stopped_tasks: Mutex::default(),
             allowed_hosts,
@@ -447,10 +451,37 @@ impl App {
         kept.drain(..over);
     }
 
-    /// Forgets what was printed, and the dialogs closed, in panes that are gone.
+    fn owner_prompts_mut(
+        &self,
+    ) -> MutexGuard<'_, HashMap<String, (connector::AgentIdentity, Instant)>> {
+        self.owner_prompts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn note_owner_prompt(&self, key: &str, agent: connector::AgentIdentity, at: Instant) {
+        self.owner_prompts_mut()
+            .insert(key.to_string(), (agent, at));
+    }
+
+    pub fn forget_owner_prompt(&self, key: &str) {
+        self.owner_prompts_mut().remove(key);
+    }
+
+    /// How long ago the owner last prompted the agent that is in this pane now.
+    pub fn owner_prompt_age(&self, key: &str) -> Option<Duration> {
+        let agent = self.session(key)?.agent?.identity;
+        self.owner_prompts_mut()
+            .get(key)
+            .filter(|(prompted, _)| *prompted == agent)
+            .map(|(_, at)| at.elapsed())
+    }
+
+    /// Forgets what was printed, the dialogs closed, and the owner's prompts, in panes that are
+    /// gone.
     pub fn forget_gone(&self, panes: &HashMap<String, PaneRec>) {
         self.printed_mut().retain(|key, _| panes.contains_key(key));
         self.closed_dialogs_mut()
+            .retain(|key, _| panes.contains_key(key));
+        self.owner_prompts_mut()
             .retain(|key, _| panes.contains_key(key));
     }
 

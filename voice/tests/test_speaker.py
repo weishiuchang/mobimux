@@ -318,6 +318,7 @@ def _exercise_utterance(
     pending_offer: bool = False,
     speaker_profile: dict[str, Any] | None = _TEST_PROFILE,
     speaker_required: bool = True,
+    short_reply: str = "error",
 ) -> tuple[list[bytes], list[dict[str, Any]]]:
     async def exercise() -> tuple[list[bytes], list[dict[str, Any]]]:
         engines = _ApiEngines()
@@ -352,6 +353,8 @@ def _exercise_utterance(
             await asyncio.sleep(0)
             if pending_offer:
                 runtime.handle_action_result({"id": 1, "status": "ok", "session_name": "demo"})
+            for asked in [m for m in ws.messages if m.get("t") == "short_reply"]:
+                runtime.handle_action_result({"id": asked["id"], "status": short_reply})
             await runtime._gen_task
         calls = list(engines.calls)
         messages = list(ws.messages)
@@ -391,6 +394,15 @@ def test_required_but_missing_speaker_profile_blocks_dialog_answers() -> None:
 
     assert calls == []
     assert not any(message.get("t") == "action" for message in messages)
+
+
+def test_a_short_reply_mobimux_vouches_for_answers_the_dialog() -> None:
+    _calls, messages = _exercise_utterance("allow", dialog=True, speaker_profile=None, short_reply="ok")
+
+    asked = next(message for message in messages if message.get("t") == "short_reply")
+    action = next(message for message in messages if message.get("t") == "action")
+    assert (asked["pane"], asked["words"]) == ("default:0", 1)
+    assert (action["op"], action["pane"], action["words"]) == ("answer_dialog", "default:0", 1)
 
 
 def test_required_but_missing_speaker_profile_attaches_unavailable_verdict() -> None:

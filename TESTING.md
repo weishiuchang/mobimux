@@ -566,7 +566,8 @@ the old one.
     locked execution,
     attaching a freshly spawned pane before `app.tree` scans its agent, speaker HTTP `/speaker_embed`
     and `/speaker_verify` auth/payload validation, soft voice-prompt prefix formatting, fail-closed
-    `voice_gate_reason` policy, corrupt-voiceprint concierge fail-closed daemon configuration
+    `voice_gate_reason` policy, short replies vouched for by the owner's last prompt (word limit, 10
+    minutes, another agent in the pane, a doubted prompt, a closed pane) and passing the dialog gate, corrupt-voiceprint concierge fail-closed daemon configuration
     (`speaker_required` with no profile), and defense-in-depth dialog refusal on low speaker
     confidence;
     `voiceprint.rs` tests verify private `voiceprints.json` persistence, the learned voice (small

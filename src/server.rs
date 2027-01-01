@@ -2567,7 +2567,7 @@ async fn handle(
             let r = actions::prompt(app, &pane, &client, seq, &text).await;
             let typed = matches!(&r, Ok(true));
             if typed {
-                crate::voice::clear_voice_gate_for_prompt(app, &pane);
+                crate::voice::owner_prompted(app, &pane);
             }
             reply(json!({
                 "t": "ack",

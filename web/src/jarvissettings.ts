@@ -154,7 +154,7 @@ class SpeakerRecognitionSettings {
       min: "30",
       max: "95",
       step: "5",
-      value: String(cfg.speaker_gate_threshold ?? 70),
+      value: String(cfg.speaker_gate_threshold ?? 60),
       "aria-label": "Minimum speaker confidence (%)",
     }) as HTMLInputElement;
     const syncGate = () => {
@@ -183,7 +183,7 @@ class SpeakerRecognitionSettings {
         h("span", null, "Gate MCP connections & permission prompts on low speaker confidence"),
       ),
       h("label", null, "Minimum confidence (%)", this.thresholdInput),
-      h("p", { class: "hint" }, "Low-confidence spoken requests need approval before connections or permission prompts can proceed."),
+      h("p", { class: "hint" }, "Low-confidence spoken requests need approval before connections or permission prompts can proceed. Up to three words, such as yes or save now, pass for 10 minutes after a prompt that was surely yours."),
     );
     document.addEventListener("visibilitychange", this.onVisibility);
     this.handleTree();

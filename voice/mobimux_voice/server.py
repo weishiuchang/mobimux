@@ -136,6 +136,7 @@ REHEAR_MIN_VAD = 0.6
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
 CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
 ACTION_RESULT_TIMEOUT_SECS = 20.0
+SHORT_REPLY_RESULT_TIMEOUT_SECS = 2.0
 MAX_BOARD_PHRASES = 512
 BOARD_RESULT_TIMEOUT_SECS = 3.0
 CLOCK_RESULT_TIMEOUT_SECS = 50.0  # Past mobimux's own limit on a call, which can wait for an approval.
@@ -448,7 +449,7 @@ class _SessionRuntime:
         chatter_cap_secs: float = 240.0,
         speaker_profile: dict[str, Any] | None = None,
         speaker_required: bool | None = None,
-        speaker_gate_threshold: int = 70,
+        speaker_gate_threshold: int = 60,
         clock: bool = False,
     ) -> None:
         self.ws = ws
@@ -463,7 +464,7 @@ class _SessionRuntime:
         self._speaker_required = (
             bool(self._speaker_profile) if speaker_required is None else bool(speaker_required)
         ) or self._speaker_profile is not None
-        self._speaker_gate_threshold = _validated_speaker_gate_threshold(speaker_gate_threshold, 70)
+        self._speaker_gate_threshold = _validated_speaker_gate_threshold(speaker_gate_threshold, 60)
         self._standby_stt_max_secs = STANDBY_STT_MAX_SECS
         self._checkin_window_secs = CHECKIN_WINDOW_SECS
 
@@ -757,8 +758,11 @@ class _SessionRuntime:
         action: ConciergeAction,
         pane: str | None = None,
         speaker: SpeakerVerdict | None = None,
+        heard: str = "",
     ) -> dict[str, Any]:
         wire = action.to_wire()
+        if heard:
+            wire["words"] = len(tokenize_words(heard))
         if action.op not in ("switch_session", "start_session", "none", "ignore", "sleep", "check_in"):
             wire["pane"] = self.snapshot.pane if pane is None else pane
         if speaker is not None:
@@ -772,8 +776,35 @@ class _SessionRuntime:
             and (speaker.confidence is None or speaker.confidence < self._speaker_gate_threshold)
         )
 
-    def _speaker_blocks_dialog(self, speaker: SpeakerVerdict | None, op: str) -> bool:
-        return op in ("answer_dialog", "dialog_next", "dialog_back") and self._speaker_below_gate(speaker)
+    async def _speaker_blocks_dialog(
+        self, speaker: SpeakerVerdict | None, op: str, pane: str, heard: str
+    ) -> bool:
+        """Whether the voice may not answer the dialog. Only mobimux knows if the owner prompted the
+        agent just before, which lets a short reply through."""
+        if op not in ("answer_dialog", "dialog_next", "dialog_back") or not self._speaker_below_gate(speaker):
+            return False
+        frame = {"t": "short_reply", "pane": pane, "words": len(tokenize_words(heard))}
+        result = await self._ask_mobimux(frame, SHORT_REPLY_RESULT_TIMEOUT_SECS)
+        return result.get("status") != "ok"
+
+    async def _answer_dialog(
+        self, action: ConciergeAction, reply: str, user_text: str, speaker: SpeakerVerdict | None
+    ) -> None:
+        cancel = self._cancel_gen
+        pane = self.snapshot.pane
+        if await self._speaker_blocks_dialog(speaker, action.op, pane, user_text):
+            await self._speak_plain_text(SPEAKER_GATE_REPLY)
+            return
+        if cancel.is_set():
+            return
+        if action.op != "none":
+            await self.send(self._action_wire(action, pane=pane, speaker=speaker, heard=user_text))
+        await self._note("did", why=action.op)
+        self.snapshot.append_turn(user_text, action, reply)
+        if reply:
+            await self._speak_plain_text(reply)
+        else:
+            await self._emit_state(self._idle_engaged_phase(), heard=user_text)
 
     async def _maybe_drain_sleep(self) -> bool:
         """Enters Standby once a deferred sleep phrase has no remaining dialog, turn, or speech."""
@@ -1811,17 +1842,8 @@ class _SessionRuntime:
                 action, reply = dialog_fast
                 self._touch_activity()
                 await self.cancel_speech(notify_client=True, force_interrupt_audio=True)
-                if self._speaker_blocks_dialog(speaker, action.op):
-                    self._start_generation(self._speak_plain_text(SPEAKER_GATE_REPLY))
-                    return
-                if action.op != "none":
-                    await self.send(self._action_wire(action, speaker=speaker))
-                await self._note("did", why=action.op)
-                self.snapshot.append_turn(user_text, action, reply)
-                if reply:
-                    self._start_generation(self._speak_plain_text(reply))
-                else:
-                    await self._emit_state(self._idle_engaged_phase(), heard=user_text)
+                # In the background: mobimux's answer arrives on the loop this runs in.
+                self._start_generation(self._answer_dialog(action, reply, user_text, speaker))
                 return
             if is_selection_attempt(user_text):
                 self._touch_activity()
@@ -2381,7 +2403,7 @@ class _SessionRuntime:
             )
             safe_action = safe
 
-            if self._speaker_blocks_dialog(speaker, safe.op):
+            if await self._speaker_blocks_dialog(speaker, safe.op, source_pane, user_text):
                 safe_action = ConciergeAction(op="none")
                 override_msg = SPEAKER_GATE_REPLY
                 self._touch_activity()
@@ -2411,11 +2433,11 @@ class _SessionRuntime:
                 self._pending_agent_turn = True
                 self._pending_turn_idle_since = None
                 self._touch_activity()
-                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker))
+                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker, heard=user_text))
                 return
             if safe.op != "none":
                 self._touch_activity()
-                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker))
+                await self.send(self._action_wire(safe, pane=source_pane, speaker=speaker, heard=user_text))
                 return
             if addressed_directly and raw_action.op in ("ignore", "check_in"):
                 self._touch_activity()
@@ -2496,7 +2518,7 @@ class _SessionRuntime:
             if not from_trailing_sleep:
                 self._sleep_after_reply = False
             self._touch_activity()
-            await self.send(self._action_wire(safe_action, pane=source_pane, speaker=speaker))
+            await self.send(self._action_wire(safe_action, pane=source_pane, speaker=speaker, heard=user_text))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.info(
             "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d draft_lead_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f voice=%s",
@@ -2896,7 +2918,7 @@ def create_app(
                     start.get("speaker_profile") if isinstance(start.get("speaker_profile"), dict) else None
                 ),
                 speaker_required=start.get("speaker_required"),
-                speaker_gate_threshold=start.get("speaker_gate_threshold", 70),
+                speaker_gate_threshold=start.get("speaker_gate_threshold", 60),
                 clock=start.get("clock") is True,
             )
             log.info(

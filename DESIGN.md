@@ -2427,12 +2427,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     against the recorded samples only) and sends its embedding as `voice_lesson`;
     `VoiceprintStore::learn` moves the learned vector by `LEARN_RATE`, refuses a step that would
     leave it under `LEARN_MIN_LIKENESS` to the samples' middle, and the revision watch sends the
-    profile back. On 24 synthetic voices recorded clean and heard in a room, at the 70% line this
+    profile back. On 24 synthetic voices recorded clean and heard in a room, at a 70% line this
     passed the owner's own voice about 97% of the time and other voices 0.5%, with WeSpeaker's
     ResNet34 on Linux. With other voices held at 0.5%, learning raised the owner's from 95 to 97%. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
     badge by `web/src/voiceprompt.ts`) on enrolled voice prompts, arms/rolls back/clears per-agent
     `Gateway` voice gates around `actions::prompt` and voice-started sessions, enforces defense-in-depth
-    refusal on below-threshold `answer_dialog`/`dialog_next`/`dialog_back` actions, resolves spoken session names deterministically, creates voice-started
+    refusal on below-threshold `answer_dialog`/`dialog_next`/`dialog_back` actions, lets short replies
+    past both (`is_vouched_reply`: the action's `words`, and `App.owner_prompts`, the time of the
+    owner's last certain prompt by pane and `AgentIdentity`, in memory; the daemon asks with
+    `short_reply` before it answers a dialog, so the rule lives only in Rust), resolves spoken session names deterministically, creates voice-started
     sessions only when `Store.settings.jarvis.start` is explicitly configured (via
     `actions::create_on`), dispatches committed concierge actions (`send_prompt`, `steer`,
     compound switch prompts, `answer_dialog`, `dialog_*`, `interrupt`) via detached tasks scoped to
