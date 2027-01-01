@@ -648,9 +648,12 @@ the old one.
     nothing whatever the model writes, and other words reaching the agent. After changing its prompt or the model, also try about 60 phrasings against the real
     model (plan only, make no calls): none may plan a call the words did not ask for.
     `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
-    `voice/tests/test_mlx_engines.py` (macOS only, skipped elsewhere: MLX `_PromptKvCache` pinned/dynamic prefix reuse, compact
-    slicing, byte/entry eviction, non-trimmable fallback, cancellation commits, and interleaved
-    event/clock protection), `voice/tests/test_installers.py` (installer bash syntax, `--no-ui` /
+    `voice/tests/test_mlx_engines.py` (macOS only, skipped elsewhere before importing `mlx_engines`: MLX `_PromptKvCache` pinned/dynamic prefix reuse, compact
+    slicing, byte/entry eviction, hybrid `ArraysCache` + `KVCache` and `RotatingKVCache` mutation-isolated exact-boundary
+    snapshotting across read-ahead/draft-miss/multi-turn prompts, control-token sanitization against role injection,
+    non-trimmable fallback, cancellation commits, interleaved event/clock protection, `rehear()` Cohere kwargs,
+    duration-scaled token caps and error fallback, and `ReDimNet2SpeakerExtractor` forward pass, ECAPA dispatch, and
+    input/weight validation), `voice/tests/test_installers.py` (installer bash syntax, `plistlib` XML escaping, pinned cache pruning, `--no-ui` /
     `--cache-ram 512` flags, and automatic stale-model/cache cleanup on both platforms),
     `voice/tests/test_clock.py`'s changes to a running timer (a new length, time added and taken
     off, which timer is meant, an unnamed one started anew before the old one is cancelled, what is

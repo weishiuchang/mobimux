@@ -2081,16 +2081,29 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   companion daemon lives under `voice/` (`voice/mobimux_voice/`, self-contained under
   `~/.local/share/mobimux-voice/`): one Jarvis server and concierge over two engine backends picked
   by platform (the `VoiceEngines` protocol and `load_engines` in `engines.py`).
-  On Apple silicon (`mlx_engines.py`, `voice/install-macos.sh`, a LaunchAgent) it runs Silero VAD,
-  Nemotron 0.6B streaming STT, Qwen3-4B-Instruct and Kyutai Pocket-TTS on MLX, serializing all MLX
-  operations one frame/token/chunk at a time on one dedicated GPU worker thread so Metal streams
-  never cross threads while VAD interleaves mid-generation. `_PromptKvCache` keeps a bounded
-  two-tier KV prompt cache on that thread: a pinned tier pre-warmed at startup for all three
-  system prompts (`EVENT_SYSTEM_PROMPT`, `CLOCK_SYSTEM_PROMPT`, `USER_SYSTEM_PROMPT`) and a
-  dynamic LRU tier (`max_dynamic_entries=2`, total `max_bytes=512 MiB`) for conversational turns
-  that compacts `KVCache` tensors to exact token length, reuses longest common prefixes (always
-  leaving at least one prompt token for `generate_step`), skips dynamic churn on one-shot
-  event/clock calls, and falls back safely on non-trimmable custom caches. On Linux with an NVIDIA GPU
+  On Apple silicon (`mlx_engines.py`, `redimnet.py`, `voice/install-macos.sh`, a LaunchAgent) it
+  runs Silero VAD, Nemotron 0.6B streaming STT, Cohere Transcribe 2.0 Nano 8-bit for second-hearing
+  utterances (with duration-scaled token caps so a stuck decode cannot stall VAD), Qwen3.6-35B-A3B
+  4-bit (3B active MoE), Kyutai Pocket-TTS, and lazy-loaded ReDimNet2-B6 speaker verification
+  (`1rvyn/ReDimNet2-B6-Vox2-LM-MLX`, variable-length pure MLX, with SpeechBrain ECAPA still
+  loadable by env override) on MLX, serializing all MLX operations one frame/token/chunk at a time
+  on one dedicated GPU worker thread so Metal streams never cross threads while VAD interleaves
+  mid-generation. Default Hugging Face models are pinned to audited commit hashes in `config.py`,
+  resolved offline-first from the local cache, and reflected in `speaker_model` so pinned weight
+  upgrades invalidate stored voiceprints automatically; `install-macos.sh` writes the LaunchAgent
+  via `plistlib`. Chat templates tokenize with `sanitize_control_tokens=True` (and strip registered
+  special tokens on fallback tokenizers) so untrusted agent text cannot forge role-control tokens.
+  `_PromptKvCache` keeps a bounded two-tier prompt cache on that thread: a pinned tier pre-warmed
+  at startup for all three system prompts (`EVENT_SYSTEM_PROMPT`, `CLOCK_SYSTEM_PROMPT`,
+  `USER_SYSTEM_PROMPT`) via 256-token chunked prefill plus a throwaway 1-token decode warmup, and a
+  dynamic LRU tier (`max_dynamic_entries=3`, total `max_bytes=640 MiB`) for conversational turns
+  that handles both plain trimmable `KVCache` models (compacting buffers to exact token length and
+  reusing longest common prefixes) and hybrid recurrent/rotating caches (`ArraysCache` + `KVCache`
+  in Qwen3.6, or `RotatingKVCache` with isolated array handles on checkout), snapshotting exact
+  reusable boundaries (before `<speaker_verification>`/`<user_speech>` and before the assistant
+  generation header) without evicting the pre-speech snapshot during speculative drafts, skipping
+  dynamic churn on one-shot event/clock calls, and falling back safely on unsupported custom
+  caches. On Linux with an NVIDIA GPU
   (`cuda_engines.py`, `voice/install-linux.sh`, Docker compose project `mobimux-voice`, images
   pinned by digest, venv built from `uv.lock` with precompiled bytecode by uv copied out of its
   pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
@@ -2100,7 +2113,7 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   on ONNX Runtime CUDA, each container with its own CUDA kernel cache.   Both installers clean up unused or superseded models, partial downloads, and stale caches
   (`uv-cache`, older `hf/` directories, old Hugging Face revisions, top-level `cuda-cache/`
   entries outside `llm`/`voice`, and old venv/backup directories) on every run. Per-host model overrides work on both platforms
-  without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,LLM,TTS}_MODEL`,
+  without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,STT_FINAL,LLM,TTS,SPEAKER}_MODEL`,
   and `install-linux.sh` reads `MOBIMUX_VOICE_LLM_MODEL` (local GGUF or paired with
   `MOBIMUX_VOICE_LLM_URL` + `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, and
   `MOBIMUX_VOICE_{VAD,STT,STT_FINAL,TTS,SPEAKER}_MODEL`. Both `mlx_engines.py` and `cuda_engines.py` disable thinking
@@ -2408,11 +2421,14 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     most 30 s, in memory only and dropped with the utterance) to `VoiceEngines.rehear` and picks
     whose words to use; `_is_command` names the phrases that keep the streaming model's. A draft
     asks it first, and the end of the utterance reuses the answer while no more speech came, so the
-    wait mostly falls in the silence that ends an utterance. MLX has no second model (`rehear`
-    returns `""`), as Nemotron is accurate by itself. Measured through this code on 120 synthetic
-    sentences in each of three conditions, word errors fell from 14 to 4 % on clean speech, 24 to
-    5 % in a room and 57 to 20 % in loud noise; a sentence takes about 0.17 s on four threads of a
-    Ryzen 7 3700X, and the model about 0.8 GB of memory.
+    wait mostly falls in the silence that ends an utterance. On Linux, Parakeet unified 0.6B INT8
+    runs on four Ryzen 7 3700X threads (~0.17 s a sentence, ~0.8 GB RAM); measured on 120 synthetic
+    sentences in each of three conditions, word errors fell from 14 to 4% on clean speech, 24 to 5%
+    in a room and 57 to 20% in loud noise. On Apple silicon (M4 Pro), Cohere Transcribe 2.0 Nano
+    8-bit runs on the shared MLX GPU thread (~42 ms for a 5 s clip, ~176 ms at 30 s, ~0.7 GB peak);
+    measured on 40 neural-TTS Jarvis sentences across three conditions, word errors fell from 4.5 to
+    3.1% clean, 20.1 to 7.4% in a room and 51.3 to 22.4% in loud noise, with 0/10 non-speech
+    hallucinations.
   - **Replay**: `voice/replay.sh` plays saved clips to this checkout: `web/replay.mjs` prepares the
     sound with the page's own `prepareMic` (echo removal, gain), and `voice/replay.py` gives it to
     `_SessionRuntime` with the real VAD and both STT models, a clock that follows the clip, and a stand-in for
@@ -2429,7 +2445,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     leave it under `LEARN_MIN_LIKENESS` to the samples' middle, and the revision watch sends the
     profile back. On 24 synthetic voices recorded clean and heard in a room, at a 70% line this
     passed the owner's own voice about 97% of the time and other voices 0.5%, with WeSpeaker's
-    ResNet34 on Linux. With other voices held at 0.5%, learning raised the owner's from 95 to 97%. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
+    ResNet34 on Linux. With other voices held at 0.5%, learning raised the owner's from 95 to 97%.
+    On Apple silicon (M4 Pro), pure-MLX ReDimNet2-B6 (`redimnet.py`) runs in ~20–36 ms and raised
+    true-accept at 0.5% FAR over SpeechBrain ECAPA from 53.9 to 71.9% on 8 neural voices (and from
+    67.0 to 74.7% across 18 distinct voices), more than doubling in-room acceptance at a 70% gate. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
     badge by `web/src/voiceprompt.ts`) on enrolled voice prompts, arms/rolls back/clears per-agent
     `Gateway` voice gates around `actions::prompt` and voice-started sessions, enforces defense-in-depth
     refusal on below-threshold `answer_dialog`/`dialog_next`/`dialog_back` actions, lets short replies

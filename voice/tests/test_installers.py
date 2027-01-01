@@ -13,7 +13,7 @@ import pytest
 VOICE = Path(__file__).resolve().parents[1]
 MACOS_INSTALLER = VOICE / "install-macos.sh"
 LINUX_INSTALLER = VOICE / "install-linux.sh"
-ACTIVE_MODELS = ["vad/model", "stt/model", "llm/model", "tts/model", "speaker/model"]
+ACTIVE_MODELS = ["vad/model", "stt/model", "stt-final/model", "llm/model", "tts/model", "speaker/model"]
 
 
 @pytest.mark.parametrize("installer", [MACOS_INSTALLER, LINUX_INSTALLER], ids=lambda path: path.name)
@@ -239,6 +239,10 @@ def test_macos_cache_pruning_keeps_active_revisions_and_removes_incomplete_files
         ),
         FakeCachedRepoInfo("stt/model", (FakeCachedRevisionInfo("stt-only", 3),)),
         FakeCachedRepoInfo(
+            "stt-final/model",
+            (FakeCachedRevisionInfo("stt-final-current", 3, frozenset({"main"})),),
+        ),
+        FakeCachedRepoInfo(
             "llm/model",
             (
                 FakeCachedRevisionInfo("llm-old", 4),
@@ -272,6 +276,7 @@ def test_macos_cache_pruning_keeps_active_revisions_and_removes_incomplete_files
     assert all_revisions - deleted == {
         "vad-current",
         "stt-only",
+        "stt-final-current",
         "llm-newest",
         "tts-current",
         "speaker-current",
@@ -280,3 +285,73 @@ def test_macos_cache_pruning_keeps_active_revisions_and_removes_incomplete_files
     out = capsys.readouterr().out
     assert "freed 128 MiB" in out
     assert "1 incomplete download file" in out
+
+
+def test_macos_cache_pruning_keeps_pinned_revision_over_moved_main(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pinned_rev = "2295167c673d0244ce681ff8db3b676ea26d419f"
+    repos = [
+        FakeCachedRepoInfo(
+            "1rvyn/ReDimNet2-B6-Vox2-LM-MLX",
+            (
+                FakeCachedRevisionInfo(pinned_rev, 1),
+                FakeCachedRevisionInfo("newer-unpinned-main", 2, frozenset({"main"})),
+            ),
+        ),
+    ]
+    cache = FakeCacheInfo(repos)
+    huggingface_hub = ModuleType("huggingface_hub")
+    huggingface_hub.scan_cache_dir = lambda: cache  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    monkeypatch.setattr(sys, "argv", ["prune-cache", "1rvyn/ReDimNet2-B6-Vox2-LM-MLX"])
+
+    exec(compile(_macos_pruning_snippet(), str(MACOS_INSTALLER), "exec"), {})
+
+    assert set(cache.deleted) == {"newer-unpinned-main"}
+
+
+def test_macos_launchagent_plist_escapes_xml_special_characters(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import plistlib
+
+    snippets = re.findall(
+        r"<<'PY'\n(.*?)^PY$",
+        MACOS_INSTALLER.read_text(),
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    plist_snippet = next(snippet for snippet in snippets if "plistlib.dump" in snippet)
+    target = tmp_path / "mobimux-voice.plist"
+    weird_model = "org/model & <tag> \"quote\" 'apos' — café"
+    weird_dir = str(tmp_path / "dir & <sub'dir>")
+    env_values = {
+        "PLIST_PATH": str(target),
+        "PLIST_PROGRAM": f"{weird_dir}/bin/mobimux-voice",
+        "PLIST_HF_HOME": f"{weird_dir}/hf-cache",
+        "PLIST_CA_BUNDLE": f"{weird_dir}/ca.pem",
+        "PLIST_PORT": "7878",
+        "PLIST_DEFAULT_VOICE": "eponine & <test>",
+        "PLIST_VAD_MODEL": weird_model,
+        "PLIST_STT_MODEL": "nvidia/nemotron",
+        "PLIST_STT_FINAL_MODEL": weird_model,
+        "PLIST_LLM_MODEL": weird_model,
+        "PLIST_TTS_MODEL": "mlx-community/pocket-tts",
+        "PLIST_SPEAKER_MODEL": "",
+        "PLIST_TOKEN_FILE": f"{weird_dir}/token",
+        "PLIST_LOG_FILE": f"{weird_dir}/voice.log",
+    }
+    for k, v in env_values.items():
+        monkeypatch.setenv(k, v)
+
+    exec(compile(plist_snippet, str(MACOS_INSTALLER), "exec"), {})
+
+    parsed = plistlib.loads(target.read_bytes())
+    assert parsed["Label"] == "mobimux-voice"
+    assert parsed["ProgramArguments"] == [env_values["PLIST_PROGRAM"]]
+    env = parsed["EnvironmentVariables"]
+    assert env["MOBIMUX_VOICE_STT_FINAL_MODEL"] == weird_model
+    assert env["MOBIMUX_VOICE_DEFAULT_VOICE"] == "eponine & <test>"
+    assert env["MOBIMUX_VOICE_SPEAKER_MODEL"] == ""
+    assert env["HF_HOME"] == env_values["PLIST_HF_HOME"]
+

@@ -1,12 +1,13 @@
 # mobimux local voice concierge (optional)
 
 Optional companion service for mobimux's Jarvis voice assistant and local Read aloud, on an
-Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs four local voice models (voice
-detection, speech recognition, a small concierge model and speech synthesis) plus an optional
-speaker-verification model that loads only when enrollment or verification needs it. Everything
-runs on the same machine as mobimux, so Jarvis can listen for a wake word with almost no GPU work
-in Standby, you can talk over it to interrupt, and replies and questions are summarized for your
-ears. Your voice goes to that machine only, never to a cloud speech service.
+Apple Silicon Mac or on a Linux machine with an NVIDIA GPU. It runs local voice models (voice
+detection, streaming and second-hearing speech recognition, a local concierge model and speech
+synthesis) plus an optional speaker-verification model that loads only when enrollment or
+verification needs it. Everything runs on the same machine as mobimux, so Jarvis can listen for a
+wake word with almost no GPU work in Standby, you can talk over it to interrupt, and replies and
+questions are summarized for your ears. Your voice goes to that machine only, never to a cloud
+speech service.
 
 `mobimux` does not require it: without `--voice-url`, per-reply Read aloud uses the browser's own
 speech and composer dictation works as usual. If the service stops, Read aloud falls back to the
@@ -25,13 +26,15 @@ Each run cleans up unused or superseded models, old cache revisions, and the tem
 cache automatically, keeping the active models and token.
 
 Models (all ungated): `mlx-community/silero-vad`, `nvidia/nemotron-speech-streaming-en-0.6b`,
-`mlx-community/Qwen3-4B-Instruct-2507-4bit`, `mlx-community/pocket-tts` and
-`aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX`. Speech is English only. The default voice is
+`mlx-community/cohere-transcribe-2.0-nano-8bit` (second hearing for finished utterances),
+`mlx-community/Qwen3.6-35B-A3B-4bit`, `mlx-community/pocket-tts` and
+`1rvyn/ReDimNet2-B6-Vox2-LM-MLX`. Speech is English only. The default voice is
 `eponine`; the others are `alba`, `fantine`, `cosette` and `azelma` (female) and `marius`,
-`javert` and `jean` (male). To use other models or another default voice,
-set `MOBIMUX_VOICE_VAD_MODEL`, `MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_LLM_MODEL`,
-`MOBIMUX_VOICE_TTS_MODEL`, `MOBIMUX_VOICE_SPEAKER_MODEL` or `MOBIMUX_VOICE_DEFAULT_VOICE` before
-running the installer.
+`javert` and `jean` (male). To use other models or another default voice, set `MOBIMUX_VOICE_VAD_MODEL`,
+`MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_STT_FINAL_MODEL` (set empty to disable the second
+hearing), `MOBIMUX_VOICE_LLM_MODEL`, `MOBIMUX_VOICE_TTS_MODEL`, `MOBIMUX_VOICE_SPEAKER_MODEL` (set
+empty to disable speaker verification) or `MOBIMUX_VOICE_DEFAULT_VOICE` before running the
+installer.
 
 To uninstall:
 

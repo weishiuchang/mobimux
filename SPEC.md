@@ -1582,14 +1582,15 @@ An aside asks about one reply without steering the main conversation.
     explicit opt-in default profile (agent, optional model, folder, and labels) in **Settings →
     Jarvis**.
   - **What Jarvis hears**: a first, quick hearing follows the user while they speak. It is what
-    wakes him, stops him and shows the words as they come. On Linux, once the user finishes, the
-    sentence is heard again more accurately, in about a fifth of a second, and it is those words,
-    with their capitals, punctuation and figures, that he acts on and sends. The first words stand
-    where the second hearing would add nothing or loses something: for **stop**, a dismissal, a
-    plain yes or no, an answer to an open dialog and a board phrase; for what is said over Jarvis's
-    own voice; for more than 30 seconds of speech without a pause; and when the second has no
-    words, or has lost the wake phrase or **stop**. Speech that only the second could make out
-    counts from two words. In `Standby`, only what holds the wake phrase is heard again.
+    wakes him, stops him and shows the words as they come. Once the user finishes, the sentence is
+    heard again more accurately when a second-hearing model is active, usually within the silence
+    that ends it, and it is those words, with their capitals, punctuation and figures, that he acts
+    on and sends. The first words stand where the second hearing would add nothing or loses
+    something: for **stop**, a dismissal, a plain yes or no, an answer to an open dialog and a
+    board phrase; for what is said over Jarvis's own voice; for more than 30 seconds of speech
+    without a pause; and when the second has no words, or has lost the wake phrase or **stop**.
+    Speech that only the second could make out counts from two words. In `Standby`, only what holds
+    the wake phrase is heard again.
   - **Speaker verification**: once the owner records voice samples in **Settings → Jarvis**, each
     spoken Jarvis utterance is scored locally against the owner's enrolled voiceprint (producing a
     0–100% confidence score and band: **high** at 70% or above, **medium** from 45% to 69%, **low**

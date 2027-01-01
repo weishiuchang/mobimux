@@ -17,6 +17,7 @@ _ENV = (
     "MOBIMUX_VOICE_TOKEN_FILE",
     "MOBIMUX_VOICE_ALLOW_CONTAINER_BIND",
     "MOBIMUX_VOICE_LLM_KEY_FILE",
+    "MOBIMUX_VOICE_STT_FINAL_MODEL",
     "MOBIMUX_VOICE_SPEAKER_MODEL",
 )
 
@@ -106,7 +107,11 @@ def test_binding_all_addresses_needs_a_container_a_token_and_the_opt_in(monkeypa
 
 
 def test_speaker_model_defaults_follow_the_platform() -> None:
-    assert MlxConfig().speaker_model == "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
+    mlx_cfg = MlxConfig()
+    assert mlx_cfg.speaker_model == "1rvyn/ReDimNet2-B6-Vox2-LM-MLX"
+    assert mlx_cfg.stt_final_model == "mlx-community/cohere-transcribe-2.0-nano-8bit"
+    assert mlx_cfg.llm_model == "mlx-community/Qwen3.6-35B-A3B-4bit"
+    assert mlx_cfg.models()["stt_final"] == "mlx-community/cohere-transcribe-2.0-nano-8bit"
     assert CudaConfig().speaker_model == "wespeaker_en_voxceleb_resnet34.onnx"
 
 
@@ -118,6 +123,35 @@ def test_engine_settings_follow_the_platform(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(sys, "platform", "darwin")
     assert isinstance(VoiceConfig().engine, MlxConfig)
     monkeypatch.setenv("MOBIMUX_VOICE_SPEAKER_MODEL", "custom/speaker-mlx")
-    assert VoiceConfig.from_env().engine.speaker_model == "custom/speaker-mlx"
+    monkeypatch.setenv("MOBIMUX_VOICE_STT_FINAL_MODEL", "")
+    cfg = VoiceConfig.from_env().engine
+    assert isinstance(cfg, MlxConfig)
+    assert cfg.speaker_model == "custom/speaker-mlx"
+    assert cfg.stt_final_model == ""
+    assert "stt_final" not in cfg.models()
     monkeypatch.setattr(sys, "platform", "linux")
     assert isinstance(VoiceConfig().engine, CudaConfig)
+
+
+def test_default_mlx_models_pin_revisions_and_canonical_speaker_id() -> None:
+    cfg = MlxConfig()
+    for role_model in (
+        cfg.vad_model,
+        cfg.stt_model,
+        cfg.stt_final_model,
+        cfg.llm_model,
+        cfg.tts_model,
+        cfg.speaker_model,
+    ):
+        repo, rev = config.split_hf_model_spec(role_model)
+        assert repo == role_model
+        assert rev is not None and len(rev) == 40
+
+    assert config.split_hf_model_spec("org/repo@deadbeef1234") == ("org/repo", "deadbeef1234")
+    assert config.split_hf_model_spec("/tmp/local-model") == ("/tmp/local-model", None)
+    assert config.canonical_speaker_model_id(cfg.speaker_model).startswith(
+        f"{cfg.speaker_model}@"
+    )
+    assert config.canonical_speaker_model_id("custom/speaker") == "custom/speaker"
+    assert config.canonical_speaker_model_id("") == ""
+

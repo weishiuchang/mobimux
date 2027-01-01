@@ -79,6 +79,13 @@ def _env(name: str, default: str) -> str:
     return os.environ.get(name, "").strip() or default
 
 
+def _env_optional(name: str, default: str) -> str:
+    """Returns env var `name` when set (allowing explicit empty string to disable), else `default`."""
+    if name in os.environ:
+        return os.environ[name].strip()
+    return default
+
+
 def _env_int(name: str, default: int, low: int, high: int) -> int:
     """Returns integer environment variable `name`, or `default` if unset.
 
@@ -96,15 +103,49 @@ def _in_container() -> bool:
     return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 
 
+# Audited Hugging Face commit hashes for the default Apple Silicon MLX models so
+# upstream branch changes cannot silently swap runtime weights or speaker embeddings.
+DEFAULT_MLX_MODEL_REVISIONS: dict[str, str] = {
+    "mlx-community/silero-vad": "7bc17f22d3c0451bd3a6cd71e759b009271ff49a",
+    "nvidia/nemotron-speech-streaming-en-0.6b": "ebe59e5a817142986528bbbee5dba8db7b38ed50",
+    "mlx-community/cohere-transcribe-2.0-nano-8bit": "a672c2ff33b580749bd81473b4526a1a0b021e9f",
+    "mlx-community/Qwen3.6-35B-A3B-4bit": "38740b847e4cb78f352aba30aa41c76e08e6eb46",
+    "mlx-community/pocket-tts": "cbf71d5f6657bbc3f4bc02f85ee408261225bec7",
+    "1rvyn/ReDimNet2-B6-Vox2-LM-MLX": "2295167c673d0244ce681ff8db3b676ea26d419f",
+}
+
+
+def split_hf_model_spec(model_spec: str) -> tuple[str, str | None]:
+    """Splits an optional `repo@revision` spec and supplies the pinned default revision."""
+    raw = model_spec.strip()
+    if not raw or raw.startswith(("/", "~", ".")):
+        return raw, None
+    if "@" in raw:
+        repo, rev = raw.split("@", 1)
+        return repo.strip(), rev.strip() or None
+    return raw, DEFAULT_MLX_MODEL_REVISIONS.get(raw)
+
+
+def canonical_speaker_model_id(model_spec: str) -> str:
+    """Stable speaker-model identity stored in voiceprints; includes any pinned revision."""
+    repo, rev = split_hf_model_spec(model_spec)
+    if not repo:
+        return ""
+    if rev:
+        return f"{repo}@{rev[:12]}"
+    return repo
+
+
 @dataclass(frozen=True)
 class MlxConfig:
     """Models and tuning for the Apple Silicon MLX engines; models are Hugging Face repo ids."""
 
     vad_model: str = "mlx-community/silero-vad"
     stt_model: str = "nvidia/nemotron-speech-streaming-en-0.6b"
-    llm_model: str = "mlx-community/Qwen3-4B-Instruct-2507-4bit"
+    stt_final_model: str = "mlx-community/cohere-transcribe-2.0-nano-8bit"
+    llm_model: str = "mlx-community/Qwen3.6-35B-A3B-4bit"
     tts_model: str = "mlx-community/pocket-tts"
-    speaker_model: str = "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
+    speaker_model: str = "1rvyn/ReDimNet2-B6-Vox2-LM-MLX"
     default_voice: str = "eponine"
     stt_delay_ms: int = 160
     tts_streaming_interval: float = 0.25
@@ -116,9 +157,10 @@ class MlxConfig:
         return cls(
             vad_model=_env("MOBIMUX_VOICE_VAD_MODEL", d.vad_model),
             stt_model=_env("MOBIMUX_VOICE_STT_MODEL", d.stt_model),
+            stt_final_model=_env_optional("MOBIMUX_VOICE_STT_FINAL_MODEL", d.stt_final_model),
             llm_model=_env("MOBIMUX_VOICE_LLM_MODEL", d.llm_model),
             tts_model=_env("MOBIMUX_VOICE_TTS_MODEL", d.tts_model),
-            speaker_model=_env("MOBIMUX_VOICE_SPEAKER_MODEL", d.speaker_model),
+            speaker_model=_env_optional("MOBIMUX_VOICE_SPEAKER_MODEL", d.speaker_model),
             default_voice=_env("MOBIMUX_VOICE_DEFAULT_VOICE", d.default_voice).lower(),
             stt_delay_ms=int(_env("MOBIMUX_VOICE_STT_DELAY_MS", str(d.stt_delay_ms))),
             tts_streaming_interval=float(
@@ -128,7 +170,12 @@ class MlxConfig:
 
     def models(self) -> dict[str, str]:
         """Gets the model names by role, as `/health` reports them."""
-        return {"vad": self.vad_model, "stt": self.stt_model, "llm": self.llm_model, "tts": self.tts_model}
+        out = {"vad": self.vad_model, "stt": self.stt_model}
+        if self.stt_final_model:
+            out["stt_final"] = self.stt_final_model
+        out["llm"] = self.llm_model
+        out["tts"] = self.tts_model
+        return out
 
 
 @dataclass(frozen=True)
