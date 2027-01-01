@@ -908,6 +908,8 @@ export type ServerMsg =
       awaiting_sleep?: boolean;
     }
   | { t: "jarvis.wake"; sid?: number }
+  /** The wake phrase was heard while Jarvis was listening already. */
+  | { t: "jarvis.acknowledge"; sid?: number }
   | { t: "jarvis.sleep"; sid?: number }
   | {
       t: "jarvis.attached";

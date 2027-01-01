@@ -2297,7 +2297,10 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     (gated by `wakeSoundPreset() !== "off" && sleepSoundEnabled()`), unless `voice.audio` or another
     phase comes first: the voice usually follows 0.3–0.7 s after `thinking` and says as much itself.
     The wake chime also plays on a `voice.interrupt_audio` with `by_voice`, which the daemon sets on
-    the first one of an utterance whose words cut speech off.
+    the first one of an utterance whose words cut speech off; on `jarvis.acknowledge`, relayed from
+    the daemon's `acknowledge`, for a wake phrase heard while `Engaged`; and on the first
+    `jarvis.state` of a session started `Engaged` (`chirpWhenReady`), when the daemon can hear. The
+    daemon's `_acknowledged` allows one chime for an utterance, whichever of these it comes from.
     `speaking` does not cancel it, since it is sent before the first sound is synthesized.
     The floating orb speeds up its GPU-composited pulse (`data-jarvis-phase="thinking"`) at once.
   - In `Engaged`, `USER_SYSTEM_PROMPT` routes quick timeless Q&A locally (`ACTION: none`,
@@ -2399,6 +2402,14 @@ the filter is active, including after the field loses focus. `textsearch.ts`
       an utterance that began before `_echo_until` (playback plus `POST_PLAYBACK_GRACE_S`, or that long
       after a cut) is dropped when it is `ECHO_BELOW_USER_DB` (6 dB) under the user's level, averaged
       over wake words and turns, and `is_like_tts_echo` finds each word among his.
+    - The device's echo cancelling can fail outright, and his voice then comes back as loud as the
+      user's, final only once playback is over. `_echo_words` therefore gathers all he says while an
+      utterance is heard, and `strip_own_words` takes out stretches of four words or more of it when
+      they overlapped playback (`_overlapped`) or the voice match is under `NOT_USER_CONFIDENCE` (10;
+      his voice scores about 0). Under that, fewer words like his are dropped too. A match of
+      `MEDIUM_CONFIDENCE` or more keeps everything. The speaker check runs early only when the words
+      are like his. Number words and digits compare as the same, as he writes "45 minute" for what
+      is heard as "forty-five-minute".
   - What is heard during playback, and until its echo is over, is sent as `voice_audio { over: true }` and relayed to
     the daemon as `audio { over }`. An utterance that began so is taken for leftover echo
     (`_only_echo_so_far`) until it holds a stop or wake phrase that is not in

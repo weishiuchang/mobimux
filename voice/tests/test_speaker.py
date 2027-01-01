@@ -517,3 +517,77 @@ def test_a_request_teaches_once_unless_jarvis_was_speaking(over: bool, lessons: 
     sent = asyncio.run(exercise())
     assert len(sent) == lessons
     assert all(m["embedding"] == [1.0, 0.0] and m["model"] for m in sent)
+
+
+SAID = "The oven is warm now. Would you like to roast carrots or bake the bread first? 45 minute timer set. Two-minute timer set."
+ALL_BACK = "the oven is worn now would you like to roast carrots or bake the bread first"
+
+
+@pytest.mark.parametrize(
+    ("heard", "voice", "overlapped", "taken"),
+    [
+        (ALL_BACK, [0.0, 1.0], True, None),
+        (ALL_BACK, [0.0, 1.0], False, None),
+        (ALL_BACK, None, True, None),
+        ("would you like to roast carrots", [1.0, 0.0], True, "would you like to roast carrots"),
+        ("roast carrots or bake the bread", None, False, "roast carrots or bake the bread"),
+        ("Start the soup. Would you like to roast carrots", [0.0, 1.0], True, "Start the soup."),
+        ("would you like to roast carrots or bake the bread first? The bread", None, True, "The bread"),
+        ("Forty-five-minute timer set. Thank you", None, True, "Thank you"),
+        ("2 minute timer set", None, True, None),
+        ("roast carrots", [0.0, 1.0], True, None),
+        ("roast carrots", None, True, "roast carrots"),
+        ("roast carrots", [1.0, 0.0], True, "roast carrots"),
+    ],
+)
+def test_jarvis_does_not_answer_himself_when_his_echo_is_as_loud_as_the_user(
+    heard: str, voice: list[float] | None, overlapped: bool, taken: str | None
+) -> None:
+    async def exercise() -> list[dict[str, Any]]:
+        ws = _RuntimeWs()
+        engines = _ApiEngines()
+        engines.embedding = voice
+        runtime = _SessionRuntime(
+            ws,  # type: ignore[arg-type]
+            engines,
+            "serena",
+            AgentSnapshot(pane="default:0"),
+            initial_mode="engaged",
+            speaker_profile={"model": engines.speaker_model, "embeddings": [[1.0, 0.0]]} if voice else None,
+        )
+        runtime._user_rms_db = runtime._utt_peak_rms_db = -10.0
+        runtime._set_last_spoken(SAID)
+        runtime._note_echo_words()
+        runtime._overlapped = overlapped
+        runtime._partial_heard = heard
+        runtime._utt_pcm.extend(b"\x01\x00" * 16000 * 2)
+        runtime._utt_voiced_ms = 2000
+        await runtime._finish_utterance()
+        if runtime._gen_task is not None:
+            await runtime._gen_task
+        await runtime.close()
+        return ws.messages
+
+    notes = [(m["kind"], m["text"]) for m in asyncio.run(exercise()) if m["t"] == "note"]
+    if taken is None:
+        assert notes == [("ignored", heard)]
+    else:
+        assert notes[0] == ("heard", taken)
+
+
+def test_all_he_says_while_an_utterance_is_heard_is_known_as_his() -> None:
+    async def exercise() -> tuple[str, ...]:
+        runtime = _SessionRuntime(
+            _RuntimeWs(),  # type: ignore[arg-type]
+            _ApiEngines(),
+            "serena",
+            AgentSnapshot(pane="default:0"),
+            initial_mode="engaged",
+        )
+        for said in ("One moment.", "One moment. Asking now.", "One moment. Asking now.", "It is done."):
+            runtime._set_last_spoken(said)
+            runtime._note_echo_words()
+        await runtime.close()
+        return runtime._echo_words
+
+    assert asyncio.run(exercise()) == ("one", "moment", "asking", "now", "it", "is", "done")

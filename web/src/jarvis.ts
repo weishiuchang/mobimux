@@ -841,6 +841,8 @@ export function createJarvisOverlay(): JarvisOverlayController {
   }
 
   let requestedEngaged = true;
+  /** This conversation goes on without a wake phrase, and the user is yet to hear that it has. */
+  let chirpWhenReady = false;
 
   async function openTransport(transport: VoiceAudioTransport, preCtx: AudioContext | null) {
     transport.onEchoReport = (report) => conn.send({ t: "voice_echo", ...report });
@@ -1047,6 +1049,7 @@ export function createJarvisOverlay(): JarvisOverlayController {
     mode = engaged ? "engaged" : "standby";
     phase = engaged ? "listening" : "standby";
     awaitingSleep = false;
+    chirpWhenReady = engaged;
     // Send jarvis_start synchronously before ensuring wake lock so any subsequent End/lock/hide
     // teardown always orders jarvis_stop after jarvis_start with no async race window.
     conn.send({
@@ -1459,6 +1462,10 @@ export function createJarvisOverlay(): JarvisOverlayController {
       answering = nextMode === "engaged" && (answering || phase === "thinking" || phase === "speaking");
       void followAudioMode();
       syncAudioFocus();
+      if (chirpWhenReady) {
+        chirpWhenReady = false;
+        if (nextMode === "engaged") void playWakeChime(audio?.audioContext);
+      }
       awaitingSleep = Boolean(m.awaiting_sleep);
       if (m.heard !== undefined && m.heard !== null) heardText = m.heard;
       if (m.spoken !== undefined && m.spoken !== null) spokenText = m.spoken;
@@ -1491,6 +1498,12 @@ export function createJarvisOverlay(): JarvisOverlayController {
       void playWakeChime(audio?.audioContext);
       renderBannerAndControls();
       publish();
+      return;
+    }
+
+    if (m.t === "jarvis.acknowledge") {
+      if (m.sid !== undefined && m.sid !== sid) return;
+      if (mode === "engaged") void playWakeChime(audio?.audioContext);
       return;
     }
 

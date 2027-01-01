@@ -124,6 +124,29 @@ def _word_spans(text: str) -> list[tuple[str, int, int]]:
     return out
 
 
+UNITS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}  # fmt: skip
+TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+
+
+def _number_spans(text: str) -> list[tuple[str, int, int]]:
+    """Like `_word_spans`, with number words as digits: Jarvis writes "45 minute" for what is heard
+    as "forty-five-minute"."""
+    out: list[tuple[str, int, int]] = []
+    tens = False
+    for word, start, end in _word_spans(text):
+        value = TENS.get(word, UNITS.get(word))
+        if tens and value is not None and 0 < value < 10:
+            before, start, _ = out.pop()
+            value += int(before)
+        tens = word in TENS
+        out.append((word if value is None else str(value), start, end))
+    return out
+
+
 def _norm_phrase_words(phrase: str) -> list[str]:
     return [w for w, _, _ in _word_spans(phrase)]
 
@@ -654,16 +677,57 @@ _LIKE_ECHO_RATIO = 0.6
 def is_like_tts_echo(text: str, spoken_words: tuple[str, ...]) -> bool:
     """Whether every word in `text` is, or sounds like, one Jarvis said: "disorder" for "shorter".
     Short words must be the same. Too loose to go by alone."""
-    heard = tokenize_words(text)
+    heard = [w for w, _, _ in _number_spans(text)]
+    spoken_words = tuple(w for w, _, _ in _number_spans(" ".join(spoken_words)))
     return bool(heard) and all(
-        w in spoken_words
-        or len(w) >= 5
-        and any(
-            len(s) >= 5 and SequenceMatcher(None, w, s, autojunk=False).ratio() >= _LIKE_ECHO_RATIO
-            for s in spoken_words
-        )
-        for w in heard
+        w in spoken_words or any(_sounds_like(w, s) for s in spoken_words) for w in heard
     )
+
+
+_OWN_WORDS_MIN = 4
+
+
+def _sounds_like(heard: str, said: str) -> bool:
+    return (
+        min(len(heard), len(said)) >= 5
+        and SequenceMatcher(None, heard, said, autojunk=False).ratio() >= _LIKE_ECHO_RATIO
+    )
+
+
+def strip_own_words(text: str, spoken_words: tuple[str, ...]) -> str:
+    """Takes out of `text` every stretch of four words or more that Jarvis was saying, leaving what
+    the user said before or after it. A stretch goes on over one misheard word. Fewer words are
+    left, as an answer often repeats the question's: "fried rice"."""
+    spans = _number_spans(text)
+    heard = tuple(w for w, _, _ in spans)
+    spoken_words = tuple(w for w, _, _ in _number_spans(" ".join(spoken_words)))
+    if len(heard) < _OWN_WORDS_MIN or not spoken_words:
+        return text
+    runs: list[list[int]] = []  # Start and end in `heard`, start and end in `spoken_words`, words the same.
+    for h, s, size in SequenceMatcher(None, heard, spoken_words, autojunk=False).get_matching_blocks():
+        if not size:
+            continue
+        if runs and h - runs[-1][1] <= 1 and s - runs[-1][3] <= 2:
+            runs[-1][1], runs[-1][3] = h + size, s + size
+            runs[-1][4] += size
+        else:
+            runs.append([h, h + size, s, s + size, size])
+    own: set[int] = set()
+    for start, end, said_start, said_end, same in runs:
+        if start and said_start and _sounds_like(heard[start - 1], spoken_words[said_start - 1]):
+            start, same = start - 1, same + 1
+        if end < len(heard) and said_end < len(spoken_words) and _sounds_like(heard[end], spoken_words[said_end]):
+            end, same = end + 1, same + 1
+        if same >= _OWN_WORDS_MIN:
+            own.update(range(start, end))
+    if not own:
+        return text
+    kept = [
+        text[spans[i][1] : spans[i + 1][1] if i + 1 < len(spans) else len(text)]
+        for i in range(len(spans))
+        if i not in own
+    ]
+    return "".join(kept).strip()
 
 
 def _is_ordered_subseq(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:

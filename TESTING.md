@@ -595,7 +595,7 @@ the old one.
     silence on unsolicited replies, 10 s Standby STT rotation cap, `ACTION: ignore` history
     exclusion, sound heard over Jarvis acting only as a stop or wake phrase (leftover echo never
     shown or answered, the user's words before and after it kept apart from it), one cut-off acknowledged once for an
-    utterance and never for a tap, a misheard **stop**
+    utterance and never for a tap, the wake phrase acknowledged once for an utterance while Engaged, a misheard **stop**
     counting only alone and over speech, multi-turn `ACTION:`/`SAY:` assistant history formatting and alternation across
     narrated agent replies, `set_session` history/offer wipe and in-flight generation isolation
     across hot A→B switches, deterministic prompt-injection grounding blocking untrusted
@@ -613,7 +613,8 @@ the old one.
     level calculations, a stop misheard after the wake phrase over Jarvis
     (`match_stop_after_wake`) or after a misheard wake phrase (`match_short_stop`), words that only sound like a stop or the wake
     phrase (`match_over_speech`), his last words misheard and faint not taken for the user's, though a faint
-    "yes" is (`is_like_tts_echo`), his voice lowered as soon as someone may be talking, but not for long
+    "yes" is (`is_like_tts_echo`), his whole sentences coming back as loud as the user left out while
+    the user's words around them and answers in the user's own voice are kept (`strip_own_words`), his voice lowered as soon as someone may be talking, but not for long
     for a television (`_note_talk_over`), and whisper-level (`0.18`) VAD activation + full-duplex stop-word barge-in
     with echo rejection, full-duplex stop-word barge-in across
     the entire client playback horizon (`match_fast_stop` / `match_barge_stop` /

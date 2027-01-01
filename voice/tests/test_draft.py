@@ -442,3 +442,37 @@ def test_the_context_is_read_ahead_once_engaged_and_again_when_it_changes(monkey
         _wait(lambda: len(v.engines.llm_calls) == 3)
         assert "run the tests" in v.engines.llm_calls[2][1]["content"]
         assert _speech(v.engines.llm_calls[2]) == ">\n\n</user_speech>"
+
+
+@pytest.mark.parametrize("heard", [("computer",), ("computer", "computer what", "computer what is the time")])
+def test_the_wake_phrase_is_acknowledged_once_while_jarvis_listens(
+    monkeypatch: pytest.MonkeyPatch, heard: tuple[str, ...]
+) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        v.engines._seqs = [list(heard), ["and the date"]]
+        for _ in heard:
+            _hear(v, 50)
+        assert v.until("acknowledge", "wake", "interrupt_audio")["t"] == "acknowledge"
+        _end(v, monkeypatch)
+        frames = []
+        while not frames or frames[-1].get("phase") != "listening":
+            frames.append(v.ws.receive_json())
+        assert not {"acknowledge", "wake"} & {f["t"] for f in frames}
+
+
+def test_words_without_the_wake_phrase_are_not_acknowledged(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
+        v.engines._seqs = [["my computer is slow"]]
+        _hear(v, 50)
+        _end(v, monkeypatch)
+        assert v.until("acknowledge", "audio_end")["t"] == "audio_end"
+
+
+def test_waking_jarvis_is_not_acknowledged_twice(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _Voice([], ["ACTION: none\nSAY: Done."], initial_mode="standby") as v:
+        v.engines._seqs = [["computer", "computer what", "computer what is the time"]]
+        for _ in range(3):
+            _hear(v, 50)
+        assert v.until("acknowledge", "wake")["t"] == "wake"
+        _end(v, monkeypatch)
+        assert v.until("acknowledge", "wake", "audio_end")["t"] == "audio_end"

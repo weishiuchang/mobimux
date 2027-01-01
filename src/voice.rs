@@ -796,6 +796,8 @@ enum DaemonMsg {
     },
     #[serde(rename = "wake")]
     Wake,
+    #[serde(rename = "acknowledge")]
+    Acknowledge,
     #[serde(rename = "sleep")]
     Sleep,
     #[serde(rename = "local_reply")]
@@ -2201,6 +2203,12 @@ async fn run_jarvis_session(
                             DaemonMsg::Wake => {
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.wake",
+                                    "sid": sid,
+                                }).to_string()).await;
+                            }
+                            DaemonMsg::Acknowledge => {
+                                let _ = send_guarded(&out, &*is_open, json!({
+                                    "t": "jarvis.acknowledge",
                                     "sid": sid,
                                 }).to_string()).await;
                             }

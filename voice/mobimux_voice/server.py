@@ -84,6 +84,7 @@ from .concierge import (
     says_stop,
     promises_agent_delegation,
     sounds_unfinished,
+    strip_own_words,
     strip_wake_phrase,
     tokenize_words,
     validate_action,
@@ -93,6 +94,7 @@ from .draft import ReplyDraft
 from .engines import SttStream, VoiceEngines, load_engines
 from .speaker import (
     MAX_SPEAKER_PCM_BYTES,
+    MEDIUM_CONFIDENCE,
     MIN_SPEAKER_AUDIO_MS,
     SpeakerVerdict,
     extract_voiced_pcm,
@@ -127,6 +129,8 @@ USER_REPLY_MAX_TOKENS = 160
 PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms output buffer latency
 # His echo is this much fainter than the user's own voice at least, wherever the speaker is.
 ECHO_BELOW_USER_DB = 6.0
+# A voice match under this is surely not the user's: Jarvis's own voice scores about 0%.
+NOT_USER_CONFIDENCE = 10
 POST_PLAYBACK_GRACE_S = 1.2  # Extra stop/barge grace for Wi-Fi/relay/Bluetooth output tail
 MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
 MAX_UTTERANCE_PCM_BYTES = 16000 * 2 * 30  # Kept to hear again: 30 s, about 1 MB.
@@ -496,9 +500,10 @@ class _SessionRuntime:
         self._playback_until = 0.0
         self._recent_speech_until = 0.0
         # Until when his voice may still come out of the speaker, cut short or not; what he was saying
-        # when this utterance began then; and how loud the user is.
+        # while this utterance was heard; whether he was still talking then; and how loud the user is.
         self._echo_until = 0.0
         self._echo_words: tuple[str, ...] = ()
+        self._overlapped = False
         self._user_rms_db: float | None = None
         # Whether the page last sent sound heard over Jarvis, and whether this utterance began so.
         self._hearing_over = False
@@ -610,9 +615,16 @@ class _SessionRuntime:
         self._sleep_after_reply = False
         self._engaged_event.set()
         if notify_wake:
+            self._acknowledged = True
             await self.send({"t": "wake"})
         await self._emit_state(phase, heard=heard)
         self._read_context_ahead()
+
+    async def _acknowledge(self) -> None:
+        """Lets the user hear, once for an utterance, that the wake phrase was heard while Engaged."""
+        if not self._acknowledged:
+            self._acknowledged = True
+            await self.send({"t": "acknowledge"})
 
     async def _enter_standby(self) -> None:
         was_engaged = self._jarvis_mode != "standby"
@@ -673,6 +685,15 @@ class _SessionRuntime:
     def _set_last_spoken(self, text: str) -> None:
         self._last_spoken = text
         self._last_spoken_words = tokenize_words(text) if text else ()
+
+    def _note_echo_words(self) -> None:
+        """Keeps all he says while an utterance is heard: a reply grows by the sentence, and another
+        may follow it."""
+        said = self._last_spoken_words
+        if said[: len(self._echo_words)] == self._echo_words:
+            self._echo_words = said
+        elif self._echo_words[-len(said) :] != said:
+            self._echo_words += said
 
     def _learn_user_level(self, rms_db: float) -> None:
         """Follows how loud the user is, so that one shout does not make their usual voice faint."""
@@ -1195,7 +1216,8 @@ class _SessionRuntime:
             if not self._in_speech:
                 self._in_speech = True
                 self._over_speech = over
-                self._echo_words = self._last_spoken_words if now < self._echo_until else ()
+                self._echo_words = ()
+                self._overlapped = False
                 self._stopped_speech = False
                 self._acknowledged = False
                 started_speech = True
@@ -1225,6 +1247,10 @@ class _SessionRuntime:
             self._last_speech_at = now
         elif not self._in_speech:
             self._pre_roll.push(pcm)
+
+        if self._in_speech and self._last_speech_at == now and now < self._echo_until:
+            self._overlapped |= tts_playing
+            self._note_echo_words()
 
         if self._in_speech:
             self._append_utterance_audio(
@@ -1330,6 +1356,8 @@ class _SessionRuntime:
                             self._utt_peak_vad,
                         )
                         await self._note("cut", partial, reason)
+                if wake_hit is not None and not is_tts_echo(wake_hit[0], self._echo_words):
+                    await self._acknowledge()
                 short_stop = (
                     (self._barged_speech or self._is_tts_playing())
                     and says_stop(partial)
@@ -1662,8 +1690,11 @@ class _SessionRuntime:
                 if not user_text:
                     if was_speaking:
                         await self.cancel_speech(notify_client=True, force_interrupt_audio=True, by_voice=True)
+                    await self._acknowledge()
                     await self._emit_state(self._idle_engaged_phase(), heard="")
                     return
+                if not is_tts_echo(stripped[0], self._echo_words):
+                    await self._acknowledge()
                 if stop_echo_window and match_stop_after_wake(user_text, has_dialog=has_open_dialog):
                     clear_stop = sure_stop = True
             elif woke_now and not user_text:
@@ -1679,28 +1710,6 @@ class _SessionRuntime:
         self._in_check_in = False
         self._check_in_deadline = None
 
-        # Drop utterances attributable verbatim to Jarvis's own active TTS output before any
-        # sleep, dialog, session, or LLM routing (prevents speaker echo from answering permission
-        # dialogs or self-dismissing Jarvis). Uses actual TTS playback (`was_tts_playing`), never
-        # `thinking`, so old spoken text from earlier turns cannot falsely drop a fresh query.
-        # His last words can also come back once he is done or cut short, and be misheard. Those are his
-        # only if they are fainter than the user is, so that a "yes" right after a question counts.
-        faint = self._user_rms_db is not None and rms_db <= self._user_rms_db - ECHO_BELOW_USER_DB
-        late_echo = faint and not addressed_directly and is_like_tts_echo(user_text, self._echo_words)
-        if not clear_stop and (late_echo or was_tts_playing and is_tts_echo(user_text, self._last_spoken_words)):
-            log.info("Jarvis ignored his own words: rms_db=%.1f peak_vad=%.2f late=%s", rms_db, peak_vad, late_echo)
-            await self._note("ignored", final_text, "echo")
-            if was_check_in:
-                self._in_check_in = True
-                self._check_in_deadline = prev_checkin_deadline
-                await self._emit_state("check_in")
-            else:
-                await self._emit_state(self._idle_engaged_phase())
-            return
-
-        if not self._echo_words:
-            self._learn_user_level(rms_db)
-        await self._note("heard", final_text)
         speaker: SpeakerVerdict | None = None
         speaker_computed = False
 
@@ -1715,6 +1724,42 @@ class _SessionRuntime:
                 await self.send({"t": "voice_lesson", "model": model, "embedding": speaker.lesson})
             return speaker
 
+        # Drop utterances attributable verbatim to Jarvis's own active TTS output before any
+        # sleep, dialog, session, or LLM routing (prevents speaker echo from answering permission
+        # dialogs or self-dismissing Jarvis). Uses actual TTS playback (`was_tts_playing`), never
+        # `thinking`, so old spoken text from earlier turns cannot falsely drop a fresh query.
+        # His last words can also come back once he is done or cut short, and be misheard. Those are his
+        # if they are fainter than the user is, so that a "yes" right after a question counts.
+        faint = self._user_rms_db is not None and rms_db <= self._user_rms_db - ECHO_BELOW_USER_DB
+        late_echo = faint and not addressed_directly and is_like_tts_echo(user_text, self._echo_words)
+        # Where the device fails to cancel his echo it is as loud as the user. Then a whole stretch of
+        # his words tells, or a voice that is surely not the user's, unless the voice is the user's.
+        if self._echo_words and not (late_echo or clear_stop or addressed_directly):
+            rest = strip_own_words(user_text, self._echo_words)
+            if rest != user_text or is_like_tts_echo(user_text, self._echo_words):
+                verdict = await ensure_speaker()
+                confidence = verdict.confidence if verdict is not None else None
+                not_user = confidence is not None and confidence < NOT_USER_CONFIDENCE
+                if not_user and is_like_tts_echo(user_text, self._echo_words):
+                    late_echo = True
+                elif not_user or self._overlapped and (confidence is None or confidence < MEDIUM_CONFIDENCE):
+                    late_echo = not rest
+                    if rest:
+                        user_text = final_text = rest
+        if not clear_stop and (late_echo or was_tts_playing and is_tts_echo(user_text, self._last_spoken_words)):
+            log.info("Jarvis ignored his own words: rms_db=%.1f peak_vad=%.2f late=%s", rms_db, peak_vad, late_echo)
+            await self._note("ignored", final_text, "echo")
+            if was_check_in:
+                self._in_check_in = True
+                self._check_in_deadline = prev_checkin_deadline
+                await self._emit_state("check_in")
+            else:
+                await self._emit_state(self._idle_engaged_phase())
+            return
+
+        if not self._echo_words:
+            self._learn_user_level(rms_db)
+        await self._note("heard", final_text)
         phrase = None
         if not has_open_dialog and not self._pending_disambiguation:
             phrase = self._board_phrase(user_text)

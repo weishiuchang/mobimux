@@ -1656,8 +1656,10 @@ An aside asks about one reply without steering the main conversation.
     a brief single "heard" pip, played when Jarvis has captured a spoken prompt but has not begun to
     answer aloud about 0.75 s later, so a quick answer comes without one (silenced when either the
     wake chime is **Off** or subtle tones are turned off, while the floating orb pulses faster during
-    thinking). The wake chime also sounds once when something the user says cuts Jarvis off, so that
-    the silence after it is known to be Jarvis listening; tapping **Stop** makes no sound. Chimes never gate the microphone. Microphone
+    thinking). The wake chime always means that Jarvis is listening. It sounds once for each time the
+    user says the wake phrase, also when Jarvis is **Engaged** already, silent or working, and with or
+    without a request after it; when something the user says cuts Jarvis off; and when a conversation
+    goes on by itself, as on coming back to mobimux. Tapping **Stop** makes no sound. Chimes never gate the microphone. Microphone
     capture adapts automatically to quiet or arm's-length speech without clipping loud speech. On
     Android devices, tablets whose browser asks for desktop sites included, the audio choices below hold a per-device
     choice of **Jarvis on this device**, **All on Bluetooth** or **All on this device**. **All on Bluetooth** (default) leaves music as it is,
@@ -1674,7 +1676,15 @@ An aside asks about one reply without steering the main conversation.
     - In any of the audio choices, and until about a second after Jarvis stops, words that are clearly
       fainter than the user has been in this conversation and that are, or sound like, what Jarvis was
       just saying (*"disorder"* for **shorter**) are Jarvis's own and are ignored. Other faint words,
-      such as a quiet *"yes"* to a question, count, and so does anything said as loudly as usual.
+      such as a quiet *"yes"* to a question, count, and so does anything said as loudly as usual,
+      but for what follows.
+    - Jarvis never answers itself, even where the device fails to cancel its echo and it comes back as
+      loud as the user. Four words or more in a row that Jarvis was saying, heard while it spoke, are
+      its own, one misheard word among them or not. They are left out, and what the user said before or
+      after them still counts. With a voice set up for speaker verification, fewer words are ignored
+      too when the voice is surely not the user's, and words in the user's own voice always count, so
+      that they can repeat Jarvis's. Right after Jarvis has finished, without such a voice set up, an
+      answer that repeats its words counts.
     - As soon as someone may be talking over Jarvis, in any of the audio choices, Jarvis's voice drops
       to a fifth, before it is known what was said or whether it was speech, so that they feel heard
       and the next try is easier to hear. Jarvis talks on, and the voice comes back 1.5 seconds after

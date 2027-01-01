@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from typing import Any
 
-from .concierge import tokenize_words
+from .concierge import TENS, UNITS, tokenize_words
 
 DAY_SECS = 86_400
 MAX_TIMER_SECS = DAY_SECS
@@ -39,12 +39,6 @@ _HANDLE_RE = re.compile(
     r"silence)\b(?P<rest>.*)"
 )
 
-_UNITS = {
-    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
-    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
-    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
-}  # fmt: skip
-_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
 
 _DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _DAY_WORDS = {
@@ -346,14 +340,14 @@ def fold_numbers(text: str) -> str:
     while i < len(words):
         w = words[i]
         nxt = words[i + 1] if i + 1 < len(words) else ""
-        if w in _TENS:
-            value = _TENS[w]
-            if 0 < _UNITS.get(nxt, 0) < 10:
-                value += _UNITS[nxt]
+        if w in TENS:
+            value = TENS[w]
+            if 0 < UNITS.get(nxt, 0) < 10:
+                value += UNITS[nxt]
                 i += 1
             out.append(str(value))
-        elif w in _UNITS:
-            out.append(str(_UNITS[w]))
+        elif w in UNITS:
+            out.append(str(UNITS[w]))
         elif w == "hundred" and out and out[-1] in ("a", "1"):
             out[-1] = "100"
             if nxt == "and":
