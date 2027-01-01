@@ -42,6 +42,8 @@ pub struct SnapshotSession {
     pub archived: bool,
     pub labels: Vec<String>,
     pub pinned: bool,
+    #[serde(default)]
+    pub jarvis_open: Option<bool>,
     pub followups: SessionFollowups,
     pub reviewer: bool,
     pub aside: bool,
@@ -365,6 +367,7 @@ fn snapshot_of(
                             archived: first.info.archived,
                             labels: store.session_labels(key),
                             pinned: store.pinned(key),
+                            jarvis_open: store.jarvis_open(key),
                             followups: first.info.followups.clone(),
                             reviewer: first.info.followup.is_some(),
                             aside: first.info.aside.is_some(),
@@ -743,6 +746,7 @@ async fn apply_metadata(
     let key = crate::store::session_key(&server.name(), name);
     app.store.set_session_labels(&key, &saved.labels)?;
     app.store.set_pinned(&key, saved.pinned)?;
+    app.store.set_jarvis_open(&key, saved.jarvis_open)?;
     if !saved.owned {
         server
             .unset_session_option(session_id, crate::tmux::OWNED_OPTION)
@@ -810,6 +814,7 @@ mod tests {
                     archived: false,
                     labels: Vec::new(),
                     pinned: false,
+                    jarvis_open: None,
                     followups: SessionFollowups::default(),
                     reviewer: false,
                     aside: false,
@@ -1053,6 +1058,7 @@ mod tests {
             archived: false,
             labels: Vec::new(),
             pinned: false,
+            jarvis_open: None,
             followups: SessionFollowups::default(),
             reviewer: false,
             aside: false,

@@ -531,15 +531,17 @@ impl VoiceClient {
     pub async fn speaker_verify(
         &self,
         pcm16: &str,
-        model: &str,
-        embeddings: &[Vec<f32>],
+        profile: &crate::voiceprint::DaemonSpeakerProfile,
     ) -> Result<SpeakerVerdict> {
         if pcm16.len() > MAX_SPEAKER_PCM_B64_LEN {
             bail!("voice sample is too large");
         }
-        let payload = serde_json::to_vec(
-            &json!({ "pcm16": pcm16, "model": model, "embeddings": embeddings }),
-        )?;
+        let payload = serde_json::to_vec(&json!({
+            "pcm16": pcm16,
+            "model": profile.model,
+            "embeddings": profile.embeddings,
+            "learned": profile.learned,
+        }))?;
         self.post_speaker("speaker_verify", payload, "speaker verification")
             .await
     }
@@ -840,6 +842,9 @@ enum DaemonMsg {
     /// Something Jarvis heard, decided or said, for the history.
     #[serde(rename = "note")]
     Note(crate::jarvishistory::Note),
+    /// How the owner sounded just now, for their voiceprint to learn from.
+    #[serde(rename = "voice_lesson")]
+    VoiceLesson { model: String, embedding: Vec<f32> },
     #[serde(rename = "error")]
     Error { text: String },
 }
@@ -2125,6 +2130,14 @@ async fn run_jarvis_session(
                                 }
                             }
                             DaemonMsg::Note(n) => note(&app, n),
+                            DaemonMsg::VoiceLesson { model, embedding } => {
+                                let voiceprints = app.voiceprints.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if let Err(e) = voiceprints.learn(&model, embedding) {
+                                        tracing::warn!("learning the owner's voice: {e:#}");
+                                    }
+                                });
+                            }
                             DaemonMsg::Wake => {
                                 let _ = send_guarded(&out, &*is_open, json!({
                                     "t": "jarvis.wake",
@@ -3226,10 +3239,12 @@ mod tests {
         assert_eq!(embedded.model, "speaker-v1");
         assert_eq!(embedded.duration_ms, 1800);
         assert_eq!(embedded.embedding, vec![0.6, 0.8]);
-        let checked = client
-            .speaker_verify("AQID", "speaker-v1", &[vec![0.6, 0.8]])
-            .await
-            .unwrap();
+        let profile = crate::voiceprint::DaemonSpeakerProfile {
+            model: "speaker-v1".into(),
+            embeddings: vec![vec![0.6, 0.8]],
+            learned: None,
+        };
+        let checked = client.speaker_verify("AQID", &profile).await.unwrap();
         assert_eq!(checked.status, "high");
         assert_eq!(checked.confidence, Some(93));
         assert_eq!(checked.score, Some(0.91));
@@ -3238,12 +3253,7 @@ mod tests {
 
         let oversized = "A".repeat(MAX_SPEAKER_PCM_B64_LEN + 1);
         assert!(client.speaker_embed(&oversized).await.is_err());
-        assert!(
-            client
-                .speaker_verify(&oversized, "speaker-v1", &[vec![1.0]])
-                .await
-                .is_err()
-        );
+        assert!(client.speaker_verify(&oversized, &profile).await.is_err());
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         srv.abort();
     }

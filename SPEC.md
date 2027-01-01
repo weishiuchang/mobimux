@@ -473,24 +473,35 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
   each with how many sessions have it and the start of its instructions ("No instructions"
   without), and **+ New label**. A tap on a label, or + New label, opens the **label editor**, a
   page of its own (also opened by **Edit label** on a chip's hold menu and on a chat's session
-  page), which sets everything about a label at once:
+  page). An existing label has no Save: every change takes effect as it is made, on every device,
+  and an open editor follows changes made elsewhere, except in the field being typed in. Ticks and
+  switches act at once; the name and project folder when the field is left; the instructions a
+  moment after typing stops. Leaving the page, or mobimux going to the background, saves what was
+  still being typed. While disconnected, a tick, switch or name goes back to what is saved and says
+  so; typed instructions and project folder are kept and saved on reconnecting while the editor is
+  open. It has:
   - **Name**. Renaming onto an existing label merges the two, after a confirmation that says so
-    (the merged label has the instructions in the editor); a new label cannot take an existing
-    label's name.
+    (the merged label has this label's instructions, project folder and Jarvis switch); without
+    the confirmation, and when left empty, the name goes back to what it was. A new label cannot
+    take an existing label's name.
   - **Instructions**, with a count of characters left and a placeholder that shows what they are
     for (the project, its tools, rules such as "never push to main", what to ask about first).
   - **Project folder** (empty = none). Adding the label to a session applies it once, overriding
     that session's folder; later label edits and removal do not change it, and the session can
     override it afterward. **Apply to sessions** pushes the folder to every live session that
     currently has the label. Empty label folders are ignored.
+  - **Always attach Jarvis to this session on open** (with a voice service configured): see
+    **Attaching on open** under Jarvis mode.
   - **Sessions with this label**: every session in tmux (not asides), archived ones last and
     marked, each with its agent's icon (or its program), name, folder and other labels, ticked
     when it has the label; ticking or unticking gives or takes the label. With more than six, a
     find box narrows the list by name or folder. Sessions that come and go while the editor is
-    open join or leave the list; what the user ticked stays.
-  - **Create label** or **Save** sends it all as one change (name, instructions, project folder,
-    sessions), **Cancel** leaves it, and **Delete label** (for an existing label, after a
-    confirmation) takes it off every session and template and stops nothing. Each returns to the page the editor was opened from.
+    open join or leave the list; what the user ticked for a new label stays.
+  - **Create label**, for a new label only: nothing is saved until it is tapped, then everything as
+    one change. ‹ leaves without creating it.
+  - **Delete label**, for an existing label, after a confirmation: takes it off every session and
+    template and stops nothing. Creating, deleting and ‹ return to the page the editor was opened
+    from.
 - **Instructions**: a label's instructions (at most 2,000 characters) are added to those of every
   agent mobimux starts with that label, each label's once when it starts with several, without
   showing in its conversation. The start sheet says so as labels are picked. Agents already
@@ -788,7 +799,10 @@ touch:
 
 The real terminal of the pane, in the browser.
 
-- Shows exactly what tmux shows, colours and all, updating live, with scrollback the user can scroll
+- **Readable colours**: the background is dark, or light for an agent whose own colour theme is a
+  light one, as far as mobimux can tell (read when the terminal is opened). On either, text whose
+  colour is too close to its background is made lighter or darker until it is readable.
+- Shows what tmux shows, colours and all, updating live, with scrollback the user can scroll
   through (one finger up and down), including up to 2,000 lines of history from before the page
   was opened.
 - Typing goes straight to the pane. The terminal's input opts out of the phone keyboard's
@@ -867,7 +881,8 @@ sheet) over the agent's own name for the conversation, the context meter, ⚙ (t
 and (when a voice service is configured for a live tmux agent) a **Jarvis** microphone button that
 attaches Jarvis to this session in **Standby** (waiting for your activation word), opens the Jarvis
 sheet when already attached here, or opens the sheet with a warning button asking to confirm
-switching when Jarvis is attached to another session.
+switching when Jarvis is attached to another session. A session can also have Jarvis attach by
+itself when it is opened (see **Attaching on open** under Jarvis mode).
 
 ### Where the conversation comes from
 
@@ -899,7 +914,9 @@ switching when Jarvis is attached to another session.
   `/settings`, `/model` and `/tree`), and that are not a question the chat offers as buttons. Once
   one has been up for 1.5 s (not a moment's redraw), a card below the conversation, where a
   question would be, says "<agent> is showing this on its screen" and shows its text, kept up to
-  date, in a box that zooms and pans like a table, with **Esc** (which usually closes it) and
+  date, from its own left edge (one the agent centres on a wide screen is in sight on a phone), in
+  a box that zooms and pans like a table, in the theme's colours, or, for an agent whose own theme
+  is a light one, in the agent's colours on white (as in Terminal mode), with **Esc** (which usually closes it) and
   **Terminal** (for one that needs keys the chat lacks). It goes when the input box is back. Not
   for chats read from the screen (the screen is the chat already), subagents, or view-only chats.
 - **What a command prints and the agent keeps nowhere**: a command sent from the chat (text
@@ -1154,13 +1171,15 @@ them.
 
 A swipe left on a chat, or its ⚙, slides in the session page from the right, over the chat, which
 stays as it was underneath. A swipe right on the page, its ‹, or the back gesture returns to the
-chat. It keeps itself up to date while open. Three sections stay inline, each shown where it
+chat. It keeps itself up to date while open. Four sections stay inline, each shown where it
 applies:
 
 - **Project folder** (sessions in tmux, not asides): the same field as Follow-ups and the chat
   title's session sheet, with the same explanation and effect. Empty turns off the session's
   reviewers and actions.
 - **Quick controls**: **Text size**: A−, A+, Reset (the same per-device text size as every page).
+- **Jarvis** (agent sessions, with a voice service configured; not asides or reviewers): the
+  session's own **Always attach Jarvis to this session on open** switch.
 - **Actions**, each an icon and its name, set to the left, in this order: **Find in the
   conversation** (see Find); **Terminal** (agents in tmux): opens the pane's live terminal;
   **View file…** (not for agents outside tmux; see Files from the
@@ -1371,8 +1390,29 @@ An aside asks about one reply without steering the main conversation.
     when you tap that confirmation button (keeping the floating orb where you dragged it and
     keeping Standby/Engaged mode), and closing or minimizing the sheet cancels the prompt without
     switching. Tapping the chat header button while already attached to the open session opens the
-    Jarvis hoverover sheet directly. Viewing or navigating to other chats or pages never changes
-    which session Jarvis is attached to.
+    Jarvis hoverover sheet directly. Viewing or navigating to other chats or pages does not change
+    which session Jarvis is attached to, except as follows.
+  - **Attaching on open**: a label and a session can each have **Always attach Jarvis to this
+    session on open** (off by default; the switches show only with a voice service configured).
+    Opening the chat of such a session, by any way in, starts Jarvis there in **Standby**, or moves
+    him there from another session at once, with no confirmation, in the mode he is in, and a short
+    message names the session. A **Muted** Jarvis moves but stays muted; a **Paused** one starts
+    listening. It happens once per opening: ending Jarvis or moving him elsewhere holds until the
+    chat is opened again, and unlocking mobimux with the chat on screen counts as opening it.
+    Changing the switch takes effect at the next opening. Terminals, subagents, asides, reviewers,
+    archived sessions and agents outside tmux never attach him. If the microphone cannot start, he
+    shows **Paused** with the reason, as when started by hand.
+    - A label's switch covers every session with the label, while it has it. A session follows its
+      labels (on if any of them is) until its own switch is set differently, which then wins, off
+      as well as on; setting it back to what the labels say follows them again. Its hint says
+      which label turns it on, or that the choice is this session's own.
+    - **A microphone at the end of a name** shows where it is on: after a label's name wherever
+      labels are listed or shown (chips, drawer, group headings, pickers, label pages), and after a
+      session's name on its home row, in its chat's header and in the label editor, when its own
+      switch or a label's turns it on. A session switched off for itself shows none, nor do
+      archived sessions, asides and reviewers. A long name is cut before the microphone.
+    - Both are kept on the server for every device. A session's choice stays with its name like its
+      labels and comes back with a restored backup.
   - **Floating draggable orb**: while Jarvis is active, a large floating microphone orb sits above
     the app—starting horizontally centered just above the chat composer bar—and pulses with a slow
     double-heartbeat rhythm (calm accent double-beat in **Standby**, brighter alert double-beat
@@ -1467,7 +1507,7 @@ An aside asks about one reply without steering the main conversation.
       latest messages so the new prompt and reply follow into view automatically.
     - **Alarms and timers**: once the owner lets Jarvis use a connection that has them (**Settings →
       Jarvis**, Connections; off until then), Jarvis handles them itself, with or without an agent
-      session attached: starting timers, setting one-off or repeating alarms, pausing, resuming and
+      session attached: starting timers, changing how long one runs, setting one-off or repeating alarms, pausing, resuming and
       cancelling timers, turning alarms off, silencing what rings, and saying what is set or how
       long is left. Several can go in one sentence (**pause the bread and carry on with the
       eggs**), and the next words can refer to the last answer (**cancel that one**).
@@ -1480,12 +1520,22 @@ An aside asks about one reply without steering the main conversation.
         confirmed it yet, and says **One moment.** when the answer takes a few seconds.
       - A question never changes anything, and nothing is paused, cancelled or turned off unless the
         user said to. **All of them except…** is asked about rather than guessed.
-      - It cannot delete an alarm (asked to, it turns it off), change or snooze one already set, or
+      - A running timer can be given another length, or time added or taken off: **make the pasta
+        timer five minutes**, **add two minutes to it**, **take a minute off**. It starts again with
+        the new time left, and Jarvis says how long that is. One without a name goes by its new
+        length from then on. A paused timer has to be resumed first, a ringing one stopped. **Set
+        the timer for five minutes** is always a new timer.
+      - It cannot delete an alarm (asked to, it turns it off), change or snooze an alarm already set, or
         set a one-off alarm beyond tomorrow, and says so. It also says when an alarm turned off is
         still set in the Clock app on a phone that has not caught up.
       - Alarm Sync keeps one alarm or timer to a name, one unnamed alarm to a time, and one unnamed
         timer to a length. Setting one of those again changes it, or starts the timer again, and
         Jarvis says so; two timers of one length need a name each, and Jarvis asks for them.
+      - A timer without a name goes by the length it was set for, whoever set it, never by what is
+        left: **2 minute timer set**, **cancel the two minute timer**. One with a name can be asked
+        for by its length too, when no unnamed timer has that length.
+      - When **timer** was misheard (**the time of the two minutes**), a short sentence with nothing
+        else in it but a length, or what to do with a timer, is still taken as one.
       - What the agent says meanwhile is spoken afterwards. Interrupted once it has begun, a request
         is still carried out, and its outcome shown rather than spoken.
       - Calls follow the connection's grants and appear in **Recent calls** as **Jarvis**; one set
@@ -1531,12 +1581,30 @@ An aside asks about one reply without steering the main conversation.
     conversation memory so context never bleeds across sessions; voice-created sessions require an
     explicit opt-in default profile (agent, optional model, folder, and labels) in **Settings →
     Jarvis**.
+  - **What Jarvis hears**: a first, quick hearing follows the user while they speak. It is what
+    wakes him, stops him and shows the words as they come. On Linux, once the user finishes, the
+    sentence is heard again more accurately, in about a fifth of a second, and it is those words,
+    with their capitals, punctuation and figures, that he acts on and sends. The first words stand
+    where the second hearing would add nothing or loses something: for **stop**, a dismissal, a
+    plain yes or no, an answer to an open dialog and a board phrase; for what is said over Jarvis's
+    own voice; for more than 30 seconds of speech without a pause; and when the second has no
+    words, or has lost the wake phrase or **stop**. Speech that only the second could make out
+    counts from two words. In `Standby`, only what holds the wake phrase is heard again.
   - **Speaker verification**: once the owner records voice samples in **Settings → Jarvis**, each
     spoken Jarvis utterance is scored locally against the owner's enrolled voiceprint (producing a
     0–100% confidence score and band: **high** at 70% or above, **medium** from 45% to 69%, **low**
     below 45%, **uncertain** when an utterance is too brief to score reliably, or **unavailable**
     when the speaker model is offline or mismatched). While no samples are enrolled, Jarvis leaves
     prompts, dialogs, and Connections unchanged.
+    - **Learning the voice in use**: the voiceprint also follows how the owner sounds day to day.
+      Each spoken request of at least 1.2 seconds that the recorded samples alone score at 80% or
+      more moves a separate, learned voice a little (a twentieth of the way) towards it; nothing
+      said over Jarvis's own voice counts. The learned voice can raise a score, by half of how much
+      closer it is, and never lowers one. It starts from the recorded samples, may not stray far
+      from them, and never decides by itself what to learn from, so other people cannot gradually
+      take it over. The recorded samples stay as they are. Settings shows how many requests it has
+      learned from, with **Forget**, which goes back to the samples alone; adding or deleting a
+      sample, or a reset, starts it over. Like the samples, it stays on the server.
     - **Soft side-channel to agents**: every voice prompt sent to an agent while enrolled carries a
       concise speaker-confidence header so the agent can judge how confident to be for sensitive
       requests. In chat, mobimux collapses that header into a compact microphone confidence badge on
@@ -1556,9 +1624,13 @@ An aside asks about one reply without steering the main conversation.
       failing closed on unattributed calls while a gated voice turn is active). The temporary gate
       clears once the turn finishes or the owner sends a typed, queued, or above-threshold voice
       prompt.
-    - **Alarms and timers**: below the threshold, Jarvis says it could not verify the voice, and
-      each look or change waits for the owner's approval on the phone, whatever the connection's
-      grants allow; a **Denied** class stays denied. Other words ask for nothing.
+    - **Alarms and timers**: timers need no known voice, as they are asked for in a word or two,
+      too short to know one by. Starting, pausing, resuming and cancelling them, saying what is
+      set, and silencing what rings work for anyone heard, and so they do when an agent does them
+      for a voice prompt below the threshold. For setting an alarm or turning one off, below the
+      threshold, Jarvis says it could not verify the voice, and the change waits for the owner's
+      approval on the phone, whatever the connection's grants allow. This holds for the connection
+      turned on for Jarvis; its grants apply as ever, and a **Denied** class stays denied.
   - **Chimes, feedback, and audio**: the sheet's **Audio** and the top of **Settings → Jarvis**
     (**Audio (this device)**) show the same list, so the sound can be set before Jarvis is started: the
     output device where the browser allows one to be chosen, and on Android the audio mode. On
@@ -1896,7 +1968,7 @@ has a current one-line summary and **›**.
   plus server-wide wake phrases, sleep phrases, quiet check-in delay, idle chatter cap, the
   opt-in default start profile for voice-created sessions, and **Voice recognition** (recording
   guided voice samples stored as derived voiceprints on the server, testing live match confidence,
-  deleting samples or resetting the voiceprint, toggling the low-confidence gate for MCP
+  deleting samples or resetting the voiceprint, seeing and forgetting what it learned, toggling the low-confidence gate for MCP
   Connections and permission prompts, and setting the 30–95% confidence threshold, default 70%),
   as well as this device's wake chime
   (with **Test chime** and custom clip upload), subtle heard/standby tones toggle, Android audio

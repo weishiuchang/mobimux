@@ -3,6 +3,7 @@
 // and fits it again. While another terminal has set the window's size, it shows at the cursor, with
 // sideways panning, and Fit takes the window back.
 
+import { LIGHT_SCREEN, MIN_CONTRAST } from "./ansi";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { conn } from "./conn";
@@ -17,6 +18,15 @@ import { zoomLocked } from "./zoomlock";
 
 const FONT_SIZE = 15;
 const FONT_FAMILY = "ui-monospace, 'DejaVu Sans Mono', Menlo, Consolas, monospace";
+/** The terminal's colours; the backgrounds are `.term-box`'s in style.css too. */
+const DARK = { background: "#0d0f14" };
+const LIGHT = {
+  ...LIGHT_SCREEN,
+  cursor: LIGHT_SCREEN.foreground,
+  cursorAccent: LIGHT_SCREEN.background,
+  selectionBackground: "#b5d0ff",
+};
+
 /** Lines typed at a shell prompt, kept on this device for the terminal's suggestion row. */
 const HISTORY_KEY = "mobimux.termHistory";
 const HISTORY_MAX = 10;
@@ -189,7 +199,10 @@ export function termView(root: HTMLElement, pane: string): () => void {
     scrollback: 5000,
     cursorBlink: false,
     allowProposedApi: false,
-    theme: { background: "#0d0f14" },
+    theme: DARK,
+    // A program picks its colours for the background it thinks it has, which mobimux cannot always
+    // know: text too close to the real one is moved away from it.
+    minimumContrastRatio: MIN_CONTRAST,
   });
   term.open(inner);
   // A phone keyboard must not complete, correct or suggest over raw terminal input. xterm sets
@@ -473,6 +486,8 @@ export function termView(root: HTMLElement, pane: string): () => void {
     subtitle.textContent = `${m.session} · terminal`;
     fitBtn.hidden = true;
     settingsBtn.hidden = !!m.agent;
+    term.options.theme = m.light ? LIGHT : DARK;
+    box.classList.toggle("light", m.light);
     term.options.fontSize = fittedFont();
     // Fitted again at the size a pinch ends on, so it can make the text smaller than fits now.
     zoomer.opts.minScale = MIN_FONT / fittedFont();

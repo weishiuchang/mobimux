@@ -290,8 +290,10 @@ owner turns a connection on for it in Settings, Jarvis.
 - It runs a fixed list of tools with a fixed list of arguments, checked in the gateway rather than
   left to the voice service. Deleting an alarm is not among them.
 - No program can call under its name: the socket the agents use refuses it.
-- Behind enrolled speaker verification, a call asked for by a voice below the threshold waits for the
-  owner even where the grant is Allowed. The check is made on each call, from that utterance's own
+- Behind enrolled speaker verification, a change to an alarm asked for by a voice below the
+  threshold waits for the owner even where the grant is Allowed. Timers, the status and silencing
+  do not, for Jarvis or for an agent: they are asked for in a word or two, too short to know a voice
+  by, and a wrong one costs little. The check is made on each call, from that utterance's own
   score; an agent's voice gate does not touch Jarvis, nor Jarvis's an agent.
 - Its calls pass the same grants, approvals and log as any agent's. The voice service never holds
   a sign-in or an address.

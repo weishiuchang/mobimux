@@ -48,6 +48,11 @@ class VoiceEngines(Protocol):
 
     def new_stt(self) -> SttStream: ...
 
+    def rehear(self, pcm16: bytes) -> str:
+        """Hears a finished utterance again with a slower, more accurate model than `new_stt`'s, and
+        returns its words with capitals and punctuation; "" when it has none, or there is no such
+        model."""
+
     def extract_speaker_embedding(self, pcm16: bytes) -> list[float] | None: ...
 
     def warm_speaker(self) -> None:

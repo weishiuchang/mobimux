@@ -738,6 +738,12 @@ struct Data {
     /// The project folder a label gives sessions when it is applied, by label.
     #[serde(default)]
     label_projects: BTreeMap<String, String>,
+    /// Labels whose sessions Jarvis attaches to when the user opens them.
+    #[serde(default)]
+    label_jarvis: BTreeSet<String>,
+    /// Sessions with a choice of their own about that, keyed like `sessions`.
+    #[serde(default)]
+    jarvis_open: BTreeMap<String, bool>,
     /// Sessions pinned to the top of the home page, keyed like `sessions`.
     #[serde(default)]
     pinned: BTreeSet<String>,
@@ -805,8 +811,8 @@ fn clean_label(name: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Renames a label everywhere: on sessions, templates, and the list. Renaming onto an existing
-/// label merges the two.
+/// Renames a label on sessions, templates, and the list. Renaming onto an existing label merges the
+/// two. `Store::save_label` gives the new name its settings.
 fn rename_in(d: &mut Data, from: &str, to: &str) {
     let templates = d.settings.templates.iter_mut().map(|t| &mut t.labels);
     let jarvis = d.settings.jarvis.start.iter_mut().map(|s| &mut s.labels);
@@ -820,24 +826,21 @@ fn rename_in(d: &mut Data, from: &str, to: &str) {
     for l in d.labels.iter_mut().filter(|l| *l == from) {
         *l = to.to_string();
     }
-    d.instructions.remove(from);
-    if let Some(project) = d.label_projects.remove(from) {
-        let target = d.label_projects.entry(to.to_string()).or_default();
-        if target.is_empty() {
-            *target = project;
-        }
-    }
 }
 
-/// A label to create or change: see `Store::save_label`.
+/// A label to create or change: see `Store::save_label`. What is None stays as `from` has it.
+#[derive(Default)]
 pub struct LabelEdit<'a> {
     /// The label's current name; None for a new label.
     pub from: Option<&'a str>,
     pub name: &'a str,
-    pub instructions: &'a str,
+    pub instructions: Option<&'a str>,
     /// The project folder the label gives sessions when applied; empty for none.
-    pub project_dir: &'a str,
-    /// Sessions to give the label, and sessions to take it from.
+    pub project_dir: Option<&'a str>,
+    /// Whether Jarvis attaches to the label's sessions when the user opens them.
+    pub jarvis_open: Option<bool>,
+    /// Sessions to give the label, and sessions to take it from: panes for `actions::save_label`,
+    /// session keys for `Store::save_label`.
     pub add: &'a [String],
     pub remove: &'a [String],
 }
@@ -890,10 +893,12 @@ impl Store {
             labels,
             instructions,
             label_projects,
+            label_jarvis,
             ..
         } = &mut *data;
         instructions.retain(|l, i| !i.is_empty() && labels.contains(l));
         label_projects.retain(|l, p| !p.is_empty() && labels.contains(l));
+        label_jarvis.retain(|l| labels.contains(l));
         if serde_json::to_string(&*data)? == before {
             return Ok(());
         }
@@ -925,6 +930,26 @@ impl Store {
     /// Every label's project folder, by label; labels without one are left out.
     pub fn label_projects(&self) -> BTreeMap<String, String> {
         self.lock().label_projects.clone()
+    }
+
+    /// The labels whose sessions Jarvis attaches to when the user opens them.
+    pub fn label_jarvis(&self) -> BTreeSet<String> {
+        self.lock().label_jarvis.clone()
+    }
+
+    /// The session's own choice about Jarvis attaching when it is opened; None follows its labels.
+    pub fn jarvis_open(&self, key: &str) -> Option<bool> {
+        self.lock().jarvis_open.get(key).copied()
+    }
+
+    pub fn set_jarvis_open(&self, key: &str, on: Option<bool>) -> Result<()> {
+        self.change(|d| {
+            match on {
+                Some(on) => d.jarvis_open.insert(key.to_string(), on),
+                None => d.jarvis_open.remove(key),
+            };
+            Ok(())
+        })
     }
 
     /// Sets a label's project folder, or clears it when `project_dir` is empty.
@@ -1078,31 +1103,43 @@ impl Store {
     }
 
     /// Creates a label (`from` None) or changes one, all at once: its name, its instructions
-    /// (empty for none), and the sessions it is given to or taken from, keyed like
-    /// `session_labels`. A new label may not take an existing label's name; renaming onto one
-    /// merges the two, keeping these instructions.
+    /// (empty for none), its project folder, whether Jarvis attaches to its sessions, and the
+    /// sessions it is given to or taken from, keyed like `session_labels`. A new label may not take an existing label's name; renaming onto one
+    /// merges the two, and the settings are those of `from` with this edit's.
     pub fn save_label(&self, edit: &LabelEdit<'_>) -> Result<()> {
         let name = clean_label(edit.name)?;
-        let instructions = edit.instructions.trim();
-        if instructions.chars().count() > INSTRUCTIONS_MAX {
+        if edit
+            .instructions
+            .is_some_and(|i| i.trim().chars().count() > INSTRUCTIONS_MAX)
+        {
             bail!("Instructions can be at most {INSTRUCTIONS_MAX} characters");
         }
         self.change(|d| {
             let exists = |d: &Data, l: &str| d.labels.iter().any(|x| x == l);
+            let kept = |of: &BTreeMap<String, String>, new: Option<&str>| match new {
+                Some(new) => new.trim().to_string(),
+                None => edit
+                    .from
+                    .and_then(|l| of.get(l).cloned())
+                    .unwrap_or_default(),
+            };
+            let instructions = kept(&d.instructions, edit.instructions);
+            let project_dir = kept(&d.label_projects, edit.project_dir);
+            let jarvis_open = edit
+                .jarvis_open
+                .unwrap_or_else(|| edit.from.is_some_and(|l| d.label_jarvis.contains(l)));
             match edit.from {
                 Some(from) if !exists(d, from) => bail!("No label named {from}"),
                 Some(from) => rename_in(d, from, &name),
                 None if exists(d, &name) => bail!("A label named {name} already exists"),
                 None => d.labels.push(name.clone()),
             }
-            d.instructions
-                .insert(name.clone(), instructions.to_string());
-            let project_dir = edit.project_dir.trim();
-            if project_dir.is_empty() {
-                d.label_projects.remove(&name);
+            d.instructions.insert(name.clone(), instructions);
+            d.label_projects.insert(name.clone(), project_dir);
+            if jarvis_open {
+                d.label_jarvis.insert(name.clone());
             } else {
-                d.label_projects
-                    .insert(name.clone(), project_dir.to_string());
+                d.label_jarvis.remove(&name);
             }
             for key in edit.add {
                 let list = d.sessions.entry(key.clone()).or_default();
@@ -1133,7 +1170,7 @@ impl Store {
         })
     }
 
-    /// Moves a session's labels and pin to its new name.
+    /// Moves a session's labels, pin and Jarvis choice to its new name.
     pub fn rename_session(&self, from: &str, to: &str) -> Result<()> {
         self.change(|d| {
             if let Some(l) = d.sessions.remove(from) {
@@ -1141,6 +1178,9 @@ impl Store {
             }
             if d.pinned.remove(from) {
                 d.pinned.insert(to.to_string());
+            }
+            if let Some(on) = d.jarvis_open.remove(from) {
+                d.jarvis_open.insert(to.to_string(), on);
             }
             Ok(())
         })
@@ -1311,8 +1351,9 @@ mod tests {
         LabelEdit {
             from,
             name,
-            instructions,
-            project_dir: "",
+            instructions: Some(instructions),
+            project_dir: None,
+            jarvis_open: None,
             add,
             remove,
         }
@@ -1324,10 +1365,8 @@ mod tests {
         let edit = |from, name, project_dir| LabelEdit {
             from,
             name,
-            instructions: "",
-            project_dir,
-            add: &[],
-            remove: &[],
+            project_dir: Some(project_dir),
+            ..LabelEdit::default()
         };
         s.save_label(&edit(None, "work", "/tmp/work")).unwrap();
         assert_eq!(
@@ -1351,6 +1390,98 @@ mod tests {
         );
         s.delete_label("work").unwrap();
         assert!(!s.label_projects().contains_key("work"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn saving_one_setting_of_a_label_keeps_the_others() {
+        let (s, dir) = store();
+        let work = ["default/api".to_string()];
+        s.save_label(&LabelEdit {
+            name: "work",
+            instructions: Some("use pnpm"),
+            project_dir: Some("/tmp/work"),
+            jarvis_open: Some(true),
+            add: &work,
+            ..LabelEdit::default()
+        })
+        .unwrap();
+        let change = |edit: LabelEdit<'_>| s.save_label(&edit).unwrap();
+        change(LabelEdit {
+            from: Some("work"),
+            name: "job",
+            ..LabelEdit::default()
+        });
+        change(LabelEdit {
+            from: Some("job"),
+            name: "job",
+            project_dir: Some("/tmp/job"),
+            ..LabelEdit::default()
+        });
+        assert_eq!(s.labels(), ["job"]);
+        assert_eq!(s.instructions()["job"], "use pnpm");
+        assert_eq!(s.label_projects()["job"], "/tmp/job");
+        assert!(s.label_jarvis().contains("job"));
+        assert_eq!(s.session_labels("default/api"), ["job"]);
+        // A merge takes the renamed label's settings.
+        s.save_label(&edit(None, "other", "npm", &[], &[])).unwrap();
+        change(LabelEdit {
+            from: Some("job"),
+            name: "other",
+            ..LabelEdit::default()
+        });
+        assert_eq!(s.instructions()["other"], "use pnpm");
+        assert_eq!(s.label_projects()["other"], "/tmp/job");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn jarvis_on_open_follows_its_label_and_session() {
+        let (s, dir) = store();
+        let edit = |from, name, jarvis_open| LabelEdit {
+            from,
+            name,
+            jarvis_open,
+            ..LabelEdit::default()
+        };
+        let on = |s: &Store| s.label_jarvis().into_iter().collect::<Vec<_>>();
+        s.save_label(&edit(None, "cooking", Some(true))).unwrap();
+        s.save_label(&edit(None, "home", Some(false))).unwrap();
+        assert_eq!(on(&s), ["cooking"]);
+        s.save_label(&edit(Some("cooking"), "kitchen", Some(true)))
+            .unwrap();
+        assert_eq!(on(&s), ["kitchen"]);
+        // Merged onto a label, what was saved with the merge counts.
+        s.save_label(&edit(Some("home"), "kitchen", Some(false)))
+            .unwrap();
+        assert!(on(&s).is_empty());
+        s.save_label(&edit(Some("kitchen"), "kitchen", Some(true)))
+            .unwrap();
+        // Left out, a rename or a merge keeps what the renamed label has.
+        s.save_label(&edit(Some("kitchen"), "food", None)).unwrap();
+        assert_eq!(on(&s), ["food"]);
+        s.save_label(&edit(None, "home", None)).unwrap();
+        assert_eq!(on(&s), ["food"]);
+        s.save_label(&edit(Some("home"), "home", Some(true)))
+            .unwrap();
+        s.save_label(&edit(Some("food"), "food", Some(false)))
+            .unwrap();
+        assert_eq!(on(&s), ["home"]);
+        assert!(
+            s.save_label(&edit(Some("gone"), "gone", Some(true)))
+                .is_err()
+        );
+        s.delete_label("home").unwrap();
+        assert!(on(&s).is_empty());
+
+        assert_eq!(s.jarvis_open("default/api"), None);
+        s.set_jarvis_open("default/api", Some(false)).unwrap();
+        s.rename_session("default/api", "default/backend").unwrap();
+        let again = Store::open(&dir.join("state.json"));
+        assert_eq!(again.jarvis_open("default/api"), None);
+        assert_eq!(again.jarvis_open("default/backend"), Some(false));
+        again.set_jarvis_open("default/backend", None).unwrap();
+        assert_eq!(again.jarvis_open("default/backend"), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

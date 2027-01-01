@@ -31,6 +31,7 @@ import { pathCompletion } from "./pathcomplete";
 import { confirmSheet, openSheet } from "./sheet";
 import { canSpeak, setVoiceRate, speak, voiceRate } from "./speak";
 import { currentTree } from "./tree";
+import { labelName } from "./labels";
 import type { GatewayConnection, JarvisSettings, ServerMsg, TreeSpeaker } from "./types";
 import {
   playPcm16Preview,
@@ -108,6 +109,13 @@ class SpeakerRecognitionSettings {
   private testBtn = h("button", { type: "button", onclick: () => this.toggleRecording("test") }, "Test my voice") as HTMLButtonElement;
   private result = h("div", { class: "jv-speaker-result", role: "status", hidden: true });
   private samples = h("div", { class: "jv-speaker-samples" });
+  private learnedText = h("span", { class: "hint" });
+  private forgetBtn = h(
+    "button",
+    { type: "button", class: "link jv-speaker-prompt-next", onclick: () => conn.send({ t: "voice_speaker_forget" }) },
+    "Forget",
+  ) as HTMLButtonElement;
+  private learnedRow = h("div", { class: "jv-speaker-learned", hidden: true }, this.learnedText, this.forgetBtn);
   private resetBtn = h(
     "button",
     {
@@ -166,6 +174,7 @@ class SpeakerRecognitionSettings {
       h("div", { class: "jv-speaker-actions" }, this.recordBtn, this.testBtn),
       this.result,
       this.samples,
+      this.learnedRow,
       this.resetBtn,
       h(
         "label",
@@ -239,6 +248,7 @@ class SpeakerRecognitionSettings {
     this.promptNext.disabled = Boolean(active) || this.finishing;
     this.resetBtn.hidden = !(speaker?.enrolled || speaker?.corrupt);
     this.resetBtn.disabled = !idle;
+    this.forgetBtn.disabled = !idle;
     this.resetBtn.textContent = this.busy === "clear" ? "Resetting…" : "Reset voiceprint";
     for (const button of this.samples.querySelectorAll<HTMLButtonElement>("button")) button.disabled = !idle;
   }
@@ -254,6 +264,12 @@ class SpeakerRecognitionSettings {
       this.setResult("Voiceprint reset.");
     }
     this.syncStatus(speaker);
+    const learned = speaker?.learned ?? 0;
+    this.learnedRow.hidden = !speaker?.enrolled || speaker.model_mismatch;
+    this.learnedText.textContent = learned
+      ? `Learned from ${learned} spoken request${learned === 1 ? "" : "s"} so far.`
+      : "Jarvis learns your voice a little with each request he is sure is yours.";
+    this.forgetBtn.hidden = !learned;
     this.samples.replaceChildren(
       ...(speaker?.samples ?? []).map((sample) =>
         h(
@@ -856,7 +872,7 @@ export function openJarvisSettings(onClosed?: () => void) {
       value: l,
       checked: Boolean(startProfile?.labels.includes(l)),
     }) as HTMLInputElement;
-    return { l, box, row: h("label", { class: "check-row" }, box, h("span", null, l)) };
+    return { l, box, row: h("label", { class: "check-row" }, box, h("span", null, labelName(l))) };
   });
 
   function refreshModels() {

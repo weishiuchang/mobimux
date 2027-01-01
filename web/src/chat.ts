@@ -1,5 +1,6 @@
 // Chat mode: an agent's conversation as message bubbles, with a composer.
 
+import { drawLightScreen } from "./ansi";
 import { conn, type Pending } from "./conn";
 import { sameText, settledDelivered } from "./delivered";
 import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
@@ -39,7 +40,9 @@ import { sessionPage } from "./sessionpage";
 import { taskEnd, taskMark, taskNews, taskStopButton } from "./tasks";
 import type { Answered, AsideRef, Block, ChatMeta, Ev, Printed, PushPrefs, Queued, ServerMsg, Subagent, Task, Usage } from "./types";
 import { compact, fullness, showUsage } from "./usage";
-import { jarvisState, notifyReadAloudStarted, openJarvisFromChat, registerReadAloudStopper, watchJarvis } from "./jarvisoverlay";
+import { attachJarvisOnOpen, jarvisState, notifyReadAloudStarted, openJarvisFromChat, registerReadAloudStopper, watchJarvis } from "./jarvisoverlay";
+import { findLiveAgentPane, jarvisOnOpen } from "./jarvisstate";
+import { sessionName } from "./labels";
 import { takeShared } from "./share";
 import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { automationBanner, refreshAutomation } from "./idle";
@@ -415,6 +418,11 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
 
   // ---- layout ----
   const title = h("div", { class: "title" }, "…");
+  let titleText = "…";
+  function renderTitle() {
+    const s = sub || meta?.aside ? null : sessionOf(pane);
+    title.replaceChildren(s && s.name === titleText ? sessionName(s) : titleText);
+  }
   const subtitle = h("div", { class: "subtitle" });
   const titles = h(
     "button",
@@ -497,6 +505,19 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   );
   const offJarvis = watchJarvis(() => renderJarvisBtn());
   renderJarvisBtn();
+  /** Jarvis comes to a session that asks for him once per opening, so that ending or moving him
+   * while it is open holds. Unlocking mobimux opens what is on screen again. */
+  let opening = !readOnly;
+  function attachOnOpen() {
+    if (!opening || conn.locked || document.hidden) return;
+    const t = currentTree();
+    // A session just started is not in the tree at once.
+    const target = findLiveAgentPane(t, pane);
+    if (!t || !target) return;
+    opening = false;
+    if (t.voice && jarvisOnOpen(t, target.session)) attachJarvisOnOpen(pane);
+  }
+  attachOnOpen();
 
   /** The chat title's popup: the session's name and the project folder Follow-ups uses. */
   function sessionSheet() {
@@ -1934,7 +1955,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     }
     const agent = m.agent;
     const subInfo = sub ? agent?.subagents.find((s) => s.id === sub) : undefined;
-    title.textContent = subInfo ? `${subInfo.kind}: ${subInfo.description}` : m.aside ? `Aside: ${m.aside.question}` : m.session;
+    titleText = subInfo ? `${subInfo.kind}: ${subInfo.description}` : m.aside ? `Aside: ${m.aside.question}` : m.session;
+    renderTitle();
     // The agent's own name for the conversation, when it has one of its own.
     const own = agent?.title && agent.title !== m.session && !sub && !m.aside ? `${agent.title} · ` : "";
     const alert = agent?.alert ?? null;
@@ -2132,8 +2154,8 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
   let panelShown = false;
   let panelText = "";
   function renderPanel() {
-    const lines = readOnly || screenMode || sub ? null : (meta?.panel ?? null);
-    if (!lines) {
+    const panel = readOnly || screenMode || sub ? null : (meta?.panel ?? null);
+    if (!panel) {
       clearTimeout(panelTimer);
       panelTimer = 0;
       panelShown = false;
@@ -2149,12 +2171,15 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       }, PANEL_DELAY_MS);
       return;
     }
-    const text = lines.join("\n");
+    const text = (panel.light ?? panel.lines).join("\n");
     if (text === panelText) return;
     panelText = text;
     panelBox.hidden = false;
     const body = h("div", { class: "panel-body" });
-    body.append(zoomBox(h("pre", { class: "panel-text" }, text), () => body));
+    const screen = h("pre", { class: "panel-text" });
+    if (panel.light) drawLightScreen(screen, text);
+    else screen.textContent = text;
+    body.append(zoomBox(screen, () => body));
     disposeZoomBoxes(panelBox);
     panelBox.replaceChildren(
       h(
@@ -3276,7 +3301,9 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
         break;
       case "tree":
         renderQuick();
+        renderTitle();
         renderJarvisBtn();
+        attachOnOpen();
         page.changed();
         break;
       case "gone":
@@ -3295,6 +3322,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
     if (!online && activeReadId) stopReading(false);
   });
   const offLocked = conn.onLocked(() => {
+    opening = !readOnly;
     if (activeReadId || reading) stopReading(false);
   });
   const offSub = onSubscriptionChange((ep) => {
@@ -3335,6 +3363,7 @@ export function chatView(root: HTMLElement, pane: string, sub: string | null): (
       if (activeReadId) stopReading();
       return;
     }
+    attachOnOpen();
     if (!readOnly && meta && meta.state !== "working") markSeen();
   };
   document.addEventListener("visibilitychange", onVisible);

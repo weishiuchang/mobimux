@@ -115,6 +115,9 @@ class _FakeEngines:
         text = self._transcripts.pop(0) if self._transcripts else ""
         return _FakeStt(text, self.discarded_stts)
 
+    def rehear(self, pcm16: bytes) -> str:
+        return ""
+
     def extract_speaker_embedding(self, pcm16: bytes) -> list[float] | None:
         return list(self.speaker_embedding) if self.speaker_embedding is not None else None
 

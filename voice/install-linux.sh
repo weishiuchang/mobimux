@@ -36,8 +36,8 @@ GROUP_ID="$(id -g)"
 # Model files, from their publishers' releases, with the checksums those publishers list.
 # Override per host with MOBIMUX_VOICE_LLM_MODEL (+ optional MOBIMUX_VOICE_LLM_URL and
 # MOBIMUX_VOICE_LLM_SHA256, or place the GGUF in $VOICE_ROOT/models/llm/), MOBIMUX_VOICE_LLM_CTX_SIZE,
-# MOBIMUX_VOICE_VAD_MODEL, MOBIMUX_VOICE_STT_MODEL, MOBIMUX_VOICE_TTS_MODEL, and
-# MOBIMUX_VOICE_SPEAKER_MODEL.
+# MOBIMUX_VOICE_VAD_MODEL, MOBIMUX_VOICE_STT_MODEL, MOBIMUX_VOICE_STT_FINAL_MODEL,
+# MOBIMUX_VOICE_TTS_MODEL, and MOBIMUX_VOICE_SPEAKER_MODEL.
 DEFAULT_VAD_NAME="silero_vad_v5.onnx"
 VAD_NAME="${MOBIMUX_VOICE_VAD_MODEL:-$DEFAULT_VAD_NAME}"
 VAD_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx"
@@ -47,6 +47,12 @@ STT_NAME="${MOBIMUX_VOICE_STT_MODEL:-$DEFAULT_STT_NAME}"
 STT_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$DEFAULT_STT_NAME.tar.bz2"
 STT_SHA256="7bd33a914e93370a1ba9c2066d9e841bdcad8613fa2a00537c1ae15d851a14d8"
 STT_ENCODER_SHA256="8b982c67b45e3b735d3fee49a4fea525b3149b450ba437f4c8a933f4aa6744c0"
+# Hears each finished sentence again, more accurately.
+DEFAULT_STT_FINAL_NAME="sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming"
+STT_FINAL_NAME="${MOBIMUX_VOICE_STT_FINAL_MODEL:-$DEFAULT_STT_FINAL_NAME}"
+STT_FINAL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$DEFAULT_STT_FINAL_NAME.tar.bz2"
+STT_FINAL_SHA256="b27b56caa981ab573c6768ba1fb54a00775b34634ac69d8950059f0b3f790eeb"
+STT_FINAL_ENCODER_SHA256="f1cf4caab697aaa20988a590f8c85f9ad9f45858f5f80a5715e1aed758198523"
 DEFAULT_LLM_NAME="Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
 LLM_NAME="${MOBIMUX_VOICE_LLM_MODEL:-$DEFAULT_LLM_NAME}"
 LLM_URL="${MOBIMUX_VOICE_LLM_URL:-}"
@@ -63,10 +69,10 @@ TTS_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-fil
 TTS_SHA256="beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a"
 VOICES_URL="https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"
 VOICES_SHA256="bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"
-DEFAULT_SPEAKER_NAME="nemo_en_speakerverification_speakernet.onnx"
+DEFAULT_SPEAKER_NAME="wespeaker_en_voxceleb_resnet34.onnx"
 SPEAKER_MODEL="${MOBIMUX_VOICE_SPEAKER_MODEL:-$DEFAULT_SPEAKER_NAME}"
-SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_speakerverification_speakernet.onnx"
-SPEAKER_SHA256="d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23"
+SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx"
+SPEAKER_SHA256="6928c40c3b5c695352998c261cb6f2250c4e52a991e324c0f63c2e10fe7c31f8"
 
 safe_model_name() {  # safe_model_name <var_name> <value>
   if [[ ! "$2" =~ ^[A-Za-z0-9._-]+$ || "$2" == "." || "$2" == ".." ]]; then
@@ -76,6 +82,7 @@ safe_model_name() {  # safe_model_name <var_name> <value>
 }
 safe_model_name MOBIMUX_VOICE_VAD_MODEL "$VAD_NAME"
 safe_model_name MOBIMUX_VOICE_STT_MODEL "$STT_NAME"
+safe_model_name MOBIMUX_VOICE_STT_FINAL_MODEL "$STT_FINAL_NAME"
 safe_model_name MOBIMUX_VOICE_LLM_MODEL "$LLM_NAME"
 safe_model_name MOBIMUX_VOICE_TTS_MODEL "$TTS_NAME"
 safe_model_name MOBIMUX_VOICE_SPEAKER_MODEL "$SPEAKER_MODEL"
@@ -137,9 +144,24 @@ fetch() {  # fetch <url> <dest> <sha256>
   mv "$2.part" "$2"
 }
 
+fetch_stt() {  # fetch_stt <name> <url> <sha256> <file that proves it is there> <its sha256>
+  local folder="$VOICE_ROOT/models/stt/$1" unpack
+  if has_sha256 "$folder/$4" "$5"; then
+    echo "  -> $1 (already present)"
+    return
+  fi
+  fetch "$2" "$folder.tar.bz2" "$3"
+  # Unpacked beside the model and moved into place whole, so a cut-short unpack is redone.
+  unpack="$(mktemp -d "$VOICE_ROOT/models/stt/.unpack.XXXXXX")"
+  tar -xjf "$folder.tar.bz2" -C "$unpack"
+  rm -rf "${folder:?}"
+  mv "$unpack/$1" "$folder"
+  rm -rf "$unpack" "$folder.tar.bz2"
+}
+
 cleanup_voice_root() {
   find "$VOICE_ROOT/models/vad" -mindepth 1 -maxdepth 1 ! -name "$VAD_NAME" -exec rm -rf -- {} +
-  find "$VOICE_ROOT/models/stt" -mindepth 1 -maxdepth 1 ! -name "$STT_NAME" -exec rm -rf -- {} +
+  find "$VOICE_ROOT/models/stt" -mindepth 1 -maxdepth 1 ! -name "$STT_NAME" ! -name "$STT_FINAL_NAME" -exec rm -rf -- {} +
   find "$VOICE_ROOT/models/llm" -mindepth 1 -maxdepth 1 ! -name "$LLM_NAME" -exec rm -rf -- {} +
   find "$VOICE_ROOT/models/tts" -mindepth 1 -maxdepth 1 ! -name "$TTS_NAME" ! -name voices-v1.0.bin -exec rm -rf -- {} +
   find "$VOICE_ROOT/models/speaker" -mindepth 1 -maxdepth 1 ! -name "$SPEAKER_MODEL" -exec rm -rf -- {} +
@@ -158,7 +180,7 @@ for secret in "$TOKEN_FILE" "$LLM_KEY_FILE"; do
   chmod 600 "$secret"
 done
 
-echo "==> Downloading the 4 core models and speaker model into $VOICE_ROOT/models"
+echo "==> Downloading the models into $VOICE_ROOT/models"
 if [ "$VAD_NAME" = "$DEFAULT_VAD_NAME" ]; then
   fetch "$VAD_URL" "$VOICE_ROOT/models/vad/$VAD_NAME" "$VAD_SHA256"
 elif [ ! -f "$VOICE_ROOT/models/vad/$VAD_NAME" ]; then
@@ -166,19 +188,15 @@ elif [ ! -f "$VOICE_ROOT/models/vad/$VAD_NAME" ]; then
   exit 1
 fi
 if [ "$STT_NAME" = "$DEFAULT_STT_NAME" ]; then
-  if has_sha256 "$VOICE_ROOT/models/stt/$STT_NAME/encoder.int8.onnx" "$STT_ENCODER_SHA256"; then
-    echo "  -> $STT_NAME (already present)"
-  else
-    fetch "$STT_URL" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" "$STT_SHA256"
-    # Unpacked beside the model and moved into place whole, so a cut-short unpack is redone.
-    unpack="$(mktemp -d "$VOICE_ROOT/models/stt/.unpack.XXXXXX")"
-    tar -xjf "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2" -C "$unpack"
-    rm -rf "${VOICE_ROOT:?}/models/stt/$STT_NAME"
-    mv "$unpack/$STT_NAME" "$VOICE_ROOT/models/stt/$STT_NAME"
-    rm -rf "$unpack" "$VOICE_ROOT/models/stt/$STT_NAME.tar.bz2"
-  fi
+  fetch_stt "$STT_NAME" "$STT_URL" "$STT_SHA256" encoder.int8.onnx "$STT_ENCODER_SHA256"
 elif [ ! -d "$VOICE_ROOT/models/stt/$STT_NAME" ]; then
   echo "Custom STT model folder not found at $VOICE_ROOT/models/stt/$STT_NAME" >&2
+  exit 1
+fi
+if [ "$STT_FINAL_NAME" = "$DEFAULT_STT_FINAL_NAME" ]; then
+  fetch_stt "$STT_FINAL_NAME" "$STT_FINAL_URL" "$STT_FINAL_SHA256" encoder.int8.weights "$STT_FINAL_ENCODER_SHA256"
+elif [ ! -d "$VOICE_ROOT/models/stt/$STT_FINAL_NAME" ]; then
+  echo "Custom final STT model folder not found at $VOICE_ROOT/models/stt/$STT_FINAL_NAME" >&2
   exit 1
 fi
 if [ -n "$LLM_URL" ]; then
@@ -310,6 +328,7 @@ services:
       - MOBIMUX_VOICE_MODELS_DIR=/app/models
       - "MOBIMUX_VOICE_VAD_MODEL=$VAD_NAME"
       - "MOBIMUX_VOICE_STT_MODEL=$STT_NAME"
+      - "MOBIMUX_VOICE_STT_FINAL_MODEL=$STT_FINAL_NAME"
       - "MOBIMUX_VOICE_TTS_MODEL=$TTS_NAME"
       - "MOBIMUX_VOICE_SPEAKER_MODEL=$SPEAKER_MODEL"
       - MOBIMUX_VOICE_LLM_URL=http://mobimux-llm:8080

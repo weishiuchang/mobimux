@@ -271,6 +271,24 @@ export interface LiveAgentTarget {
   agent: Agent;
 }
 
+/** The name of the switch for Jarvis attaching on open, on a session's page and in the label editor. */
+export const JARVIS_ON_OPEN = "Always attach Jarvis to this session on open";
+
+/** The session's labels that have Jarvis attach to it when it is opened. */
+export function jarvisOpenLabels(tree: Tree, session: Session): string[] {
+  return session.labels.filter((l) => tree.label_jarvis.includes(l));
+}
+
+/** Whether Jarvis attaches to a session when the user opens it: its own choice, else its labels'. */
+export function jarvisOnOpen(tree: Tree, session: Session): boolean {
+  return session.jarvis_open ?? jarvisOpenLabels(tree, session).length > 0;
+}
+
+/** Whether a session's name carries the microphone: opening its chat attaches Jarvis. */
+export function jarvisMarked(tree: Tree, session: Session): boolean {
+  return !!tree.voice && !session.aside && !session.reviewer && !session.archived && jarvisOnOpen(tree, session);
+}
+
 /** Finds a live unarchived agent pane by key in `tree`. */
 export function findLiveAgentPane(tree: Tree | null | undefined, paneKey: string | null): LiveAgentTarget | null {
   if (!tree || !paneKey) return null;

@@ -863,6 +863,12 @@ enum In {
         pane: String,
         on: bool,
     },
+    /// Whether Jarvis attaches to the session holding the pane when the user opens it; null
+    /// follows its labels.
+    JarvisOpen {
+        pane: String,
+        on: Option<bool>,
+    },
     /// Archives the session holding the pane, or unarchives it.
     Archive {
         pane: String,
@@ -906,13 +912,16 @@ enum In {
         labels: Vec<String>,
     },
     /// Creates a label (no `from`) or changes one: its name, what it tells the agents started
-    /// with it (empty for nothing), and the sessions of the panes it is given to or taken from.
+    /// with it (empty for nothing), whether Jarvis attaches to its sessions (what is left out stays as it is), and the sessions of the panes it is given to or taken from.
     LabelSave {
         from: Option<String>,
         name: String,
-        instructions: String,
         #[serde(default)]
-        project_dir: String,
+        instructions: Option<String>,
+        #[serde(default)]
+        project_dir: Option<String>,
+        #[serde(default)]
+        jarvis_open: Option<bool>,
         #[serde(default)]
         add: Vec<String>,
         #[serde(default)]
@@ -1109,6 +1118,7 @@ enum In {
         id: String,
     },
     VoiceSpeakerClear,
+    VoiceSpeakerForget,
     VoiceSpeakerTest {
         pcm16: String,
     },
@@ -2067,6 +2077,28 @@ async fn handle(
                 }
             });
         }
+        In::VoiceSpeakerForget => {
+            let app_c = app.clone();
+            let speaker_ctrl = tasks.voice.as_ref().map(|v| v.ctrl_tx.clone());
+            tasks.spawn_reply(async move {
+                let voiceprints = app_c.voiceprints.clone();
+                match tokio::task::spawn_blocking(move || voiceprints.forget_learned()).await {
+                    Ok(Ok(_)) => {
+                        if let Some(ctrl) = speaker_ctrl {
+                            let _ = ctrl.try_send(crate::voice::VoiceCtrl::UpdateSpeaker);
+                        }
+                        app_c.refresh.notify_one();
+                        None
+                    }
+                    Ok(Err(e)) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                    Err(e) => {
+                        Some(json!({"t": "voice.speaker_error", "text": e.to_string()}).to_string())
+                    }
+                }
+            });
+        }
         In::VoiceSpeakerTest { pcm16 } => {
             let Some(profile) = app.voiceprints.profile_for_daemon() else {
                 reply(
@@ -2080,10 +2112,7 @@ async fn handle(
                 return;
             };
             tasks.spawn_reply(async move {
-                match vc
-                    .speaker_verify(&pcm16, &profile.model, &profile.embeddings)
-                    .await
-                {
+                match vc.speaker_verify(&pcm16, &profile).await {
                     Ok(verdict) => Some(
                         json!({
                             "t": "voice.speaker_tested",
@@ -2864,6 +2893,11 @@ async fn handle(
                 reply(failed(e)).await;
             }
         }
+        In::JarvisOpen { pane, on } => {
+            if let Err(e) = actions::set_jarvis_open(app, &pane, on) {
+                reply(failed(e)).await;
+            }
+        }
         In::Archive { pane, on } => {
             if let Err(e) = actions::archive(app, &pane, on).await {
                 reply(failed(e)).await;
@@ -2930,19 +2964,20 @@ async fn handle(
             name,
             instructions,
             project_dir,
+            jarvis_open,
             add,
             remove,
         } => {
-            let r = actions::save_label(
-                app,
-                from.as_deref(),
-                &name,
-                &instructions,
-                &project_dir,
-                &add,
-                &remove,
-            )
-            .await;
+            let edit = crate::store::LabelEdit {
+                from: from.as_deref(),
+                name: &name,
+                instructions: instructions.as_deref(),
+                project_dir: project_dir.as_deref(),
+                jarvis_open,
+                add: &add,
+                remove: &remove,
+            };
+            let r = actions::save_label(app, &edit).await;
             if let Err(e) = r {
                 reply(failed(e)).await;
             }

@@ -124,6 +124,7 @@ def _engines(
         CudaConfig(models_dir="/nonexistent", tts_max_phonemes=max_phonemes, default_voice=default_voice),
         vad_session=None,
         stt_recognizer=None,
+        rehearer=lambda _pcm: "",
         tts_cpu=cpu or _Kokoro(),
         tts_gpu=gpu,
         http=llama.client(),
@@ -276,7 +277,7 @@ def test_speaker_embedding_runs_on_cpu_audio_and_is_unit_normalized() -> None:
 
     assert embedding == pytest.approx([0.6, 0.8])
     assert eng.speaker_ready is True
-    assert eng.speaker_model == "nemo_en_speakerverification_speakernet.onnx"
+    assert eng.speaker_model == "wespeaker_en_voxceleb_resnet34.onnx"
     assert speaker.stream.sample_rate == 16000
     assert speaker.stream.samples.shape == (16000,)
     assert speaker.stream.samples.dtype == np.float32
@@ -370,6 +371,29 @@ def test_a_discarded_stt_stream_returns_nothing_new() -> None:
 
 
 # The LLM server
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_a_stream_dropped_while_decoding_never_gives_the_library_none(finish: bool) -> None:
+    class _DroppedMidDecode(_Recognizer):
+        def decode_stream(self, stream: Any) -> None:
+            super().decode_stream(stream)
+            stt.discard()
+
+        def is_ready(self, stream: Any) -> bool:
+            assert stream is not None
+            return super().is_ready(stream)
+
+        def get_result(self, stream: Any) -> str:
+            assert stream is not None
+            return super().get_result(stream)
+
+    stt = _SherpaSttStream(_DroppedMidDecode())
+    if finish:
+        stt.close()
+    else:
+        stt.feed_pcm16(b"\x00\x10" * 1600)
+    assert stt.feed_pcm16(b"\x00\x10" * 1600) == stt.close()
 
 
 def test_warm_up_preloads_each_system_prompt_in_cache_order_without_thinking() -> None:

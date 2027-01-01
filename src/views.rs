@@ -822,11 +822,16 @@ pub async fn terminal(app: Arc<App>, key: String, out: Out) {
         .history(&rec.tmux_pane().pane.pane_id, HISTORY_LINES)
         .await
         .unwrap_or_default();
+    let light = rec.agent.as_ref().is_some_and(|a| {
+        let plugin = a.plugin.as_ref().zip(a.identity.process());
+        plugin.is_some_and(|(plugin, (pid, _))| plugin.light_screen(pid))
+    });
     let meta = json!({
         "t": "term.meta",
         "pane": key,
         "session": rec.info.name,
         "agent": rec.agent.as_ref().map(TreeAgent::of),
+        "light": light,
         "history": history,
     });
     // The window is fitted to the page's screen while the page shows it.

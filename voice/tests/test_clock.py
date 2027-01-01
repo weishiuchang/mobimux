@@ -17,6 +17,7 @@ from mobimux_voice.clock import (
     build_clock_messages,
     complete_request,
     may_follow_up,
+    mend_clock_words,
     mentions_clock,
     parse_clock_commands,
     parse_status,
@@ -54,6 +55,9 @@ STATE = parse_status(STATUS, "15:00:00")
 EMPTY = parse_status("Home\n\n  Tablet  together\n", "15:00:00")
 PASTA = parse_status('Home\n\nTimers:\n  "pasta"  10 min  ·  6 min 12 s left, rings 15:06\n', "15:00:00")
 RINGING = parse_status(STATUS.replace("ago\n\nAlarms", 'ago\n    RINGING timer "pasta" since 15:00:00\n\nAlarms'), "15:00:00")
+
+
+RINGING_TIMER = parse_status(STATUS.replace("6 min 12 s left, rings 15:06", "ringing"), "15:00:00")
 
 
 def _plan(reply: str, text: str, state=STATE, memory=None):
@@ -167,7 +171,7 @@ def test_new_timers_take_details_from_speech_not_the_model() -> None:
     # The model's own number and a label nobody said are ignored.
     p = _plan("start_timer 25m laundry", "set a timer for ten minutes")
     assert _calls(p) == [("start_timer", {"length": "10m"})]
-    assert p.calls[0].done == "Timer set for 10 minutes."
+    assert p.calls[0].done == "10 minute timer set."
     # A label said once goes to the timer it was said with.
     p = _plan("start_timer roast\nstart_timer roast", "a twelve minute timer and one for forty five minutes called roast")
     assert _calls(p) == [("start_timer", {"length": "12m"}), ("start_timer", {"length": "45m", "name": "roast"})]
@@ -188,6 +192,8 @@ def test_new_alarms_take_time_and_days_from_speech() -> None:
     assert p.calls[0].done == "Alarm set for 6:45 AM on weekdays."
     assert _calls(_plan("set_alarm none", "wake me in twenty minutes")) == [("start_timer", {"length": "20m"})]
     assert _plan("set_alarm none", "set an alarm").say == "For what time?"
+    # A time is no name.
+    assert _calls(_plan("set_alarm seven", "set an alarm for seven")) == [("set_alarm", {"time": "19:00"})]
     # What the tool cannot do is said, not turned into something else.
     assert "repeat" in _plan("set_alarm none", "set an alarm on friday at seven").say
     # Tomorrow, when the clock would reach the time first today.
@@ -275,10 +281,163 @@ def test_only_words_that_go_on_about_it_follow_up() -> None:
         assert not may_follow_up(text, memory), text
 
 
+TWO_MINUTES = parse_status("H\n\nTimers:\n  (no name)  2 min  ·  1 min 24 s left, rings 15:01\n", "15:00:00")
+SEVERAL = parse_status(
+    "H\n\nTimers:\n  (no name)  2 min  ·  1 min left, rings 15:01\n  (no name)  5 min  ·  2 min left, rings 15:02\n"
+    '  "rice"  5 min  ·  3 min left, rings 15:03\n  "eggs"  8 min  ·  5 min left, rings 15:05\n',
+    "15:00:00",
+)
+
+
+def test_a_timer_without_a_name_goes_by_the_length_it_was_set_for() -> None:
+    assert _plan("show 1", "how long is left", TWO_MINUTES).say == "The 2 minute timer has 1 minute and 24 seconds left."
+    p = _plan("cancel_timer 1", "cancel the two minute timer", TWO_MINUTES)
+    assert _calls(p) == [("cancel_timer", {"length": "2m"})]
+    assert p.calls[0].done == "Cancelled the 2 minute timer."
+    assert _calls(_plan("pause_timer 2", "pause the five minute timer", SEVERAL)) == [("pause_timer", {"length": "5m"})]
+    # With a name too, when no other timer goes by that length.
+    assert _calls(_plan("cancel_timer 4", "cancel the eight minute timer", SEVERAL)) == [("cancel_timer", {"name": "eggs"})]
+    # The model points at another one than the words do.
+    assert _plan("cancel_timer 1", "cancel the five minute timer", SEVERAL).calls == ()
+    assert _plan("cancel_timer 3", "cancel the five minute timer", SEVERAL).calls == ()
+    assert _plan("cancel_timer 1", "cancel the ten minute timer", TWO_MINUTES).say == (
+        "I can't find that one. There's the 2 minute timer."
+    )
+    # What is left is not what it goes by.
+    assert _plan("cancel_timer 1", "cancel the timer with five minutes left", SEVERAL).calls == ()
+    assert _plan("start_timer none", "set a timer for an hour and a half").calls[0].done == "1 hour 30 minute timer set."
+
+
+def test_which_timer_is_answered_by_its_length() -> None:
+    asked = _plan("which", "cancel the timer", SEVERAL).say
+    assert asked == "Which one? There's the 2 minute timer, the 5 minute timer, the rice timer and the eggs timer."
+    which = ClockMemory("cancel the timer", asked, True, 1e18)
+    for answer in ("the two minute one", "two minutes", "the two"):
+        p = _plan("cancel_timer 1", complete_request(which, answer) or "", SEVERAL, which)
+        assert _calls(p) == [("cancel_timer", {"length": "2m"})], answer
+
+
+@pytest.mark.parametrize(
+    ("heard", "meant"),
+    [
+        ("subtima for two minutes", "set a timer for 2 minutes"),
+        ("the time of the two minutes", "set a timer for 2 minutes"),
+        ("said a time of for two minutes", "set a timer for 2 minutes"),
+        ("by the time or for ten minutes", "set a timer for 10 minutes"),
+        ("time for an hour and a half", "set a timer for 1 hour 30 minutes"),
+        ("a five minute time", "a 5 minute timer"),
+        ("cancel the two minute time", "cancel the 2 minute timer"),
+        ("cancel the time", "cancel the timer"),
+        ("how long is left on the time", "how long is left on the timer"),
+    ],
+)
+def test_a_misheard_timer_is_put_back(heard: str, meant: str) -> None:
+    assert mend_clock_words(heard) == meant
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "set a timer for two minutes",
+        "what is the load time of two seconds",
+        "the response time of two seconds is too slow",
+        "run it one more time for ten minutes",
+        "what was the run time",
+        "sleep for two minutes",
+        "check again in two minutes",
+        "change the timeout to five minutes",
+        "what's the time",
+        "this time use five minutes",
+        "stop wasting time",
+        "to the two minute time",
+    ],
+)
+def test_other_words_about_time_are_left_alone(text: str) -> None:
+    assert mend_clock_words(text) == text
+
+
 def test_ringing_is_silenced_and_alarms_are_not_switched_off_by_stop() -> None:
     assert _calls(_plan("cancel_timer 3", "stop the timer", RINGING)) == [("stop_ringing", {})]
     assert _calls(_plan("stop_ringing", "stop the alarm")) == [("stop_ringing", {})]
     assert _calls(_plan("stop_ringing", "stop the timer", PASTA)) == [("cancel_timer", {"name": "pasta"})]
+
+
+@pytest.mark.parametrize(
+    ("text", "length", "left"),
+    [
+        ("change the pasta timer to five minutes", "5m", "5 minutes"),
+        ("Make the pasta timer 5 minutes", "5m", "5 minutes"),
+        ("extend the pasta timer to twenty minutes", "20m", "20 minutes"),
+        ("add five minutes to the pasta timer", "11m12s", "11 minutes"),
+        ("give the pasta timer 2 more minutes", "8m12s", "8 minutes and 12 seconds"),
+        ("make the pasta timer two minutes longer", "8m12s", "8 minutes and 12 seconds"),
+        ("take two minutes off the pasta timer", "4m12s", "4 minutes and 12 seconds"),
+        ("make the ten minute timer five minutes", "5m", "5 minutes"),
+    ],
+)
+def test_a_running_timer_is_given_another_length(text: str, length: str, left: str) -> None:
+    for reply in ("change 3", "change_timer 3", "start_timer pasta"):
+        if reply.startswith("start") and ("pasta" not in text or text.startswith("give")):
+            continue
+        p = _plan(reply, text)
+        assert _calls(p) == [("start_timer", {"length": length, "name": "pasta"})], (reply, p)
+        assert p.calls[0].done == f"The pasta timer now has {left} left."
+        again = {"status": "ok", "text": 'timer "pasta" started (started again: it was 10 min with 6 min left)'}
+        assert spoken_result(p.calls[0], again) == p.calls[0].done
+
+
+def test_an_unnamed_timer_changes_by_a_new_one_before_the_old_goes() -> None:
+    for text in ("change the two minute timer to ten minutes", "change the timer from two minutes to ten minutes"):
+        (call,) = _plan("change 1", text, TWO_MINUTES).calls
+        assert (call.tool, call.args) == ("start_timer", {"length": "10m"})
+        assert call.then is not None and (call.then.tool, call.then.args) == ("cancel_timer", {"length": "2m"})
+    memory = ClockMemory("set a timer for two minutes", "2 minute timer set.", False, 1e18)
+    assert _plan("change 1", "make it ten minutes", TWO_MINUTES, memory).calls[0].args == {"length": "10m"}
+    # The same length starts it again; another timer's length would start that one again.
+    (again,) = _plan("change 1", "make the timer two minutes", TWO_MINUTES).calls
+    assert again.args == {"length": "2m"} and again.then is None
+    assert "already" in _plan("change 1", "change the two minute timer to five minutes", SEVERAL).say
+
+
+def test_a_change_that_is_unclear_or_cannot_be_is_not_made() -> None:
+    asked = _plan("change", "add five minutes to the timer", SEVERAL)
+    assert asked.calls == () and asked.asks and asked.say.startswith("Which one?")
+    which = ClockMemory("add five minutes to the timer", asked.say, True, 1e18)
+    (call,) = _plan("change 4", complete_request(which, "the eggs") or "", SEVERAL, which).calls
+    assert call.args["name"] == "eggs"
+    missing = _plan("change 3", "change the pasta timer")
+    assert missing.say == "For how long?" and missing.asks
+    for reply, text, state in (
+        ("change 3", "take ten minutes off the pasta timer", STATE),
+        ("change 5", "make the ninety minute timer two hours", STATE),  # Paused.
+        ("change 3", "make the pasta timer two minutes", RINGING_TIMER),
+        ("change 1", "change my work alarm to eight", STATE),
+        ("change 3", "how do i change the pasta timer to five minutes", STATE),
+        ("change 3", "make the rice timer five minutes", STATE),
+        ("change 3", "make the pasta timer thirty hours", STATE),
+        ("change 3", "how long is left on the pasta", STATE),
+    ):
+        p = _plan(reply, text, state)
+        assert p.calls == () and p.say, text
+
+
+def test_a_change_points_at_a_timer_even_when_the_model_picks_an_alarm() -> None:
+    state = parse_status(STATUS[: STATUS.index('  "bread"')], "15:00:00")
+    memory = ClockMemory("how long on the pasta", "The pasta timer has 6 minutes left.", False, 1e18)
+    for text, length in (("change the timer to five minutes", "5m"), ("add another minute", "7m12s")):
+        assert _calls(_plan("change 1", text, state, memory)) == [("start_timer", {"length": length, "name": "pasta"})]
+    assert _plan("change 3", "change the timer component to use five minutes").other
+
+
+def test_a_new_timer_beside_a_running_one_is_no_change() -> None:
+    for text in (
+        "set a timer for five minutes",
+        "set another timer for five minutes",
+        "start a five minute timer",
+        "give me another five minute timer",
+        "set the timer for five minutes",
+    ):
+        assert _calls(_plan("start_timer none", text)) == [("start_timer", {"length": "5m"})], text
 
 
 def test_the_last_exchange_can_be_pointed_at() -> None:
@@ -289,7 +448,6 @@ def test_the_last_exchange_can_be_pointed_at() -> None:
 
 def test_what_the_model_adds_is_never_spoken() -> None:
     assert _plan("I have cancelled the pasta timer.", "cancel the pasta timer").other
-    assert _plan("change 3", "add five minutes to the pasta timer").say.startswith("I can't change")
     assert _plan("show 3", "how long on the pasta").say == "The pasta timer has 6 minutes and 12 seconds left."
     assert _plan("show timers", "any timers", EMPTY).say == "No timers are running."
     assert parse_clock_commands("- cancel_timer 1\nDone!") == [ClockCommand("cancel_timer", "1")]
@@ -308,7 +466,7 @@ def test_lengths_and_results_are_said_plainly() -> None:
     assert spoken_length(3720) == "1 hour and 2 minutes"
     assert spoken_length(601) == "10 minutes"
     assert spoken_length(61) == "1 minute and 1 second"
-    call = ClockCall("start_timer", {}, "Timer set for 10 minutes.")
+    call = ClockCall("start_timer", {}, "10 minute timer set.")
     started = 'timer 10 min: started on Tablet; rings 15:10'
     assert spoken_result(call, {"status": "ok", "text": started}) == call.done
     again = f"{started} (started again: it was 10 min with 3 min left)"
@@ -407,6 +565,41 @@ def test_a_spoken_timer_is_set_and_the_answer_completes_a_question(quick_silence
         assert v.until("local_reply")["text"] == "Pasta timer set for 10 minutes."
 
 
+def test_a_misheard_timer_is_set_rather_than_sent_to_the_agent(quick_silence: None) -> None:
+    with _Voice(["subtima for two minutes"], ["start_timer none"]) as v:
+        v.say()
+        m = v.until("clock", "action")
+        assert (m["t"], m["tool"]) == ("clock", "status")
+        v.answer(m, text="Home\n")
+        m = v.until("clock", "action")
+        assert (m["tool"], m["args"]) == ("start_timer", {"length": "2m"})
+        v.answer(m, text="timer 2 min: started on Tablet; rings 15:02")
+        assert v.until("local_reply")["text"] == "2 minute timer set."
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "said"),
+    [
+        ("ok", "ok", "The 1 hour 30 minute timer now has 5 minutes left."),
+        ("ok", "error", "The new timer is running, but I couldn't cancel the old one."),
+        ("error", None, "Sorry, that didn't work."),
+    ],
+)
+def test_an_unnamed_timer_is_replaced_in_order(quick_silence: None, first: str, second: str | None, said: str) -> None:
+    status = STATUS.replace("paused, 1 h 2 min left", "1 h 2 min left, rings 16:02")
+    with _Voice(["make the ninety minute timer five minutes"], ["change 5"]) as v:
+        v.say()
+        v.answer(v.until("clock"), text=status)
+        m = v.until("clock")
+        assert (m["tool"], m["args"]) == ("start_timer", {"length": "5m"})
+        v.answer(m, first, "started" if first == "ok" else "broken")
+        if second is not None:
+            m = v.until("clock")
+            assert (m["tool"], m["args"]) == ("cancel_timer", {"length": "1h30m"})
+            v.answer(m, second, "done")
+        assert v.until("local_reply")["text"] == said
+
+
 def test_a_failed_call_is_never_said_to_have_worked(quick_silence: None) -> None:
     with _Voice(["cancel the pasta timer"], ["cancel_timer 3"]) as v:
         v.say()
@@ -447,27 +640,35 @@ def test_a_slow_call_says_one_moment_once(quick_silence: None, monkeypatch: pyte
         m = v.until("clock")
         time.sleep(0.2)
         v.answer(m, text='timer "pasta" 10 min: started on Tablet; rings 15:10')
-        assert v.until("local_reply")["text"] == "Timer set for 10 minutes."
-        assert [text for text, *_ in v.engines.tts_calls] == ["One moment.", "Timer set for 10 minutes."]
+        assert v.until("local_reply")["text"] == "10 minute timer set."
+        assert [text for text, *_ in v.engines.tts_calls] == ["One moment.", "10 minute timer set."]
 
 
-def test_an_unverified_voice_is_confirmed_on_screen_and_said_so(quick_silence: None) -> None:
+def test_an_unverified_voice_is_confirmed_on_screen_for_an_alarm_but_not_a_timer(quick_silence: None) -> None:
     start = {"speaker_required": True, "speaker_gate_threshold": 70}
     prompt = "ACTION: send_prompt\nSAY: Asking the agent."
-    replies = ["start_timer none", "start_timer none", "other", prompt]
-    with _Voice(["set a timer for ten minutes", "fix the timer component"], replies, **start) as v:
+    said = ["set a timer for ten minutes", "set an alarm for seven am", "fix the timer component"]
+    with _Voice(said, ["start_timer none", "set_alarm none", "other", prompt], **start) as v:
         v.say()
         m = v.until("clock")
-        # Said before the owner is asked, and the verdict goes with every call.
-        assert "could not verify your voice" in v.engines.tts_calls[-1][0]
+        # The verdict goes with every call: what needs a known voice is mobimux's to enforce.
         assert (m["tool"], m["speaker"]["status"]) == ("status", "unavailable")
         v.answer(m, text="Home\n")
         m = v.until("clock", "local_reply")
         assert (m["tool"], m["speaker"]["status"]) == ("start_timer", "unavailable")
-        v.answer(m, text='timer "pasta" 10 min: started on Tablet; rings 15:10')
-        assert v.until("local_reply")["text"] == "Timer set for 10 minutes."
-        # Words for the agent ask the owner nothing here.
+        v.answer(m, text="timer 10 min: started on Tablet; rings 15:10")
+        assert v.until("local_reply")["text"] == "10 minute timer set."
+        assert not any("verify" in text for text, *_ in v.engines.tts_calls)
         v.say()
+        v.answer(v.until("clock"), text="Home\n")
+        # Said before the owner is asked.
+        m = v.until("clock", "local_reply")
+        assert (m["tool"], m["speaker"]["status"]) == ("set_alarm", "unavailable")
+        assert "could not verify your voice" in v.engines.tts_calls[-1][0]
+        v.answer(m, text="alarm 07:00: set on Tablet")
+        assert v.until("local_reply")["text"] == "Alarm set for 7:00 AM."
+        v.say()
+        v.answer(v.until("clock"), text="Home\n")
         assert v.until("clock", "action")["t"] == "action"
 
 
@@ -487,7 +688,7 @@ def test_an_agent_reply_waits_for_the_timer_and_a_stop_shows_its_outcome(quick_s
         m = v.until("clock")
         v.ws.send_json({"t": "event", "kind": "reply", "text": "All tests pass."})
         v.answer(m, text='timer "pasta" 10 min: started on Tablet; rings 15:10')
-        assert v.until("local_reply", "interrupt_audio")["text"] == "Timer set for 10 minutes."
+        assert v.until("local_reply", "interrupt_audio")["text"] == "10 minute timer set."
         v.until("audio_end")
         assert "tests pass" in v.engines.tts_calls[-1][0]
         v.say()
@@ -495,4 +696,4 @@ def test_an_agent_reply_waits_for_the_timer_and_a_stop_shows_its_outcome(quick_s
         m = v.until("clock")
         v.ws.send_json({"t": "interrupt"})
         v.answer(m, text='timer "bread" 10 min: started on Tablet; rings 15:10')
-        assert v.until("local_reply")["text"] == "Timer set for 5 minutes."
+        assert v.until("local_reply")["text"] == "5 minute timer set."

@@ -488,6 +488,13 @@ body.moving-screen .swipe[data-drop-pane] { outline: 2px dashed var(--accent); o
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right;
 }
 .pin-mark .ico { width: 16px; height: 16px; }
+/* A label or session Jarvis attaches to on opening: a long name gives way, the microphone stays. */
+.with-mic { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; vertical-align: bottom; }
+.with-mic > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.titles .with-mic { max-width: calc(100% - 1.4em); }
+.mic-mark { flex: none; display: inline-flex; color: var(--accent); }
+.mic-mark .ico { width: 1em; height: 1em; }
+.label-chip.on .mic-mark { color: inherit; }
 .sub-toggle { margin-left: 22px; }
 /* A pane's OS subprocess tree, indented by parent/child depth; swipe a row left to end it. */
 .row.sub.process { cursor: pointer; }
@@ -1251,8 +1258,11 @@ a.file-chip { color: inherit; text-decoration: none; cursor: pointer; }
 
 /* ---- terminal ---- */
 .term-box { flex: 1; min-height: 0; overflow: hidden; background: #0d0f14; touch-action: none; position: relative; }
+.term-box.light { background: #ffffff; }
 .term-inner { display: inline-block; width: max-content; }
 .term-inner .xterm { padding: 4px; }
+/* xterm paints this black, which would frame a light terminal. */
+.term-inner .xterm .xterm-viewport { background: transparent; }
 /* A run of the terminal's characters, measured for the width of a cell; never seen. */
 .term-probe { position: absolute; left: 0; top: 0; visibility: hidden; white-space: pre; pointer-events: none; }
 .keybar {
@@ -1466,8 +1476,6 @@ body.has-gateway-bar .fab { bottom: calc(22px + var(--gateway-h, 0px)); }
 .label-session-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .label-session-name { overflow-wrap: anywhere; }
 .label-session .chips { margin-top: 2px; }
-.label-form-actions { display: flex; gap: 10px; }
-.label-form-actions button { flex: 1; }
 .printed {
   margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--accent); background: var(--panel);
   border-radius: 6px; display: flex; flex-direction: column; gap: 6px;
@@ -2119,4 +2127,5 @@ header .jarvis-hdr-btn.on {
   background: none; color: var(--bad); font-size: 1rem;
 }
 .jv-speaker-delete:active { background: var(--panel2); }
+.jv-speaker-learned:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
 .jv-speaker-reset { align-self: flex-start; color: var(--bad); border-color: color-mix(in srgb, var(--bad) 65%, var(--line)); }

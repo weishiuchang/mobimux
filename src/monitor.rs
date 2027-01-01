@@ -594,6 +594,8 @@ pub struct Tree {
     instructions: std::collections::BTreeMap<String, String>,
     /// The project folder each label gives sessions when applied, by label.
     label_projects: std::collections::BTreeMap<String, String>,
+    /// The labels whose sessions Jarvis attaches to when the user opens them.
+    label_jarvis: std::collections::BTreeSet<String>,
     settings: Settings,
     /// Local voice concierge status, present only when `--voice-url` is configured.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -659,6 +661,8 @@ struct TreeSession {
     labels: Vec<String>,
     /// Pinned to the top of the home page.
     pinned: bool,
+    /// Its own choice about Jarvis attaching when it is opened; none follows its labels.
+    jarvis_open: Option<bool>,
     /// Archived: off the home page's list until unarchived.
     archived: bool,
     /// When the tmux session was created, in seconds since the epoch.
@@ -820,6 +824,7 @@ impl Tree {
             labels: store.labels(),
             instructions: store.instructions(),
             label_projects: store.label_projects(),
+            label_jarvis: store.label_jarvis(),
             settings: store.settings(),
             voice: None,
             recovery_offer: false,
@@ -883,6 +888,7 @@ fn build_tree(
                     .is_some_and(|a| a.of.path().is_some_and(|p| mains.contains(p))),
                 labels: app.store.session_labels(&skey),
                 pinned: app.store.pinned(&skey),
+                jarvis_open: app.store.jarvis_open(&skey),
                 key: skey,
                 archived: rec.info.archived,
                 created: rec.info.created,
@@ -974,6 +980,7 @@ fn build_tree(
             aside: nested_aside,
             labels: app.store.session_labels(&skey),
             pinned: app.store.pinned(&skey),
+            jarvis_open: app.store.jarvis_open(&skey),
             key: skey,
             archived: info.archived,
             created: info.created,
@@ -1047,6 +1054,7 @@ fn build_tree(
         labels: app.store.labels(),
         instructions: app.store.instructions(),
         label_projects: app.store.label_projects(),
+        label_jarvis: app.store.label_jarvis(),
         settings: app.store.settings(),
         voice: app.voice().map(|v| v.tree_view(&app.voiceprints)),
         recovery_offer: app

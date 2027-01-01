@@ -367,7 +367,7 @@ def test_his_last_words_are_not_the_users(monkeypatch: pytest.MonkeyPatch) -> No
 def test_words_said_before_jarvis_began_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
     with _Voice([], ["ACTION: none\nSAY: Done."]) as v:
         v.engines._seqs = [["run the tests"], ["was so clean"]]
-        monkeypatch.setattr(voice_server._SessionRuntime, "_draftable_request", lambda self: None)
+        monkeypatch.setattr(voice_server._SessionRuntime, "_draftable_request", lambda self, heard: None)
         _hear(v, 50)
         time.sleep(0.05)
         assert not v.engines.llm_calls

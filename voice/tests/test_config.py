@@ -107,7 +107,7 @@ def test_binding_all_addresses_needs_a_container_a_token_and_the_opt_in(monkeypa
 
 def test_speaker_model_defaults_follow_the_platform() -> None:
     assert MlxConfig().speaker_model == "aufklarer/SpeechBrain-ECAPA-VoxCeleb-20M-MLX"
-    assert CudaConfig().speaker_model == "nemo_en_speakerverification_speakernet.onnx"
+    assert CudaConfig().speaker_model == "wespeaker_en_voxceleb_resnet34.onnx"
 
 
 def test_loopback_binds_need_no_opt_in() -> None:

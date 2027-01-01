@@ -266,6 +266,16 @@ pub struct UserPrompt {
     pub digest: u64,
 }
 
+/// What an agent shows in place of its input box.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Panel {
+    /// Its text.
+    pub lines: Vec<String>,
+    /// The same lines with their colours (SGR sequences), when they are meant for a light
+    /// background.
+    pub light: Option<Vec<String>>,
+}
+
 /// What a session's agent looks like now.
 #[derive(Clone)]
 pub struct Agent {
@@ -302,7 +312,7 @@ pub struct Agent {
     /// What the agent shows below its input box, from its screen.
     pub footer: Vec<String>,
     /// What the agent shows in place of its input box.
-    pub panel: Option<Vec<String>>,
+    pub panel: Option<Panel>,
     /// The agent's working folder.
     pub cwd: Option<PathBuf>,
     /// How full the model's context is, in percent.

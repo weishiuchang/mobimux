@@ -159,7 +159,7 @@ as `_`, including the `\x1f` between `list-panes` fields.
 | `fswatch.rs` | event-driven single-file watching (`kqueue` on macOS, `inotify` on Linux) for active transcripts and atomically-replaced status receipts |
 | `voice.rs` | optional loopback client (`--voice-url`) for the local voice concierge daemon: `/health` probe, `/speak_test` preview, `/speaker_embed` and `/speaker_verify` voiceprint calls, authenticated WebSocket audio/event bridge, soft voice-confidence prompt formatting, and capability-checked concierge actions |
 | `jarvishistory.rs` | Jarvis's opt-in history: notes in `jarvis-history/notes.jsonl` and saved clips (`<ms>.mic` and `<ms>.played`, 16-bit 16 kHz; `<ms>.json`), all `0600` in a `0700` folder; bounds, expiry (hourly) and the in-memory assembly of a clip being sent |
-| `voiceprint.rs` | private backend speaker-voiceprint store (`voiceprints.json`, `0600` inside `0700` state dir): derived L2-normalized embedding samples (never raw audio, never sent to browsers), model/dimension checks, corruption fail-closed tracking, mutation revisions, and non-blocking disk writes (`spawn_blocking`, serialized by a separate write lock without holding the data lock across `fsync`) |
+| `voiceprint.rs` | private backend speaker-voiceprint store (`voiceprints.json`, `0600` inside `0700` state dir): derived L2-normalized embedding samples and the voice learned in use (never raw audio, never sent to browsers), model/dimension checks, corruption fail-closed tracking, mutation revisions, and non-blocking disk writes (`spawn_blocking`, serialized by a separate write lock without holding the data lock across `fsync`) |
 | `render.rs` | a web page as a PNG on demand: a loopback static server and headless Chrome, the picture read into memory and its temporary folder removed at once |
 | `complete.rs` | name completion for the composer and other path fields |
 | `system.rs` | CPU, memory, load, uptime for the status page, per platform |
@@ -570,10 +570,14 @@ characters), read from the screen the monitor already has and kept as `Agent.foo
 from the screen, or when the chat's view hides it (`chatview.ts`).
 
 **Panels** (the plugin's `panel`): what the agent shows in its input box's place that is not a
-`dialog`, as screen lines (`screen::panel_lines`: blank lines around them dropped, at most 200 of
+`dialog`, as screen lines (`screen::panel_lines`: blank lines around them and the left margin they share dropped, at most 200 of
 300 characters). Claude Code's are what lies under its last line of `▔` with no input box below;
 pi's are a picker between its input box's rules, told by its key hints (see the plugins' READMEs).
-Kept as `Agent.panel`; `chat.meta` carries it as `panel` (null for subagents). The page shows
+Kept as `Agent.panel` (`Panel {lines, light}`); `chat.meta` carries it as `panel` (null for
+subagents). For an agent with a `light_screen`, a changed screen with a panel is read once more with
+its colours, and `screen::panel_colours` finds the panel's lines in it: `light`, the lines with only
+their SGR sequences (null if the screen changed in between). `ansi.ts` draws those as text in
+styled spans on the terminal view's light background, with the same contrast rule. The page shows
 it as `.panel-card` once it has been there 1.5 s, and Esc sends `keys` with `\x1b`. A panel is no
 input box: both plugins' `input_text` and Claude Code's `footer` give none while one shows.
 
@@ -639,7 +643,9 @@ It holds the sorted list of labels, labels per session keyed by `<server>/<sessi
 after the session ends, so a session started again under the same name gets them back), each label's
 instructions (`instructions`; empty ones, and those of labels gone, are dropped on every change),
 each label's project folder (`label_projects`; empty ones, and those of labels gone, are dropped),
-the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
+the labels whose sessions Jarvis attaches to on opening (`label_jarvis`) and the sessions' own
+choices about it by session key (`jarvis_open`, true or false; absent follows the labels; moved by a
+rename), the pinned session keys (`pinned`, moved by a rename like labels), the settings: the saved prompts,
 suggested prompts (`suggest.on`, `suggest.count` 1–10, default 3), auto-fix for stuck/loop
 warnings (`auto_fix`: `off`, `prompt`, `auto`), the start templates (`{name, agent, dir, session,
 labels, prompt, model}`, at most 20, replaced by name; their labels follow label renames and
@@ -1065,7 +1071,7 @@ resuming, or already deleting transcripts), opens the verified parent group dire
 the pinned directory descriptor before evicting the entry from the cache.
 
 `recovery.rs` keeps `snapshots.json` through `Journal` in `App`. Per server and tmux session it
-records owned/archived state, labels, pins, follow-up choices, aside/reviewer roles, and every
+records owned/archived state, labels, pins, Jarvis choices, follow-up choices, aside/reviewer roles, and every
 window's index, name and exact tmux layout, then each nested pane's index, folder and either a
 plain-shell marker or verified plugin id, canonical transcript and model. Topology—not the
 snapshot time or dynamic agent state—is compared. A changed topology is recorded at most once an
@@ -1083,7 +1089,7 @@ with separate argv and `App::pane_env` (`-e`).
 Follow-up/reviewer defaults are only a frontend default; any explicitly selected reviewer can be
 recreated. Saved non-agent panes receive only `$SHELL` in their saved cwd. `recover` reports each
 session's pane or error, including whether the first pane opens a chat or terminal, and reapplies
-saved labels, pins, archive and follow-up metadata. One recovery guard removes every transcript
+saved labels, pins, Jarvis choices, archive and follow-up metadata. One recovery guard removes every transcript
 registered by a failed recovery; successful starts remain until reconciliation.
 
 ### Usage limits and idle re-prompting
@@ -1362,7 +1368,8 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   `Gateway::call_for_jarvis` takes only the tools in `JARVIS_TOOLS`, each with only the arguments
   listed there, and goes through `Gateway::call`, so grants, approvals and the log hold.
   Its `Caller.voice_doubt`, from `voice_gate_reason` in `voice.rs`, turns Allowed into Ask for that
-  one call, in place of the per-agent voice gates. `mcp::session` drops the name `Jarvis` from any
+  one call, in place of the per-agent voice gates. Neither kind of gate holds up `ANY_VOICE_TOOLS`
+  (timers, the status and silencing) of the connection Jarvis uses. `mcp::session` drops the name `Jarvis` from any
   program that gives it.
   `offered` is the other way round for it: false unless the connection's `offered` holds
   `Jarvis: true` and `fits_jarvis` finds every one of those tools. The page's `offer` op sets it,
@@ -1554,11 +1561,12 @@ The design and its reasons, threats and sources: [MCP.md](MCP.md). Here, how it 
   superseded listings, and answered by `models {agent, req, models}`; resolves the folder from
   valid destination `dir`, then matching `pane` folder, then `$HOME` or `/`, and appends any
   requested `model` or matching live pane model that `AgentPlugin::accepts_start_model` accepts), `pin
-  {pane, on}`, `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
-  `label_save {from | null, name, instructions, project_dir, add, remove}` (one store change:
-  creates the label, or renames `from` (merging onto an existing one), sets its instructions and
-  project folder, and gives it to the sessions of the panes in `add` and takes it from those in
-  `remove`; a new label may not take an existing name), `label_apply {name, project_dir}` (sets
+  {pane, on}`, `jarvis_open {pane, on: true | false | null}` (null follows the labels), `archive {pane, on}`, `kill {pane}`, `rename {pane, name}`, `labels {pane, labels}`,
+  `label_save {from | null, name, instructions?, project_dir?, jarvis_open?, add?, remove?}` (one
+  store change: creates the label, or renames `from` (merging onto an existing one), sets what is
+  given of its instructions, project folder and Jarvis switch, leaving the rest as `from` has it,
+  and gives it to the sessions of the panes in `add` and takes it from those in `remove`; a new
+  label may not take an existing name), `label_apply {name, project_dir}` (sets
   the label's folder and pushes it to every live session with the label), `past_sessions {all,
   req}` → `past_sessions {req, sessions}`, `resume_session {agent, transcript}` →
   `resumed {pane, read_only}`, `delete_session {agent, transcript}` → `session_deleted
@@ -2087,14 +2095,15 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   pinned by digest, venv built from `uv.lock` with precompiled bytecode by uv copied out of its
   pinned image, logs size-capped by Docker's `local` driver) it runs Silero VAD v5 on ONNX
   Runtime and sherpa-onnx's streaming NeMo FastConformer 80 ms transducer on the CPU,
-  Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
+  a second sherpa-onnx model (Parakeet unified 0.6B int8, offline, also on the CPU) for finished
+  utterances, Qwen3-4B-Instruct-2507 Q4_K_M in the official llama.cpp CUDA server container, and Kokoro-82M
   on ONNX Runtime CUDA, each container with its own CUDA kernel cache.   Both installers clean up unused or superseded models, partial downloads, and stale caches
   (`uv-cache`, older `hf/` directories, old Hugging Face revisions, top-level `cuda-cache/`
   entries outside `llm`/`voice`, and old venv/backup directories) on every run. Per-host model overrides work on both platforms
   without custom inference engines: `install-macos.sh` reads `MOBIMUX_VOICE_{VAD,STT,LLM,TTS}_MODEL`,
   and `install-linux.sh` reads `MOBIMUX_VOICE_LLM_MODEL` (local GGUF or paired with
   `MOBIMUX_VOICE_LLM_URL` + `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, and
-  `MOBIMUX_VOICE_{VAD,STT,TTS}_MODEL`. Both `mlx_engines.py` and `cuda_engines.py` disable thinking
+  `MOBIMUX_VOICE_{VAD,STT,STT_FINAL,TTS,SPEAKER}_MODEL`. Both `mlx_engines.py` and `cuda_engines.py` disable thinking
   mode (`enable_thinking=False`) and wrap streamed output in shared `strip_think_stream`
   (`engines.py`) so thinking and non-thinking models work interchangeably on either host.
   To keep multi-turn KV prefixes stable on both backends, `AgentSnapshot` anchors an unchanged
@@ -2175,9 +2184,13 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   the rest. Alarm Sync has no ids: a call names its entry by name, or with none an
   alarm by its time and a timer by its length (`{"name": "pasta"}`, `{"time": "09:30"}`,
   `{"length": "1h30m"}`), as `parse_status` reads them from the status, and a new one is given its
-  name with `name`:
+  name with `name`. Changing a running timer (`_plan_change`) is a `start_timer` under its name,
+  which Alarm Sync restarts; one without a name is a new timer, with the old one's `cancel_timer`
+  as `ClockCall.then`, sent only once the new one runs:
   - `mentions_clock` (or `may_follow_up`, within 60 s of the last such exchange) picks the
-    utterances worth it; every other one costs nothing. The daemon then asks for `status`, reads
+    utterances worth it; every other one costs nothing. `mend_clock_words` comes first: the speech
+    model often writes "timer" as "time" or "time of", and a whole-utterance pattern around a length
+    puts it back. If the words turn out to be about something else, the agent gets them as heard. The daemon then asks for `status`, reads
     it (`parse_status`, Alarm Sync's text format), and runs the short prompt at temperature 0.
     llama.cpp keeps both prompts cached, so going back and forth costs no re-read (about 0.25 s a
     request on the GTX 1650).
@@ -2195,8 +2208,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     (`run_clock_call`) a call takes at most 45 s and one of the session's four clock
     permits, apart from the agents' actions, and a change outlives a stopped Jarvis; a `status` is
     given up when a newer one is asked for. The daemon runs at most three at once.
-  - When `status` takes over 2.5 s, or the voice needs confirming, the prompt first runs without it,
-    so words about something else neither wait nor ask the owner. During a clock turn an agent's
+  - When `status` takes over 2.5 s, the prompt first runs without it, so words about something else
+    do not wait. A plan that changes an alarm (`KNOWN_VOICE_TOOLS`) for a voice in doubt is
+    announced before its calls; the gateway is what asks the owner (`ANY_VOICE_TOOLS`). During a clock turn an agent's
     reply or dialog is held (`_held_event`) and narrated after it.
 - **Persistent floating Jarvis overlay** (`jarvisoverlay.ts` main-bundle host + lazy-loaded
   `jarvis.ts`, backed by `jarvischime.ts`, `jarvisaudio.ts`, `jarvissettings.ts`, `jarvisstate.ts`, `wakelock.ts`,
@@ -2219,6 +2233,14 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     attach); if already attached to `pane`, it expands the hoverover sheet directly. (`engaged: true` /
     `initial_mode: "engaged"` is reserved for seamless audio-route restarts while already Engaged.) Navigating to other routes notifies `notifyJarvisRouteChanged()` so the sheet shows or
     hides its mirrored interactive dialog without changing the attached pane.
+  - The microphone beside names: `labelName` and `sessionName` (`labels.ts`) draw every label and
+    session name that can carry it, from the current tree (`jarvisMarked` for sessions).
+  - Attaching on open: the tree carries `label_jarvis` and each session's `jarvis_open`;
+    `jarvisOnOpen` (`jarvisstate.ts`) decides. Each chat view tries once (`attachOnOpen` in
+    `chat.ts`), as soon as its pane's live agent is in the tree and the page is visible and
+    unlocked, and is armed again by a lock. It calls `attachJarvisOnOpen(pane)`, which lazy-loads
+    `jarvis.ts` only when the answer is yes: `controller.attachOnOpen` starts him, or sends
+    `jarvis_attach` without `pendingSwitch`.
   - The floating orb (`button.jv-orb`) starts horizontally centered just above `.composer` (clamped
     inside the viewport by `defaultOrbPos` / `clampOrbPos`), uses GPU-composited CSS double-heartbeat
     keyframes (`jv-ring-standby`, `jv-ring-engaged`, `jv-icon-standby`, `jv-icon-engaged`), drags
@@ -2233,6 +2255,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     **Stop**, **Audio** output picker (`AudioContext.setSinkId` + Android normal sound
     half-duplex / call sound full-duplex live switching; `isAndroidDevice` goes by the user agent or
     `navigator.contacts`, as a tablet's Chrome calls itself desktop Linux), **Chat**, and **End**.
+  - A session can end while a thread still decodes its last sound. `_SherpaSttStream` therefore
+    decodes the stream it was handed, never `self._stream`: sherpa-onnx dereferences a `None`
+    stream and takes the whole daemon down.
   - In `Standby`, the daemon runs only VAD + rolling CPU/streaming STT (0 additional GPU VRAM and,
     after one read of the session's context on attaching, 0 GPU compute on Linux CUDA; models
     remain resident), uses sensitive Silero VAD thresholds
@@ -2379,17 +2404,32 @@ the filter is active, including after the field loses focus. `textsearch.ts`
     this. **That went wrong** sends it as `jarvis_clip_part`s, paced so that live sound gets
     through, then `jarvis_clip_save`; the server answers `jarvis.clip_saved`.
     `jarvis_history` / `jarvis_history_clear` / `jarvis_clip_delete` answer with `jarvis.history`.
+  - **Two hearings**: `_rehear` in `server.py` gives a finished utterance's audio (`_utt_pcm`, at
+    most 30 s, in memory only and dropped with the utterance) to `VoiceEngines.rehear` and picks
+    whose words to use; `_is_command` names the phrases that keep the streaming model's. A draft
+    asks it first, and the end of the utterance reuses the answer while no more speech came, so the
+    wait mostly falls in the silence that ends an utterance. MLX has no second model (`rehear`
+    returns `""`), as Nemotron is accurate by itself. Measured through this code on 120 synthetic
+    sentences in each of three conditions, word errors fell from 14 to 4 % on clean speech, 24 to
+    5 % in a room and 57 to 20 % in loud noise; a sentence takes about 0.17 s on four threads of a
+    Ryzen 7 3700X, and the model about 0.8 GB of memory.
   - **Replay**: `voice/replay.sh` plays saved clips to this checkout: `web/replay.mjs` prepares the
     sound with the page's own `prepareMic` (echo removal, gain), and `voice/replay.py` gives it to
-    `_SessionRuntime` with the real VAD and STT, a clock that follows the clip, and a stand-in for
+    `_SessionRuntime` with the real VAD and both STT models, a clock that follows the clip, and a stand-in for
     the LLM and speech. It prints the notes of then and now. The timing of Jarvis's speech stays as
     recorded, so a cut that comes sooner now does not silence what follows.
   - In Rust (`src/voice.rs`, `src/voiceprint.rs`), `run_jarvis_session` is decoupled from chat views: it directly
     tails the attached pane's transcript (`views::Follower` + `fswatch::FileWatch`) and `app.tree` /
     `app.chat_notify`, syncs enrolled voiceprint embeddings (stored privately in `voiceprints.json`
-    and never published in `tree.voice`), `speaker_gate_threshold`, and `speaker_required` over
+    and never published in `tree.voice`; only the count of what was learned is), `speaker_gate_threshold`, and `speaker_required` over
     `start`/`set_config`; the daemon loads its speaker model lazily only when enrollment or
-    verification needs it. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
+    verification needs it. The daemon marks an utterance as a lesson (`SpeakerVerdict.lesson`, judged
+    against the recorded samples only) and sends its embedding as `voice_lesson`;
+    `VoiceprintStore::learn` moves the learned vector by `LEARN_RATE`, refuses a step that would
+    leave it under `LEARN_MIN_LIKENESS` to the samples' middle, and the revision watch sends the
+    profile back. On 24 synthetic voices recorded clean and heard in a room, at the 70% line this
+    passed the owner's own voice about 97% of the time and other voices 0.5%, with WeSpeaker's
+    ResNet34 on Linux. With other voices held at 0.5%, learning raised the owner's from 95 to 97%. Rust prepends a structured speaker-confidence header (`format_voice_prompt`, parsed and collapsed to a
     badge by `web/src/voiceprompt.ts`) on enrolled voice prompts, arms/rolls back/clears per-agent
     `Gateway` voice gates around `actions::prompt` and voice-started sessions, enforces defense-in-depth
     refusal on below-threshold `answer_dialog`/`dialog_next`/`dialog_back` actions, resolves spoken session names deterministically, creates voice-started
@@ -2494,9 +2534,13 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   (a new aside: the reply and its prompt are handed over in session storage; `created` replaces the
   page with the aside's chat), `#/status`, `#/devices`, `#/settings`, `#/share`, `#/labels`,
   `#/label[/<name>]` (the label editor; `editLabel` keeps the page it was opened from in session
-  storage, `mobimux.labelReturn`, and leaving returns there). The editor keeps the user's ticks by
-  `<server>/<session>` across trees, redraws its session list only when the sessions in it change,
-  and sends `label_save` with the panes whose ticks differ from the session's labels.
+  storage, `mobimux.labelReturn`, and leaving returns there). For an existing label each change is
+  a `label_save` with only that part. The editor remembers the last saved text of each field
+  (`saved`): a field that differs is unsaved and is flushed when left, on hide and on closing; one
+  that does not follows the tree, unless it has the focus. A rename moves the page's hash in place
+  (`history.replaceState`) and waits for the new name to appear in the tree. For a new label the
+  ticks are kept by `<server>/<session>` across trees until Create label. The session list is
+  redrawn only when the sessions in it change.
 - **Drafts** (`drafts.ts`): the composer's text, saved per pane in local storage on every input and
   cleared on sending; each tree drops the drafts of panes no longer in it. Text sent back from an
   aside is appended to the main pane's draft, with a session-storage flag that asks for a review.
@@ -2618,7 +2662,9 @@ the filter is active, including after the field loses focus. `textsearch.ts`
   files or load what the page's policy blocks, and standalone exported HTML includes the loaded
   MathML CSS when math is present.
 - **Diffs**: a line diff (LCS, capped at 250k line pairs) of the edit's old and new text.
-- **Terminal mode**: `@xterm/xterm` (DOM renderer). Frames are written as cursor moves plus rows.
+- **Terminal mode**: `@xterm/xterm` (DOM renderer). tmux gives colour codes, never the background
+  they were chosen for, so `term.meta.light` (`AgentPlugin::light_screen`) picks the `LIGHT` or
+  `DARK` theme, and `minimumContrastRatio` 4.5 corrects what still clashes. Frames are written as cursor moves plus rows.
   xterm's helper textarea also gets `autocomplete=off`, `writingsuggestions=false` and Grammarly's
   off flags, and refuses `beforeinput` of `insertReplacementText`: a phone keyboard's suggestion
   must not change the textarea's line, which xterm would otherwise diff into typed input. A
@@ -2847,7 +2893,7 @@ web/                 frontend (Vite)
                      sw.ts (service worker), tree.ts, rowgestures.ts
                      (swipe, hold to select, drag on home page rows), labels.ts (drawer,
                      picking labels), labelpage.ts (labels page, label editor), chat.ts,
-                     term.ts, aside.ts, board.ts, boardcanvas.ts, boardcheck.ts, boardstyle.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
+                     term.ts, ansi.ts, aside.ts, board.ts, boardcanvas.ts, boardcheck.ts, boardstyle.ts, status.ts, devices.ts, settings.ts, sheet.ts, icons.ts, theme.ts,
                      holiday.ts (the 8 bit theme's local-calendar seasons), textsize.ts,
                      activity.ts (what the agent is doing, for the typing bubble, with activity.test.ts),
                      delivered.ts (delivered-prompt settlement and idle expiration, with delivered.test.ts),

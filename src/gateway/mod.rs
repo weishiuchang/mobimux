@@ -102,6 +102,16 @@ const JARVIS_TOOLS: &[(&str, &[&str])] = &[
     ("cancel_timer", &["name", "length"]),
     ("stop_ringing", &[]),
 ];
+/// Those of [`JARVIS_TOOLS`] anyone in the room may ask for: a wrong timer costs little, and timers
+/// are asked for in a word or two, too short to know a voice by. Changing an alarm is not one.
+const ANY_VOICE_TOOLS: &[&str] = &[
+    "status",
+    "start_timer",
+    "pause_timer",
+    "resume_timer",
+    "cancel_timer",
+    "stop_ringing",
+];
 /// The longest argument Jarvis may give a tool, in bytes: an alarm's name, of at most 100
 /// characters in Alarm Sync, may take 4 bytes for each.
 const JARVIS_ARG_MAX: usize = 400;
@@ -2709,7 +2719,7 @@ impl Gateway {
     }
 
     /// Runs one alarm or timer tool for Jarvis, within the owner's grants; None when no connection
-    /// is on for it. With `voice_doubt`, a call the grants allow asks the owner first. Fails on a tool or an argument that is none of [`JARVIS_TOOLS`].
+    /// is on for it. With `voice_doubt`, a change to an alarm that the grants allow asks the owner first. Fails on a tool or an argument that is none of [`JARVIS_TOOLS`].
     pub async fn call_for_jarvis(
         &self,
         tool: &str,
@@ -2883,7 +2893,9 @@ impl Gateway {
                 }
             }
             let base_grant = conn.grant(class);
-            let voice_gate_reason = self.voice_gate_reason(caller);
+            let voice_gate_reason = self
+                .voice_gate_reason(caller)
+                .filter(|_| class == Class::Outbound || !self.any_voice_may(&conn.name, tool));
             let effective_grant = if base_grant == Grant::Allowed && voice_gate_reason.is_some() {
                 Grant::Ask
             } else {
@@ -2984,6 +2996,12 @@ impl Gateway {
                 reply = question.pick(i).map(|r| (url.to_string(), r));
             }
         }
+    }
+
+    /// Whether a tool needs no known voice: a timer's, of the connection the owner turned on for
+    /// Jarvis. Another connection's tools may share the names and do something else.
+    fn any_voice_may(&self, connection: &str, tool: &str) -> bool {
+        ANY_VOICE_TOOLS.contains(&tool) && self.jarvis_connection().as_deref() == Some(connection)
     }
 
     pub(crate) fn voice_gate_reason(&self, caller: &Caller) -> Option<String> {

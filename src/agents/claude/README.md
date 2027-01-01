@@ -16,6 +16,8 @@ files and screen; the plugin contract is in [../README.md](../README.md).
   the first prompt writes it, the path it will have in the folder's project, so chat opens empty
   rather than on the screen. `CLAUDE_CONFIG_DIR` in the process's environment
   (`/proc/<pid>/environ`; sysinfo on macOS) moves `~/.claude`.
+- **Theme**: `theme` in `~/.claude/settings.json`; `light` and `light-…` draw for a light
+  background.
 - **State**: `status` in the session file (`busy` and similar are working; `needs_user` and
   similar are asking; `idle` and `shell`, idle with a background shell or task running, are
   idle), plus the screen for dialogs.

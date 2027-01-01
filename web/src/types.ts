@@ -300,6 +300,8 @@ export interface Session {
   labels: string[];
   /** Pinned to the top of the home page. */
   pinned: boolean;
+  /** Its own choice about Jarvis attaching when it is opened; null follows its labels. */
+  jarvis_open: boolean | null;
   /** Archived: off the home page's list, under Archived, until unarchived. */
   archived: boolean;
   /** When its tmux session was created, in seconds since the epoch by the server's clock. */
@@ -341,6 +343,7 @@ export interface TreeSpeaker {
   model_mismatch: boolean;
   corrupt: boolean;
   samples: VoiceSampleSummary[];
+  learned: number;
 }
 
 export interface TreeVoice {
@@ -365,6 +368,8 @@ export interface Tree {
   instructions: Record<string, string>;
   /** The project folder each label gives sessions when applied, by label. */
   label_projects: Record<string, string>;
+  /** The labels whose sessions Jarvis attaches to when the user opens them. */
+  label_jarvis: string[];
   settings: Settings;
   /** Optional local voice concierge status (absent when `--voice-url` is not configured). */
   voice?: TreeVoice;
@@ -665,8 +670,8 @@ export interface ChatMeta {
   /** What the agent's terminal shows below its input box: its mode, notices, model and tokens. */
   footer: string[];
   /** What the agent shows on its screen in place of its input box (a panel, a picker), when it
-   * does. */
-  panel: string[] | null;
+   * does: its text, and the same with colours (SGR) when they are meant for a light background. */
+  panel: { lines: string[]; light: string[] | null } | null;
   /** What it printed on its screen for commands from a chat and kept nowhere, oldest first. */
   printed: Printed[];
 }
@@ -695,6 +700,8 @@ export interface TermMeta {
   pane: string;
   session: string;
   agent: Agent | null;
+  /** The agent draws for a light background. */
+  light: boolean;
   history: string;
 }
 

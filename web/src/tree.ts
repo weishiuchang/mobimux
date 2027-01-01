@@ -8,7 +8,7 @@ import { conn } from "./conn";
 import { dialogView, openDialog, unlockDialog, updateDialogQuestion } from "./dialog";
 import { clearable, copyText, h, onLongPress, shortPath, toast } from "./dom";
 import { asideIcon, crossIcon, followupsIcon, freeIcon, gitDirtyIcon, pencilIcon, pinIcon, plusIcon, tagIcon } from "./icons";
-import { chooseLabel, chosenLabel, editLabel, instructionsOf, openDrawer, pickLabels, UNLABELLED } from "./labels";
+import { chooseLabel, chosenLabel, editLabel, instructionsOf, labelName, openDrawer, pickLabels, sessionName, UNLABELLED } from "./labels";
 import { modelLabel } from "./modelsearch";
 import { modelSelect } from "./modelselect";
 import { pathCompletion } from "./pathcomplete";
@@ -487,7 +487,7 @@ function openNew(
               drawLabels();
             },
           },
-          l,
+          labelName(l),
         ),
       ),
     );
@@ -1034,7 +1034,7 @@ export function treeView(root: HTMLElement): () => void {
       h(
         "section",
         { class: `group ${cls}`, "aria-label": name },
-        h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), `${name} · ${rows.length}`),
+        h("div", { class: "group-name" }, h("span", { class: "group-dot", "aria-hidden": "true" }), h("span", null, cls === "by-label" ? labelName(name) : name, ` · ${rows.length}`)),
         ...rows.map((r) => row(r, slot)),
       );
     if (sort === "status") {
@@ -1591,7 +1591,7 @@ export function treeView(root: HTMLElement): () => void {
             render();
           },
         },
-        name,
+        drop ? labelName(name) : name,
         count === null ? null : h("span", { class: "chip-count" }, String(count)),
       );
       if (drop && value !== null) onLongPress(el, () => labelMenu(value));
@@ -1745,7 +1745,7 @@ export function treeView(root: HTMLElement): () => void {
   }
 
   function chips(session: Session): HTMLElement | null {
-    return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l))) : null;
+    return session.labels.length ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, labelName(l)))) : null;
   }
 
   /** Ends sessions. The caller's button has already armed its confirmation. `done` runs once they
@@ -2167,7 +2167,7 @@ export function treeView(root: HTMLElement): () => void {
     const main = h(
       "a",
       { class: `row agent ${agent.state}${agent.unread ? " unread" : ""}${session.pinned ? " pinned" : ""}`, href: `#/chat/${pane.key}` },
-      h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), h("span", { class: "row-title" }, label), stateTag(agent)),
+      h("div", { class: "row-top" }, pinMark(session), agentIcon(agent.kind), h("span", { class: "row-title" }, label === session.name ? sessionName(session) : label), stateTag(agent)),
       model || created
         ? h(
             "div",

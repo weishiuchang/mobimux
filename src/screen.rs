@@ -247,18 +247,103 @@ pub fn ruled_input(screen: &str) -> Option<String> {
     Some(text.trim().to_string())
 }
 
-/// Screen lines as a panel shows them: without the blank lines around them or trailing spaces, cut
-/// to size. None when nothing is left.
+/// Screen lines as a panel shows them: without the blank lines around them, trailing spaces, or the
+/// margin they share (an agent centres some panels on its screen, which would put them out of sight
+/// on a phone), cut to size. None when nothing is left.
 pub fn panel_lines(lines: &[&str]) -> Option<Vec<String>> {
     let first = lines.iter().position(|l| !l.trim().is_empty())?;
     let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let shown = &lines[first..=last];
+    let margin = margin(shown.iter().copied())?;
     Some(
-        lines[first..=last]
+        shown
             .iter()
             .take(PANEL_LINES)
-            .map(|l| l.trim_end().chars().take(PANEL_WIDTH).collect())
+            .map(|l| {
+                let text = l.trim_end().chars().skip(margin);
+                text.take(PANEL_WIDTH).collect()
+            })
             .collect(),
     )
+}
+
+/// The blank columns all of `lines` start with, or None when all are blank.
+fn margin<'a>(lines: impl Iterator<Item = &'a str>) -> Option<usize> {
+    lines
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take_while(|c| *c == ' ').count())
+        .min()
+}
+
+/// The lines of `panel` (from `panel_lines`) with their colours, found in `rows`, the same screen
+/// with its escape sequences. Only colours and text styles are kept. None when the rows do not
+/// show the panel, as when the screen changed in between.
+pub fn panel_colours(panel: &[String], rows: &[String]) -> Option<Vec<String>> {
+    let rows: Vec<Vec<(Vec<&str>, char)>> = rows.iter().map(|r| styled(r)).collect();
+    let plain: Vec<String> = rows
+        .iter()
+        .map(|r| r.iter().map(|(_, c)| *c).collect::<String>())
+        .map(|r| r.trim_end().to_string())
+        .collect();
+    let (start, margin) = (0..=plain.len().checked_sub(panel.len())?)
+        .rev()
+        .find_map(|start| {
+            let window = &plain[start..start + panel.len()];
+            let margin = margin(window.iter().map(String::as_str))?;
+            let same = window
+                .iter()
+                .zip(panel)
+                .all(|(row, line)| row.chars().skip(margin).take(PANEL_WIDTH).eq(line.chars()));
+            same.then_some((start, margin))
+        })?;
+    // The styles set since the last character kept: what is left out may set them too.
+    let mut pending = String::new();
+    let mut lines = vec![String::new(); panel.len()];
+    for (i, row) in rows.iter().enumerate().take(start + panel.len()) {
+        let shown = plain[i].chars().count().min(margin + PANEL_WIDTH);
+        for (j, (styles, c)) in row.iter().enumerate() {
+            for style in styles {
+                if ["\x1b[m", "\x1b[0m"].contains(style) || style.starts_with("\x1b[0;") {
+                    pending.clear();
+                }
+                pending.push_str(style);
+            }
+            if i >= start && (margin..shown).contains(&j) {
+                lines[i - start].push_str(&pending);
+                lines[i - start].push(*c);
+                pending.clear();
+            }
+        }
+    }
+    Some(lines)
+}
+
+/// A row's characters, each with the SGR sequences before it. Other sequences (links) are dropped.
+fn styled(row: &str) -> Vec<(Vec<&str>, char)> {
+    let mut out = Vec::new();
+    let mut styles = Vec::new();
+    let mut rest = row;
+    while let Some(c) = rest.chars().next() {
+        let len = if let Some(body) = rest.strip_prefix("\x1b[") {
+            let end = body.find(|c: char| ('@'..='~').contains(&c));
+            let len = end.map_or(rest.len(), |e| e + 3);
+            if rest[..len].ends_with('m') {
+                styles.push(&rest[..len]);
+            }
+            len
+        } else if rest.starts_with("\x1b]") {
+            let bell = rest.find('\x07').map(|e| e + 1);
+            let st = rest.find("\x1b\\").map(|e| e + 2);
+            bell.into_iter().chain(st).min().unwrap_or(rest.len())
+        } else {
+            if !c.is_control() {
+                out.push((std::mem::take(&mut styles), c));
+            }
+            c.len_utf8()
+        };
+        rest = &rest[len..];
+    }
+    out
 }
 
 /// What lies above an input box drawn between horizontal rules (all of `lines` when there is none):
@@ -364,6 +449,61 @@ pub fn holds_prompt(input: &str, prompt: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_keeps_its_colours() {
+        let rows: Vec<String> = [
+            "\x1b[32mearlier",
+            "▔▔▔▔",
+            "    \x1b[0;38;5;131m╭──╮\x1b[39m  ",
+            "",
+            "    \x1b[38;5;131m│\x1b[39m\x1b]8;;https://example.com\x1b\\Hé\x1b]8;;\x1b\\\x1b[1m!\x1b[0m   ",
+            "  \x1b[2m ",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let panel = ["╭──╮", "", "│Hé!"].map(str::to_string);
+        assert_eq!(
+            panel_colours(&panel, &rows).unwrap(),
+            [
+                "\x1b[0;38;5;131m╭──╮",
+                "",
+                "\x1b[39m\x1b[38;5;131m│\x1b[39mHé\x1b[1m!"
+            ]
+        );
+        // The screen changed in between, or is too short.
+        assert_eq!(panel_colours(&["other".to_string()], &rows), None);
+        assert_eq!(panel_colours(&panel, &rows[..2]), None);
+        // A sequence cut off.
+        assert_eq!(styled("a\x1b[3").len(), 1);
+        assert_eq!(styled("a\x1b]8;;x").len(), 1);
+    }
+
+    #[test]
+    fn a_centred_panel_starts_at_its_own_left_edge() {
+        let pad = " ".repeat(64);
+        let screen = [
+            String::new(),
+            format!("{pad}╭────╮"),
+            String::new(),
+            format!("{pad}│ Hi │  "),
+            format!("{pad}╰────╯"),
+            format!("{pad}{pad}esc to close"),
+        ];
+        let lines: Vec<&str> = screen.iter().map(String::as_str).collect();
+        assert_eq!(
+            panel_lines(&lines).unwrap(),
+            [
+                "╭────╮",
+                "",
+                "│ Hi │",
+                "╰────╯",
+                &format!("{pad}esc to close")
+            ]
+        );
+        assert_eq!(panel_lines(&["a", "  b"]).unwrap(), ["a", "  b"]);
+        assert_eq!(panel_lines(&["", "  "]), None);
+    }
 
     #[test]
     fn holds_prompt_recognizes_long_scrolled_prompts_by_their_tail() {

@@ -23,6 +23,8 @@ MAX_TIMER_SECS = DAY_SECS
 MAX_LISTED = 12  # Alarms and timers the model is shown; more would crowd its context.
 MAX_SPOKEN = 4  # Entries read aloud before "and N more".
 MAX_COMMANDS = 6
+# What mobimux has the owner confirm when the voice was not known for theirs; timers need no voice.
+KNOWN_VOICE_TOOLS = frozenset({"set_alarm", "disarm_alarm"})
 
 ASK_LENGTH = "For how long?"
 ASK_TIME = "For what time?"
@@ -76,9 +78,15 @@ class ClockEntry:
     def spoken(self) -> str:
         """Names the entry for the user's ears."""
         if self.kind == "timer":
-            return f"the {self.label} timer" if self.label else "the timer"
+            return f"the {self.label or _length_name(self.length_secs)} timer"
         label = f"{self.label} " if self.label else ""
         return f"the {spoken_time(self.hour, self.minute)} {label}alarm"
+
+    def listed(self) -> str:
+        """Describes the entry for the model: a timer with a name may also be asked for by its length."""
+        if self.kind == "timer" and self.label:
+            return f"{self.detail()} It was set for {spoken_length(self.length_secs)}."
+        return self.detail()
 
     def detail(self) -> str:
         """Says where the entry stands, as a sentence."""
@@ -126,6 +134,8 @@ class ClockCall:
     tool: str
     args: dict[str, str]
     done: str
+    # A call to make once this one worked, which then speaks for both.
+    then: "ClockCall | None" = None
 
 
 @dataclass(frozen=True)
@@ -155,6 +165,35 @@ class ClockMemory:
 def mentions_clock(text: str) -> bool:
     """Checks whether an utterance names alarms or timers, so is worth the clock prompt."""
     return _MENTION_RE.search(text) is not None
+
+
+# Speech recognition often hears "timer" as "time", "time of", "time or" or the end of another word:
+# "set a timer for two minutes" came out as "subtima for two minutes".
+_MISHEARD = r"(?:\w{0,3}tima|tim(?:e|es|ing|or|ber|ah))"
+_SPAN = r"(?:\d+ (?:hour|minute|second)s?(?: and)? ?)+"
+_MISHEARD_START_RE = re.compile(
+    r"^(?:(?:please|ok|okay|set|sat|said|start|started|put|make|give|get|me|been|dot|a|an|the|to|at|by|out|of) ){0,4}"
+    rf"{_MISHEARD}(?: (?:of|or|for|the|a|her|over)){{0,3}} (?P<length>{_SPAN})$"
+)
+_MISHEARD_TIMER_RE = re.compile(
+    r"^(?P<head>(?:(?:please|ok|okay) )?(?:"
+    rf"(?:(?:set|start|cancel|stop|pause|resume|delete|remove|end|how long (?:is )?left on) )?(?:(?:the|my|an?) )?{_SPAN}"
+    r"|(?:cancel|stop|pause|resume|delete|remove|end|how long (?:is )?left on) (?:the|my) ))"
+    rf"{_MISHEARD}$"
+)
+
+
+def mend_clock_words(text: str) -> str:
+    """Puts back a "timer" that was misheard, when the rest of a short utterance can hardly mean
+    anything else; any other words are returned as they are."""
+    if mentions_clock(text):
+        return text
+    heard = _simplify_lengths(fold_numbers(text)).strip()
+    if start := _MISHEARD_START_RE.match(heard):
+        return f"set a timer for {start['length'].strip()}"
+    if named := _MISHEARD_TIMER_RE.match(heard):
+        return f"{named['head']}timer"
+    return text
 
 
 def may_follow_up(text: str, memory: ClockMemory) -> bool:
@@ -202,6 +241,9 @@ def complete_request(memory: ClockMemory, text: str) -> str | None:
             answer = f"at {answer}"
     else:
         known = tokenize_words(f"{memory.heard} {memory.said}")
+        if re.search(r"\d minute timer\b", memory.said) and not spoken_lengths(text):
+            # Just "the two", of the 2 minute and the 5 minute timer.
+            answer = re.sub(r"\b(\d+)\b", r"\1 minute", folded, count=1)
         points = re.search(r"\d|\b(?:all|both|it|that|paused|weekend|weekday|one|them|those)\b", folded)
         if not any(_same_word(a, b) for a in rest for b in known) and (not points or rest):
             return None
@@ -486,7 +528,9 @@ def _spoken_label(raw: str, text: str) -> str:
     """Gets the label the model named, if the user said those words."""
     words = [w for w in tokenize_words(raw) if w not in ("timer", "alarm", "a", "the", "my")]
     heard = tokenize_words(text)
-    if not words or len(words) > 5 or all(w in _FILLER_WORDS or w in _DAY_WORDS for w in words):
+    if not words or len(words) > 5 or all(
+        w in _FILLER_WORDS or w in _DAY_WORDS or fold_numbers(w) != w for w in words
+    ):
         return ""
     if spoken_lengths(raw) or raw.strip().isdigit():
         return ""
@@ -545,6 +589,12 @@ def _join(items: list[str]) -> str:
     return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
+def _length_name(secs: int) -> str:
+    """Names a timer by the length it was set for, as in "the 1 hour 30 minute timer"."""
+    parts = ((secs // 3600, "hour"), (secs // 60 % 60, "minute"), (secs % 60, "second"))
+    return " ".join(f"{n} {unit}" for n, unit in parts if n)
+
+
 def _length_arg(secs: int) -> str:
     return "".join(f"{n}{u}" for n, u in ((secs // 3600, "h"), (secs // 60 % 60, "m"), (secs % 60, "s")) if n)
 
@@ -563,7 +613,7 @@ stop_ringing - silence what is ringing now
 show N - how long is left, when it rings, whether it is set
 show timers, or show alarms - list them
 which - they mean one of the listed entries, but not clearly which
-change - change, extend or snooze an existing timer or alarm
+change N - give an existing timer another length, or add or take off time; change or snooze an alarm
 other - not a request about these timers or alarms (small talk, or work on software)
 
 N is the number of an entry in <entries>, or all. If what they name is not in <entries>, write missing.
@@ -575,7 +625,9 @@ Examples:
 start_timer eggs
 "wake me at six" -> set_alarm none
 "alarm every monday at nine for the plumber" -> set_alarm the plumber
-"what timers do i have" -> show timers"""
+"what timers do i have" -> show timers
+"make the soup timer five minutes" -> change N, the number of the soup timer
+"add two minutes to it" -> change N"""
 
 
 def _untagged(text: str) -> str:
@@ -585,7 +637,7 @@ def _untagged(text: str) -> str:
 
 def build_clock_messages(state: ClockState, text: str, memory: ClockMemory | None) -> list[dict[str, str]]:
     """Builds the prompt that names what was asked; `memory` when the words may refer to it."""
-    lines = [f"{n}. {e.detail()}" for n, e in enumerate(state.entries[:MAX_LISTED], 1)]
+    lines = [f"{n}. {e.listed()}" for n, e in enumerate(state.entries[:MAX_LISTED], 1)]
     lines.append("Something is ringing now." if state.ringing else "Nothing is ringing.")
     payload = f"<entries>\n{_untagged(chr(10).join(lines))}\n</entries>\n"
     if memory is not None:
@@ -610,7 +662,7 @@ def parse_clock_commands(reply: str) -> list[ClockCommand]:
     for line in reply.splitlines():
         op, _, arg = line.strip().strip("`-").strip().partition(" ")
         op = op.lower().rstrip(".:")
-        # "change_alarm" and the like are "change".
+        # "change_timer" and the like are "change".
         op = "change" if op.startswith("change") else op
         if op in _OPS:
             command = ClockCommand(op, arg.strip().strip(".\"'"))
@@ -668,9 +720,17 @@ def plan_clock(
     if not commands or all(c.op == "other" for c in commands):
         return ClockPlan(other=True)
     ops = {c.op for c in commands}
-    if "change" in ops:
-        return ClockPlan(say="I can't change one that's already set. I can cancel it and start a new one.")
     heard = fold_numbers(text)
+    changing = bool(_CHANGE_RE.search(heard) or ("change" in ops and _SET_RE.search(heard)))
+    asks_change = changing and not _QUESTION_RE.search(heard) and not heard.startswith("how ")
+    # "Change the timer to five minutes" is also taken for a new timer by the model.
+    if "change" in ops or (
+        asks_change and ops == {"start_timer"} and state.of("timer") and not _NEW_TIMER_RE.search(heard)
+    ):
+        if len(commands) > 1:
+            return ClockPlan(say="I can only change one at a time.")
+        arg = commands[0].arg if "change" in ops else ""
+        return _plan_change(arg, text, state, memory, asked=asks_change)
     if _QUESTION_RE.search(heard) and not _START_RE.search(heard):
         # "Is my alarm set for seven" sets nothing.
         commands = [
@@ -726,6 +786,90 @@ def plan_clock(
     return ClockPlan(say=" ".join(shown)) if shown else ClockPlan(other=True)
 
 
+_CHANGE_RE = re.compile(
+    r"\b(?:chang\w*|extend\w*|lengthen|shorten|increase|decrease|reduce|adjust|update|switch|move|bump|"
+    r"make (?:it|that|this|the|my)|set (?:it|that|this) (?:to|for)|"
+    r"(?:add|put|give|take|knock)\b.*\b(?:to|on|onto|off|from|it|that|more|extra|another)|"
+    r"(?:more|extra|longer|shorter|less)|should (?:be|have)|instead)\b"
+)
+_NEW_TIMER_RE = re.compile(r"\b(?:an?|another|new) (?:[a-z0-9']+ ){0,4}timer\b|^(?:(?:please|ok|okay) )?(?:set|start)\b")
+_SET_RE = re.compile(r"\bset (?:the|my) (?:[a-z0-9']+ ){0,4}timer (?:to|for)\b")
+# What may follow "timer" when a kitchen timer is meant, not "the timer component".
+_AFTER_TIMER_RE = re.compile(
+    r"\btimers? (?!(?:to|for|by|from|so|be|please|now|and|with|should|needs?|longer|shorter|more|an?|up|down|i|it|that|"
+    r"instead|again|another|extra|the|back|on|off|at|thanks?)\b)[a-z]"
+)
+_ADD_RE = re.compile(r"\b(?:add|more|extra|longer|extend|lengthen|increase|bump|give|put|another)\b")
+_TAKE_RE = re.compile(r"\b(?:take|off|less|shorter|shorten|reduce|decrease|knock)\b")
+
+
+def _more_last(folded: str) -> str:
+    """Writes "two more minutes" and "another minute" as lengths: "2 minutes more", "1 minute more"."""
+    s = re.sub(r"\b(?:another|an extra|one more) (hour|minute|second)\b", r"1 \1 more", folded)
+    return re.sub(r"\b(more|extra) ((?:hour|minute|second)s?)\b", r"\2 \1", s)
+
+
+def _plan_change(arg: str, text: str, state: ClockState, memory: ClockMemory | None, *, asked: bool) -> ClockPlan:
+    """Plans another length for a running timer: it is started again with the new one."""
+    entry = _entry(arg, state)
+    if entry is not None and entry.kind == "alarm" and spoken_lengths(_more_last(fold_numbers(text))):
+        entry = None  # Only a timer has a length.
+    if re.search(r"\btimers?\b", text.lower()):
+        if _AFTER_TIMER_RE.search(fold_numbers(text)):
+            return ClockPlan(other=True)
+    elif re.search(r"\balarms?\b", text.lower()) or (entry is not None and entry.kind == "alarm"):
+        return ClockPlan(say="I can't change an alarm that's already set. I can turn it off and set a new one.")
+    if not asked:
+        return ClockPlan(say=_show(arg if entry is not None else "timers", state))
+    heard = _simplify_lengths(_more_last(fold_numbers(text)))
+    # A length right before "timer", or after "from", tells which timer; the other is the new one.
+    spans = list(_LENGTH_RE.finditer(heard))
+    amounts = [
+        m for m in spans if not re.match(r" (?:timer|one)\b", heard[m.end() :]) and not heard[: m.start()].endswith(" from ")
+    ]
+    if len(amounts) == 2 and memory is not None and memory.asks:
+        amounts.pop()  # It answered which timer.
+    if len(amounts) > 1:
+        return ClockPlan(say="I didn't catch which length you want. Say it once more, with just the new one.")
+    rest = heard if not amounts else f"{heard[: amounts[0].start()]} {heard[amounts[0].end() :]}"
+    rest = re.sub(r"\b(?:longer|shorter|over)\b", " ", rest)
+    pool = state.of("timer")
+    if (entry is None or entry.kind != "timer") and len(pool) == 1:
+        arg = str(state.entries.index(pool[0]) + 1)
+    targets = _targets(ClockCommand("change", arg), "timer", rest, state, memory)
+    if targets is None or len(targets) != 1:
+        return _ask_which(rest, state, kind="timer")
+    timer = targets[0]
+    name = timer.spoken()[0].upper() + timer.spoken()[1:]
+    if timer.ringing:
+        return ClockPlan(say=f"{name} is ringing already. Say stop, then set a new one.")
+    if timer.paused:
+        return ClockPlan(say=f"{name} is paused. Resume it first, then I can change it.")
+    if not amounts:
+        return ClockPlan(say=ASK_LENGTH, asks=True)
+    secs = spoken_lengths(amounts[0].group(0))[0][0]
+    exact = re.search(r"\b(?:to|be|for) $", heard[: amounts[0].start()]) is not None
+    added = not exact and _ADD_RE.search(heard) is not None
+    taken = not exact and not added and _TAKE_RE.search(heard) is not None
+    if added or taken:
+        secs = timer.left_secs + (secs if added else -secs)
+    if secs <= 0:
+        return ClockPlan(say=f"{name} has only {spoken_length(timer.left_secs)} left.")
+    if secs > MAX_TIMER_SECS:
+        return ClockPlan(say="A timer can run for a day at most.")
+    args = {"length": _length_arg(secs)}
+    done = f"{name} now has {spoken_length(secs)} left."
+    if timer.name:
+        return ClockPlan(calls=(ClockCall("start_timer", args | {"name": timer.name}, done),))
+    # Without a name it goes by its length, so the new one is another timer. It starts first: if that
+    # fails, the old one still runs.
+    if secs == timer.length_secs:
+        return ClockPlan(calls=(ClockCall("start_timer", args, done),))
+    if any(not e.name and e.length_secs == secs for e in pool):
+        return ClockPlan(say=f"There's a {_length_name(secs)} timer already. Timers of the same length need a name each.")
+    return ClockPlan(calls=(ClockCall("start_timer", args, done, then=ClockCall("cancel_timer", timer.target(), done)),))
+
+
 _ONE_AT_A_TIME = ClockPlan(say="I didn't catch the times. Say them one at a time.")
 _NAME_EACH = ClockPlan(say="Timers of the same length need a name each, like the rice timer and the egg timer.")
 # A number that ought to be a length: "ten minutes for the rice and twenty for the chicken".
@@ -768,8 +912,8 @@ def _plan_starts(starts: list[ClockCommand], alarms: list[ClockCommand], text: s
         args = {"length": _length_arg(secs)}
         if label:
             args["name"] = label
-        name = f"{label} timer" if label else "timer"
-        calls.append(ClockCall("start_timer", args, f"{name[0].upper()}{name[1:]} set for {spoken_length(secs)}."))
+        done = f"{label[0].upper()}{label[1:]} timer set for {spoken_length(secs)}." if label else f"{_length_name(secs)} timer set."
+        calls.append(ClockCall("start_timer", args, done))
     return ClockPlan(calls=tuple(calls))
 
 
@@ -827,9 +971,17 @@ def _entry(arg: str, state: ClockState) -> ClockEntry | None:
     return state.entries[n - 1] if 1 <= n <= min(len(state.entries), MAX_LISTED) else None
 
 
+# How long a timer still has is not the length it goes by.
+_TIME_LEFT_RE = re.compile(rf"\b{_SPAN}(?:left|remaining|to go)\b")
+
+
 def _named(entries: list[ClockEntry], text: str) -> list[ClockEntry]:
-    """Gets the entries whose label or alarm time the words name."""
+    """Gets the entries whose label, alarm time or timer length the words name."""
     words = [w for w in tokenize_words(text) if w not in _FILLER_WORDS]
+    lengths = {secs for secs, _ in spoken_lengths(_TIME_LEFT_RE.sub(" ", fold_numbers(text)))}
+    as_long = [e for e in entries if e.kind == "timer" and e.length_secs in lengths]
+    # "The ten minute timer" is the one with no other name, if there is one.
+    as_long = [e for e in as_long if not e.label] or as_long
     out = []
     for e in entries:
         label = [w for w in tokenize_words(e.label) if w not in _FILLER_WORDS]
@@ -837,7 +989,7 @@ def _named(entries: list[ClockEntry], text: str) -> list[ClockEntry]:
         # Said without its half of the day, a time names either.
         half = 24 if _HALF_RE.search(fold_numbers(text.replace(".", ""))) or "noon" in text.lower() else 12
         timed = (e.hour % half, e.minute) in [(h % half, m) for h, m in at]
-        if any(_same_word(a, b) for a in label for b in words) or timed:
+        if any(_same_word(a, b) for a in label for b in words) or timed or e in as_long:
             out.append(e)
     return out
 
@@ -919,7 +1071,7 @@ def _ask_which(text: str, state: ClockState, kind: str = "", *, missing: bool = 
     pool = state.of(kind)
     if not pool:
         return ClockPlan(say=f"There's no {kind} {'running' if kind == 'timer' else 'set'}.")
-    names = [e.spoken() if e.label or e.kind == "alarm" else f"one with {spoken_length(e.left_secs)} left" for e in pool]
+    names = [e.spoken() for e in pool]
     more = [f"{len(names) - MAX_SPOKEN} more"] if len(names) > MAX_SPOKEN else []
     listed = _join(names[:MAX_SPOKEN] + more)
     if missing or _strange_name(text):
@@ -959,7 +1111,7 @@ def spoken_result(call: ClockCall, result: dict[str, Any]) -> str:
             return "Nothing is ringing."
         if "still armed in" in text or "still in Clock" in text:
             return f"{call.done} But it's still set in the Clock app on one of your phones."
-        if "(started again:" in text:
+        if "(started again:" in text and not call.done.endswith(" left."):
             return f"{call.done} It started the one that was already running again."
         if "(was " in text:
             return f"{call.done} It changed the one that was already set."

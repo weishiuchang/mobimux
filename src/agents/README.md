@@ -91,6 +91,8 @@ a shared helper to behave differently writes its own instead of changing the sha
    - `rename_session` gives the harness's own session a new name after mobimux renames its tmux
      session, or does nothing. pi writes a request file and signals its extension, which calls
      `pi.setSessionName`; Claude Code has no such name.
+   - `light_screen` tells whether the agent draws for a light background (its own theme setting), so
+     the terminal view shows it on one.
    - `Located.tasks` lists the agent's background tasks, if it has any; `runs_task` tells which of
      its child processes runs one, so mobimux can stop it (leave it out and none can be stopped).
    - `headless_command` builds the structured JSONL command for suggested next prompts and aside

@@ -31,6 +31,8 @@ from .clock import (
     build_clock_messages,
     complete_request,
     may_follow_up,
+    KNOWN_VOICE_TOOLS,
+    mend_clock_words,
     mentions_clock,
     parse_clock_commands,
     parse_status,
@@ -67,6 +69,7 @@ from .concierge import (
     is_like_tts_echo,
     is_tts_echo,
     match_barge_stop,
+    match_dialog_action,
     match_disambiguation_choice,
     match_explicit_agent_stop,
     match_fast_stop,
@@ -126,6 +129,10 @@ PLAYBACK_JITTER_CUSHION_S = 0.17  # 120 ms AudioWorklet prebuffer + ~50 ms outpu
 ECHO_BELOW_USER_DB = 6.0
 POST_PLAYBACK_GRACE_S = 1.2  # Extra stop/barge grace for Wi-Fi/relay/Bluetooth output tail
 MAX_PLAYBACK_HORIZON_S = 120.0  # Bound client playback horizon against runaway drift
+MAX_UTTERANCE_PCM_BYTES = 16000 * 2 * 30  # Kept to hear again: 30 s, about 1 MB.
+# An utterance the streaming model made nothing of is heard again only when it was surely speech.
+REHEAR_MIN_VOICED_MS = 400
+REHEAR_MIN_VAD = 0.6
 STANDBY_STT_MAX_SECS = 10.0  # Cap single Standby STT stream in noisy rooms so CPU/memory stay flat
 CHECKIN_WINDOW_SECS = 12.0  # Seconds to wait for a response after "Anything else I can help with?"
 ACTION_RESULT_TIMEOUT_SECS = 20.0
@@ -168,6 +175,7 @@ class SpeakerEmbedReq(BaseModel):
 class SpeakerVerifyReq(SpeakerEmbedReq):
     model: str
     embeddings: list[list[float]]
+    learned: list[float] | None = None
 
 
 def _split_sentences_safe(paragraph: str) -> list[str]:
@@ -298,7 +306,12 @@ def _validated_speaker_profile(raw: Any) -> dict[str, Any] | None:
     embeddings = _validated_speaker_embeddings(raw.get("embeddings"))
     if embeddings is None:
         return None
-    return {"model": raw["model"].strip(), "embeddings": embeddings}
+    learned = _validated_speaker_embeddings([raw.get("learned")])
+    return {
+        "model": raw["model"].strip(),
+        "embeddings": embeddings,
+        "learned": learned[0] if learned is not None else None,
+    }
 
 
 def _validated_speaker_gate_threshold(raw: Any, fallback: int) -> int:
@@ -461,6 +474,8 @@ class _SessionRuntime:
         self._utt_peak_rms_db: float = -96.0
         self._utt_peak_vad: float = 0.0
         self._utt_pcm = bytearray()
+        # What the accurate model heard, with how much speech there was then.
+        self._reheard: tuple[int, str] | None = None
         self._utt_voiced_ms = 0
         self._last_speech_at = 0.0
         self._stt_started_at = 0.0
@@ -844,9 +859,6 @@ class _SessionRuntime:
         if "speaker_profile" in msg or "speaker_required" in msg:
             if "speaker_profile" in msg:
                 self._speaker_profile = _validated_speaker_profile(msg["speaker_profile"])
-                if self._speaker_profile is None:
-                    self._utt_pcm.clear()
-                    self._utt_voiced_ms = 0
             required = (
                 bool(self._speaker_profile)
                 if "speaker_required" not in msg
@@ -1090,9 +1102,7 @@ class _SessionRuntime:
     def _append_utterance_audio(
         self, pcm: bytes, probs: list[float] | None = None, speech_threshold: float = VAD_END_PROB
     ) -> None:
-        if self._speaker_profile is None:
-            return
-        room = MAX_SPEAKER_PCM_BYTES - len(self._utt_pcm)
+        room = MAX_UTTERANCE_PCM_BYTES - len(self._utt_pcm)
         if room > 0:
             usable = min(len(pcm), room) & ~1
             self._utt_pcm.extend(pcm[:usable])
@@ -1172,6 +1182,7 @@ class _SessionRuntime:
                 pre = self._pre_roll.take()
                 self._utt_pcm.clear()
                 self._utt_voiced_ms = 0
+                self._reheard = None
                 self._append_utterance_audio(pre)
                 if pre and self._stt is not None:
                     await asyncio.to_thread(self._stt.feed_pcm16, pre)
@@ -1397,9 +1408,9 @@ class _SessionRuntime:
         anywhere = self._wake_triggered_in_utterance or self._over_speech
         return strip_wake_phrase(text, self._wake_phrases, anywhere=anywhere)
 
-    def _draftable_request(self) -> tuple[str, bool] | None:
-        """Gets the words so far, without a wake phrase, and whether they had one, when they would
-        go to the concierge if the utterance ended now; None when code would handle them."""
+    def _draftable_request(self, heard: str) -> tuple[str, bool] | None:
+        """Gets the words heard so far, without a wake phrase, and whether they had one, when they
+        would go to the concierge if the utterance ended now; None when code would handle them."""
         if (
             self._jarvis_mode != "engaged"
             or self._interrupted_agent_in_utterance
@@ -1413,7 +1424,7 @@ class _SessionRuntime:
             or (self.snapshot.attached and self.snapshot.dialog is not None)
         ):
             return None
-        text = self._partial_heard.strip()
+        text = heard.strip()
         stripped = self._strip_wake(text)
         addressed_directly = self._wake_triggered_in_utterance or stripped is not None
         if stripped is not None:
@@ -1440,11 +1451,14 @@ class _SessionRuntime:
             self._drop_draft()
         if quiet_ms < DRAFT_SILENCE_MS or not heard:
             return
-        request = self._draftable_request()
+        if self._draftable_request(heard) is None:
+            return
+        words = await self._rehear(heard, bytes(self._utt_pcm), self._utt_voiced_ms, self._utt_peak_vad)
+        request = self._draftable_request(words)
         if request is None:
             return
         speaker = await self._verify_speaker(bytes(self._utt_pcm), self._utt_voiced_ms)
-        if self._draftable_request() != request:
+        if self._draftable_request(words) != request:
             return  # Something else, such as going to Standby, came first.
         self._stop_reading_ahead()
         self._draft = ReplyDraft(
@@ -1463,8 +1477,57 @@ class _SessionRuntime:
         if profile is None:
             return SpeakerVerdict(status="unavailable", confidence=None, score=None, duration_ms=0)
         return await asyncio.to_thread(
-            verify_utterance, self.engines, utt_pcm, voiced_ms, profile["embeddings"], profile["model"]
+            verify_utterance,
+            self.engines,
+            utt_pcm[:MAX_SPEAKER_PCM_BYTES],
+            voiced_ms,
+            profile["embeddings"],
+            profile["model"],
+            profile["learned"],
         )
+
+    def _is_command(self, text: str) -> bool:
+        """Whether the words are ones code acts on as they are. A second hearing of a word or two
+        said alone is as likely to lose them ("stop" came out as "Dub.") as to correct them."""
+        dialog = self.snapshot.dialog if self.snapshot.attached else None
+        sleep = match_sleep_phrase(text, self._sleep_phrases)
+        return (
+            match_fast_stop(text)
+            or (sleep is not None and sleep.kind == "standalone")
+            or self._board_phrase(text) is not None
+            or is_checkin_decline(text)
+            or is_affirmative_offer_reply(text)
+            or is_negative_offer_reply(text)
+            or (dialog is not None and match_dialog_action(text, dialog) is not None)
+        )
+
+    async def _rehear(self, heard: str, pcm: bytes, voiced_ms: int, peak_vad: float) -> str:
+        """Gets the words of a finished utterance from the accurate model, or `heard`, the streaming
+        model's, when those are the safer ones. Hears each utterance once: `voiced_ms` is the same
+        while only silence has followed."""
+        if (
+            self._over_speech  # Jarvis's own voice is in it.
+            or len(pcm) >= MAX_UTTERANCE_PCM_BYTES  # Its end is missing.
+            or (self._jarvis_mode == "standby" and self._wake_in(heard) is None)
+            or (heard and self._is_command(heard))
+            or (not heard and (voiced_ms < REHEAR_MIN_VOICED_MS or peak_vad < REHEAR_MIN_VAD))
+        ):
+            return heard
+        if self._reheard is None or self._reheard[0] != voiced_ms:
+            self._reheard = (voiced_ms, await asyncio.to_thread(self.engines.rehear, pcm))
+        words = self._reheard[1].strip()
+        if not words.lower().endswith((" a.m.", " p.m.")):
+            words = words.rstrip(".!,")  # The patterns for spoken commands expect no full stop.
+        lost = (
+            not words
+            or (not heard and len(tokenize_words(words)) < 2)
+            or (says_stop(heard) and not says_stop(words))
+            or (self._wake_in(heard) is not None and self._wake_in(words) is None)
+        )
+        return heard if lost else words
+
+    def _wake_in(self, text: str) -> tuple[str, str] | None:
+        return strip_wake_phrase(text, self._wake_phrases, anywhere=True)
 
     async def _finish_utterance(self) -> None:
         self._routing = True
@@ -1478,8 +1541,8 @@ class _SessionRuntime:
     async def _route_utterance(self) -> None:
         rms_db = self._utt_peak_rms_db
         peak_vad = self._utt_peak_vad
-        utt_pcm = bytes(self._utt_pcm) if self._speaker_profile is not None else b""
-        utt_voiced_ms = self._utt_voiced_ms if self._speaker_profile is not None else 0
+        utt_pcm = bytes(self._utt_pcm)
+        utt_voiced_ms = self._utt_voiced_ms
         self._utt_pcm.clear()
         self._utt_voiced_ms = 0
         self._utt_peak_rms_db = -96.0
@@ -1524,6 +1587,8 @@ class _SessionRuntime:
                 )
                 await self._note("ignored", final_text, "over_speech")
                 return
+        final_text = await self._rehear(final_text, utt_pcm, utt_voiced_ms, peak_vad)
+        self._reheard = None
 
         # 1. Standby mode: only a wake phrase wakes Concierge.
         addressed_directly = False
@@ -1614,6 +1679,9 @@ class _SessionRuntime:
                 return speaker
             speaker_computed = True
             speaker = await self._verify_speaker(utt_pcm, utt_voiced_ms)
+            if speaker is not None and speaker.lesson is not None and not (self._over_speech or over_voice):
+                model = self._speaker_profile["model"] if self._speaker_profile else ""
+                await self.send({"t": "voice_lesson", "model": model, "embedding": speaker.lesson})
             return speaker
 
         phrase = None
@@ -1989,6 +2057,7 @@ class _SessionRuntime:
         refer to; None when they are for the concierge."""
         if not self._clock:
             return None
+        user_text = mend_clock_words(user_text)
         named = mentions_clock(user_text)
         memory = self._clock_memory if self._clock_memory.live(time.monotonic()) else None
         if memory is None:
@@ -2083,7 +2152,14 @@ class _SessionRuntime:
 
         async def _one_call(call: ClockCall) -> str:
             async with gate:
-                return spoken_result(call, await self._clock_call(call.tool, call.args, speaker))
+                result = await self._clock_call(call.tool, call.args, speaker)
+                if call.then is None or result.get("status") != "ok":
+                    return spoken_result(call, result)
+                after = await self._clock_call(call.then.tool, call.then.args, speaker)
+                if after.get("status") != "ok":
+                    return "The new timer is running, but I couldn't cancel the old one."
+                # What the phones have confirmed of the new timer is what matters.
+                return spoken_result(call, result)
 
         async def _all_calls() -> str:
             return " ".join(dict.fromkeys(await asyncio.gather(*(_one_call(c) for c in calls))))
@@ -2131,27 +2207,23 @@ class _SessionRuntime:
     ) -> tuple[dict[str, Any] | None, bool]:
         """Gets the alarms and timers there are, and whether the user was told to wait.
 
-        None instead when the words turn out to be about something else while the answer is slow
-        or needs the owner's confirmation: those neither wait for it nor ask for one.
+        None instead when the words turn out to be about something else while the answer is slow:
+        those do not wait for it.
         """
 
-        async def _told_to_wait(notice: str) -> bool:
+        async def _told_to_wait() -> bool:
             plan = await self._plan_clock_request(ClockState(), request, memory, cancel)
             if plan.other or cancel.is_set():
                 return False
-            await self._speak_sentences(self._one_sentence(notice), cancel, end_phase="thinking")
+            await self._speak_sentences(self._one_sentence("One moment."), cancel, end_phase="thinking")
             return True
 
-        doubted = self._speaker_below_gate(speaker)
-        if doubted and not await _told_to_wait(SPEAKER_GATE_REPLY):
-            return None, False
         asked = asyncio.ensure_future(self._clock_call("status", {}, speaker))
         try:
             done, _ = await asyncio.wait({asked}, timeout=CLOCK_SLOW_SECS)
-            slow = not done and not doubted
-            if slow and not await _told_to_wait("One moment."):
+            if not done and not await _told_to_wait():
                 return None, False
-            return await asked, doubted or slow
+            return await asked, not done
         finally:
             asked.cancel()
 
@@ -2203,12 +2275,13 @@ class _SessionRuntime:
             if cancel.is_set():
                 return
         log.info(
-            "Jarvis clock turn: reached=%s other=%s asks=%s calls=%d plan_ms=%d",
+            "Jarvis clock turn: reached=%s other=%s asks=%s calls=%d plan_ms=%d voice=%s",
             reached,
             plan.other,
             plan.asks,
             len(plan.calls),
             int((time.monotonic() - t0) * 1000),
+            speaker.brief() if speaker else "off",
         )
         if plan.other or status is None:
             self._clock_memory = ClockMemory()
@@ -2223,6 +2296,11 @@ class _SessionRuntime:
         if not reached:
             say = spoken_result(ClockCall("status", {}, ""), status)
         elif plan.calls:
+            if self._speaker_below_gate(speaker) and any(c.tool in KNOWN_VOICE_TOOLS for c in plan.calls):
+                noticed = True
+                await self._speak_sentences(self._one_sentence(SPEAKER_GATE_REPLY), cancel, end_phase="thinking")
+                if cancel.is_set():
+                    return
             say = await self._run_clock_calls(plan.calls, speaker, cancel, noticed=noticed, request=request, user_text=user_text)
         else:
             say = plan.say
@@ -2421,7 +2499,7 @@ class _SessionRuntime:
             await self.send(self._action_wire(safe_action, pane=source_pane, speaker=speaker))
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         log.info(
-            "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d draft_lead_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f",
+            "Jarvis turn: words=%d wake_prefixed=%s raw_op=%s safe_op=%s stop_early=%s spoken_chars=%d llm_ms=%d draft_lead_ms=%d cancelled=%s rms_db=%.1f peak_vad=%.2f voice=%s",
             word_count,
             addressed_directly,
             raw_op,
@@ -2433,6 +2511,7 @@ class _SessionRuntime:
             cancel.is_set(),
             rms_db,
             peak_vad,
+            speaker.brief() if speaker else "off",
         )
         if stop_early != "session":  # That one tells for itself.
             await self._note("did", why=stop_early or safe_action.op)
@@ -2680,7 +2759,7 @@ def create_app(
         pcm = _decode_speaker_pcm(req.pcm16)
         voiced_pcm, voiced_ms = await voiced_audio(eng, pcm)
         verdict = await asyncio.to_thread(
-            verify_utterance, eng, voiced_pcm, voiced_ms, embeddings, req.model
+            verify_utterance, eng, voiced_pcm, voiced_ms, embeddings, req.model, req.learned
         )
         if verdict is None:
             raise HTTPException(status_code=422, detail="at least one enrolled embedding is required")

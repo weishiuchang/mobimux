@@ -56,21 +56,23 @@ The service runs the code in this checkout, so keep the checkout where it is. Af
 version of mobimux, run the installer again to pick it up; it keeps the active downloaded models,
 token and LLM key, and automatically removes stale models, partial downloads and old leftovers.
 
-Models: Silero VAD v5, NVIDIA's streaming FastConformer (English, via sherpa-onnx),
+Models: Silero VAD v5, NVIDIA's streaming FastConformer and, to hear each
+finished sentence again more accurately, Parakeet unified 0.6B (both English, on the CPU via
+sherpa-onnx; Parakeet is under the NVIDIA Open Model License),
 Qwen3-4B-Instruct-2507 (Q4_K_M, served by the official `llama.cpp` CUDA image), Kokoro-82M, and
-sherpa-onnx's SpeakerNet speaker-verification model on the CPU. Speech is English only. The
+WeSpeaker's ResNet34 speaker-verification model on the CPU (via sherpa-onnx, Apache 2.0). Speech is English only. The
 default voice is `af_heart`; the others are `af_bella`, `af_sarah`, `af_nicole`, `af_sky`,
 `bf_emma` and `bf_isabella` (female) and `am_michael`, `am_fenrir` and `bm_george` (male). To use different models or settings on a host, set
 `MOBIMUX_VOICE_DEFAULT_VOICE`, `MOBIMUX_VOICE_LLM_MODEL` (either a GGUF already placed in
 `$MOBIMUX_VOICE_ROOT/models/llm/` or paired with `MOBIMUX_VOICE_LLM_URL` and
 `MOBIMUX_VOICE_LLM_SHA256`), `MOBIMUX_VOICE_LLM_CTX_SIZE`, `MOBIMUX_VOICE_VAD_MODEL`,
-`MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_TTS_MODEL` or `MOBIMUX_VOICE_SPEAKER_MODEL` before
-running the installer.
+`MOBIMUX_VOICE_STT_MODEL`, `MOBIMUX_VOICE_STT_FINAL_MODEL`, `MOBIMUX_VOICE_TTS_MODEL` or
+`MOBIMUX_VOICE_SPEAKER_MODEL` before running the installer.
 
 Limitations you may notice:
 
-- Speech recognition writes what it hears in lower case, spells numbers as words, and can mishear
-  tool names (it may hear "tmux" as something else). The concierge copes, but transcripts look rough.
+- Speech recognition can mishear names of tools and people (it may hear "tmux" as something else).
+  The words shown while you speak are rougher than the ones Jarvis then acts on.
 - If the GPU runs short of memory, the service speaks on the processor instead. That is about
   half as fast, still well ahead of real time.
 - Agent updates are capped to their first 3,000 characters. On Linux (llama.cpp), when a prompt
@@ -90,7 +92,9 @@ rm -rf ~/.local/share/mobimux-voice
 enrollment embedding, keeping voiced audio and requiring at least 800 ms of speech. Store up to 16
 embeddings from the same speaker and pass them with their model name as `speaker_profile` when
 starting or configuring a Jarvis session; a valid profile warms the optional model in the
-background. `POST /speaker_verify` scores audio against supplied embeddings; live turns also
+background. The profile may also hold `learned`, one embedding of the voice as heard since, which
+can only raise a score; the session sends `voice_lesson` with an embedding worth learning from.
+`POST /speaker_verify` scores audio against supplied embeddings; live turns also
 include their verdict on dispatched actions. `/health` reports whether the optional model is
 available and which model it is. A missing or failed speaker model does not stop the other voice
 features. Set `speaker_required` when verification is expected but `speaker_profile` must be null,

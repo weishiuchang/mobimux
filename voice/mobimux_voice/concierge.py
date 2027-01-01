@@ -329,7 +329,7 @@ def is_negative_offer_reply(text: str) -> bool:
 
 
 _SWITCH_SESSION_RE = re.compile(
-    r"^(?:(?:okay|ok|alright|hey|please|um|uh)\s+)*"
+    r"^(?:(?:okay|ok|alright|hey|please|um|uh)[\s,]+)*"
     r"(?:(?:can|could|would)\s+you\s+)?"
     r"(?:(?:switch|change|attach|connect|go|move)\s+(?:over\s+)?to\s+(?:the\s+)?(.+)"
     r"|use\s+(?:the\s+)?(.+?\bsession\b.*))$",
@@ -337,7 +337,7 @@ _SWITCH_SESSION_RE = re.compile(
 )
 
 _START_SESSION_RE = re.compile(
-    r"^(?:(?:okay|ok|alright|hey|please|um|uh)\s+)*"
+    r"^(?:(?:okay|ok|alright|hey|please|um|uh)[\s,]+)*"
     r"(?:(?:can|could|would)\s+you\s+)?"
     r"(?:(?:start|create|open|launch|make)\s+(?:a\s+)?new\s+(.+)"
     r"|new\s+(.+?\bsession\b.*)"
@@ -451,7 +451,7 @@ def match_disambiguation_choice(user_text: str, candidates: list[str]) -> str | 
     return None
 
 _FAST_STOP_RE = re.compile(
-    r"^(?:(?:hey|ok|okay|alright|please|um|uh)\s+)*"
+    r"^(?:(?:hey|ok|okay|alright|please|um|uh)[\s,]+)*"
     r"(?:stop(?:\s+(?:it|that|this|now|stop|talking|reading|speaking|working|the\s+agent|agent))?"
     r"|wait(?:\s+(?:a\s+(?:second|minute|sec|moment)|up))?"
     r"|hold\s+on"

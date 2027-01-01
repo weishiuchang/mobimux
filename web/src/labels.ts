@@ -5,7 +5,9 @@
 
 import { conn } from "./conn";
 import { clearable, h } from "./dom";
+import { micIcon } from "./icons";
 import { installItem } from "./install";
+import { jarvisMarked } from "./jarvisstate";
 import { openSheet } from "./sheet";
 import { connectionDot } from "./statusdot";
 import { currentTree } from "./tree";
@@ -28,6 +30,22 @@ export function chosenLabel(labels: string[]): string | null {
 export function chooseLabel(label: string | null) {
   if (label === null) localStorage.removeItem(CHOSEN_KEY);
   else localStorage.setItem(CHOSEN_KEY, label);
+}
+
+const withMic = (name: string, what: string) =>
+  h("span", { class: "with-mic" }, h("span", null, name), h("span", { class: "mic-mark", role: "img", title: what, "aria-label": what }, micIcon()));
+
+/** A label's name as shown, with a microphone at its end when Jarvis attaches to its sessions as
+ * they are opened. */
+export function labelName(label: string): Node | string {
+  const t = currentTree();
+  return t?.voice && t.label_jarvis.includes(label) ? withMic(label, "Jarvis attaches to its sessions when they are opened") : label;
+}
+
+/** A session's name as shown, with the same microphone when its own switch or a label's is on. */
+export function sessionName(session: Session): Node | string {
+  const t = currentTree();
+  return t && jarvisMarked(t, session) ? withMic(session.name, "Jarvis attaches when it is opened") : session.name;
 }
 
 /** Every session the home page lists: not asides, not archived. */
@@ -77,7 +95,7 @@ export function openDrawer(changed: () => void) {
         },
       },
       h("span", { class: "drawer-icon" }, "🏷"),
-      h("span", { class: "drawer-name" }, label),
+      h("span", { class: "drawer-name" }, labelName(label)),
       h("span", { class: "drawer-count" }, String(count)),
     );
   const drawer = h(
@@ -144,7 +162,7 @@ export function pickLabels(targets: LabelTarget[], labels: string[], done: () =>
     const have = targets.filter((t) => t.session.labels.includes(l)).length;
     const box = h("input", { type: "checkbox", value: l, checked: have === targets.length });
     box.indeterminate = have > 0 && have < targets.length;
-    return { l, box, row: h("label", { class: "check-row" }, box, h("span", null, l)) };
+    return { l, box, row: h("label", { class: "check-row" }, box, h("span", null, labelName(l))) };
   });
   const input = h("input", { type: "text", placeholder: "New label", autocapitalize: "off", spellcheck: "false" });
   const close = openSheet(

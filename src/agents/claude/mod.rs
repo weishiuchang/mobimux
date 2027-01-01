@@ -290,6 +290,10 @@ impl AgentPlugin for Claude {
             .any(|l| l.starts_with("-- INSERT --"))
     }
 
+    fn light_screen(&self, pid: u32) -> bool {
+        light_theme(&config_dir(pid))
+    }
+
     fn usage_note(&self) -> &'static str {
         "Counted from what Claude Code recorded for each reply. Claude Code records no cost, and on a subscription tokens are not billed one by one."
     }
@@ -334,6 +338,19 @@ fn config_dir(pid: u32) -> PathBuf {
     procs::env_var(pid, "CLAUDE_CONFIG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".claude"))
+}
+
+/// Whether the theme chosen in Claude Code is one of its light ones (`light`, `light-daltonized`,
+/// `light-ansi`).
+fn light_theme(config: &Path) -> bool {
+    std::fs::read(config.join("settings.json"))
+        .ok()
+        .and_then(|s| serde_json::from_slice::<serde_json::Value>(&s).ok())
+        .is_some_and(|s| {
+            s["theme"]
+                .as_str()
+                .is_some_and(|t| t == "light" || t.starts_with("light-"))
+        })
 }
 
 fn home() -> PathBuf {
@@ -514,12 +531,12 @@ mod tests {
         assert_eq!(
             c.panel(&usage).unwrap(),
             vec![
-                "  Settings  Status   Config   Usage",
+                "Settings  Status   Config   Usage",
                 "",
-                "  Current session",
-                "  ████████                 40% used",
+                "Current session",
+                "████████                 40% used",
                 "",
-                "  Esc to close"
+                "Esc to close"
             ]
         );
         assert_eq!(c.input_text(&usage), None);
@@ -548,6 +565,27 @@ mod tests {
         fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
         fs::write(&elsewhere, "").unwrap();
         assert_eq!(transcript_path(&config, "/home/me/my.app", "s1"), elsewhere);
+        fs::remove_dir_all(&config).unwrap();
+    }
+
+    #[test]
+    fn a_light_theme_is_read_from_the_settings() {
+        let config =
+            std::env::temp_dir().join(format!("mobimux-claude-theme-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(&config).unwrap();
+        assert!(!light_theme(&config));
+        for (settings, light) in [
+            (r#"{"theme":"light"}"#, true),
+            (r#"{"theme":"light-daltonized"}"#, true),
+            (r#"{"theme":"dark"}"#, false),
+            (r#"{"theme":"auto"}"#, false),
+            ("{}", false),
+            ("not json", false),
+        ] {
+            fs::write(config.join("settings.json"), settings).unwrap();
+            assert_eq!(light_theme(&config), light, "{settings}");
+        }
         fs::remove_dir_all(&config).unwrap();
     }
 

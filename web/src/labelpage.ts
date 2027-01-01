@@ -1,10 +1,11 @@
 // The label pages, from the drawer and the label chips: every label with its sessions and
-// instructions (#/labels), and the editor that creates or changes one whole (#/label[/<name>]):
+// instructions (#/labels), and the editor that creates one or changes it (#/label[/<name>]):
 // its name, the instructions agents started with it get, and which sessions have it.
 
 import { conn } from "./conn";
-import { clearable, h, shortPath, toast } from "./dom";
-import { editLabel, leaveLabelEditor } from "./labels";
+import { clearable, h, shortPath, switchRow, toast } from "./dom";
+import { JARVIS_ON_OPEN } from "./jarvisstate";
+import { editLabel, labelName, leaveLabelEditor, sessionName } from "./labels";
 import { pathCompletion } from "./pathcomplete";
 import { projectFolderInput } from "./projectfolder";
 import { confirmSheet } from "./sheet";
@@ -59,7 +60,7 @@ export function labelsView(root: HTMLElement): () => void {
   let drawn = "";
   function render() {
     const t = currentTree();
-    const key = JSON.stringify([t?.labels, t?.instructions, t?.label_projects, t && rows(t).map((r) => [r.id, r.session.labels])]);
+    const key = JSON.stringify([t?.labels, t?.instructions, t?.label_projects, t?.label_jarvis, !!t?.voice, t && rows(t).map((r) => [r.id, r.session.labels])]);
     if (key === drawn) return;
     drawn = key;
     if (!t) return void list.replaceChildren(h("div", { class: "empty" }, "Connecting…"));
@@ -78,7 +79,7 @@ export function labelsView(root: HTMLElement): () => void {
                 h(
                   "span",
                   { class: "label-card-text" },
-                  h("span", { class: "label-name" }, "🏷 ", l),
+                  h("span", { class: "label-name" }, "🏷 ", labelName(l)),
                   h(
                     "span",
                     { class: "label-instructions" },
@@ -106,59 +107,163 @@ export function labelsView(root: HTMLElement): () => void {
   return off;
 }
 
-/** The label editor: a new label (`label` null) or an existing one. Saving sends the name, the
- * instructions and the sessions ticked or unticked in one change. */
-export function labelEditView(root: HTMLElement, label: string | null): () => void {
+/** How long after the last keystroke typed instructions are saved. */
+const TYPED_MS = 700;
+
+/** What `label_save` changes of a label; what is left out stays as it is. */
+interface LabelChange {
+  name?: string;
+  instructions?: string;
+  project_dir?: string;
+  jarvis_open?: boolean;
+  add?: string[];
+  remove?: string[];
+}
+
+/** The label editor. A new label (`opened` null) is sent whole by Create label; an existing one
+ * has each change saved as it is made. */
+export function labelEditView(root: HTMLElement, opened: string | null): () => void {
+  /** The label's name on the server, or about to be there after a rename. */
+  let label = opened;
+  /** Whether the tree has had `label`: if it then goes, the label was deleted or renamed elsewhere. */
+  let seen = false;
   const page = h("div", { class: "page" });
   root.append(header(label === null ? "New label" : "Edit label", () => leaveLabelEditor()), page);
-  /** Ticks the user changed, by session id: kept as the tree updates under them. */
+  /** The sessions ticked for a new label, by session id: kept as the tree updates under them. */
   const ticked = new Map<string, boolean>();
-  let built = false;
   let sessionList: HTMLElement | null = null;
   let filter: HTMLInputElement | null = null;
+  let jarvisSwitch: HTMLInputElement | null = null;
   let stopCompletion: (() => void) | null = null;
   let stopProjectCompletion: (() => void) | null = null;
+  let typing = 0;
+  /** The form's typed fields, and what the server has of each. Null until the form is built, and
+   * once the label is gone. */
+  let fields: { name: HTMLInputElement; project: HTMLInputElement; text: HTMLTextAreaElement; drawn: () => void } | null = null;
+  const saved = { project: "", text: "" };
+
+  /** Saves part of an existing label; false when disconnected. */
+  function change(part: LabelChange): boolean {
+    if (label === null || !conn.online) return false;
+    conn.send({ t: "label_save", from: label, name: label, ...part });
+    return true;
+  }
+  const notSaved = () => toast("Not connected: nothing was saved", "error");
+
+  function saveText() {
+    clearTimeout(typing);
+    const text = fields?.text.value.trim() ?? "";
+    if (label !== null && fields && text !== saved.text && change({ instructions: text })) saved.text = text;
+  }
+  function saveProject() {
+    const dir = fields?.project.value.trim() ?? "";
+    if (label !== null && fields && dir !== saved.project && change({ project_dir: dir })) saved.project = dir;
+  }
+  function nameProblem(name: string): string | null {
+    if (!name) return "Give the label a name";
+    return /[\u0000-\u001f\u007f]/.test(name) ? "A label's name cannot hold control characters" : null;
+  }
+  /** Renames the label; `leaving`: there is no asking any more, so a merge is not made. */
+  function saveName(leaving = false) {
+    const name = fields?.name.value.trim() ?? "";
+    if (label === null || !fields || name === label) return;
+    const from = label;
+    const problem = nameProblem(name);
+    const taken = currentTree()?.labels.includes(name);
+    const rename = () => {
+      // What is being typed belongs to the old name.
+      saveText();
+      saveProject();
+      if (!change({ name })) return notSaved();
+      label = name;
+      seen = false;
+      if (fields) fields.name.value = name;
+      const at = (l: string) => `#/label/${encodeURIComponent(l)}`;
+      if (location.hash === at(from)) history.replaceState(history.state, "", at(name));
+    };
+    if (!problem && !taken) {
+      if (!conn.online) fields.name.value = from;
+      return rename();
+    }
+    fields.name.value = from;
+    if (leaving) return;
+    if (problem) return toast(problem, "error");
+    confirmSheet(
+      `Merge into "${name}"?`,
+      `There is already a label named ${name}. Its sessions and those of ${from} share it, with the instructions, project folder and switches here.`,
+      "Merge labels",
+      rename,
+    );
+  }
+  function flush() {
+    saveText();
+    saveProject();
+    saveName(true);
+  }
+
+  function gone() {
+    fields = null;
+    sessionList = null;
+    page.replaceChildren(h("p", { class: "hint" }, `There is no label named ${label} any more.`), h("a", { class: "button wide", href: "#/labels" }, "All labels"));
+  }
 
   function build(t: Tree) {
-    if (label !== null && !t.labels.includes(label)) {
-      page.replaceChildren(h("p", { class: "hint" }, `There is no label named ${label} any more.`), h("a", { class: "button wide", href: "#/labels" }, "All labels"));
-      return;
-    }
-    built = true;
-    const name = h("input", { type: "text", value: label ?? "", maxlength: NAME_MAX, placeholder: "api, urgent, personal…", autocapitalize: "off", spellcheck: "false", required: true });
-    const projectField = projectFolderInput(
-      label === null ? "" : (t.label_projects[label] ?? ""),
-      () => {
-        apply.disabled = label === null || !project.value.trim();
-      },
-    );
+    saved.project = label === null ? "" : (t.label_projects[label] ?? "");
+    saved.text = label === null ? "" : (t.instructions[label] ?? "");
+    const name = h("input", { type: "text", value: label ?? "", maxlength: NAME_MAX, placeholder: "api, urgent, personal…", autocapitalize: "off", spellcheck: "false", required: true, onchange: () => saveName() });
+    const projectField = projectFolderInput(saved.project, () => {
+      drawn();
+      saveProject();
+    });
     const project = projectField.input;
     stopProjectCompletion = projectField.stop;
     const apply = h(
       "button",
       {
         type: "button",
-        disabled: label === null || !project.value.trim(),
         onclick: () => {
           if (label === null) return;
-          conn.send({ t: "label_apply", name: label, project_dir: project.value.trim() });
+          if (!conn.online) return notSaved();
+          saved.project = project.value.trim();
+          conn.send({ t: "label_apply", name: label, project_dir: saved.project });
           toast("Project folder applied to sessions with this label");
         },
       },
       "Apply to sessions",
     ) as HTMLButtonElement;
-    project.addEventListener("input", () => {
-      apply.disabled = label === null || !project.value.trim();
-    });
-    const text = h("textarea", { class: "instructions", rows: 8, maxlength: INSTRUCTIONS_MAX, placeholder: PLACEHOLDER }, label === null ? "" : (t.instructions[label] ?? ""));
+    if (t.voice) {
+      jarvisSwitch = switchRow(
+        JARVIS_ON_OPEN,
+        "For every session with this label: opening one starts Jarvis there, or moves him there from another session. A session can choose for itself on its session page.",
+        label !== null && t.label_jarvis.includes(label),
+        false,
+        (on) => {
+          if (label === null || change({ jarvis_open: on })) return;
+          notSaved();
+          if (jarvisSwitch) jarvisSwitch.checked = !on;
+        },
+      ).querySelector("input");
+    }
+    const text = h("textarea", { class: "instructions", rows: 8, maxlength: INSTRUCTIONS_MAX, placeholder: PLACEHOLDER, onchange: saveText }, saved.text);
     const count = h("span", { class: "hint count" });
-    const counted = () => (count.textContent = `${text.value.length} / ${INSTRUCTIONS_MAX}`);
+    /** What follows from the fields' text. */
+    const drawn = () => {
+      count.textContent = `${text.value.length} / ${INSTRUCTIONS_MAX}`;
+      apply.disabled = !project.value.trim();
+    };
+    const typed = () => {
+      drawn();
+      clearTimeout(typing);
+      typing = window.setTimeout(saveText, TYPED_MS);
+    };
     // A label can reach agents in different folders, so only paths that name a place on their own
     // complete here, as in Send a prompt… to several agents.
-    const completion = pathCompletion(text, { rooted: true }, counted);
+    const completion = pathCompletion(text, { rooted: true }, typed);
     stopCompletion = completion.stop;
-    text.addEventListener("input", counted);
-    counted();
+    text.addEventListener("input", typed);
+    project.addEventListener("input", drawn);
+    drawn();
+    fields = { name, project, text, drawn };
     filter = h("input", { type: "search", placeholder: "Find a session", autocapitalize: "off", spellcheck: "false", oninput: () => drawSessions(currentTree() ?? t) });
     sessionList = h("div", { class: "check-list label-sessions" });
     const form = h(
@@ -167,7 +272,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
         class: "label-form",
         onsubmit: (e: Event) => {
           e.preventDefault();
-          save(name.value.trim(), text.value.trim(), project.value.trim());
+          if (label === null) create();
         },
       },
       h(
@@ -199,6 +304,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
           { class: "hint" },
           "Added to the instructions of every agent mobimux starts with this label, without showing in its conversation. An agent already running gets them only when you send them: Put the instructions in the message box, on its session page.",
         ),
+        jarvisSwitch?.closest("label"),
       ),
       h(
         "section",
@@ -207,14 +313,8 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
         rows(t).length > 6 ? clearable(filter) : null,
         sessionList,
       ),
-      h(
-        "div",
-        { class: "label-form-actions" },
-        h("button", { type: "button", onclick: () => leaveLabelEditor() }, "Cancel"),
-        h("button", { type: "submit", class: "primary" }, label === null ? "Create label" : "Save"),
-      ),
       label === null
-        ? null
+        ? h("button", { type: "submit", class: "primary wide" }, "Create label")
         : h(
             "button",
             {
@@ -222,7 +322,9 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
               class: "wide danger",
               onclick: () =>
                 confirmSheet(`Delete the label "${label}"?`, "Its sessions keep running; they just lose the label, and its instructions are gone.", "Delete label", () => {
+                  if (!conn.online) return toast("Not connected: nothing was deleted", "error");
                   conn.send({ t: "label_delete", name: label });
+                  fields = null;
                   leaveLabelEditor();
                 }),
             },
@@ -234,8 +336,31 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     if (label === null) name.focus();
   }
 
-  /** Whether a session is ticked: as the user left it, else as it is. */
-  const isTicked = (r: Row) => ticked.get(r.id) ?? (label !== null && r.session.labels.includes(label));
+  /** Shows what another device changed, except in a field being typed in or not saved yet. */
+  function follow(t: Tree, name: string) {
+    if (!fields) return;
+    if (jarvisSwitch) jarvisSwitch.checked = t.label_jarvis.includes(name);
+    const put = (field: HTMLInputElement | HTMLTextAreaElement, was: string, now: string) => {
+      if (document.activeElement === field || field.value.trim() !== was) return was;
+      if (now !== was) field.value = now;
+      return now;
+    };
+    saved.project = put(fields.project, saved.project, t.label_projects[name] ?? "");
+    saved.text = put(fields.text, saved.text, t.instructions[name] ?? "");
+    fields.drawn();
+    // Typed while disconnected, and left.
+    if (document.activeElement !== fields.text) saveText();
+    if (document.activeElement !== fields.project) saveProject();
+  }
+
+  const isTicked = (r: Row) => (label === null ? (ticked.get(r.id) ?? false) : r.session.labels.includes(label));
+
+  function tick(r: Row, box: HTMLInputElement) {
+    if (label === null) return void ticked.set(r.id, box.checked);
+    if (change({ [box.checked ? "add" : "remove"]: [r.pane.key] })) return;
+    notSaved();
+    box.checked = !box.checked;
+  }
 
   /** What the session list shows, so a tree that changes nothing there leaves it be. */
   let listed = "";
@@ -243,7 +368,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     if (!sessionList) return;
     const all = rows(t);
     const q = filter?.value.trim().toLowerCase() ?? "";
-    const key = JSON.stringify([q, all.map((r) => [r.id, r.pane.key, r.pane.cwd, r.pane.agent?.kind, r.session.labels, r.session.archived])]);
+    const key = JSON.stringify([label, q, t.label_jarvis, !!t.voice, all.map((r) => [r.id, r.pane.key, r.pane.cwd, r.pane.agent?.kind, r.session.labels, r.session.archived, r.session.jarvis_open])]);
     if (key === listed) return;
     listed = key;
     const shown = q ? all.filter((r) => r.session.name.toLowerCase().includes(q) || r.pane.cwd.toLowerCase().includes(q)) : all;
@@ -252,7 +377,7 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
         const box = h("input", {
           type: "checkbox",
           checked: isTicked(r),
-          onchange: (e: Event) => ticked.set(r.id, (e.target as HTMLInputElement).checked),
+          onchange: (e: Event) => tick(r, e.target as HTMLInputElement),
         });
         const others = r.session.labels.filter((l) => l !== label);
         return h(
@@ -263,9 +388,9 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
           h(
             "span",
             { class: "label-session-text" },
-            h("span", { class: "label-session-name" }, r.session.name, r.session.archived ? h("span", { class: "hint" }, " · archived") : null),
+            h("span", { class: "label-session-name" }, r.pane.agent ? sessionName(r.session) : r.session.name, r.session.archived ? h("span", { class: "hint" }, " · archived") : null),
             h("span", { class: "hint" }, shortPath(r.pane.cwd, t.home)),
-            others.length ? h("span", { class: "chips" }, ...others.map((l) => h("span", { class: "chip" }, l))) : null,
+            others.length ? h("span", { class: "chips" }, ...others.map((l) => h("span", { class: "chip" }, labelName(l)))) : null,
           ),
         );
       }),
@@ -273,47 +398,49 @@ export function labelEditView(root: HTMLElement, label: string | null): () => vo
     );
   }
 
-  function save(name: string, instructions: string, project_dir: string) {
+  function create() {
     const t = currentTree();
-    if (!t || !conn.online) return toast("Not connected: nothing was saved", "error");
-    if (!name) return toast("Give the label a name", "error");
-    if (/[\u0000-\u001f\u007f]/.test(name)) return toast("A label's name cannot hold control characters", "error");
-    const taken = name !== label && t.labels.includes(name);
-    if (taken && label === null) return toast(`There is already a label named ${name}`, "error");
-    const add: string[] = [];
-    const remove: string[] = [];
-    for (const r of rows(t)) {
-      const had = label !== null && r.session.labels.includes(label);
-      const want = isTicked(r);
-      if (want && !had) add.push(r.pane.key);
-      if (!want && had) remove.push(r.pane.key);
-    }
-    const send = () => {
-      conn.send({ t: "label_save", from: label, name, instructions, project_dir, add, remove });
-      leaveLabelEditor();
-    };
-    if (taken)
-      confirmSheet(
-        `Merge into "${name}"?`,
-        `There is already a label named ${name}. Its sessions and those of ${label} share it, with the instructions here.`,
-        "Merge labels",
-        send,
-      );
-    else send();
+    if (!t || !fields || !conn.online) return notSaved();
+    const name = fields.name.value.trim();
+    const problem = nameProblem(name) ?? (t.labels.includes(name) ? `There is already a label named ${name}` : null);
+    if (problem) return toast(problem, "error");
+    conn.send({
+      t: "label_save",
+      from: null,
+      name,
+      instructions: fields.text.value.trim(),
+      project_dir: fields.project.value.trim(),
+      jarvis_open: !!jarvisSwitch?.checked,
+      add: rows(t).filter(isTicked).map((r) => r.pane.key),
+    });
+    leaveLabelEditor();
   }
 
   function render() {
     const t = currentTree();
-    if (!t) return void (built || page.replaceChildren(h("div", { class: "empty" }, "Connecting…")));
-    if (!built) build(t);
-    else drawSessions(t);
+    if (!t) return void (fields || page.replaceChildren(h("div", { class: "empty" }, "Connecting…")));
+    if (label !== null) {
+      if (t.labels.includes(label)) seen = true;
+      else if (seen || !fields) return gone();
+      else return; // Renamed just now: the tree has yet to follow.
+    }
+    if (!fields) return build(t);
+    drawSessions(t);
+    if (label !== null) follow(t, label);
   }
   const off = conn.on((m: ServerMsg) => {
     if (m.t === "tree") render();
   });
+  const onHide = () => {
+    if (document.hidden) flush();
+  };
+  document.addEventListener("visibilitychange", onHide);
   render();
   return () => {
+    flush();
+    fields = null;
     off();
+    document.removeEventListener("visibilitychange", onHide);
     stopCompletion?.();
     stopProjectCompletion?.();
   };

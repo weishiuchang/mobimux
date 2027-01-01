@@ -282,6 +282,11 @@ pub trait AgentPlugin: Send + Sync {
     fn insert_mode(&self, _screen: &str) -> bool {
         false
     }
+    /// Whether the agent with this process draws its screen for a light background, so the terminal
+    /// view gives it one. False for dark ones and when the plugin cannot tell.
+    fn light_screen(&self, _pid: u32) -> bool {
+        false
+    }
     /// Where the figures of the context and tokens sheet come from, for its note.
     fn usage_note(&self) -> &'static str {
         "Counted from what the agent recorded for each reply."

@@ -500,6 +500,9 @@ class MlxVoiceEngines:
     def new_stt(self) -> SttStream:
         return _MlxSttStream(self._stt, self._run_hi, self.cfg.stt_delay_ms)
 
+    def rehear(self, pcm16: bytes) -> str:
+        return ""  # The streaming model here is an accurate one already.
+
     def _load_speaker_model(self) -> Any | None:
         if self._speaker_model is not None:
             return self._speaker_model

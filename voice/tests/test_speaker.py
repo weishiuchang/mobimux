@@ -47,6 +47,9 @@ class _SpeakerEngines:
     def warm_speaker(self) -> None:
         self.warm_calls += 1
 
+    def rehear(self, pcm16: bytes) -> str:
+        return ""
+
 
 def test_verdict_wire_and_prompt_tag_omit_unavailable_values() -> None:
     high = SpeakerVerdict("high", 86, 0.6234, 1200)
@@ -403,7 +406,7 @@ def test_required_but_missing_speaker_profile_attaches_unavailable_verdict() -> 
     ).to_wire()
 
 
-def test_unenrolled_sessions_skip_speaker_pcm_and_set_config_clears_buffers() -> None:
+def test_changing_the_profile_keeps_the_words_being_said() -> None:
     async def exercise() -> None:
         engines = _ApiEngines()
         ws = _RuntimeWs()
@@ -417,19 +420,17 @@ def test_unenrolled_sessions_skip_speaker_pcm_and_set_config_clears_buffers() ->
         pcm = b"\x01\x00" * 512
 
         runtime._append_utterance_audio(pcm, [0.9])
-        assert runtime._utt_pcm == b""
-        assert runtime._utt_voiced_ms == 0
+        assert runtime._utt_pcm == pcm
+        assert runtime._utt_voiced_ms == 32
 
         runtime.handle_set_config({"speaker_profile": _TEST_PROFILE, "speaker_required": False})
         assert runtime._speaker_required is True
         runtime._append_utterance_audio(pcm, [0.9])
-        assert runtime._utt_pcm == pcm
-        assert runtime._utt_voiced_ms == 32
 
         runtime.handle_set_config({"speaker_profile": None})
         assert runtime._speaker_required is False
-        assert runtime._utt_pcm == b""
-        assert runtime._utt_voiced_ms == 0
+        assert runtime._utt_pcm == pcm * 2
+        assert runtime._utt_voiced_ms == 64
 
         runtime.handle_set_config({"speaker_required": True})
         assert runtime._speaker_required is True
@@ -437,3 +438,70 @@ def test_unenrolled_sessions_skip_speaker_pcm_and_set_config_clears_buffers() ->
         await asyncio.sleep(0)
 
     asyncio.run(exercise())
+
+
+def test_the_learned_voice_only_raises_a_score_and_by_half() -> None:
+    recorded = [_unit(1.0)]
+    query = _unit(0.5)
+    plain, _, _ = score_embedding(query, recorded)
+    assert score_embedding(query, recorded, query)[0] == pytest.approx((plain + 1.0) / 2)
+    assert score_embedding(query, recorded, [-1.0, 0.0])[0] == pytest.approx(plain)
+    assert score_embedding(query, recorded, [1.0, 0.0, 0.0])[0] == pytest.approx(plain)
+
+
+@pytest.mark.parametrize(
+    ("cosine", "voiced_ms", "learned", "teaches"),
+    [
+        (0.68, 1500, None, True),
+        (0.68, 900, None, False),  # Too short to be sure.
+        (0.50, 1500, None, False),
+        # What was learned matches, but the recorded samples do not: it must not lead itself on.
+        (0.50, 1500, 0.50, False),
+    ],
+)
+def test_only_what_the_recorded_samples_are_sure_of_teaches(
+    cosine: float, voiced_ms: int, learned: float | None, teaches: bool
+) -> None:
+    engines = _SpeakerEngines()
+    engines.embedding = _unit(cosine)
+    verdict = verify_utterance(
+        engines,  # type: ignore[arg-type]
+        b"\x01\x00" * 16000,
+        voiced_ms,
+        [[1.0, 0.0]],
+        "test-speaker",
+        _unit(learned) if learned is not None else None,
+    )
+    assert verdict is not None
+    assert (verdict.lesson == engines.embedding) if teaches else verdict.lesson is None
+    assert "lesson" not in verdict.to_wire()
+
+
+@pytest.mark.parametrize(("over", "lessons"), [(False, 1), (True, 0)])
+def test_a_request_teaches_once_unless_jarvis_was_speaking(over: bool, lessons: int) -> None:
+    async def exercise() -> list[dict]:
+        ws = _RuntimeWs()
+        engines = _ApiEngines()
+        engines.embedding = [1.0, 0.0]
+        runtime = _SessionRuntime(
+            ws,  # type: ignore[arg-type]
+            engines,
+            "serena",
+            AgentSnapshot(pane="default:0"),
+            initial_mode="engaged",
+            speaker_profile={"model": engines.speaker_model, "embeddings": [[1.0, 0.0]]},
+        )
+        runtime._partial_heard = "run the tests"
+        runtime._over_speech = over
+        runtime._utt_pcm.extend(b"\x01\x00" * 16000 * 2)
+        runtime._utt_voiced_ms = 2000
+        await runtime._finish_utterance()
+        if runtime._gen_task is not None:
+            await runtime._gen_task
+        sent = [m for m in ws.messages if m["t"] == "voice_lesson"]
+        await runtime.close()
+        return sent
+
+    sent = asyncio.run(exercise())
+    assert len(sent) == lessons
+    assert all(m["embedding"] == [1.0, 0.0] and m["model"] for m in sent)

@@ -17,6 +17,7 @@ export interface JarvisPublicState {
 
 export interface JarvisOverlayController {
   activateForPane(pane: string, preCtx: AudioContext | null): void;
+  attachOnOpen(pane: string, preCtx: AudioContext | null): void;
   routeChanged(): void;
   interruptForReadAloud(): void;
   audioChanged(change: AudioChange): void;
@@ -106,11 +107,10 @@ function ensureOverlay(): Promise<JarvisOverlayController> {
   return loading;
 }
 
-/** Opens or interacts with Jarvis from a chat header button:
- * - Inactive: starts floating orb attached to `pane` in Standby (waiting for the wake phrase).
- * - Active on another pane: opens the hoverover sheet with a confirmation button to switch.
- * - Active on this same pane: expands the hoverover sheet. */
-export function openJarvisFromChat(pane: string): void {
+function withOverlay(
+  pane: string,
+  act: (ctrl: JarvisOverlayController, pane: string, preCtx: AudioContext | null) => void,
+): void {
   const key = pane.trim();
   if (!key || conn.locked || document.hidden) return;
   const preCtx = state.active
@@ -123,10 +123,24 @@ export function openJarvisFromChat(pane: string): void {
         closeUnusedCtx(preCtx);
         return;
       }
-      ctrl.activateForPane(key, preCtx);
+      act(ctrl, key, preCtx);
     })
     .catch(() => {
       closeUnusedCtx(preCtx);
       toast("Could not load Jarvis mode. Reload mobimux and try again.", "error");
     });
+}
+
+/** Opens or interacts with Jarvis from a chat header button:
+ * - Inactive: starts floating orb attached to `pane` in Standby (waiting for the wake phrase).
+ * - Active on another pane: opens the hoverover sheet with a confirmation button to switch.
+ * - Active on this same pane: expands the hoverover sheet. */
+export function openJarvisFromChat(pane: string): void {
+  withOverlay(pane, (ctrl, key, preCtx) => ctrl.activateForPane(key, preCtx));
+}
+
+/** Attaches Jarvis to a chat just opened whose session asks for it, without a confirmation: starts
+ * him in Standby, or moves him here as he is. A muted Jarvis stays muted. */
+export function attachJarvisOnOpen(pane: string): void {
+  withOverlay(pane, (ctrl, key, preCtx) => ctrl.attachOnOpen(key, preCtx));
 }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .engines import VadStream, VoiceEngines
@@ -16,6 +16,9 @@ COSINE_LOW = 0.15
 COSINE_HIGH = 0.70
 HIGH_CONFIDENCE = 70
 MEDIUM_CONFIDENCE = 45
+# What an utterance needs, against the recorded samples alone, for the voiceprint to learn from it.
+LEARN_CONFIDENCE = 80
+LEARN_MIN_AUDIO_MS = 1200
 
 _FRAME_BYTES = 512 * 2
 _EDGE_FRAMES = 4
@@ -28,6 +31,8 @@ class SpeakerVerdict:
     score: float | None
     duration_ms: int
     reason: str | None = None
+    # The utterance's embedding, when the voiceprint may learn from it.
+    lesson: list[float] | None = field(default=None, repr=False, compare=False)
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {
@@ -39,6 +44,11 @@ class SpeakerVerdict:
         if self.reason is not None:
             wire["reason"] = self.reason
         return wire
+
+    def brief(self) -> str:
+        """Says it for the log, as "62%/960ms" or "too_short/540ms"."""
+        found = f"{self.confidence}%" if self.confidence is not None else self.reason or self.status
+        return f"{found}/{self.duration_ms}ms"
 
     def to_prompt_tag(self) -> str:
         attrs = ['enrolled="true"', f'status="{self.status}"']
@@ -63,9 +73,12 @@ def _unit_vector(values: Sequence[float]) -> list[float] | None:
 
 
 def score_embedding(
-    embedding: Sequence[float], enrolled: Sequence[Sequence[float]]
+    embedding: Sequence[float],
+    enrolled: Sequence[Sequence[float]],
+    learned: Sequence[float] | None = None,
 ) -> tuple[float, int, str]:
-    """Scores one embedding against normalized enrolled samples and their centroid."""
+    """Scores one embedding against normalized enrolled samples and their centroid. `learned`, the
+    voice as heard since, can only raise the score, and by half of what it is closer."""
     query = _unit_vector(embedding)
     if query is None:
         return 0.0, 0, "low"
@@ -86,6 +99,9 @@ def score_embedding(
     centroid_sim = math.fsum(a * b for a, b in zip(query, unit_centroid))
     best_sim = max(math.fsum(a * b for a, b in zip(query, sample)) for sample in samples)
     sim = max(centroid_sim, 0.35 * centroid_sim + 0.65 * best_sim)
+    unit_learned = _unit_vector(learned) if learned is not None and len(learned) == len(query) else None
+    if unit_learned is not None:
+        sim += max(0.0, math.fsum(a * b for a, b in zip(query, unit_learned)) - sim) / 2
     fraction = min(1.0, max(0.0, (sim - COSINE_LOW) / (COSINE_HIGH - COSINE_LOW)))
     confidence = int(round(fraction * 100))
     if confidence >= HIGH_CONFIDENCE:
@@ -140,6 +156,7 @@ def verify_utterance(
     voiced_ms: int,
     enrolled_embeddings: Sequence[Sequence[float]] | None,
     enrolled_model: str | None,
+    learned: Sequence[float] | None = None,
 ) -> SpeakerVerdict | None:
     """Verifies a completed utterance, returning None when no voice is enrolled."""
     if not enrolled_embeddings:
@@ -154,5 +171,8 @@ def verify_utterance(
     embedding = engines.extract_speaker_embedding(utt_pcm)
     if embedding is None:
         return SpeakerVerdict("unavailable", None, None, voiced_ms, "unavailable")
-    sim, confidence, band = score_embedding(embedding, enrolled_embeddings)
-    return SpeakerVerdict(band, confidence, round(sim, 4), voiced_ms)
+    sim, confidence, band = score_embedding(embedding, enrolled_embeddings, learned)
+    # Judged by the recorded samples alone, so that what was learned cannot lead itself astray.
+    _sim, recorded, _band = score_embedding(embedding, enrolled_embeddings)
+    lesson = embedding if recorded >= LEARN_CONFIDENCE and voiced_ms >= LEARN_MIN_AUDIO_MS else None
+    return SpeakerVerdict(band, confidence, round(sim, 4), voiced_ms, lesson=lesson)

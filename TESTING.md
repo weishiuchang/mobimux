@@ -289,7 +289,10 @@ the old one.
   one change; a new label with an existing name is refused, saying so; renaming one onto another
   asks to merge, and both labels' sessions end with the merged one; unticking a session takes the
   label off it; Delete label asks first. Leaving the editor returns to the page it came from (a
-  chat's session page, the labels page). Settings has no Labels card. The store's tests cover one
+  chat's session page, the labels page). An existing label has no Save or Cancel: a tick, a switch,
+  a name and a folder left, and instructions a second after typing each reach `state.json` and a
+  second open editor; going back while still typing saves it; cancelling a merge or emptying the
+  name restores it; the field being typed in is never overwritten. Settings has no Labels card. The store's tests cover one
   save renaming, setting instructions and giving and taking sessions, and refusing a taken name.
 - Created: every session row (agent or other program) shows when its session was created and how
   long ago, in the light and 8 bit themes; a long name keeps its room and the date is cut first.
@@ -566,7 +569,9 @@ the old one.
     `voice_gate_reason` policy, corrupt-voiceprint concierge fail-closed daemon configuration
     (`speaker_required` with no profile), and defense-in-depth dialog refusal on low speaker
     confidence;
-    `voiceprint.rs` tests verify private `voiceprints.json` persistence, 16-sample caps, model and
+    `voiceprint.rs` tests verify private `voiceprints.json` persistence, the learned voice (small
+    steps, kept near the samples, kept across a restart, forgotten on request and when samples
+    change), 16-sample caps, model and
     dimension mismatch rejection, corruption fail-closed handling, embedding omission from browser
     summaries, and no revision or file write when clearing an already-empty clean store;
     `gateway::tests` verify Allowed→Ask voice-gate escalation, `allow_always` semantics, Denied
@@ -634,10 +639,11 @@ the old one.
     sentence, and reading the context ahead once on attaching and otherwise only while Engaged.
     `voice/tests/test_clock.py` covers Jarvis's alarms and timers: reading Alarm Sync's status,
     lengths, times and days from spoken words, details taken from speech rather than the model,
-    targets that must fit the words, silencing versus switching off, labels kept inside their
+    targets that must fit the words, unnamed timers told apart by the length they were set for, a
+    misheard "timer" put back and other words about time left alone, silencing versus switching off, labels kept inside their
     prompt section, and over the WebSocket a timer set through a question and its answer, a failed
     call never said to have worked, a slow one, one out of reach, a voice to be confirmed on
-    screen, an agent's reply held meanwhile, an interrupted request's outcome, questions that change
+    screen for an alarm but not for a timer, an agent's reply held meanwhile, an interrupted request's outcome, questions that change
     nothing whatever the model writes, and other words reaching the agent. After changing its prompt or the model, also try about 60 phrasings against the real
     model (plan only, make no calls): none may plan a call the words did not ask for.
     `voice/tests/test_cuda_engines.py` (Linux engine libraries only, skipped elsewhere),
@@ -645,8 +651,16 @@ the old one.
     slicing, byte/entry eviction, non-trimmable fallback, cancellation commits, and interleaved
     event/clock protection), `voice/tests/test_installers.py` (installer bash syntax, `--no-ui` /
     `--cache-ram 512` flags, and automatic stale-model/cache cleanup on both platforms),
+    `voice/tests/test_clock.py`'s changes to a running timer (a new length, time added and taken
+    off, which timer is meant, an unnamed one started anew before the old one is cancelled, what is
+    unclear or cannot be left alone),
+    `voice/tests/test_rehear.py` (the second hearing's words are acted on, one hearing for a draft
+    and its end, the first words kept when the second loses the wake phrase, **stop** or all of
+    them, short commands and Standby chatter not heard again, written-style words still matching
+    spoken commands),
     `voice/tests/test_speaker.py` (embedding scoring, centroid+max-sample blending, VAD speech
-    trimming and 8 s cap, short-clip/unavailable/mismatch verdicts, fast-path stop/sleep skipping
+    trimming and 8 s cap, which utterances teach the voiceprint and that the learned voice only
+    raises a score, short-clip/unavailable/mismatch verdicts, fast-path stop/sleep skipping
     speaker inference, and `/speaker_embed` + `/speaker_verify` HTTP endpoints), and
     `voice/tests/test_config.py` cover CUDA Kokoro/llama.cpp/VAD/STT behavior (including ordered
     3-prompt warmup and context rescue when trimming anchored history), speaker verification
@@ -714,6 +728,19 @@ the old one.
       opens the hoverover sheet with a strong warning confirmation button (**Switch to \<name\>?**
       replacing the status banner) without switching until tapped; minimizing cancels without
       switching, and tapping the button switches to that session while restoring the status banner.
+    - **Always attach Jarvis to this session on open**: flipping it in the label editor and going
+      back keeps it, and another open page shows it at once. With it on for a label, opening a chat with
+      that label starts Jarvis there; opening a second such chat moves him with no confirmation and
+      a message naming it; opening a chat without it leaves him where he is. After **End**, he
+      stays away until the chat is opened again. Muted, he moves and stays muted. A session's own
+      switch set off beats its label, and set back follows the label again (`state.json` has no
+      `jarvis_open` entry for it). A page loaded straight into such a chat attaches him, or shows
+      him Paused with the reason. Without `--voice-url` neither switch shows, and saving a label
+      keeps its value. The store's tests cover label renames, merges, deletion and session renames;
+      `jarvis.test.ts` covers the decision. A microphone follows the label's name (chips, drawer,
+      group heading, labels page, session page) and its sessions' names (home row, chat header), on
+      every open page as soon as the switch is flipped; a session switched off for itself has none,
+      and a long name is cut before it.
     - When Jarvis sends a prompt to the currently open chat session while scrolled up, the chat
       scrolls straight to the latest messages (`jarvis.prompted`).
     - Tapping the orb with a real touch tap (CDP `Input.dispatchTouchEvent` `touchStart` +
@@ -1067,6 +1094,12 @@ the old one.
   `▔` line, with rules above not counting, the detailed transcript, a blank screen) and pi's
   pickers (each kind of key line, a counter, a picker in parts) against its input box, also
   holding a prompt about keys.
+- A centred panel, on a phone profile with the 8-bit theme: a stand-in `claude` with a session file
+  and transcript, on a 177-column pane, draws a boxed letter 64 columns in under a `▔` line: the
+  card shows the letter's text in its box without panning, readable in every theme, also full
+  screen. With Claude Code's `theme` set to `light` the box is white with the letter's own colours
+  (a red frame, grey hints) in every mobimux theme, also full screen, and Copy gives plain text;
+  with `dark` it has the mobimux theme's colours.
 - Printouts in the user's case, on a test server watching a private tmux server: a copy of a long
   pi conversation, its window shrunk from 177 to 41 columns (pi then redraws and clears tmux's
   history), `/session` sent from the chat twice: two cards, each the screen above the input box
@@ -1242,6 +1275,9 @@ second card; `/settings` is a panel and adds
 - Terminal key bar at 412 px wide (the stand-in release session in terminal mode): all ten keys
   on screen, each at least 34 px wide, ⏎ and ⌨ drawn large; ⏎ presses. Before, ⏎ and ⌨ were past
   the right edge.
+- Terminal colours: with `"theme": "light"` in the `settings.json` of a stand-in `claude`'s
+  `CLAUDE_CONFIG_DIR`, its terminal is white with dark text; with `dark` or none it is dark. On
+  both, greys such as `38;5;240` and `38;5;236`, black (`38;5;16`) and white are readable.
 - Terminal input, on a phone profile: the helper textarea has `autocomplete=off`,
   `writingsuggestions=false` and Grammarly's flags off, and an `insertReplacementText` `beforeinput`
   is refused, so a keyboard's suggestion cannot change the line xterm diffs into typed input.
@@ -1561,7 +1597,7 @@ second card; `/settings` is a panel and adds
   asking), a late answer is refused, and silence never answers a server's question. One that knows
   no `server/discover` gets `initialize`. Jarvis is offered nothing until turned on, only a
   connection with all its tools can be, and no other tool or argument of its reaches the server; the
-  grants hold for it, a voice in doubt asks for each call, and no program on the MCP socket passes
+  grants hold for it, a voice in doubt asks for each change to an alarm but not for timers (an agent's too), and no program on the MCP socket passes
   for it. An agent's own server for the same upstream (any case, trailing slash) hides the
   connection (Gmail, Calendar, and Docs included); the owner's choice wins; what is kept of its
   servers holds no key from their command lines or addresses. Drive: hidden files and folders and

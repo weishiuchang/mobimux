@@ -6,7 +6,7 @@ the official llama.cpp CUDA server for the concierge LLM.
 - LLM (GPU): Official ghcr.io/ggml-org/llama.cpp:server-cuda serving Qwen3-4B-Instruct-2507 Q4_K_M.
 - TTS (GPU): Kokoro-82M ONNX on ONNX Runtime CUDA (bounded arena, ~265 ms per sentence), split
   into runs that fit the arena, with the same model on the CPU for any run the GPU cannot finish.
-- Speaker verification (CPU, optional): sherpa-onnx SpeakerNet embeddings.
+- Speaker verification (CPU, optional): WeSpeaker ResNet34 embeddings through sherpa-onnx.
 """
 
 from __future__ import annotations
@@ -129,45 +129,43 @@ class _SherpaSttStream:
         self._recognizer = recognizer
         self._stream = recognizer.create_stream()
         self._text = ""
-        self._closed = False
+        self._lock = threading.Lock()
 
     def feed_pcm16(self, pcm16: bytes) -> str:
-        if self._closed or self._stream is None:
-            return self._text
         usable = len(pcm16) & ~1
-        if usable == 0:
-            return self._text
-        samples = np.frombuffer(pcm16[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-        self._stream.accept_waveform(DEFAULT_SAMPLE_RATE_IN, samples)
-        while self._recognizer.is_ready(self._stream):
-            self._recognizer.decode_stream(self._stream)
-        txt = self._recognizer.get_result(self._stream).strip()
-        if txt:
-            self._text = txt
-        return self._text
+        with self._lock:
+            stream = self._stream
+            if stream is None or usable == 0:
+                return self._text
+            samples = np.frombuffer(pcm16[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+            stream.accept_waveform(DEFAULT_SAMPLE_RATE_IN, samples)
+            return self._decode(stream)
 
     def close(self) -> str:
-        if self._closed or self._stream is None:
-            return self._text
-        self._closed = True
-        try:
-            self._stream.accept_waveform(
+        with self._lock:
+            stream, self._stream = self._stream, None
+            if stream is None:
+                return self._text
+            stream.accept_waveform(
                 DEFAULT_SAMPLE_RATE_IN,
                 np.zeros(self.TAIL_PAD_SAMPLES, dtype=np.float32),
             )
-            self._stream.input_finished()
-            while self._recognizer.is_ready(self._stream):
-                self._recognizer.decode_stream(self._stream)
-            txt = self._recognizer.get_result(self._stream).strip()
-            if txt:
-                self._text = txt
-        finally:
-            self._stream = None
-        return self._text
+            stream.input_finished()
+            return self._decode(stream)
 
     def discard(self) -> None:
-        self._closed = True
+        # Called from the event loop while a thread may still be decoding, so it does not wait.
         self._stream = None
+
+    def _decode(self, stream: Any) -> str:
+        """Decodes what `stream` holds. Takes the stream as an argument because `discard` may clear
+        `self._stream` meanwhile, and sherpa-onnx crashes the process when it is given None."""
+        while self._recognizer.is_ready(stream):
+            self._recognizer.decode_stream(stream)
+        txt = self._recognizer.get_result(stream).strip()
+        if txt:
+            self._text = txt
+        return self._text
 
 
 def _float_audio_to_pcm16(audio: Any) -> bytes:
@@ -300,6 +298,35 @@ def _load_stt(folder: Path, threads: int) -> Any:
     )
 
 
+class _Rehearer:
+    """The accurate CPU model that hears a whole utterance at once, one at a time: about 0.2 s for a
+    sentence on four threads of a Ryzen 7 3700X."""
+
+    def __init__(self, folder: Path, threads: int) -> None:
+        import sherpa_onnx
+
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+            tokens=str(folder / "tokens.txt"),
+            encoder=str(_find_onnx(folder, "encoder")),
+            decoder=str(_find_onnx(folder, "decoder")),
+            joiner=str(_find_onnx(folder, "joiner")),
+            num_threads=threads,
+            model_type="nemo_transducer",
+            provider="cpu",
+        )
+        self._lock = threading.Lock()
+
+    def __call__(self, pcm16: bytes) -> str:
+        samples = np.frombuffer(pcm16[: len(pcm16) & ~1], dtype="<i2").astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return ""
+        with self._lock:
+            stream = self._recognizer.create_stream()
+            stream.accept_waveform(DEFAULT_SAMPLE_RATE_IN, samples)
+            self._recognizer.decode_stream(stream)
+            return stream.result.text.strip()
+
+
 class HearingEngines:
     """Only what hears, for playing a saved clip back: every request is answered the same way."""
 
@@ -314,6 +341,7 @@ class HearingEngines:
         root = Path(cfg.models_dir)
         self._vad = _load_vad(_resolve_model_path(root, "vad", cfg.vad_model))
         self._stt = _load_stt(_resolve_model_path(root, "stt", cfg.stt_model), cfg.stt_threads)
+        self.rehear = _Rehearer(_resolve_model_path(root, "stt", cfg.stt_final_model), cfg.stt_threads)
 
     def new_vad(self) -> VadStream:
         return _SileroVadStream(self._vad)
@@ -346,6 +374,7 @@ class CudaVoiceEngines:
         *,
         vad_session: Any,
         stt_recognizer: Any,
+        rehearer: Callable[[bytes], str],
         tts_cpu: Any,
         tts_gpu: Any | None,
         http: httpx.Client,
@@ -359,6 +388,7 @@ class CudaVoiceEngines:
             cfg: The Linux engine settings.
             vad_session: The Silero VAD ONNX Runtime session.
             stt_recognizer: The sherpa-onnx streaming recognizer.
+            rehearer: Hears a finished utterance again, more accurately.
             tts_cpu: Kokoro on the CPU, which also turns text into phonemes and speaks any run the
                 GPU cannot finish.
             tts_gpu: Kokoro on the GPU, or None to speak on the CPU only.
@@ -375,6 +405,7 @@ class CudaVoiceEngines:
         self._tts_lock = threading.Lock()
         self._vad_sess = vad_session
         self._stt_rec = stt_recognizer
+        self.rehear = rehearer
         self._tts_cpu = tts_cpu
         self._tts_gpu = tts_gpu
         self._http = http
@@ -422,6 +453,9 @@ class CudaVoiceEngines:
         stt_dir = _resolve_model_path(root, "stt", cfg.stt_model)
         log.info("Loading streaming STT model %s (CPU, threads=%d)", stt_dir, cfg.stt_threads)
         stt_recognizer = _load_stt(stt_dir, cfg.stt_threads)
+        final_dir = _resolve_model_path(root, "stt", cfg.stt_final_model)
+        log.info("Loading accurate STT model %s (CPU, threads=%d)", final_dir, cfg.stt_threads)
+        rehearer = _Rehearer(final_dir, cfg.stt_threads)
 
         # 3. Wait for the llama.cpp CUDA server container to finish loading the LLM on the GPU.
         log.info("Waiting for llama.cpp CUDA server at %s", cfg.llm_url)
@@ -474,6 +508,7 @@ class CudaVoiceEngines:
             cfg,
             vad_session=vad_session,
             stt_recognizer=stt_recognizer,
+            rehearer=rehearer,
             tts_cpu=tts_cpu,
             tts_gpu=tts_gpu,
             http=http,
@@ -482,7 +517,7 @@ class CudaVoiceEngines:
         )
         engines._warm_up()
         log.info(
-            "All 4 voice engines warm in %.1fs (default_voice=%s, voices=%s, out_rate=%d, tts_device=%s, llm=%s)",
+            "All voice engines warm in %.1fs (default_voice=%s, voices=%s, out_rate=%d, tts_device=%s, llm=%s)",
             time.monotonic() - t0,
             engines.default_voice,
             ",".join(engines.voices),
@@ -497,6 +532,7 @@ class CudaVoiceEngines:
         so the first request answers as fast as later ones."""
         for lang in ("en-us", "en-gb"):
             self._phonemize("Ready.", lang)
+        self.rehear(bytes(2 * self.sample_rate_in))
         with self._tts_lock:
             _samples, sr = self._tts_cpu.create(
                 "Ready.", voice=self.default_voice, speed=1.0, lang="en-us"

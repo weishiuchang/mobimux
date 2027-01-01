@@ -1590,6 +1590,33 @@ export function createJarvisOverlay(): JarvisOverlayController {
     }
   });
 
+  function startOn(pane: string, preCtx: AudioContext | null) {
+    // Fresh entry into Jarvis mode: mount collapsed orb at default center-above-composer position
+    // in Standby, waiting for the configured activation word.
+    if (!tree?.voice?.ready) {
+      closeCtx(preCtx);
+      toast("Voice service is not ready yet", "error");
+      return;
+    }
+    active = true;
+    expanded = false;
+    pendingSwitch = null;
+    orbPos = null;
+    userDragged = false;
+    saveStoredOrbPos(null);
+    attachedPane = pane;
+    const target = findLiveAgentPane(tree, pane);
+    attachedName = target?.session.name ?? null;
+    attachedDialog = target ? openDialog(pane, target.agent.dialog) : null;
+    localReply = null;
+    heardText = "";
+    spokenText = "";
+    lastError = "";
+    placeOrbInitial();
+    renderAll();
+    void startListening(false, preCtx, { supersede: true });
+  }
+
   // --- Controller API ---
   return {
     activateForPane(pane: string, preCtx: AudioContext | null) {
@@ -1625,30 +1652,26 @@ export function createJarvisOverlay(): JarvisOverlayController {
         return;
       }
 
-      // Fresh entry into Jarvis mode: mount collapsed orb at default center-above-composer position
-      // in Standby, waiting for the configured activation word.
-      if (!tree.voice.ready) {
-        closeCtx(preCtx);
-        toast("Voice service is not ready yet", "error");
+      startOn(pane, preCtx);
+    },
+
+    attachOnOpen(pane: string, preCtx: AudioContext | null) {
+      tree = currentTree();
+      if (!active) {
+        startOn(pane, preCtx);
         return;
       }
-      active = true;
-      expanded = false;
-      pendingSwitch = null;
-      orbPos = null;
-      userDragged = false;
-      saveStoredOrbPos(null);
-      attachedPane = pane;
-      const target = findLiveAgentPane(tree, pane);
-      attachedName = target?.session.name ?? null;
-      attachedDialog = target ? openDialog(pane, target.agent.dialog) : null;
-      localReply = null;
-      heardText = "";
-      spokenText = "";
-      lastError = "";
-      placeOrbInitial();
-      renderAll();
-      void startListening(false, preCtx, { supersede: true });
+      closeCtx(preCtx);
+      if (attachedPane !== pane) {
+        attachPane(pane);
+        toast(`Jarvis is now on ${attachedName ?? "this session"}`);
+      }
+      // Muted was the user's choice; paused was not.
+      if (mode === "paused" && !starting) {
+        pausedByHide = false;
+        resumeAfterReconnect = false;
+        void startListening(false, null, { supersede: true });
+      }
     },
 
     routeChanged() {

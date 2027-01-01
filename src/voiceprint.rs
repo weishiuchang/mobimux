@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 pub const MAX_VOICE_SAMPLES: usize = 16;
 pub const MAX_EMBEDDING_DIM: usize = 2048;
 pub const MAX_LABEL_CHARS: usize = 60;
+/// How far the learned voice moves towards each new utterance.
+const LEARN_RATE: f32 = 0.05;
+/// The least cosine between the learned voice and the middle of the recorded samples.
+const LEARN_MIN_LIKENESS: f32 = 0.8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct VoiceSample {
@@ -19,6 +23,14 @@ pub struct VoiceSample {
     pub created_at: u64,
     pub duration_ms: u32,
     pub embedding: Vec<f32>,
+}
+
+/// The owner's voice as heard in use: it starts at the middle of the recorded samples and moves a
+/// little with each utterance that is surely theirs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+struct Learned {
+    embedding: Vec<f32>,
+    utterances: u32,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -48,12 +60,15 @@ pub struct TreeSpeaker {
     pub model_mismatch: bool,
     pub corrupt: bool,
     pub samples: Vec<VoiceSampleSummary>,
+    /// How many utterances the voiceprint has learned from since the samples last changed.
+    pub learned: u32,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct DaemonSpeakerProfile {
     pub model: String,
     pub embeddings: Vec<Vec<f32>>,
+    pub learned: Option<Vec<f32>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -64,6 +79,8 @@ struct Data {
     dim: usize,
     #[serde(default)]
     samples: Vec<VoiceSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    learned: Option<Learned>,
     #[serde(skip)]
     corrupt: bool,
 }
@@ -119,7 +136,7 @@ fn validate(data: &Data) -> Result<()> {
         bail!("voiceprint has more than {MAX_VOICE_SAMPLES} samples");
     }
     if data.samples.is_empty() {
-        if !data.model.is_empty() || data.dim != 0 {
+        if !data.model.is_empty() || data.dim != 0 || data.learned.is_some() {
             bail!("empty voiceprint has stale model metadata");
         }
         return Ok(());
@@ -139,7 +156,23 @@ fn validate(data: &Data) -> Result<()> {
         }
         normalize_embedding(sample.embedding.clone())?;
     }
+    if let Some(learned) = &data.learned {
+        if learned.embedding.len() != data.dim {
+            bail!("voiceprint contains an invalid learned voice");
+        }
+        normalize_embedding(learned.embedding.clone())?;
+    }
     Ok(())
+}
+
+fn middle(samples: &[VoiceSample], dim: usize) -> Result<Vec<f32>> {
+    let mut sum = vec![0.0; dim];
+    for sample in samples {
+        for (total, value) in sum.iter_mut().zip(&sample.embedding) {
+            *total += value;
+        }
+    }
+    normalize_embedding(sum)
 }
 
 impl VoiceprintStore {
@@ -250,6 +283,7 @@ impl VoiceprintStore {
             next.model = model.to_string();
             next.dim = sample.embedding.len();
             next.samples.push(sample);
+            next.learned = None;
             (next, summary)
         };
         self.save(&next)?;
@@ -271,6 +305,7 @@ impl VoiceprintStore {
             };
             let mut next = current.clone();
             next.samples.remove(index);
+            next.learned = None;
             if next.samples.is_empty() {
                 next.model.clear();
                 next.dim = 0;
@@ -284,6 +319,64 @@ impl VoiceprintStore {
             current.corrupt = false;
             self.changed();
         }
+        Ok(true)
+    }
+
+    /// Moves the learned voice a little towards an utterance the daemon found to be surely the
+    /// owner's. Returns false when it would end too far from the recorded samples, or they have
+    /// changed meanwhile.
+    pub fn learn(&self, model: &str, embedding: Vec<f32>) -> Result<bool> {
+        let heard = normalize_embedding(embedding)?;
+        let _write = self.lock_writes();
+        let next = {
+            let current = self.lock();
+            if current.samples.is_empty() || current.model != model || current.dim != heard.len() {
+                return Ok(false);
+            }
+            let middle = middle(&current.samples, current.dim)?;
+            let (from, utterances) = match &current.learned {
+                Some(learned) => (&learned.embedding, learned.utterances),
+                None => (&middle, 0),
+            };
+            let moved = normalize_embedding(
+                from.iter()
+                    .zip(&heard)
+                    .map(|(old, new)| old * (1.0 - LEARN_RATE) + new * LEARN_RATE)
+                    .collect(),
+            )?;
+            let likeness: f32 = moved.iter().zip(&middle).map(|(a, b)| a * b).sum();
+            if likeness < LEARN_MIN_LIKENESS {
+                return Ok(false);
+            }
+            let mut next = current.clone();
+            next.learned = Some(Learned {
+                embedding: moved,
+                utterances: utterances.saturating_add(1),
+            });
+            next
+        };
+        self.save(&next)?;
+        *self.lock() = next;
+        self.changed();
+        Ok(true)
+    }
+
+    /// Goes back to the recorded samples alone. Returns whether there was anything to forget.
+    pub fn forget_learned(&self) -> Result<bool> {
+        let _write = self.lock_writes();
+        let next = {
+            let current = self.lock();
+            if current.learned.is_none() {
+                return Ok(false);
+            }
+            Data {
+                learned: None,
+                ..current.clone()
+            }
+        };
+        self.save(&next)?;
+        *self.lock() = next;
+        self.changed();
         Ok(true)
     }
 
@@ -324,6 +417,7 @@ impl VoiceprintStore {
             model_mismatch: enrolled && !daemon_model.is_empty() && data.model != daemon_model,
             corrupt: data.corrupt,
             samples: data.samples.iter().map(VoiceSampleSummary::from).collect(),
+            learned: data.learned.as_ref().map_or(0, |l| l.utterances),
         }
     }
 
@@ -336,6 +430,7 @@ impl VoiceprintStore {
                 .iter()
                 .map(|sample| sample.embedding.clone())
                 .collect(),
+            learned: data.learned.as_ref().map(|l| l.embedding.clone()),
         })
     }
 
@@ -415,6 +510,51 @@ mod tests {
         assert!(!store.is_enrolled());
         assert!(!store.is_corrupt());
         assert!(store.summary(true, "speaker-v1").samples.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn learning_moves_a_little_persists_and_stays_near_the_samples() {
+        let (store, dir) = store("learn");
+        assert!(!store.learn("speaker-v1", vec![1.0, 0.0]).unwrap());
+        store
+            .add_sample("speaker-v1", "Primary", 2_400, vec![1.0, 0.0])
+            .unwrap();
+        assert!(!store.learn("other-model", vec![1.0, 0.0]).unwrap());
+        assert!(!store.learn("speaker-v1", vec![1.0, 0.0, 0.0]).unwrap());
+        assert!(store.profile_for_daemon().unwrap().learned.is_none());
+
+        let revision = store.revision();
+        assert!(store.learn("speaker-v1", vec![0.8, 0.6]).unwrap());
+        assert!(store.revision() > revision);
+        let once = store.profile_for_daemon().unwrap();
+        assert_eq!(once.embeddings, vec![vec![1.0, 0.0]]);
+        let once = once.learned.unwrap();
+        assert!(once[1] > 0.02 && once[1] < 0.04, "{once:?}");
+
+        // A voice far from the samples pulls it only to the limit.
+        let taken = (0..200)
+            .filter(|_| store.learn("speaker-v1", vec![0.0, 1.0]).unwrap())
+            .count();
+        assert!(taken < 200);
+        assert!(store.profile_for_daemon().unwrap().learned.unwrap()[0] >= LEARN_MIN_LIKENESS);
+
+        let learned = store.summary(true, "speaker-v1").learned;
+        assert_eq!(learned as usize, taken + 1);
+        let reopened = VoiceprintStore::open(dir.join("voiceprints.json"));
+        assert_eq!(reopened.summary(true, "speaker-v1").learned, learned);
+
+        assert!(store.forget_learned().unwrap());
+        assert!(!store.forget_learned().unwrap());
+        assert_eq!(store.summary(true, "speaker-v1").samples.len(), 1);
+
+        assert!(store.learn("speaker-v1", vec![0.8, 0.6]).unwrap());
+        store
+            .add_sample("speaker-v1", "Second", 2_400, vec![1.0, 0.0])
+            .unwrap();
+        assert_eq!(store.summary(true, "speaker-v1").learned, 0);
+        store.clear().unwrap();
+        assert!(!store.learn("speaker-v1", vec![1.0, 0.0]).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 

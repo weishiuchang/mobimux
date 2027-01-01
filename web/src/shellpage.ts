@@ -4,7 +4,7 @@
 import { conn } from "./conn";
 import { h, switchRow, toast } from "./dom";
 import { clearIcon, reloadIcon } from "./icons";
-import { pickLabels } from "./labels";
+import { labelName, pickLabels } from "./labels";
 import { BELL_PREF_ROW, onSubscriptionChange, subscription, unsupported } from "./notifications";
 import { openSheet } from "./sheet";
 import { currentTree, sessionOf } from "./tree";
@@ -242,7 +242,7 @@ export function openShellSettings(
     labelsBox.replaceChildren(
       head,
       session.labels.length
-        ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, l)))
+        ? h("div", { class: "chips" }, ...session.labels.map((l) => h("span", { class: "chip" }, labelName(l))))
         : h("p", { class: "hint" }, "No labels."),
       h("p", { class: "hint" }, "Labels group this shell with other sessions. A label's instructions apply to agents, not shells."),
       h(

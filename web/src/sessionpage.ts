@@ -5,8 +5,9 @@
 
 import { chooseAsideMode, type AsideMode } from "./asidemode";
 import { conn } from "./conn";
-import { h, onLongPress, toast } from "./dom";
-import { editLabel, instructionsOf, pickLabels } from "./labels";
+import { h, onLongPress, switchRow, toast } from "./dom";
+import { editLabel, instructionsOf, labelName, pickLabels } from "./labels";
+import { JARVIS_ON_OPEN, jarvisOnOpen, jarvisOpenLabels } from "./jarvisstate";
 import { PROJECT_FOLDER_HINT, projectFolderInput, setProjectFolder } from "./projectfolder";
 import {
   sessionFollowups,
@@ -72,9 +73,10 @@ export function sessionPage(chat: SessionChat) {
   const labelsCard = h("section", { class: "card" });
   const actionsCard = h("section", { class: "card" });
   const quickCard = h("section", { class: "card" });
+  const jarvisCard = h("section", { class: "card" });
   const popupCard = h("section", { class: "card settings-popup-group" });
   const title = h("div", { class: "subtitle" });
-  const body = h("div", { class: "page" }, projectCard, quickCard, actionsCard, popupCard);
+  const body = h("div", { class: "page" }, projectCard, quickCard, jarvisCard, actionsCard, popupCard);
   const el = h(
     "div",
     { class: "session-page", hidden: true, role: "dialog", "aria-label": "Session" },
@@ -96,10 +98,11 @@ export function sessionPage(chat: SessionChat) {
     const m = chat.meta();
     const s = sessionOf(chat.pane);
     // Only what is shown: the tree's other changes do not rebuild the page.
-    const key = JSON.stringify([m, s, currentTree()?.instructions]);
+    const key = JSON.stringify([m, s, currentTree()?.instructions, currentTree()?.label_jarvis, !!currentTree()?.voice]);
     if (key === rendered) return;
     rendered = key;
     title.textContent = m?.session ?? "";
+    renderJarvis(m);
     renderActions(m);
     renderPopupRows(m);
   }
@@ -149,6 +152,30 @@ export function sessionPage(chat: SessionChat) {
     stopProject = subscribeSessionFollowups(key, () => {
       if (document.activeElement !== project.input) project.input.value = config.project_dir;
     });
+  }
+
+  function renderJarvis(m: ChatMeta | null) {
+    const t = currentTree();
+    const s = sessionOf(chat.pane);
+    jarvisCard.hidden = chat.readOnly || !t?.voice || !s || !m?.agent || !!m.aside || !!s.reviewer;
+    if (jarvisCard.hidden || !t || !s) return;
+    const from = jarvisOpenLabels(t, s);
+    const byLabel = from.length > 0;
+    const hint =
+      s.jarvis_open !== null && s.jarvis_open !== byLabel
+        ? byLabel
+          ? `Off for this session only: its label ${from.join(", ")} turns it on.`
+          : "On for this session."
+        : byLabel
+          ? `On from its label ${from.join(", ")}.`
+          : "Opening this session starts Jarvis here, or moves him here from another session.";
+    fill(
+      jarvisCard,
+      h("h2", null, "Jarvis"),
+      switchRow(JARVIS_ON_OPEN, hint, jarvisOnOpen(t, s), false, (on) =>
+        conn.send({ t: "jarvis_open", pane: chat.pane, on: on === byLabel ? null : on }),
+      ),
+    );
   }
 
   function renderAsides(m: ChatMeta | null) {
@@ -202,7 +229,7 @@ export function sessionPage(chat: SessionChat) {
             h(
               "div",
               { class: "label-row" },
-              h("div", { class: "label-name" }, l, h("div", { class: "label-instructions" }, all[l] ?? "No instructions")),
+              h("div", { class: "label-name" }, labelName(l), h("div", { class: "label-instructions" }, all[l] ?? "No instructions")),
               h("button", { class: "turn-btn", onclick: () => editLabel(l) }, "Edit label"),
             ),
           )

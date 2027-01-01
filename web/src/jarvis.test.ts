@@ -18,6 +18,9 @@ import {
   DEFAULT_JARVIS_SETTINGS,
   defaultOrbPos,
   findLiveAgentPane,
+  jarvisMarked,
+  jarvisOnOpen,
+  jarvisOpenLabels,
   formatWakeButtonLabel,
   isViewingPane,
   jarvisBannerText,
@@ -217,6 +220,7 @@ describe("jarvisstate helpers", () => {
       model_mismatch: false,
       corrupt: true,
       samples: [],
+      learned: 0,
     };
     assert.equal(jarvisRowSummary(tree, true, 1.0), 'Local · Alba · Voiceprint corrupt · Wake: "jarvis"');
     tree.voice!.speaker = { ...tree.voice!.speaker!, corrupt: false, model_mismatch: true };
@@ -237,6 +241,29 @@ describe("jarvisstate helpers", () => {
     // Dragging past viewport edges clamps inside margins.
     assert.deepEqual(clampOrbPos({ x: -50, y: -10 }, 400, 800, 68, 24, 16), { x: 12, y: 36 });
     assert.deepEqual(clampOrbPos({ x: 999, y: 999 }, 400, 800, 68, 24, 16), { x: 320, y: 704 });
+  });
+
+  it("marks only the sessions whose chat attaches Jarvis", () => {
+    const tree = { label_jarvis: ["cooking"], voice: {} } as unknown as Tree;
+    const marked = (over: object, t = tree) =>
+      jarvisMarked(t, { labels: ["cooking"], jarvis_open: null, ...over } as unknown as Parameters<typeof jarvisMarked>[1]);
+    assert.equal(marked({}), true);
+    assert.equal(marked({ labels: [], jarvis_open: true }), true);
+    assert.equal(marked({ jarvis_open: false }), false);
+    for (const over of [{ aside: true }, { archived: true }, { reviewer: { run: "1", name: "r" } }]) assert.equal(marked(over), false);
+    assert.equal(marked({}, { label_jarvis: ["cooking"] } as unknown as Tree), false);
+  });
+
+  it("attaches on open by the session's own choice, else by any of its labels", () => {
+    const tree = { label_jarvis: ["cooking"] } as unknown as Tree;
+    const session = (labels: string[], jarvis_open: boolean | null) =>
+      ({ labels, jarvis_open }) as unknown as Parameters<typeof jarvisOnOpen>[1];
+    assert.equal(jarvisOnOpen(tree, session([], null)), false);
+    assert.equal(jarvisOnOpen(tree, session(["work"], null)), false);
+    assert.equal(jarvisOnOpen(tree, session(["cooking", "work"], null)), true);
+    assert.equal(jarvisOnOpen(tree, session(["cooking"], false)), false);
+    assert.equal(jarvisOnOpen(tree, session(["work"], true)), true);
+    assert.deepEqual(jarvisOpenLabels(tree, session(["cooking", "work"], false)), ["cooking"]);
   });
 
   it("detects when the current hash route is viewing the attached pane and finds live agent targets", () => {

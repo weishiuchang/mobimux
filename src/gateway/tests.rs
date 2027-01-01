@@ -2646,7 +2646,8 @@ async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
             "{tool} {a:?}"
         );
     }
-    // A voice in doubt asks first, once each time; an agent's own voice gate is not Jarvis's.
+    // An alarm asked for by a voice in doubt asks first, a timer does not; an agent's own voice
+    // gate is not Jarvis's.
     gw.arm_voice_gate(process_identity(77), "An agent's turn".into(), false);
     let r = gw.call_for_jarvis("status", &none, None).await;
     assert_eq!(r.unwrap().unwrap()["content"][0]["text"], "did status");
@@ -2654,7 +2655,8 @@ async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
         let gw = gw.clone();
         tokio::spawn(async move {
             let doubt = Some("Voice too short".to_string());
-            gw.call_for_jarvis("status", &BTreeMap::new(), doubt).await
+            let at = BTreeMap::from([("time".to_string(), "07:00".to_string())]);
+            gw.call_for_jarvis("disarm_alarm", &at, doubt).await
         })
     };
     let pending = wait_for_pending(&gw).await;
@@ -2664,7 +2666,31 @@ async fn jarvis_uses_only_what_the_owner_turns_on_and_only_its_tools() {
     gw.answer(pending["id"].as_str().unwrap(), Answer::Deny)
         .unwrap();
     assert_eq!(call.await.unwrap().unwrap().unwrap()["isError"], true);
-    let before = before + 1;
+    for tool in ANY_VOICE_TOOLS {
+        let doubt = Some("Voice too short".to_string());
+        let r = gw.call_for_jarvis(tool, &none, doubt).await;
+        assert_eq!(
+            r.unwrap().unwrap()["content"][0]["text"],
+            format!("did {tool}")
+        );
+    }
+    // The same for an agent whose prompt came from a voice in doubt.
+    let agent = Caller {
+        agent: "agent-a".into(),
+        identity: Some(process_identity(77)),
+        ..Caller::default()
+    };
+    assert!(gw.voice_gate_reason(&agent).is_some());
+    let r = gw
+        .call(
+            &agent,
+            "alarms_start_timer",
+            json!({"length": "2m"}),
+            &|_| {},
+        )
+        .await;
+    assert_eq!(r["content"][0]["text"], "did start_timer");
+    let before = before + 2 + ANY_VOICE_TOOLS.len();
     // The owner's grants hold for Jarvis as for any agent.
     gw.set_grant("alarms", Class::Write, Grant::Denied).unwrap();
     let r = gw

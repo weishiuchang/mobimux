@@ -15,12 +15,12 @@ use crate::agents::kit::one_line;
 use crate::agents::{AgentPlugin, Answered, Ev, INTERRUPTED, LocateCtx, Located, Reported};
 use crate::app::App;
 use crate::connector::{
-    self, Agent, AgentIdentity, BoxFuture, Capabilities, Connector, ConversationRef, Scan, Session,
-    SessionInfo, StartRequest, State, TreeProcess, hash_str, outside_name, unix_secs,
+    self, Agent, AgentIdentity, BoxFuture, Capabilities, Connector, ConversationRef, Panel, Scan,
+    Session, SessionInfo, StartRequest, State, TreeProcess, hash_str, outside_name, unix_secs,
 };
 use crate::monitor::pane_key;
 use crate::procs::{self, ProcTable};
-use crate::screen::DialogInput;
+use crate::screen::{self, DialogInput};
 use crate::stuck::LoopInfo;
 use crate::tmux::{self, PaneInfo, Server};
 use anyhow::Result;
@@ -280,6 +280,8 @@ pub(crate) struct ScreenTrack {
     /// The screen as last read, and when that read started (whole seconds since the epoch).
     text: String,
     read_at: u64,
+    /// The panel on that screen in its colours, for an agent that draws for a light background.
+    light_panel: Option<Vec<String>>,
 }
 
 /// The tmux connector's state across scans.
@@ -534,18 +536,24 @@ pub(crate) async fn scan(
         found
             .iter()
             .map(|f| async {
-                f.agent.as_ref()?;
-                match screens.get(&f.key) {
-                    Some(t) if !output_since(f.info.activity, t.read_at) => {
-                        Some((t.text.clone(), false))
-                    }
-                    _ => f
+                let (plugin, proc, _) = f.agent.as_ref()?;
+                if let Some(t) = screens.get(&f.key)
+                    && !output_since(f.info.activity, t.read_at)
+                {
+                    return Some((t.text.clone(), t.light_panel.clone(), false));
+                }
+                let pane = &f.info.pane_id;
+                let text = f.server.screen_text(pane).await.ok()?;
+                let light = match plugin.panel(&text) {
+                    Some(panel) if plugin.light_screen(proc.pid) => f
                         .server
-                        .screen_text(&f.info.pane_id)
+                        .screen_frame(pane)
                         .await
                         .ok()
-                        .map(|t| (t, true)),
-                }
+                        .and_then(|frame| screen::panel_colours(&panel, &frame.rows)),
+                    _ => None,
+                };
+                Some((text, light, true))
             })
             .collect(),
     )
@@ -562,16 +570,18 @@ pub(crate) async fn scan(
                     ..located
                 };
                 stopped_here(app, &mut located.tasks);
-                let (text, fresh) = text.unwrap_or_default();
+                let (text, light_panel, fresh) = text.unwrap_or_default();
                 let hash = hash_str(&text);
                 let track = screens.entry(f.key.clone()).or_insert(ScreenTrack {
                     text_hash: hash,
                     changed: now - ACTIVE_WINDOW,
                     text: String::new(),
                     read_at: 0,
+                    light_panel: None,
                 });
                 if fresh {
                     track.text.clone_from(&text);
+                    track.light_panel.clone_from(&light_panel);
                     track.read_at = read_at;
                 }
                 if track.text_hash != hash {
@@ -581,7 +591,10 @@ pub(crate) async fn scan(
                 // With a closed one still on screen, the state is what the agent reports.
                 let dialog = app.open_dialog(&f.key, plugin.dialog(&text));
                 let footer = plugin.footer(&text);
-                let panel = plugin.panel(&text);
+                let panel = plugin.panel(&text).map(|lines| Panel {
+                    lines,
+                    light: light_panel,
+                });
                 // A new session has no transcript yet: fall back to the model on its screen.
                 let (model, provider) = match tail.model {
                     Some(model) => (Some(model), tail.provider),

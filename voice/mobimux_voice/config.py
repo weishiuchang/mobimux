@@ -153,10 +153,11 @@ class CudaConfig:
     models_dir: str = "/app/models"
     vad_model: str = "silero_vad_v5.onnx"
     stt_model: str = "sherpa-onnx-nemo-streaming-fast-conformer-transducer-en-80ms-int8"
+    stt_final_model: str = "sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming"
     llm_url: str = "http://mobimux-llm:8080"
     llm_key: str | None = field(default=None, repr=False)
     tts_model: str = "kokoro-v1.0.onnx"
-    speaker_model: str = "nemo_en_speakerverification_speakernet.onnx"
+    speaker_model: str = "wespeaker_en_voxceleb_resnet34.onnx"
     default_voice: str = "af_heart"
     stt_threads: int = 4
     tts_gpu_mem_mb: int = 720
@@ -171,6 +172,7 @@ class CudaConfig:
             models_dir=_env("MOBIMUX_VOICE_MODELS_DIR", d.models_dir),
             vad_model=_env("MOBIMUX_VOICE_VAD_MODEL", d.vad_model),
             stt_model=_env("MOBIMUX_VOICE_STT_MODEL", d.stt_model),
+            stt_final_model=_env("MOBIMUX_VOICE_STT_FINAL_MODEL", d.stt_final_model),
             llm_url=_env("MOBIMUX_VOICE_LLM_URL", d.llm_url).rstrip("/"),
             llm_key=_read_secret_file("MOBIMUX_VOICE_LLM_KEY_FILE"),
             tts_model=_env("MOBIMUX_VOICE_TTS_MODEL", d.tts_model),
@@ -186,7 +188,12 @@ class CudaConfig:
     def models(self) -> dict[str, str]:
         """Gets the names of the models the daemon loads itself, by role, as `/health` reports them;
         the engines' status names the model llama.cpp serves."""
-        return {"vad": self.vad_model, "stt": self.stt_model, "tts": self.tts_model}
+        return {
+            "vad": self.vad_model,
+            "stt": self.stt_model,
+            "stt_final": self.stt_final_model,
+            "tts": self.tts_model,
+        }
 
 
 EngineConfig = MlxConfig | CudaConfig

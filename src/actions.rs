@@ -1351,6 +1351,17 @@ pub fn pin(app: &Arc<App>, key: &str, on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Sets whether Jarvis attaches to the session when the user opens it; None follows its labels.
+pub fn set_jarvis_open(app: &Arc<App>, key: &str, on: Option<bool>) -> Result<()> {
+    let rec = session(app, key)?;
+    if !rec.caps().labels {
+        bail!("This session cannot have settings of its own");
+    }
+    app.store.set_jarvis_open(&rec.info.labels_key, on)?;
+    app.refresh.notify_one();
+    Ok(())
+}
+
 /// Moves a screen (the tmux window holding `source_key`) into the agent session holding
 /// `target_key`: every pane and process in that window moves intact. The target must be the first
 /// agent pane of an ordinary session on the same tmux server. A source window that holds its
@@ -1642,15 +1653,8 @@ pub async fn apply_label_project(app: &Arc<App>, name: &str, project_dir: &str) 
 
 /// Creates or changes a label, giving it to the sessions of the panes in `add` and taking it
 /// from those in `remove`.
-pub async fn save_label(
-    app: &Arc<App>,
-    from: Option<&str>,
-    name: &str,
-    instructions: &str,
-    project_dir: &str,
-    add: &[String],
-    remove: &[String],
-) -> Result<()> {
+pub async fn save_label(app: &Arc<App>, edit: &crate::store::LabelEdit<'_>) -> Result<()> {
+    let (name, add, remove) = (edit.name, edit.add, edit.remove);
     let add_recs: Vec<Session> = add.iter().map(|k| session(app, k)).collect::<Result<_>>()?;
     let was_labelled: Vec<bool> = add_recs
         .iter()
@@ -1668,15 +1672,11 @@ pub async fn save_label(
             .collect()
     };
     app.store.save_label(&crate::store::LabelEdit {
-        from,
-        name,
-        instructions,
-        project_dir,
         add: &keys(add)?,
         remove: &keys(remove)?,
+        ..*edit
     })?;
-    let project_dir = project_dir.trim();
-    if !project_dir.is_empty() {
+    if let Some(project_dir) = app.store.label_projects().get(name.trim()) {
         let mut seen = HashSet::new();
         for (rec, had) in add_recs.iter().zip(was_labelled) {
             let Some(tmux) = rec.tmux() else {
@@ -4416,12 +4416,9 @@ mod tests {
         let store = crate::store::Store::open(&tmp.join("state.json"));
         store
             .save_label(&crate::store::LabelEdit {
-                from: None,
                 name: "work",
-                instructions: "Be thorough.",
-                project_dir: "",
-                add: &[],
-                remove: &[],
+                instructions: Some("Be thorough."),
+                ..Default::default()
             })
             .unwrap();
         let auth = Arc::new(crate::auth::Auth::open(&tmp));
