@@ -3357,7 +3357,7 @@ mod tests {
                 &[
                     "bash".into(),
                     "-c".into(),
-                    "mkfifo wait; ./mobimux mcp & sleep 301 & exec bash".into(),
+                    "mkfifo wait; ./mobimux mcp & sleep 301 & exec bash --norc".into(),
                 ],
                 &[],
                 &[],

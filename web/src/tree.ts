@@ -333,10 +333,10 @@ function templateMenu(tp: Template, options?: StartSessionOptions) {
   ]);
 }
 
-/** The start sheet: the templates to start with one tap, then a form for the agent, folder,
- * session name, labels and first prompt, which can be saved as a template. The form is filled in
- * from `template` (to change it), else from `fill` (a row's New), else with what this device
- * started last. When `nestIn` is set and the chosen kind is a shell, the shell opens as a new
+/** The start sheet: the templates to start with one tap, then a form for the session name,
+ * agent, model, folder, labels and first prompt, which can be saved as a template. The form is
+ * filled in from `template` (to change it), else from `fill` (a row's New), else with what this
+ * device started last. When `nestIn` is set and the chosen kind is a shell, the shell opens as a new
  * window nested inside that session instead of a top-level session. */
 function openNew(
   template?: Template,
@@ -559,12 +559,12 @@ function openNew(
         },
       },
       heading,
+      nameRow,
       h("label", null, "Agent", agentSel),
       modelRow,
       h("label", null, "Folder", clearable(dir)),
       folderCompletion.box,
       nestNote,
-      nameRow,
       labelField,
       instructionsNote,
       promptRow,
@@ -584,7 +584,7 @@ function openNew(
   });
 }
 
-/** Opens the shared Start-session sheet (templates + agent/model/folder/name/labels/prompt). */
+/** Opens the shared Start-session sheet (templates + name/agent/model/folder/labels/prompt). */
 export function openStartSessionSheet(options?: StartSessionOptions) {
   openNew(undefined, undefined, undefined, undefined, options);
 }

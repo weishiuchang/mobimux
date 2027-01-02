@@ -319,8 +319,8 @@ the old one.
   directory. Empty label folders are ignored. The store's tests cover persistence, rename and
   delete.
 - Sorts: Created lists the newest session first; Label shows a section per label (a session with two
-  labels under both) and No label last. The start sheet fills in the program and folder this device
-  started last. Its folder field, focused empty, lists the running agents' folders; `~/pro` adds
+  labels under both) and No label last. The start sheet's form begins with Session name, above
+  Agent, and fills in the program and folder this device started last. Its folder field, focused empty, lists the running agents' folders; `~/pro` adds
   `~/projects/` (folders only, a file there is left out); a tap on it lists its folders; a folder
   picked as `~/…` starts the session there; an absolute path completes too.
 - A start in a folder that does not exist (a chat's project folder removed, then New → Start)

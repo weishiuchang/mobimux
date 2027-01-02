@@ -525,10 +525,10 @@ pinned sessions first. Archived sessions fold at the end. Grouped by what needs 
 
 ## Starting and closing agents
 
-- From the main page the user starts a new agent, or a plain shell: picks the program, the folder
-  (completed as it is typed, see below), its **model**, and optionally a session name, **labels**
-  (ticked from the existing ones, starting with the label the home page shows, or a new one named
-  there), and a **first prompt** the agent is sent as it starts (agents only). The labels'
+- From the main page the user starts a new agent, or a plain shell: optionally names the
+  session (the form's first field), picks the program, its **model** and the folder (completed as
+  it is typed, see below), and optionally adds **labels** (ticked from the existing ones, starting
+  with the label the home page shows, or a new one named there), and a **first prompt** the agent is sent as it starts (agents only). The labels'
   instructions go to the agent (see Labels). The program and folder filled in first are those this
   device started last (from the sheet, a template or the empty home page), else the first agent and
   the last of the offered folders in alphabetical order; a template fills in its own. mobimux
